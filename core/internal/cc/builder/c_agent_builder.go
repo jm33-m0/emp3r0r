@@ -62,10 +62,6 @@ type CAgentProviders struct {
 	Format    string // exe|so|shellcode (post-build artifact)
 	Bof       string // BOF=0|1 (1 keeps the COFF/BOF command surface)
 	Rvvm      string // RVVM=0|1 (1 keeps the RISC-V guest command surface)
-
-	// AllowCustomTransport lets Transport name a provider the operator added
-	// under src/transport/ instead of one of the built-in providers.
-	AllowCustomTransport bool
 }
 
 // cAgentProviderSpec maps one operator choice to its Makefile variable. A
@@ -169,7 +165,10 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		if spec.value == "" {
 			continue
 		}
-		if spec.group == "transport" && p.AllowCustomTransport {
+		if spec.group == "transport" && !slices.Contains(spec.allowed, spec.value) {
+			if def.IsBuiltinC2ChannelMode(spec.value) {
+				return fmt.Errorf("transport %q is a C2 channel mode, not a C transport provider", spec.value)
+			}
 			if !validCustomTransportName(spec.value) {
 				return fmt.Errorf("invalid custom transport provider %q (use lower-case letters, digits, '-' or '_')", spec.value)
 			}

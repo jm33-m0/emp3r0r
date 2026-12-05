@@ -156,10 +156,11 @@ Agent builds
   crystal_pack producer module to get the .bin for a Windows loader.
 - Linux SO builds return the shared object. Run the malasada producer module to
   get the raw PIC for stager_linux.
-- generate_c builds the C agent. type selects the libc ABI (glibc or musl),
-  not the artifact kind; format selects exe, so, or shellcode. format=shellcode
-  is glibc/amd64-only and runs the editable malasada producer. It does not need
-  a target.
+- generate_c builds the C agent. type selects the target: linux_glibc,
+  linux_musl, or windows_gnu. arch selects the architecture; format selects
+  exe, dll, so, or shellcode. Windows supports exe and dll; shellcode is
+  Linux glibc/amd64 only and runs the editable malasada producer. It does not
+  need a target.
 - Omit cc to use the C2 address configured on this operator. Never substitute
   127.0.0.1 or an example address. Pass cc only when the operator asks for a
   different address. The result reports the address used. If the operator has
@@ -169,12 +170,12 @@ Agent builds
   result has error or shellcode_error, report it; do not invent a path.
 
 Linux C agent
-- generate_c with type=glibc, arch=amd64, format=shellcode, then run_module
+- generate_c with type=linux_glibc, arch=amd64, format=shellcode, then run_module
   stager_linux with agent-pic=<output_file>. module_help stager_linux returns
   the formats, download mode, option defaults, and output rules.
 - The shellcode is malasada raw PIC, not an ELF. Its transport
-  library must exist on the target: libcurl (the generate_c default) or
-  http_raw when the target may lack it. That is not an operator-host concern.
+  library must exist on the target: http_raw (the generate_c default) or
+  libcurl when HTTP/HTTPS is wanted. That is not an operator-host concern.
 
 Windows loader
 - generate with type=windows_dll or windows_executable and keep

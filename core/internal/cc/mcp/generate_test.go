@@ -113,7 +113,7 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := builder.CAgentProviders{
-		Crypto: builder.CAgentCryptoProviders[0], Gzip: builder.CAgentGzipProviders[0],
+		Platform: "linux", Crypto: builder.CAgentCryptoProviders[0], Gzip: builder.CAgentGzipProviders[0],
 		Transport: builder.CAgentTransportProviders[0], Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
 		Libc: builder.CAgentLibcs[0], Arch: builder.CAgentArches[0],
 		Format: builder.CAgentFormats[0], Bof: "1", Rvvm: "1",
@@ -130,7 +130,7 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 }
 
 func TestNewCBuildSpecWindows(t *testing.T) {
-	spec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows"})
+	spec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "windows_gnu"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,25 +139,25 @@ func TestNewCBuildSpecWindows(t *testing.T) {
 		p.Crypto != "mbedtls" || p.Libc != "" || p.Dynload != "" || p.Glibc != "" || p.Rvvm != "0" {
 		t.Fatalf("windows providers = %+v", p)
 	}
-	dllSpec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows", Format: "dll"})
+	dllSpec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "windows_gnu", Format: "dll"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dllSpec.Providers.Format != "dll" {
 		t.Fatalf("windows dll format = %q", dllSpec.Providers.Format)
 	}
-	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows", Format: "so"}); err == nil {
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "windows_gnu", Format: "so"}); err == nil {
 		t.Fatal("windows so accepted")
 	}
-	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "plan9"}); err == nil {
-		t.Fatal("unknown platform accepted")
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "plan9"}); err == nil {
+		t.Fatal("unknown target type accepted")
 	}
 }
 
 func TestNewCBuildSpecMuslDynload(t *testing.T) {
 	spec, err := newCBuildSpec(cGenerateArgs{
 		CC:   new("c2.example.com"),
-		Type: "musl",
+		Type: "linux_musl",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -168,36 +168,27 @@ func TestNewCBuildSpecMuslDynload(t *testing.T) {
 }
 
 func TestNewCBuildSpecCustomTransport(t *testing.T) {
-	if _, err := newCBuildSpec(cGenerateArgs{
-		CC:            new("c2.example.com"),
-		C2ChannelMode: new("tor"),
-	}); err == nil {
-		t.Fatal("custom channel without allow_custom_transport accepted")
-	}
 	spec, err := newCBuildSpec(cGenerateArgs{
-		CC:                   new("c2.example.com"),
-		C2ChannelMode:        new("tor"),
-		AllowCustomTransport: true,
+		CC:        new("c2.example.com"),
+		Transport: new("tor"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.Providers.Transport != "tor" {
-		t.Fatalf("custom transport = %q, want tor", spec.Providers.Transport)
-	}
-	if _, err := newCBuildSpec(cGenerateArgs{
-		CC:                   new("c2.example.com"),
-		C2ChannelMode:        new("tor"),
-		Transport:            new("libcurl"),
-		AllowCustomTransport: true,
-	}); err == nil {
-		t.Fatal("mismatched custom transport accepted")
+	if spec.Providers.Transport != "tor" || spec.ChannelMode != "tor" {
+		t.Fatalf("custom transport = %q/%q, want tor/tor", spec.Providers.Transport, spec.ChannelMode)
 	}
 	if _, err := newCBuildSpec(cGenerateArgs{
 		CC:        new("c2.example.com"),
-		Transport: new("tor"),
+		Transport: new("libcurl"),
+	}); err != nil {
+		t.Fatalf("built-in transport rejected: %v", err)
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{
+		CC:        new("c2.example.com"),
+		Transport: new("../bad"),
 	}); err == nil {
-		t.Fatal("custom transport on a built-in channel accepted")
+		t.Fatal("invalid custom transport accepted")
 	}
 }
 
@@ -227,12 +218,15 @@ func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	if _, ok := props["transport"]; !ok {
 		t.Fatal("generate_c schema is missing transport")
 	}
-	platform, ok := props["platform"].(map[string]any)
+	targetType, ok := props["type"].(map[string]any)
 	if !ok {
-		t.Fatal("generate_c schema is missing platform")
+		t.Fatal("generate_c schema is missing type")
 	}
-	if len(platform["enum"].([]string)) != len(builder.CAgentPlatforms) {
-		t.Fatalf("platform enum = %v", platform["enum"])
+	if len(targetType["enum"].([]string)) != len(builder.CAgentTargets) {
+		t.Fatalf("type enum = %v", targetType["enum"])
+	}
+	if _, ok := props["platform"]; ok {
+		t.Fatal("generate_c schema still has platform")
 	}
 }
 

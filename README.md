@@ -98,8 +98,8 @@ The [C agent](./core/c_agent/) is deliberately thin: a C2 beacon with no built-i
 Operators generate it with `generate_c`:
 
 ```bash
-generate_c --type glibc --arch amd64 --cc your.domain.com
-generate_c --type glibc --arch amd64 --cc your.domain.com --interval 60 --jitter 50 --poll-window 5 --offline-grace 0
+generate_c --type linux_glibc --arch amd64 --cc your.domain.com
+generate_c --type linux_glibc --arch amd64 --cc your.domain.com --interval 60 --jitter 50 --poll-window 5 --offline-grace 0
 ```
 
 ### Network movement

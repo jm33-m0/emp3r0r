@@ -108,7 +108,7 @@ func TestGenerateCommandsDocumentTransportPorts(t *testing.T) {
 	}
 
 	generateC := gen_c_cmd()
-	for _, want := range []string{"http_poll", "--cc-http-port", "https://", "libssl", "libcurl", "tor", "--c2-channel-mode", "--allow-custom-transport"} {
+	for _, want := range []string{"http_poll", "--cc-http-port", "https://", "libssl", "libcurl", "tor", "linux_glibc", "windows_gnu"} {
 		if !strings.Contains(generateC.Long, want) {
 			t.Errorf("generate_c help does not mention %q", want)
 		}

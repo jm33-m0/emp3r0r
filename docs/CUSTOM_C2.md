@@ -284,7 +284,7 @@ Tor provider is the reference.
 Generate a Tor C agent with the normal C generator:
 
 ```text
-generate_c --cc abcdefghijklmnop.onion:80 --c2-channel-mode tor --allow-custom-transport --transport tor --transport-option socks5=127.0.0.1:9050
+generate_c --cc abcdefghijklmnop.onion:80 --type linux_glibc --transport tor --transport-option socks5=127.0.0.1:9050
 ```
 
 For a manual build, select the provider and supply the generated config source:
@@ -301,8 +301,7 @@ To add your own provider:
 3. Read the endpoint from `cfg->cc_address` and custom settings with
    `c2_agent_config_option(cfg, "key")`.
 4. Build with `TRANSPORT=<name>`.
-5. Generate with `--c2-channel-mode <name> --allow-custom-transport
---transport <name>`, adding `--transport-option key=value` as needed.
+5. Generate with `--transport <name>`, adding `--transport-option key=value` as needed.
 
 The provider returns the raw byte stream only. `SecureConn`, authentication,
 routing, jobs, and files are handled above it, exactly as on the Go agent. The
