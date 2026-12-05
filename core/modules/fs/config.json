@@ -1,0 +1,308 @@
+[
+  {
+    "name": "fs_ls_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "List a directory on a Linux C agent",
+    "help": "Return the same CBOR []util.Dentry the Go agent's ls produces. Requires coffloader_linux.",
+    "examples": ["fs_ls_linux --dst /tmp"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "dst", "description": "Directory to list", "default": ".", "type": "cstr", "required": false}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_ls_linux_amd64.o", "fs_ls_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_ls_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "List a directory on a Windows C agent",
+    "help": "Return the same CBOR []util.Dentry the Go agent's ls produces. Requires coffloader.",
+    "examples": ["fs_ls_windows --dst C:\\Windows"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "dst", "description": "Directory to list", "default": ".", "type": "cstr", "required": false}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_ls_windows_amd64.o", "fs_ls_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cat_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Read a file on a Linux C agent",
+    "help": "Print a file's content, or a hex dump for binary data, like the Go agent's cat. Requires coffloader_linux.",
+    "examples": ["fs_cat_linux --dst /etc/hosts"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "dst", "description": "File to read", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cat_linux_amd64.o", "fs_cat_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cat_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Read a file on a Windows C agent",
+    "help": "Print a file's content, or a hex dump for binary data, like the Go agent's cat. Requires coffloader.",
+    "examples": ["fs_cat_windows --dst C:\\Windows\\win.ini"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "dst", "description": "File to read", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cat_windows_amd64.o", "fs_cat_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cd_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Change the Linux C agent working directory",
+    "help": "Change the process working directory and print the new absolute path. Requires coffloader_linux.",
+    "examples": ["fs_cd_linux --dst /tmp"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "dst", "description": "Target path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cd_linux_amd64.o", "fs_cd_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cd_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Change the Windows C agent working directory",
+    "help": "Change the process working directory and print the new absolute path. Requires coffloader.",
+    "examples": ["fs_cd_windows --dst C:\\Windows"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "dst", "description": "Target path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cd_windows_amd64.o", "fs_cd_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_pwd_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Print the Linux C agent working directory",
+    "help": "Print the process working directory. Requires coffloader_linux.",
+    "examples": ["fs_pwd_linux"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_pwd_linux_amd64.o", "fs_pwd_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_pwd_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Print the Windows C agent working directory",
+    "help": "Print the process working directory. Requires coffloader.",
+    "examples": ["fs_pwd_windows"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_pwd_windows_amd64.o", "fs_pwd_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_rm_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Remove a path on a Linux C agent",
+    "help": "Remove a file or directory recursively. Requires coffloader_linux.",
+    "examples": ["fs_rm_linux --dst /tmp/old"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "dst", "description": "Path to remove", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_rm_linux_amd64.o", "fs_rm_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_rm_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Remove a path on a Windows C agent",
+    "help": "Remove a file or directory recursively. Requires coffloader.",
+    "examples": ["fs_rm_windows --dst C:\\temp\\old"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "dst", "description": "Path to remove", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_rm_windows_amd64.o", "fs_rm_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_mkdir_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Create a directory on a Linux C agent",
+    "help": "Create a directory and its missing parents. Requires coffloader_linux.",
+    "examples": ["fs_mkdir_linux --dst /tmp/new/dir"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "dst", "description": "Directory to create", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_mkdir_linux_amd64.o", "fs_mkdir_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_mkdir_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Create a directory on a Windows C agent",
+    "help": "Create a directory and its missing parents. Requires coffloader.",
+    "examples": ["fs_mkdir_windows --dst C:\\temp\\new"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "dst", "description": "Directory to create", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_mkdir_windows_amd64.o", "fs_mkdir_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cp_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Copy a path on a Linux C agent",
+    "help": "Copy a file or directory recursively. Requires coffloader_linux.",
+    "examples": ["fs_cp_linux --src /tmp/a --dst /tmp/b"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
+      {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cp_linux_amd64.o", "fs_cp_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_cp_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Copy a path on a Windows C agent",
+    "help": "Copy a file or directory recursively. Requires coffloader.",
+    "examples": ["fs_cp_windows --src C:\\a --dst C:\\b"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
+      {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_cp_windows_amd64.o", "fs_cp_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_mv_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Move a path on a Linux C agent",
+    "help": "Move a file or directory by copying it and removing the source. Requires coffloader_linux.",
+    "examples": ["fs_mv_linux --src /tmp/a --dst /tmp/b"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
+      {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_mv_linux_amd64.o", "fs_mv_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_mv_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Move a path on a Windows C agent",
+    "help": "Move a file or directory by copying it and removing the source. Requires coffloader.",
+    "examples": ["fs_mv_windows --src C:\\a --dst C:\\b"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
+      {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_mv_windows_amd64.o", "fs_mv_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_stat_linux",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Report util.FileStat CBOR for a Linux path",
+    "help": "Return name, permission and size as util.FileStat CBOR for the C2 file-transfer path. Requires coffloader_linux.",
+    "examples": ["fs_stat_linux --path /etc/hosts"],
+    "is_local": false,
+    "platform": "Linux",
+    "path": "",
+    "dependencies": ["coffloader_linux"],
+    "parameters": [
+      {"name": "path", "description": "Target path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_stat_linux_amd64.o", "fs_stat_linux_386.o"]},
+    "invocation": {"coff_export": "go"}
+  },
+  {
+    "name": "fs_stat_windows",
+    "author": "jm33-m0",
+    "date": "2026-12-04",
+    "comment": "Report util.FileStat CBOR for a Windows path",
+    "help": "Return name, permission and size as util.FileStat CBOR for the C2 file-transfer path. Requires coffloader.",
+    "examples": ["fs_stat_windows --path C:\\Windows\\win.ini"],
+    "is_local": false,
+    "platform": "Windows",
+    "path": "",
+    "dependencies": ["coffloader"],
+    "parameters": [
+      {"name": "path", "description": "Target path", "default": "", "type": "cstr", "required": true}
+    ],
+    "agent_config": {"exec": "", "type": "coff", "files": ["fs_stat_windows_amd64.o", "fs_stat_windows_386.o"]},
+    "invocation": {"coff_export": "go"}
+  }
+]
