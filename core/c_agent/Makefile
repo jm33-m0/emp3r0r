@@ -153,7 +153,7 @@ PLATFORM_LDFLAGS =
 # /Brepro, which emits a .buildid section and a REPRO debug entry that no
 # release PE should carry. Timestamp 0 keeps the image reproducible.
 WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
-                  -STACK:16777216 -TIMESTAMP:0 -NOIMPLIB
+                  -STACK:1048576 -TIMESTAMP:0 -NOIMPLIB
 
 else
 $(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
@@ -261,7 +261,12 @@ endif
 ifeq ($(PLATFORM),windows)
   PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
                   $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
-                  $(PLATFORM_DIR)/bcrypt_shim.c
+                  $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c
+endif
+ifeq ($(PLATFORM),windows)
+ifeq ($(ARCH),amd64)
+  WINDOWS_ASM_SRC = $(PLATFORM_DIR)/syscall_amd64.S
+endif
 endif
 
 # Windows provides raw WinSock HTTP and native WinHTTP (HTTP and TLS). libcurl,
@@ -378,9 +383,10 @@ $(BUILD)/libagent.a: $(PORTABLE_SRC) $(TINYCBOR_SRC) | $(BUILD)
 	$(AR) rcs $@ $(BUILD)/lib/*.o
 
 # ---- reference agent executable -------------------------------------------
-# The encrypted CBOR build config and the build-wide magic string are compiled
-# as a generated C translation unit. The Go C2 renders it (lib/cagent) and
-# passes its path here, so building the agent needs no Python or Go toolchain:
+# The encrypted CBOR build config, its per-build key, and the build-wide magic
+# string are compiled as a generated C translation unit. The Go C2 renders it
+# (lib/cagent) and passes its path here, so building the agent needs no Python
+# or Go toolchain:
 #
 #   make agent CONFIG_SRC=/path/to/config_embedded.c
 #
@@ -417,7 +423,8 @@ ifdef DEBUG
 AGENT_CFLAGS += -DC2_AGENT_TRACE
 endif
 ifeq ($(PLATFORM),linux)
-AGENT_LDFLAGS = -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,noexecstack -s
+AGENT_CFLAGS += -fPIE
+AGENT_LDFLAGS = -pie -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,noexecstack -s
 endif
 # The linker's .comment ident is not needed at runtime. Removing it needs
 # binutils strip; it is best-effort so the build still works without it.
@@ -433,6 +440,9 @@ $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	  o=$(WINDOWS_AGENT_OBJ)/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
 	  $(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
+	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
+	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(WINDOWS_AGENT_OBJ)/syscall_amd64.o; \
+	fi
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -SUBSYSTEM:CONSOLE -ENTRY:main \
 	  -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o $(EXTRA_LIBS) $(PLATFORM_LIBS)
 else
@@ -451,7 +461,7 @@ endif
 # shared object keeps a PT_NOTE (build-id): malasada repurposes a PT_NOTE or
 # PT_GNU_EH_FRAME into the executable segment for its stage0 stub, and the
 # release flags (-fno-unwind-tables / --build-id=none) otherwise remove both.
-AGENT_SO_CFLAGS = $(AGENT_CFLAGS) -fPIC
+AGENT_SO_CFLAGS = $(filter-out -fPIE,$(AGENT_CFLAGS)) -fPIC
 AGENT_SO_LDFLAGS = -shared -Wl,--gc-sections -Wl,--build-id \
                    -Wl,-z,noexecstack -Wl,-u,main -s
 
@@ -470,6 +480,9 @@ $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	  $(CC) $(WARN) $(AGENT_CFLAGS) -DC2_AGENT_DLL_EXPORTS=1 $(INCLUDES) \
 	    $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
+	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
+	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(WINDOWS_AGENT_OBJ)/syscall_amd64.o; \
+	fi
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -DLL -SUBSYSTEM:WINDOWS \
 	  -ENTRY:DllMainCRTStartup -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o \
 	  $(EXTRA_LIBS) $(PLATFORM_LIBS)
@@ -538,7 +551,8 @@ ifneq ($(wildcard $(RVVM_MODULE_DIR)/rvvm.c),)
   RVVM_FUZZ = $(BUILD)/fuzz_rvvm
 endif
 
-test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
+test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
+      $(BUILD)/test_rc4 $(BUILD)/test_packer \
       $(BUILD)/test_net_parse $(BUILD)/test_dynload $(BUILD)/test_maps \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
@@ -566,6 +580,13 @@ $(BUILD)/test_pe_export: tests/test_pe_export.c tests/test.h \
 
 $(BUILD)/test_strings: tests/test_strings.c src/freestanding/strings.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/strings.c -o $@
+
+$(BUILD)/test_obf: tests/test_obf.c tests/test.h include/obf.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
+
+$(BUILD)/test_beacon_timing: tests/test_beacon_timing.c tests/test.h \
+                            include/beacon_timing.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
 
 $(BUILD)/test_rc4: tests/test_rc4.c src/freestanding/rc4.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/rc4.c -o $@
@@ -831,7 +852,7 @@ FUZZ_CORPUS ?= fuzz/corpus
 FUZZ_OUT ?= $(BUILD)/corpus
 
 fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
-      $(BUILD)/fuzz_messages $(BUILD)/fuzz_agent_info $(BUILD)/fuzz_config \
+      $(BUILD)/fuzz_obf $(BUILD)/fuzz_messages $(BUILD)/fuzz_agent_info $(BUILD)/fuzz_config \
       $(BUILD)/fuzz_config_decrypt $(BUILD)/fuzz_session \
       $(BUILD)/fuzz_command_args $(BUILD)/fuzz_http_poll \
       $(BUILD)/fuzz_secureconn $(BUILD)/fuzz_text $(BUILD)/fuzz_encdec \
@@ -852,6 +873,9 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
 
 $(BUILD)/fuzz_rc4: fuzz/fuzz_rc4.c $(FUZZ_DRIVER) src/freestanding/rc4.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/freestanding/rc4.c -o $@
+
+$(BUILD)/fuzz_obf: fuzz/fuzz_obf.c $(FUZZ_DRIVER) fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) -o $@
 
 $(BUILD)/fuzz_packer: fuzz/fuzz_packer.c $(FUZZ_DRIVER) src/freestanding/packer.c src/freestanding/strings.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/freestanding/packer.c src/freestanding/strings.c -o $@
@@ -1032,6 +1056,8 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
                                 src/platform/windows/crt.c \
                                 src/platform/windows/crt_format.c \
                                 src/platform/windows/bcrypt_shim.c \
+                                src/platform/windows/syscall.c \
+                                src/platform/windows/syscall_amd64.S \
                                 src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
 	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include \
@@ -1041,6 +1067,7 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
 	  src/platform/windows/ndll.c src/platform/windows/pe_export.c \
 	  src/platform/windows/api.c src/platform/windows/crt.c src/platform/windows/crt_format.c \
 	  src/platform/windows/bcrypt_shim.c \
+	  src/platform/windows/syscall.c src/platform/windows/syscall_amd64.S \
 	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
 	  -o $@
 

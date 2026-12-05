@@ -10,6 +10,8 @@
 #include "bof.h"
 #include "platform.h"
 
+#include "../src/platform/windows/api.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,11 +20,30 @@
 static int g_checks;
 static int g_failed;
 
+static DWORD WINAPI thread_probe(LPVOID arg) {
+  *(volatile int *)arg = 1;
+  return 0;
+}
+
+static int count_entry(void *ctx, const char *name, const c2_fs_stat *st) {
+  (void)name;
+  (void)st;
+  (*(int *)ctx)++;
+  return 0;
+}
+
 static void check(int ok, const char *what) {
   g_checks++;
   if (!ok) {
     g_failed++;
-    printf("FAIL: %s\n", what);
+    /* The agent's printf formats but does not emit. Report through the
+     * resolved kernel32 WriteFile so a guest failure is visible over SSH. */
+    char msg[256];
+    int n = snprintf(msg, sizeof(msg), "FAIL: %s\n", what);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD wrote = 0;
+    if (n > 0 && out != NULL && out != INVALID_HANDLE_VALUE)
+      (void)c2_wa.write_file(out, msg, (DWORD)n, &wrote, NULL);
   }
 }
 
@@ -71,6 +92,22 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (c2_win_api_init() != 0)
     return 1;
+  if (c2_win_api_ensure(C2_WIN_API_ALL) != 0)
+    return 1;
+  check(c2_win_syscall_ready() == 1, "indirect syscall table");
+  {
+    void *page = c2_win_alloc(NULL, 0x1000, PAGE_READWRITE);
+    check(page != NULL, "indirect NtAllocateVirtualMemory");
+    if (page != NULL) {
+      ((unsigned char *)page)[0] = 0xC3; /* ret */
+      DWORD old = 0;
+      check(c2_win_protect(page, 0x1000, PAGE_EXECUTE_READ, &old),
+            "indirect NtProtectVirtualMemory");
+      ((void (*)(void))page)();
+      check(c2_win_free(page), "indirect NtFreeVirtualMemory");
+    }
+  }
+  c2_win_sleep_ms(1);
   if (argc != 3) {
     printf("usage: win_bof_e2e loader.dll bof.o\n");
     return 2;
@@ -217,6 +254,27 @@ int main(int argc, char **argv) {
   }
   check(c2_fs_stat_path(probe, &fs_st) == C2_OK && fs_st.size == 16,
         "stat probe file");
+  int listed = 0;
+  check(c2_fs_list_dir(nested, count_entry, &listed) == C2_OK && listed >= 1,
+        "list directory");
+
+  char renamed[640];
+  snprintf(renamed, sizeof(renamed), "%s/a/b/probe2.txt", base);
+  check(rename(probe, renamed) == 0, "rename probe file");
+  check(c2_fs_stat_path(renamed, &fs_st) == C2_OK && fs_st.size == 16,
+        "stat renamed file");
+  check(remove(renamed) == 0, "delete renamed file");
+
+  volatile int thread_ran = 0;
+  HANDLE thread =
+      CreateThread(NULL, 0, thread_probe, (LPVOID)&thread_ran, 0, NULL);
+  check(thread != NULL, "create thread");
+  if (thread != NULL) {
+    check(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0,
+          "wait for thread");
+    check(thread_ran == 1, "thread ran");
+    CloseHandle(thread);
+  }
   char cwd[C2_PATH_MAX];
   check(c2_fs_cwd(cwd, sizeof(cwd)) == C2_OK, "read cwd");
   check(c2_fs_chdir(nested) == C2_OK, "chdir nested");
@@ -234,6 +292,8 @@ int main(int argc, char **argv) {
   char user[256];
   check(c2_platform_username(user, sizeof(user)) == 0 && user[0] != '\0',
         "platform username");
+  int elevated = c2_platform_is_elevated();
+  check(elevated == 0 || elevated == 1, "token elevation");
   check(c2_platform_monotonic_ms() != 0, "monotonic clock");
 
   free(loader);

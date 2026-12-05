@@ -41,6 +41,7 @@
     C2_HASH_GETTIMEZONEINFORMATION)                                            \
   X(MoveFileExA, move_file_ex_a, C2_HASH_MOVEFILEEXA)                          \
   X(MultiByteToWideChar, multi_byte_to_wide_char, C2_HASH_MULTIBYTETOWIDECHAR) \
+  X(WideCharToMultiByte, wide_char_to_multi_byte, C2_HASH_WIDECHARTOMULTIBYTE) \
   X(ReadFile, read_file, C2_HASH_READFILE)                                     \
   X(SetCurrentDirectoryA, set_current_directory_a,                             \
     C2_HASH_SETCURRENTDIRECTORYA)                                              \

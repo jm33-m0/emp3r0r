@@ -29,4 +29,27 @@ static inline size_t c2_obf_decode(const uint8_t *enc, size_t len, char *out,
   return len;
 }
 
+/*
+ * Decode a NUL-separated list into out and collect one pointer per entry.
+ * Returns the entry count. Each entry borrows from out, so out must outlive
+ * the pointers.
+ */
+static inline size_t c2_obf_list(const uint8_t *enc, size_t len, char *out,
+                                 size_t cap, const char **entries,
+                                 size_t max_entries) {
+  size_t n = c2_obf_decode(enc, len, out, cap);
+  if (n == 0 || entries == NULL || max_entries == 0)
+    return 0;
+  size_t count = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (out[i] != '\0')
+      continue;
+    if (count < max_entries)
+      entries[count++] = out + start;
+    start = i + 1;
+  }
+  return count;
+}
+
 #endif /* C2_OBF_H */

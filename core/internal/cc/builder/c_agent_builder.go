@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -295,10 +296,31 @@ func cAgentBuildEnv() []string {
 	return env
 }
 
+// cAgentTransportForEndpoint keeps the selected provider consistent with the
+// endpoint scheme. http_raw speaks plaintext only, so an https endpoint (or an
+// h2conn/quic channel, whose URL scheme is https) needs TLS: WinHTTP on
+// Windows, libssl on Linux. An explicit non-http_raw provider is left alone.
+func cAgentTransportForEndpoint(platform, transport, endpoint, channelMode string) string {
+	if transport != "" && transport != "http_raw" {
+		return transport
+	}
+	secure := strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "https://")
+	if channelMode == "h2conn" || channelMode == "quic" {
+		secure = true
+	}
+	if !secure {
+		return "http_raw"
+	}
+	if strings.EqualFold(platform, "windows") {
+		return "winhttp"
+	}
+	return "libssl"
+}
+
 // GenerateCAgentWorkflow builds core/c_agent's reference agent. It reuses the
-// Go generator's config plumbing (MakeConfig + EncryptAgentConfig), so the
-// embedded config is encrypted under the same MagicString the C2 is using and
-// the C agent talks to exactly the same C2.
+// Go generator's config plumbing (MakeConfig + EncryptAgentConfig), but gives
+// the embedded config its own random key while MagicString remains the
+// batch-wide handshake secret.
 func GenerateCAgentWorkflow(opts AgentConfig, providers CAgentProviders, signAgentFn func(uuid string) (string, error)) (*BuildAgentResult, error) {
 	return GenerateCAgentWorkflowAt(cAgentSourceDir(), opts, providers, signAgentFn)
 }
@@ -314,6 +336,9 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)
 	}
+	providers.Transport = cAgentTransportForEndpoint(providers.Platform,
+		providers.Transport, live.RuntimeConfig.CCAddress,
+		live.RuntimeConfig.C2ChannelMode)
 
 	srcDir := strings.TrimSpace(sourceDir)
 	if !util.IsFileExist(filepath.Join(srcDir, "Makefile")) {
@@ -336,10 +361,18 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		}
 	}
 
-	// Encrypted CBOR config, byte-identical to what a Go agent would carry.
+	// The config gets its own per-build key. MagicString stays the batch-wide
+	// handshake secret in c2_magic_string; it is not the config password.
+	configKey := make([]byte, 32)
+	if _, err := rand.Read(configKey); err != nil {
+		return nil, fmt.Errorf("generate config key: %w", err)
+	}
+
+	// Encrypted CBOR config, identical shape to what a Go agent would carry.
 	payload, _, err := EncryptAgentConfig(AgentBuildConfig{
-		AgentUUID:    agentUUID,
-		AgentUUIDSig: sig,
+		AgentUUID:      agentUUID,
+		AgentUUIDSig:   sig,
+		ConfigPassword: configKey,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encrypt config: %w", err)
@@ -365,7 +398,7 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		return nil, fmt.Errorf("create build dir: %w", err)
 	}
 	configSrcPath := filepath.Join(buildDir, "config_embedded.c")
-	if err := os.WriteFile(configSrcPath, cagent.EmbeddedConfigSource(payload, def.MagicString, def.BuildVersion), 0o600); err != nil {
+	if err := os.WriteFile(configSrcPath, cagent.EmbeddedConfigSource(payload, def.MagicString, configKey, def.BuildVersion), 0o600); err != nil {
 		return nil, fmt.Errorf("write config source: %w", err)
 	}
 

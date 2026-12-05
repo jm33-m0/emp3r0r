@@ -297,9 +297,10 @@ are added when enabled. The C agent uses the `c_agent_linux_...` prefix.
 ### Native C agent
 
 The native C agent currently targets Linux only. It has its own `generate_c`
-command, built on demand from `core/c_agent` with a config encrypted under the
-C2's `MagicString`. `--type` selects the target type (OS and libc ABI) rather
-than a Go payload type, and `--arch` selects a C toolchain target:
+command, built on demand from `core/c_agent` with a per-build config key (the
+`MagicString` remains the check-in PSK). `--type` selects the target type (OS
+and libc ABI) rather than a Go payload type, and `--arch` selects a C toolchain
+target:
 
 ```bash
 generate_c --type linux_glibc --arch amd64 --cc your.domain.com
@@ -325,7 +326,10 @@ generate_c --cc your.domain.com --interval 60 --jitter 50 --poll-window 5 --offl
 ```
 
 `--poll-window` is how long the agent waits for queued work after its hello
-before it closes the tunnel and enters masked sleep. `--offline-grace` is the
+before it closes the tunnel and enters masked sleep. `--interval` is the base
+sleep and `--jitter` the percentage spread; the first check-in waits a random
+part of one jitter window, and consecutive transport failures double the wait
+(capped at 24 hours) until a check-in succeeds. `--offline-grace` is the
 deadline the agent reports for keeping its last-seen record after a disconnect;
 zero derives `interval + poll window + interval/2`. The C2 keeps the record
 until that per-agent deadline, so the operator list shows the real last-seen

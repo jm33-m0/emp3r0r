@@ -40,14 +40,7 @@ static HANDLE g_relay_threads[C2_PROXY_MAX];
 static size_t g_relay_count;
 
 static int ensure_winsock(void) {
-  static int ready;
-  if (ready)
-    return 0;
-  WSADATA data;
-  if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
-    return -1;
-  ready = 1;
-  return 0;
+  return c2_win_api_ensure(C2_WIN_API_WS2_32);
 }
 
 static void relay_touch(relay_ctx *r) {

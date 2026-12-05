@@ -18,8 +18,9 @@ c2_agent_config  ->  c2_transport  ->  c2_secureconn  ->  c2_messages
 (bootstrap)          (http_poll)      (framing+crypto)    (CBOR)
 ```
 
-- **Bootstrap.** The binary carries an encrypted CBOR `c2_agent_config`. The
-  build-time `MagicString` decrypts it and derives the per-build PSK.
+- **Bootstrap.** The binary carries an encrypted CBOR `c2_agent_config`. A
+  per-build config key decrypts it; the build-time `MagicString` derives the
+  per-build PSK.
 - **Transport.** `http_poll` simulates a bidirectional stream with
   init/read/write/close markers from the malleable profile. A duplex transport
   returns a connected stream directly.
@@ -172,6 +173,8 @@ the agent down. Remote input is length-checked before use, and decoders never
 panic on malformed CBOR or frames.
 
 Release images carry no mbedTLS self-test vectors, no default route names, and no memfs or dependency-name literals: routes come from the config, and the remaining names are decoded from encoded bytes at use. The in-memory module loader zeroes the image header and import names, then the export names once every export has been resolved, and zeroes the whole mapping again before releasing it. Windows artifacts link through zig's lld without `/Brepro`, so they carry no `.buildid` section or REPRO debug entry, and only the DLL exposes `Run`.
+
+On x64 Windows the backend reads each ntdll stub's service number and enters the kernel through a `syscall; ret` gadget for the native calls the agent needs: virtual memory allocation/protection/release, sleep, process query, file create/read/write/delete/attributes, file position/size, directory enumeration, rename, close, instruction-cache flush, waits, thread creation, path stat, and token elevation. A stub whose prelude no longer matches, a missing SSN, or a missing gadget falls back to the resolved Win32 entry point; `NtQuerySystemTime` is user-mode over `KUSER_SHARED_DATA` and always takes that fallback. APIs with no system-call equivalent, such as adapter enumeration, WinHTTP, Winsock, registry-backed computer names, environment reads, and current-directory handling, remain Win32/ntdll calls.
 
 ## Build
 

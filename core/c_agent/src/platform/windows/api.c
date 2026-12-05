@@ -63,46 +63,93 @@ static int resolve_bcrypt(void *base) {
 
 NTSTATUS c2_win_bcrypt_gen_random(void *algorithm, unsigned char *buf,
                                   unsigned long len, unsigned long flags) {
+  if (c2_win_api_ensure(C2_WIN_API_BCRYPT) != 0)
+    return -1;
   if (c2_wa.bcrypt_gen_random == NULL)
     return -1;
   return c2_wa.bcrypt_gen_random(algorithm, buf, len, flags);
 }
 
-static atomic_flag init_lock = ATOMIC_FLAG_INIT;
-static atomic_int initialized;
+static atomic_int kernel32_state;
+static atomic_int advapi32_state;
+static atomic_int iphlpapi_state;
+static atomic_int ws2_32_state;
+static atomic_int bcrypt_state;
+
+/* 0 = uninitialised, 1 = one thread resolving, 2 = ready, -1 = failed. */
+typedef int (*group_load_fn)(void);
+
+static int ensure_group(atomic_int *state, group_load_fn load) {
+  int s = atomic_load_explicit(state, memory_order_acquire);
+  if (s == 2)
+    return 0;
+  if (s == -1)
+    return -1;
+  int expected = 0;
+  if (!atomic_compare_exchange_strong_explicit(
+          state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+    while ((s = atomic_load_explicit(state, memory_order_acquire)) == 1)
+      ;
+    return s == 2 ? 0 : -1;
+  }
+  int rc = load();
+  atomic_store_explicit(state, rc == 0 ? 2 : -1, memory_order_release);
+  return rc;
+}
+
+static int load_kernel32(void) {
+  void *base = c2_win_module_find_hash(C2_HASH_MOD_KERNEL32);
+  return base != NULL && resolve_kernel32(base) == 0 ? 0 : -1;
+}
+
+static int load_advapi32(void) {
+  void *base = c2_win_module_load_xor(C2_HASH_MOD_ADVAPI32, advapi32_name,
+                                      sizeof(advapi32_name), 0x5a);
+  return base != NULL && resolve_advapi32(base) == 0 ? 0 : -1;
+}
+
+static int load_iphlpapi(void) {
+  void *base = c2_win_module_load_xor(C2_HASH_MOD_IPHLPAPI, iphlpapi_name,
+                                      sizeof(iphlpapi_name), 0x5a);
+  return base != NULL && resolve_iphlpapi(base) == 0 ? 0 : -1;
+}
+
+static int load_ws2_32(void) {
+  void *base = c2_win_module_load_xor(C2_HASH_MOD_WS2_32, ws2_32_name,
+                                      sizeof(ws2_32_name), 0x5a);
+  if (base == NULL || resolve_ws2_32(base) != 0)
+    return -1;
+  WSADATA data;
+  return c2_wa.wsa_startup(MAKEWORD(2, 2), &data) == 0 ? 0 : -1;
+}
+
+static int load_bcrypt(void) {
+  void *base = c2_win_module_load_xor(C2_HASH_MOD_BCRYPT, bcrypt_name,
+                                      sizeof(bcrypt_name), 0x5a);
+  return base != NULL && resolve_bcrypt(base) == 0 ? 0 : -1;
+}
+
+int c2_win_api_ensure(unsigned groups) {
+  if ((groups & C2_WIN_API_KERNEL32) &&
+      ensure_group(&kernel32_state, load_kernel32) != 0)
+    return -1;
+  if ((groups & C2_WIN_API_ADVAPI32) &&
+      ensure_group(&advapi32_state, load_advapi32) != 0)
+    return -1;
+  if ((groups & C2_WIN_API_IPHLPAPI) &&
+      ensure_group(&iphlpapi_state, load_iphlpapi) != 0)
+    return -1;
+  if ((groups & C2_WIN_API_WS2_32) &&
+      ensure_group(&ws2_32_state, load_ws2_32) != 0)
+    return -1;
+  if ((groups & C2_WIN_API_BCRYPT) &&
+      ensure_group(&bcrypt_state, load_bcrypt) != 0)
+    return -1;
+  return 0;
+}
 
 int c2_win_api_init(void) {
-  if (atomic_load_explicit(&initialized, memory_order_acquire))
-    return 0;
-  while (atomic_flag_test_and_set_explicit(&init_lock, memory_order_acquire))
-    ;
-  if (atomic_load_explicit(&initialized, memory_order_relaxed)) {
-    atomic_flag_clear_explicit(&init_lock, memory_order_release);
-    return 0;
-  }
-
-  void *kernel32 = c2_win_module_find_hash(C2_HASH_MOD_KERNEL32);
-  void *advapi = c2_win_module_load_xor(C2_HASH_MOD_ADVAPI32, advapi32_name,
-                                        sizeof(advapi32_name), 0x5a);
-  void *ws2 = c2_win_module_load_xor(C2_HASH_MOD_WS2_32, ws2_32_name,
-                                     sizeof(ws2_32_name), 0x5a);
-  void *iphlp = c2_win_module_load_xor(C2_HASH_MOD_IPHLPAPI, iphlpapi_name,
-                                       sizeof(iphlpapi_name), 0x5a);
-  void *bcrypt = c2_win_module_load_xor(C2_HASH_MOD_BCRYPT, bcrypt_name,
-                                        sizeof(bcrypt_name), 0x5a);
-  int ok = kernel32 != NULL && advapi != NULL && ws2 != NULL && iphlp != NULL &&
-           bcrypt != NULL;
-  if (ok)
-    ok = resolve_kernel32(kernel32) == 0 && resolve_advapi32(advapi) == 0 &&
-         resolve_iphlpapi(iphlp) == 0 && resolve_ws2_32(ws2) == 0 &&
-         resolve_bcrypt(bcrypt) == 0;
-  if (ok) {
-    WSADATA data;
-    ok = c2_wa.wsa_startup(MAKEWORD(2, 2), &data) == 0;
-  }
-
-  if (ok)
-    atomic_store_explicit(&initialized, 1, memory_order_release);
-  atomic_flag_clear_explicit(&init_lock, memory_order_release);
-  return ok ? 0 : -1;
+  int rc = c2_win_api_ensure(C2_WIN_API_KERNEL32);
+  (void)c2_win_syscall_init();
+  return rc;
 }

@@ -14,6 +14,7 @@
 
 #include "crypto.h"
 
+#include "obf.h"
 #include "platform.h"
 
 #include <limits.h>
@@ -100,6 +101,7 @@ typedef struct {
 
   BIGNUM *(*BN_new)(void);
   void (*BN_free)(BIGNUM *);
+  void (*BN_clear_free)(BIGNUM *);
   BIGNUM *(*BN_bin2bn)(const unsigned char *, int, BIGNUM *);
   int (*BN_bn2binpad)(const BIGNUM *, unsigned char *, int);
   int (*BN_bn2bin)(const BIGNUM *, unsigned char *);
@@ -114,6 +116,8 @@ typedef struct {
   int (*i2d_ECDSA_SIG)(const ECDSA_SIG *, unsigned char **);
   ECDSA_SIG *(*d2i_ECDSA_SIG)(ECDSA_SIG **, const unsigned char **, long);
 } openssl_ctx;
+
+static void bn_release(openssl_ctx *c, BIGNUM *b);
 
 /* ------------------------------------------------------------------------- */
 /* Loading                                                                    */
@@ -182,6 +186,7 @@ static int load_symbols(openssl_ctx *c) {
        "EC_POINT_get_affine_coordinates_GFp");
   LOAD(BN_new, "BN_new");
   LOAD(BN_free, "BN_free");
+  LOAD_OPT(BN_clear_free, "BN_clear_free");
   LOAD(BN_bin2bn, "BN_bin2bn");
   /* BN_bn2binpad is OpenSSL >= 1.1.0; 1.0.2 needs the emulation below. */
   LOAD_OPT(BN_bn2binpad, "BN_bn2binpad");
@@ -533,7 +538,7 @@ done:
   if (p)
     c->EC_POINT_free(p);
   if (d)
-    c->BN_free(d);
+    bn_release(c, d);
   if (bn)
     c->BN_CTX_free(bn);
   if (group)
@@ -575,11 +580,11 @@ static int os_ecdh(void *vctx, const uint8_t priv[C2_P256_PRIV_BYTES],
   ok = 1;
 done:
   if (x)
-    c->BN_free(x);
+    bn_release(c, x);
   if (res)
     c->EC_POINT_free(res);
   if (d)
-    c->BN_free(d);
+    bn_release(c, d);
   if (peer)
     c->EC_POINT_free(peer);
   if (bn)
@@ -598,11 +603,11 @@ static EC_KEY *eckey_from_priv(openssl_ctx *c,
   BIGNUM *d = c->BN_bin2bn(priv, C2_P256_PRIV_BYTES, NULL);
   if (d == NULL || c->EC_KEY_set_private_key(key, d) != 1) {
     if (d)
-      c->BN_free(d);
+      bn_release(c, d);
     c->EC_KEY_free(key);
     return NULL;
   }
-  c->BN_free(d);
+  bn_release(c, d);
   return key;
 }
 
@@ -677,16 +682,46 @@ fail:
 /* Lifecycle                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Private scalars must be cleared, not just returned to the heap. Older
+ * libcrypto builds without BN_clear_free fall back to BN_free. */
+static void bn_release(openssl_ctx *c, BIGNUM *b) {
+  if (b == NULL)
+    return;
+  if (c->BN_clear_free != NULL)
+    c->BN_clear_free(b);
+  else
+    c->BN_free(b);
+}
+
 c2_crypto_backend *c2_crypto_open(void) {
-  static const char *names[] = {
-      "libcrypto.so.3",      "libcrypto.so.1.1",   "libcrypto.so.10",
-      "libcrypto.so.1.0.0",  "libcrypto.so.1.0.2", "libcrypto.so",
-      "libcrypto-3-x64.dll", "libcrypto-3.dll",    "libcrypto-1_1-x64.dll",
-      "libcrypto-1_1.dll",   "libcrypto.dll",      NULL};
+  /* Candidate sonames XORed with C2_OBF_KEY (NUL separated). */
+  static const uint8_t names_enc[] = {
+      0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35, 0x74, 0x29, 0x35,
+      0x74, 0x69, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35,
+      0x74, 0x29, 0x35, 0x74, 0x6b, 0x74, 0x6b, 0x5a, 0x36, 0x33, 0x38, 0x39,
+      0x28, 0x23, 0x2a, 0x2e, 0x35, 0x74, 0x29, 0x35, 0x74, 0x6b, 0x6a, 0x5a,
+      0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35, 0x74, 0x29, 0x35,
+      0x74, 0x6b, 0x74, 0x6a, 0x74, 0x6a, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28,
+      0x23, 0x2a, 0x2e, 0x35, 0x74, 0x29, 0x35, 0x74, 0x6b, 0x74, 0x6a, 0x74,
+      0x68, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35, 0x74,
+      0x29, 0x35, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35,
+      0x77, 0x69, 0x77, 0x22, 0x6c, 0x6e, 0x74, 0x3e, 0x36, 0x36, 0x5a, 0x36,
+      0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35, 0x77, 0x69, 0x74, 0x3e,
+      0x36, 0x36, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35,
+      0x77, 0x6b, 0x05, 0x6b, 0x77, 0x22, 0x6c, 0x6e, 0x74, 0x3e, 0x36, 0x36,
+      0x5a, 0x36, 0x33, 0x38, 0x39, 0x28, 0x23, 0x2a, 0x2e, 0x35, 0x77, 0x6b,
+      0x05, 0x6b, 0x74, 0x3e, 0x36, 0x36, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x28,
+      0x23, 0x2a, 0x2e, 0x35, 0x74, 0x3e, 0x36, 0x36, 0x5a,
+  };
+  char names_buf[256];
+  const char *names[12];
+  size_t names_count =
+      c2_obf_list(names_enc, sizeof(names_enc), names_buf, sizeof(names_buf),
+                  names, sizeof(names) / sizeof(names[0]));
   openssl_ctx *c = (openssl_ctx *)calloc(1, sizeof(*c));
   if (c == NULL)
     return NULL;
-  for (size_t i = 0; names[i] != NULL; i++) {
+  for (size_t i = 0; i < names_count; i++) {
     if (c2_lib_open(&c->lib, names[i]) == 0)
       break;
   }

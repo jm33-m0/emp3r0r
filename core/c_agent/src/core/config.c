@@ -5,7 +5,10 @@
  * encrypted exactly like Go's crypto.AES_GCM_Decrypt format:
  *
  *   salt[16] || nonce[12] || AES-256-GCM(ciphertext || tag)
- *   key = PBKDF2-HMAC-SHA256(password = MagicString, salt, 100000, 32)
+ *   key = PBKDF2-HMAC-SHA256(password = per-build config key, salt, 100000, 32)
+ *
+ * The password is c2_config_key, not the batch-wide MagicString: a captured
+ * artifact's config key does not double as the build-batch handshake secret.
  *
  * c2_config_decrypt reverses that into a CBOR buffer; c2_agent_config_decode
  * then reads only the keys the agent needs to talk to the C2. Unknown keys are
@@ -25,10 +28,10 @@
 
 /* The embedded config uses the same password-based AES-GCM container as the
  * memfs entries (salt[16] || nonce[12] || ct||tag, PBKDF2-SHA256 key). */
-c2_status c2_config_decrypt(const c2_crypto_backend *be, c2_str magic,
+c2_status c2_config_decrypt(const c2_crypto_backend *be, c2_str password,
                             const uint8_t *enc, size_t enc_len, uint8_t *out,
                             size_t out_cap, size_t *out_len) {
-  return c2_aes_gcm_decrypt_password(be, magic, enc, enc_len, out, out_cap,
+  return c2_aes_gcm_decrypt_password(be, password, enc, enc_len, out, out_cap,
                                      out_len);
 }
 

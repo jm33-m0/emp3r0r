@@ -176,12 +176,7 @@ int hp_http_parse_url(const char *url, char *host, size_t host_cap, char *port,
 
 #ifdef _WIN32
 static int raw_wsa_init(void) {
-  static int ready;
-  if (ready == 0) {
-    WSADATA data;
-    ready = WSAStartup(MAKEWORD(2, 2), &data) == 0 ? 1 : -1;
-  }
-  return ready == 1 ? 0 : -1;
+  return c2_win_api_ensure(C2_WIN_API_WS2_32);
 }
 
 static int raw_would_block(void) {

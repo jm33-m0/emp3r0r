@@ -138,8 +138,10 @@ void c2_secureconn_set_padding(c2_secureconn *sc, uint32_t min, uint32_t max) {
 void c2_secureconn_use_buffer(c2_secureconn *sc, uint8_t *buf, size_t cap) {
   if (sc == NULL)
     return;
-  if (sc->rx_owned && sc->rxbuf != NULL)
+  if (sc->rx_owned && sc->rxbuf != NULL) {
+    c2_secure_zero(sc->rxbuf, sc->rxcap);
     free(sc->rxbuf);
+  }
   sc->rxbuf = buf;
   sc->rxcap = buf ? cap : 0;
   sc->rxlen = 0;
@@ -164,7 +166,9 @@ void c2_secureconn_abort(c2_secureconn *sc) {
 void c2_secureconn_close(c2_secureconn *sc) {
   if (sc == NULL)
     return;
+  c2_secure_zero(sc->key, sizeof(sc->key));
   if (sc->rx_owned && sc->rxbuf != NULL) {
+    c2_secure_zero(sc->rxbuf, sc->rxcap);
     free(sc->rxbuf);
     sc->rxbuf = NULL;
     sc->rxcap = 0;
@@ -371,6 +375,7 @@ static c2_status read_one_frame(c2_secureconn *sc, uint8_t **plain_out,
     }
     if (plen == 0) {
       /* Empty control frame: skip it, never surface it as a message. */
+      c2_secure_zero(plain, enc_len);
       free(plain);
       continue;
     }
@@ -401,10 +406,12 @@ c2_status c2_secureconn_read_msg(c2_secureconn *sc, uint8_t *buf, size_t cap,
   if (*eof)
     return C2_OK;
   if (plen > cap) {
+    c2_secure_zero(plain, plen + 4);
     free(plain);
     return C2_ERR_NOMEM;
   }
   memcpy(buf, payload, plen);
+  c2_secure_zero(plain, plen + 4);
   free(plain);
   *len = plen;
   return C2_OK;
@@ -452,6 +459,7 @@ long c2_secureconn_read(c2_secureconn *sc, uint8_t *buf, size_t cap) {
       if (!sc->rx_owned || sc->rxcap < rem) {
         uint8_t *nb = (uint8_t *)realloc(sc->rx_owned ? sc->rxbuf : NULL, rem);
         if (nb == NULL) {
+          c2_secure_zero(plain, plen + 4);
           free(plain);
           return C2_ERR_NOMEM;
         }
@@ -465,6 +473,7 @@ long c2_secureconn_read(c2_secureconn *sc, uint8_t *buf, size_t cap) {
     } else {
       sc->rxoff = sc->rxlen = 0;
     }
+    c2_secure_zero(plain, plen + 4);
     free(plain);
     return (long)n;
   }
