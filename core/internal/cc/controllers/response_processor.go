@@ -124,8 +124,8 @@ func ProcessAgentResponse(data *def.OperatorMsg) (*ProcessedResponse, error) {
 		target.LastSeen = time.Now()
 	}
 
-	// Completion helpers are internal plumbing. A C agent implements !ls_dir
-	// as the fs ls BOF, whose job name is "ls_dir" without the "!" prefix.
+	// Completion helpers are internal plumbing. The C agent implements
+	// !ls_dir natively; its job name is "ls_dir" without the "!" prefix.
 	lsDir := strings.TrimPrefix(def.C2CmdListDir, "!")
 	noNeedToShow := strings.HasPrefix(resp.Command, def.C2CmdListDir) ||
 		strings.HasPrefix(resp.DisplayCommand, def.C2CmdListDir) ||

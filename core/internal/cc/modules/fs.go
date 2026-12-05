@@ -8,20 +8,18 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
-// fsCommandModules maps the Go agent filesystem command surface to the BOF in
-// the fs collection that implements it for the C agent. !ls_dir is the
-// completion API: the Go agent answers it from the same LsPath code as `ls`.
+// fsCommandModules maps the user-facing filesystem command surface to the BOF
+// in the fs collection that implements it for the C agent. Internal APIs such
+// as !ls_dir and !stat are handled natively by the agent.
 var fsCommandModules = map[string]string{
-	"ls":     "ls",
-	"ls_dir": "ls",
-	"cat":    "cat",
-	"cd":     "cd",
-	"pwd":    "pwd",
-	"rm":     "rm",
-	"mkdir":  "mkdir",
-	"cp":     "cp",
-	"mv":     "mv",
-	"stat":   "stat",
+	"ls":    "ls",
+	"cat":   "cat",
+	"cd":    "cd",
+	"pwd":   "pwd",
+	"rm":    "rm",
+	"mkdir": "mkdir",
+	"cp":    "cp",
+	"mv":    "mv",
 }
 
 // CanRunFsBOF reports whether target implements the filesystem commands with
