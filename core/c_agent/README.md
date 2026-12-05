@@ -189,8 +189,10 @@ requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; t
 
 `PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
 (default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`,
-`libssl` and `tor` are Linux-only. RVVM is not built for Windows. The operator
-builds the executable with
+`libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP
+verifies an HTTPS peer against the CA embedded in the agent config, not the
+Windows certificate store, so a C2 with a self-signed CA works unchanged. The
+operator builds the executable with
 `generate_c --type windows_gnu --cc <host>`, or the DLL with
 `generate_c --type windows_gnu --cc <host> --format dll`.
 

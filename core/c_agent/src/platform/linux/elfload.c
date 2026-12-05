@@ -15,8 +15,21 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef C2_AGENT_TRACE
+#define EL_TRACE(...)                                                          \
+  do {                                                                         \
+    fprintf(stderr, __VA_ARGS__);                                              \
+    fflush(stderr);                                                            \
+  } while (0)
+#else
+#define EL_TRACE(...)                                                          \
+  do {                                                                         \
+  } while (0)
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -378,6 +391,8 @@ static void *reloc_symbol(const uint8_t *map, size_t map_len, size_t symtab_off,
   }
   void *addr = host_symbol(name);
   if (addr == NULL) {
+    if ((st_info >> 4) != 2)
+      EL_TRACE("[elfload] unresolved %s\n", name);
     /* Weak undefined symbols are allowed to remain zero, as the dynamic
      * linker does; __gmon_start__ is the usual example. */
     if ((st_info >> 4) == 2)

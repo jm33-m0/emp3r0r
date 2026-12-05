@@ -4,7 +4,7 @@
  * This transport implements the HTTP/1.1 request/response exchange on top of
  * libc TCP sockets. It is
  * selected with TRANSPORT=http_raw and supplies hp_http_perform() to the shared
- * http_poll state machine. HTTPS is intentionally unsupported; use the libcurl
+ * http_poll state machine. HTTPS is provided by the libcurl/libssl transports;
  * transport (or a CDN that terminates TLS in front of a plain HTTP listener).
  */
 
@@ -23,6 +23,9 @@
 #include <ws2tcpip.h>
 
 #include <windows.h>
+
+#include "../platform/windows/api.h"
+
 #else
 #include "platform/linux/doh.h"
 

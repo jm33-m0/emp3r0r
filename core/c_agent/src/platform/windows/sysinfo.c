@@ -14,6 +14,8 @@
 
 #include <windows.h>
 
+#include "api.h"
+
 #include <stdio.h>
 #include <string.h>
 

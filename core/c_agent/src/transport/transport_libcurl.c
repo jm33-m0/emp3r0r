@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * transport_libcurl.c — http_poll over the host's libcurl.
  *
@@ -12,8 +13,22 @@
 
 #include "platform.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#ifdef C2_AGENT_TRACE
+#define CURL_TRACE(...)                                                        \
+  do {                                                                         \
+    fprintf(stderr, __VA_ARGS__);                                              \
+    fflush(stderr);                                                            \
+  } while (0)
+#else
+#define CURL_TRACE(...)                                                        \
+  do {                                                                         \
+  } while (0)
+#endif
 
 /* ---- minimal libcurl ABI (values from <curl/curl.h>, stable) ---- */
 typedef void CURL;
@@ -40,6 +55,7 @@ struct curl_blob {
 
 #define CURLOPT_WRITEDATA (CURLOPTTYPE_OBJECTPOINT + 1)
 #define CURLOPT_URL (CURLOPTTYPE_OBJECTPOINT + 2)
+#define CURLOPT_ERRORBUFFER (CURLOPTTYPE_OBJECTPOINT + 10)
 #define CURLOPT_WRITEFUNCTION (CURLOPTTYPE_FUNCTIONPOINT + 11)
 #define CURLOPT_TIMEOUT (CURLOPTTYPE_LONG + 13)
 #define CURLOPT_POSTFIELDS (CURLOPTTYPE_OBJECTPOINT + 15)
@@ -99,6 +115,15 @@ static int curl_load(void) {
     if (c2_lib_open(&g_curl.lib, sonames[i]) == 0)
       break;
   }
+  if (g_curl.lib.handle == NULL) {
+    /* The in-memory mapper cannot reproduce ELF TLS, which the TLS backend
+     * behind a distro libcurl (gnutls) needs. libcurl is a host library, so
+     * the host loader is the fallback. */
+    for (size_t i = 0; sonames[i] != NULL; i++) {
+      if (c2_lib_open_host(&g_curl.lib, sonames[i]) == 0)
+        break;
+    }
+  }
   if (g_curl.lib.handle == NULL)
     goto fail;
 
@@ -120,8 +145,12 @@ static int curl_load(void) {
 
   curl_global_init_fn global_init =
       (curl_global_init_fn)c2_lib_sym(&g_curl.lib, "curl_global_init");
-  if (global_init != NULL)
-    global_init(CURL_GLOBAL_ALL);
+  if (global_init != NULL) {
+    CURLcode grc = global_init(CURL_GLOBAL_ALL);
+    CURL_TRACE("[libcurl] global_init=%ld\n", (long)grc);
+    if ((int)grc != 0)
+      goto fail;
+  }
 
   g_curl.ready = 1;
   return 0;
@@ -130,6 +159,36 @@ fail:
   c2_lib_close(&g_curl.lib);
   g_curl.failed = 1;
   return -1;
+}
+
+/*
+ * The gnutls build of libcurl rejects CURLOPT_CAINFO_BLOB, and CURLOPT_CAINFO
+ * needs a path. Write the PEM to a private temporary file for that backend;
+ * the caller unlinks it after the transfer.
+ */
+static int ca_file_write(const c2_str *pem, char *path, size_t cap) {
+  const char *dir = getenv("TMPDIR");
+  if (dir == NULL || dir[0] == '\0')
+    dir = "/tmp";
+  int n = snprintf(path, cap, "%s/.ca-XXXXXX", dir);
+  if (n < 0 || (size_t)n >= cap)
+    return -1;
+  int fd = mkstemp(path);
+  if (fd < 0)
+    return -1;
+  size_t off = 0;
+  while (off < pem->len) {
+    ssize_t w = write(fd, (const char *)pem->ptr + off, pem->len - off);
+    if (w <= 0) {
+      close(fd);
+      unlink(path);
+      path[0] = '\0';
+      return -1;
+    }
+    off += (size_t)w;
+  }
+  close(fd);
+  return 0;
 }
 
 typedef struct {
@@ -156,8 +215,10 @@ c2_status hp_http_perform(const hp_http_request *req) {
     return C2_ERR_UNSUPPORTED;
 
   CURL *easy = g_curl.easy_init();
-  if (easy == NULL)
+  if (easy == NULL) {
+    CURL_TRACE("[libcurl] easy_init returned NULL\n");
     return C2_ERR_IO;
+  }
 
   curl_slist *headers = NULL;
   for (size_t i = 0; i < req->header_count; i++) {
@@ -167,6 +228,9 @@ c2_status hp_http_perform(const hp_http_request *req) {
   }
 
   resp_buf rb = {req->resp, 0, req->resp_cap};
+  char errbuf[256];
+  errbuf[0] = '\0';
+  g_curl.easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
   g_curl.easy_setopt(easy, CURLOPT_URL, req->url);
   g_curl.easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
   g_curl.easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_cb);
@@ -178,10 +242,13 @@ c2_status hp_http_perform(const hp_http_request *req) {
                      req->timeout_s > 0 ? req->timeout_s : 30L);
   g_curl.easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
   g_curl.easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
+  char ca_path[256] = "";
   if (req->ca_pem != NULL && req->ca_pem->ptr != NULL && req->ca_pem->len > 0) {
     struct curl_blob blob = {(void *)req->ca_pem->ptr, req->ca_pem->len,
                              CURL_BLOB_COPY};
-    g_curl.easy_setopt(easy, CURLOPT_CAINFO_BLOB, &blob);
+    if (g_curl.easy_setopt(easy, CURLOPT_CAINFO_BLOB, &blob) != CURLE_OK &&
+        ca_file_write(req->ca_pem, ca_path, sizeof(ca_path)) == 0)
+      g_curl.easy_setopt(easy, CURLOPT_CAINFO, ca_path);
   }
   if (req->doh_server != NULL && req->doh_server->ptr != NULL &&
       req->doh_server->len > 0) {
@@ -196,6 +263,8 @@ c2_status hp_http_perform(const hp_http_request *req) {
     if (g_curl.easy_setopt(easy, CURLOPT_DOH_URL, doh_url) != CURLE_OK) {
       g_curl.easy_cleanup(easy);
       g_curl.slist_free_all(headers);
+      if (ca_path[0] != '\0')
+        unlink(ca_path);
       return C2_ERR_UNSUPPORTED;
     }
   }
@@ -214,6 +283,10 @@ c2_status hp_http_perform(const hp_http_request *req) {
   g_curl.easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
   g_curl.easy_cleanup(easy);
   g_curl.slist_free_all(headers);
+  if (ca_path[0] != '\0')
+    unlink(ca_path);
+  CURL_TRACE("[libcurl] %s %s rc=%ld http=%ld err=%s\n", req->method, req->url,
+             (long)rc, code, errbuf);
 
   if (rc != CURLE_OK)
     return C2_ERR_IO;

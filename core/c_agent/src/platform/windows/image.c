@@ -19,6 +19,8 @@
 
 #include <windows.h>
 
+#include "api.h"
+
 #include <stdlib.h>
 
 #ifdef C2_PE_TRACE
@@ -159,9 +161,12 @@ static int apply_relocations(c2_module *m, IMAGE_NT_HEADERS *nt) {
     for (size_t i = 0; i < count; i++) {
       unsigned type = entry[i] >> 12;
       unsigned ofs = entry[i] & 0x0fff;
-      DWORD target = blk->VirtualAddress + ofs;
       if (type == IMAGE_REL_BASED_ABSOLUTE)
         continue;
+      if ((size_t)blk->VirtualAddress > m->size ||
+          ofs > m->size - (size_t)blk->VirtualAddress)
+        return 0;
+      DWORD target = blk->VirtualAddress + ofs;
       size_t width = sizeof(uint64_t);
       if (type == IMAGE_REL_BASED_HIGH || type == IMAGE_REL_BASED_LOW)
         width = sizeof(uint16_t);
@@ -212,6 +217,9 @@ static int resolve_imports(c2_module *m, IMAGE_NT_HEADERS *nt) {
     if (!rva_ok(m->size, desc[i].Name, 1))
       return 0;
     const char *dll = (const char *)(m->base + desc[i].Name);
+    size_t dll_avail = m->size - desc[i].Name;
+    if (memchr(dll, '\0', dll_avail) == NULL)
+      return 0;
     void *lib = c2_win_module_load(dll);
     if (lib == NULL)
       return 0;
@@ -282,6 +290,9 @@ static int run_tls_callbacks(c2_module *m, IMAGE_NT_HEADERS *nt) {
     return 0;
   PIMAGE_TLS_CALLBACK *callbacks = (PIMAGE_TLS_CALLBACK *)cb;
   for (size_t i = 0; i < 64; i++) {
+    if (cb > hi - sizeof(void *) ||
+        (uintptr_t)cb + (i + 1) * sizeof(void *) > hi)
+      return 0;
     uintptr_t fn = (uintptr_t)callbacks[i];
     if (fn == 0)
       break;
@@ -535,12 +546,13 @@ void *c2_module_sym(const c2_module *m, const char *name) {
   if (exp->NumberOfNames == 0 || exp->AddressOfNames == 0 ||
       exp->AddressOfNameOrdinals == 0 || exp->AddressOfFunctions == 0)
     return NULL;
-  if (!rva_ok(m->size, exp->AddressOfNames,
-              (size_t)exp->NumberOfNames * sizeof(DWORD)) ||
-      !rva_ok(m->size, exp->AddressOfNameOrdinals,
-              (size_t)exp->NumberOfNames * sizeof(WORD)) ||
-      !rva_ok(m->size, exp->AddressOfFunctions,
-              (size_t)exp->NumberOfFunctions * sizeof(DWORD)))
+  if (exp->NumberOfFunctions == 0 ||
+      !rva_array_ok(m->size, exp->AddressOfNames, exp->NumberOfNames,
+                    sizeof(DWORD)) ||
+      !rva_array_ok(m->size, exp->AddressOfNameOrdinals, exp->NumberOfNames,
+                    sizeof(WORD)) ||
+      !rva_array_ok(m->size, exp->AddressOfFunctions, exp->NumberOfFunctions,
+                    sizeof(DWORD)))
     return NULL;
 
   DWORD *names = (DWORD *)(m->base + exp->AddressOfNames);
@@ -566,6 +578,8 @@ void *c2_module_sym(const c2_module *m, const char *name) {
         fwd[n] = s[n];
         n++;
       }
+      if (n == avail)
+        return NULL;
       fwd[n] = '\0';
       char *dot = strrchr(fwd, '.');
       if (dot == NULL)

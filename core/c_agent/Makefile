@@ -9,7 +9,7 @@
 #   make agent CRYPTO=mbedtls GZIP=miniz TRANSPORT=libcurl
 #
 # Each group is implemented by src/<group>/<name>.c; drop a new file
-# in and build with <GROUP>=<name> to add your own backend. A transport owns
+# in and build with <GROUP>=<name> to add a backend. A transport owns
 # its own wire implementation (HTTP/TCP/UDP, raw sockets or a dynamically
 # loaded library), so there is no separate HTTP selector. The malleable HTTP
 # profile itself comes from the C2-embedded config, not from a build provider.
@@ -164,7 +164,7 @@ endif
 # GZIP:      miniz (default, vendored) | none
 # TRANSPORT: http_raw (default, raw TCP) | libcurl (HTTP poll via dynload) |
 #            libssl (raw TCP + TLS via dynload) | tor (SOCKS5 duplex stream) |
-#            winhttp (native Windows HTTP/TLS) | transport_<name>.c you add
+#            winhttp (native Windows HTTP/TLS) | transport_<name>.c
 ifeq ($(PLATFORM),windows)
 # Windows uses the vendored mbedTLS; host-specific OpenSSL DLLs are not part of
 # the native Windows build.
@@ -207,6 +207,7 @@ HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
 MBEDTLS_DIR ?= vendor/mbedtls
 MBEDTLS_INC = -I$(MBEDTLS_DIR)/include
 MBEDTLS_CRYPTO_LIB = $(BUILD)/mbedtls/libmbedcrypto.a
+MBEDTLS_X509_LIB = $(BUILD)/mbedtls/libmbedx509.a
 
 # Vendored miniz amalgamation (MIT), compiled only when GZIP=miniz. See
 # vendor/miniz/README.emp3r0r.md.
@@ -258,7 +259,9 @@ ifeq ($(PLATFORM),linux)
   PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c
 endif
 ifeq ($(PLATFORM),windows)
-  PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c
+  PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
+                  $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
+                  $(PLATFORM_DIR)/bcrypt_shim.c
 endif
 
 # Windows provides raw WinSock HTTP and native WinHTTP (HTTP and TLS). libcurl,
@@ -276,6 +279,13 @@ endif
 EXTRA_SRC =
 EXTRA_LIBS =
 EXTRA_INCLUDES =
+# The WinHTTP transport replaces the Windows certificate store with the CA
+# embedded in the agent config, so it verifies the peer chain with the vendored
+# X.509 parser. libmbedx509 precedes libmbedcrypto: the linker scans archives
+# left to right and the X.509 objects reference crypto symbols.
+ifeq ($(TRANSPORT),winhttp)
+  EXTRA_LIBS += $(MBEDTLS_X509_LIB)
+endif
 ifeq ($(CRYPTO),mbedtls)
   EXTRA_LIBS += $(MBEDTLS_CRYPTO_LIB)
   EXTRA_INCLUDES += $(MBEDTLS_INC)
@@ -321,7 +331,7 @@ TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV)
 
 BUILD = build
 
-.PHONY: all lib agent so dll test test-mbedtls vendor-mbedtls fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
 
 all: lib
 
@@ -344,7 +354,14 @@ $(MBEDTLS_CRYPTO_LIB): | $(BUILD)
 		CC="$(MBEDTLS_CC)" libmbedcrypto.a
 	cp $(MBEDTLS_DIR)/library/libmbedcrypto.a $@
 
+$(MBEDTLS_X509_LIB): $(MBEDTLS_CRYPTO_LIB)
+	@mkdir -p $(dir $@)
+	$(MAKE) -C $(MBEDTLS_DIR)/library \
+		CC="$(MBEDTLS_CC)" libmbedx509.a
+	cp $(MBEDTLS_DIR)/library/libmbedx509.a $@
+
 vendor-mbedtls: $(MBEDTLS_CRYPTO_LIB)
+vendor-mbedtls-x509: $(MBEDTLS_X509_LIB)
 
 # ---- hosted static library -------------------------------------------------
 lib: $(BUILD)/libagent.a
@@ -528,7 +545,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
       $(BUILD)/test_fs_cmds $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
-      $(BUILD)/test_stager_iface \
+      $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
       $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
@@ -536,6 +553,16 @@ test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
 # The self-contained backend is only built when mbedTLS is vendored.
 test-mbedtls: vendor-mbedtls $(BUILD)/test_crypto_mbedtls
 	@echo "--- $(BUILD)/test_crypto_mbedtls"; ./$(BUILD)/test_crypto_mbedtls
+
+$(BUILD)/test_crt_format: tests/test_crt_format.c tests/test.h \
+                            src/platform/windows/crt_format.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
+		src/platform/windows/crt_format.c -o $@
+
+$(BUILD)/test_pe_export: tests/test_pe_export.c tests/test.h \
+                         src/platform/windows/pe_export.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
+		src/platform/windows/pe_export.c -o $@
 
 $(BUILD)/test_strings: tests/test_strings.c src/freestanding/strings.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/strings.c -o $@
@@ -811,7 +838,9 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(GZIP_FUZZ) $(BOF_FUZZ) $(RVVM_FUZZ) $(BUILD)/fuzz_dynload $(BUILD)/fuzz_maps \
       $(BUILD)/fuzz_mask_maps $(BUILD)/fuzz_mask_ranges \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
-      $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss
+      $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
+      $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
+      $(BUILD)/fuzz_pe_export
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -942,6 +971,26 @@ $(BUILD)/fuzz_lzss: fuzz/fuzz_lzss.c $(FUZZ_DRIVER) \
                     ../modules/stager_linux/lzss.h fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -I../modules/stager_linux $< $(FUZZ_DRIVER) -o $@
 
+$(BUILD)/fuzz_crt_format: fuzz/fuzz_crt_format.c $(FUZZ_DRIVER) \
+                          src/platform/windows/crt_format.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
+		src/platform/windows/crt_format.c -o $@
+
+$(BUILD)/fuzz_crt_parse: fuzz/fuzz_crt_parse.c $(FUZZ_DRIVER) \
+                         src/platform/windows/crt_format.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
+		src/platform/windows/crt_format.c -o $@
+
+$(BUILD)/fuzz_crt_strftime: fuzz/fuzz_crt_strftime.c $(FUZZ_DRIVER) \
+                            src/platform/windows/crt_format.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
+		src/platform/windows/crt_format.c -o $@
+
+$(BUILD)/fuzz_pe_export: fuzz/fuzz_pe_export.c $(FUZZ_DRIVER) \
+                         src/platform/windows/pe_export.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
+		src/platform/windows/pe_export.c -o $@
+
 # The image is untrusted, so the fuzz build records (rather than runs)
 # image-supplied constructors and IFUNC/IRELATIVE resolvers.
 $(BUILD)/fuzz_elfload: fuzz/fuzz_elfload.c $(FUZZ_DRIVER) src/platform/linux/elfload.c \
@@ -978,15 +1027,22 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
                                 src/platform/windows/os.c \
                                 src/platform/windows/relay.c \
                                 src/platform/windows/ndll.c \
+                                src/platform/windows/pe_export.c \
+                                src/platform/windows/api.c \
+                                src/platform/windows/crt.c \
+                                src/platform/windows/crt_format.c \
+                                src/platform/windows/bcrypt_shim.c \
                                 src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
 	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include \
 	  tests/windows/win_bof_e2e.c src/platform/windows/image.c \
 	  src/platform/windows/dynload.c src/platform/windows/bof.c \
 	  src/platform/windows/os.c src/platform/windows/relay.c \
-	  src/platform/windows/ndll.c \
+	  src/platform/windows/ndll.c src/platform/windows/pe_export.c \
+	  src/platform/windows/api.c src/platform/windows/crt.c src/platform/windows/crt_format.c \
+	  src/platform/windows/bcrypt_shim.c \
 	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
-	  -ladvapi32 -lws2_32 -lbcrypt -o $@
+	  -o $@
 
 e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
 	@test -f ../modules/coffloader/COFFLoader.x64.dll || \

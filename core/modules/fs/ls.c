@@ -1,145 +1,275 @@
 /*
- * ls.c — `ls` and the !ls_dir completion helper as a BOF.
+ * ls.c — list a directory as a BOF.
  *
  * Output is the same CBOR []util.Dentry the Go agent produces, so the C2's
- * ParseLSOutput and the completion decoder need no special case for the C
- * agent.
+ * ParseLSOutput needs no special case for the C agent.
  */
 
 #include "fs_bof.h"
 
 #define LS_BUF_CAP (1u << 20)
 
-static void dentry_out(fs_cbor *w, const char *name, const char *ftype,
-                       int64_t size, int64_t mtime, const char *perm) {
-  if (w->err != CborNoError)
-    return;
-  char sizebuf[48], date[80];
-  snprintf(sizebuf, sizeof(sizebuf), "%lld bytes", (long long)size);
-  fs_date_string(mtime, date, sizeof(date));
-  w->err = fs_cbor_dentry(&w->array, name, ftype, sizebuf, date, perm);
+typedef struct {
+  char *name;
+  int is_dir;
+  int64_t size;
+  int64_t mtime;
+  long nsec;
+  uint32_t mode;
+} ls_entry;
+
+static void ls_entry_free(ls_entry *e) {
+  if (e != NULL) {
+    free(e->name);
+    e->name = NULL;
+  }
 }
+
+static char *ls_name_dup(const char *name) {
+  size_t n = strlen(name);
+  char *out = (char *)malloc(n + 1);
+  if (out != NULL)
+    memcpy(out, name, n + 1);
+  return out;
+}
+
+static int ls_cmp_entry(const void *a, const void *b) {
+  const ls_entry *ea = (const ls_entry *)a;
+  const ls_entry *eb = (const ls_entry *)b;
+  return strcmp(ea->name != NULL ? ea->name : "",
+                eb->name != NULL ? eb->name : "");
+}
+
+#ifndef _WIN32
+static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
+                     const char *name, const struct stat *st) {
+  if (*count == *cap) {
+    size_t next = *cap == 0 ? 32 : *cap * 2;
+    ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
+    if (p == NULL)
+      return -1;
+    *entries = p;
+    *cap = next;
+  }
+  ls_entry *e = &(*entries)[*count];
+  memset(e, 0, sizeof(*e));
+  e->name = ls_name_dup(name);
+  if (e->name == NULL)
+    return -1;
+  e->is_dir = S_ISDIR(st->st_mode) ? 1 : 0;
+  e->size = (int64_t)st->st_size;
+  e->mtime = (int64_t)st->st_mtim.tv_sec;
+  e->nsec = (long)st->st_mtim.tv_nsec;
+  e->mode = fs_go_mode_from_stat(st);
+  (*count)++;
+  return 0;
+}
+
+static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
+  *entries = NULL;
+  *count = 0;
+  struct stat st;
+  if (stat(dir, &st) != 0)
+    return -1;
+  if (!S_ISDIR(st.st_mode)) {
+    size_t cap = 0;
+    return ls_append(entries, count, &cap, fs_base_name(dir), &st);
+  }
+
+  DIR *d = opendir(dir);
+  if (d == NULL)
+    return -1;
+  size_t cap = 0;
+  int rc = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+      continue;
+    char full[FS_PATH_MAX];
+    if (snprintf(full, sizeof(full), "%s/%s", dir, e->d_name) >=
+        (int)sizeof(full)) {
+      rc = -1;
+      continue;
+    }
+    struct stat es;
+    if (lstat(full, &es) != 0) {
+      rc = -1;
+      continue;
+    }
+    if (ls_append(entries, count, &cap, e->d_name, &es) != 0) {
+      rc = -1;
+      break;
+    }
+  }
+  closedir(d);
+  if (rc != 0) {
+    for (size_t i = 0; i < *count; i++)
+      ls_entry_free(&(*entries)[i]);
+    free(*entries);
+    *entries = NULL;
+    *count = 0;
+    return -1;
+  }
+  return 0;
+}
+#else
+static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
+                     const char *name, int is_dir, int64_t size, int64_t mtime,
+                     long nsec, uint32_t mode) {
+  if (*count == *cap) {
+    size_t next = *cap == 0 ? 32 : *cap * 2;
+    ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
+    if (p == NULL)
+      return -1;
+    *entries = p;
+    *cap = next;
+  }
+  ls_entry *e = &(*entries)[*count];
+  memset(e, 0, sizeof(*e));
+  e->name = ls_name_dup(name);
+  if (e->name == NULL)
+    return -1;
+  e->is_dir = is_dir;
+  e->size = size;
+  e->mtime = mtime;
+  e->nsec = nsec;
+  e->mode = mode;
+  (*count)++;
+  return 0;
+}
+
+static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
+  *entries = NULL;
+  *count = 0;
+  DWORD attr = GetFileAttributesA(dir);
+  if (attr == INVALID_FILE_ATTRIBUTES)
+    return -1;
+
+  WIN32_FILE_ATTRIBUTE_DATA data;
+  if (!GetFileAttributesExA(dir, GetFileExInfoStandard, &data))
+    return -1;
+
+  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    size_t cap = 0;
+    int64_t size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+    uint64_t ft = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
+                  data.ftLastWriteTime.dwLowDateTime;
+    int64_t mtime = ft < 116444736000000000ull
+                        ? 0
+                        : (int64_t)((ft - 116444736000000000ull) / 10000000ull);
+    long nsec = (long)((ft % 10000000ull) * 100ull);
+    uint32_t mode = (attr & FILE_ATTRIBUTE_READONLY) ? 0444u : 0666u;
+    return ls_append(entries, count, &cap, fs_base_name(dir), 0, size, mtime,
+                     nsec, mode);
+  }
+
+  char pattern[FS_PATH_MAX];
+  if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) >= (int)sizeof(pattern))
+    return -1;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pattern, &fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return -1;
+
+  size_t cap = 0;
+  int rc = 0;
+  do {
+    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
+      continue;
+    int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    uint32_t mode =
+        is_dir
+            ? 0777u
+            : ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444u : 0666u);
+    if (is_dir)
+      mode |= FS_GO_MODE_DIR;
+    int64_t size = ((int64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+    uint64_t ft = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
+                  fd.ftLastWriteTime.dwLowDateTime;
+    int64_t mtime = ft < 116444736000000000ull
+                        ? 0
+                        : (int64_t)((ft - 116444736000000000ull) / 10000000ull);
+    long nsec = (long)((ft % 10000000ull) * 100ull);
+    if (ls_append(entries, count, &cap, fd.cFileName, is_dir, size, mtime, nsec,
+                  mode) != 0) {
+      rc = -1;
+      break;
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  if (rc != 0) {
+    for (size_t i = 0; i < *count; i++)
+      ls_entry_free(&(*entries)[i]);
+    free(*entries);
+    *entries = NULL;
+    *count = 0;
+    return -1;
+  }
+  return 0;
+}
+#endif
 
 void go(char *args, int len) {
   fs_datap parser;
   fs_data_parse(&parser, args, len);
   int path_len = 0;
   char *path = fs_data_extract(&parser, &path_len);
-  if (path == NULL || path_len == 0) {
-    fs_error("ls: missing path\n");
-    return;
-  }
   char dir[FS_PATH_MAX];
-  if (path_len >= (int)sizeof(dir)) {
-    fs_error("ls: path too long\n");
+  if (path == NULL || path_len <= 0) {
+    dir[0] = '.';
+    dir[1] = '\0';
+  } else {
+    if (path_len >= (int)sizeof(dir)) {
+      fs_error("ls: path too long\n");
+      return;
+    }
+    memcpy(dir, path, (size_t)path_len);
+    dir[path_len] = '\0';
+  }
+
+  ls_entry *entries = NULL;
+  size_t count = 0;
+  if (ls_collect(dir, &entries, &count) != 0) {
+    fs_reply("Failed to ls %s\n", dir);
     return;
   }
-  memcpy(dir, path, (size_t)path_len);
-  dir[path_len] = '\0';
+  if (count > 1)
+    qsort(entries, count, sizeof(*entries), ls_cmp_entry);
 
   uint8_t *buf = (uint8_t *)malloc(LS_BUF_CAP);
   if (buf == NULL) {
+    for (size_t i = 0; i < count; i++)
+      ls_entry_free(&entries[i]);
+    free(entries);
     fs_error("ls failed\n");
     return;
   }
-  fs_cbor w;
-  fs_cbor_init(&w, buf, LS_BUF_CAP);
-  fs_cbor_array(&w);
-
-#ifdef _WIN32
-  DWORD attr = GetFileAttributesA(dir);
-  if (attr == INVALID_FILE_ATTRIBUTES) {
-    free(buf);
-    fs_error("ls failed\n");
-    return;
+  CborEncoder root, array;
+  cbor_encoder_init(&root, buf, LS_BUF_CAP, 0);
+  CborError err = cbor_encoder_create_array(&root, &array, count);
+  for (size_t i = 0; i < count && err == CborNoError; i++) {
+    if (entries[i].name == NULL) {
+      err = CborErrorInternalError;
+      break;
+    }
+    char sizebuf[48], date[80], perm[12];
+    snprintf(sizebuf, sizeof(sizebuf), "%lld bytes",
+             (long long)entries[i].size);
+    fs_date_string(entries[i].mtime, entries[i].nsec, date, sizeof(date));
+    fs_mode_string(entries[i].mode, perm);
+    err =
+        fs_cbor_dentry(&array, entries[i].name,
+                       entries[i].is_dir ? "dir" : "file", sizebuf, date, perm);
   }
-  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExA(dir, GetFileExInfoStandard, &data)) {
-      free(buf);
-      fs_error("ls failed\n");
-      return;
-    }
-    uint32_t mode = (attr & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
-    char perm[12];
-    fs_mode_string(mode, perm);
-    int64_t size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-    dentry_out(&w, fs_base_name(dir), "file", size,
-               fs_filetime_to_unix(data.ftLastWriteTime), perm);
-  } else {
-    char pattern[FS_PATH_MAX];
-    if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) >=
-        (int)sizeof(pattern)) {
-      free(buf);
-      fs_error("ls failed\n");
-      return;
-    }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-      free(buf);
-      fs_error("cannot open directory\n");
-      return;
-    }
-    do {
-      if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-        continue;
-      int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-      uint32_t mode =
-          is_dir
-              ? 0777
-              : ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666);
-      char perm[12];
-      fs_mode_string((is_dir ? FS_GO_MODE_DIR : 0) | mode, perm);
-      int64_t size = ((int64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-      dentry_out(&w, fd.cFileName, is_dir ? "dir" : "file", size,
-                 fs_filetime_to_unix(fd.ftLastWriteTime), perm);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-  }
-#else
-  struct stat st;
-  if (stat(dir, &st) != 0) {
-    free(buf);
-    fs_error("ls failed\n");
-    return;
-  }
-  if (!S_ISDIR(st.st_mode)) {
-    char perm[12];
-    fs_mode_string(fs_go_mode_from_stat(&st), perm);
-    dentry_out(&w, fs_base_name(dir), "file", (int64_t)st.st_size,
-               (int64_t)st.st_mtime, perm);
-  } else {
-    DIR *d = opendir(dir);
-    if (d == NULL) {
-      free(buf);
-      fs_error("cannot open directory\n");
-      return;
-    }
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-      if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-        continue;
-      char full[FS_PATH_MAX];
-      if (snprintf(full, sizeof(full), "%s/%s", dir, e->d_name) >=
-          (int)sizeof(full))
-        continue;
-      struct stat es;
-      if (stat(full, &es) != 0)
-        continue;
-      char perm[12];
-      fs_mode_string(fs_go_mode_from_stat(&es), perm);
-      dentry_out(&w, e->d_name, S_ISDIR(es.st_mode) ? "dir" : "file",
-                 (int64_t)es.st_size, (int64_t)es.st_mtime, perm);
-    }
-    closedir(d);
-  }
-#endif
-
-  fs_cbor_close_array(&w);
-  if (w.err != CborNoError)
-    fs_error("ls failed\n");
+  if (err == CborNoError)
+    err = cbor_encoder_close_container(&root, &array);
+  if (err == CborNoError)
+    fs_out(buf, cbor_encoder_get_buffer_size(&root, buf));
   else
-    fs_out(buf, fs_cbor_size(&w, buf));
+    fs_error("ls failed\n");
+
+  for (size_t i = 0; i < count; i++)
+    ls_entry_free(&entries[i]);
+  free(entries);
   free(buf);
 }
