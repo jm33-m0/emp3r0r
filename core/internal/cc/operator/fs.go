@@ -76,8 +76,6 @@ func CmdPs(cmd *cobra.Command, args []string) {
 	user, _ := cmd.Flags().GetString("user")
 	name, _ := cmd.Flags().GetString("name")
 	cmdLine, _ := cmd.Flags().GetString("cmdline")
-
-	logging.Warningf("OPSEC: ps recorded as process/thread enumeration")
 	executeCmd(controllers.BuildPsCommand(pid, user, name, cmdLine))
 }
 
@@ -90,23 +88,20 @@ func CmdSuicide(_ *cobra.Command, _ []string) {
 }
 
 func CmdKill(cmd *cobra.Command, args []string) {
-	if len(args) == 0 {
-		logging.Errorf("kill: no PID specified")
-		return
+	pids := []int{}
+	if cmd.Flags().Changed("pid") {
+		pid, _ := cmd.Flags().GetInt("pid")
+		pids = append(pids, pid)
 	}
-
-	// Convert string PIDs to ints
-	pids := make([]int, len(args))
-	for i, pidStr := range args {
-		pid, err := strconv.Atoi(pidStr)
-		if err != nil || pid <= 0 {
-			logging.Errorf("kill: invalid PID '%s': must be a positive integer", pidStr)
+	for _, arg := range args {
+		pid, err := strconv.Atoi(arg)
+		if err != nil {
+			logging.Errorf("kill: %v", err)
 			return
 		}
-		pids[i] = pid
+		pids = append(pids, pid)
 	}
 
-	// Build command using controller
 	killCmd, err := controllers.BuildKillCommand(pids)
 	if err != nil {
 		logging.Errorf("kill: %v", err)
