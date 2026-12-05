@@ -77,7 +77,9 @@ SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
 The Windows default crypto is vendored mbedTLS, so the agent needs no libcrypto
-DLL. Windows HTTP/TLS uses native WinHTTP; libcurl, libssl and Tor are Linux-only.
+DLL. Windows HTTP/TLS uses native WinHTTP, whose DLL and entry points are
+resolved at runtime so the agent has no static WINHTTP import; libcurl, libssl
+and Tor are Linux-only.
 
 ### Lifecycle
 

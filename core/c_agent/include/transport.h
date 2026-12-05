@@ -203,7 +203,8 @@ typedef struct {
  *
  * Built-ins: libcurl (HTTP/HTTPS via dynload), http_raw (plain HTTP over libc
  * sockets), libssl (plain HTTP plus HTTPS via libssl/libcrypto), tor (a Tor
- * SOCKS5 stream to a hidden service), and winhttp (native Windows HTTP/TLS).
+ * SOCKS5 stream to a hidden service), and winhttp (native Windows HTTP/TLS,
+ * resolved at runtime so WINHTTP.dll is not a static import).
  * The built-in HTTP providers supply
  * hp_http_perform() to the shared state machine.
  *

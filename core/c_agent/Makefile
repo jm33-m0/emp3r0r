@@ -192,12 +192,6 @@ else ifeq ($(TRANSPORT),tor)
 endif
 HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
 
-ifeq ($(PLATFORM),windows)
-  ifeq ($(TRANSPORT),winhttp)
-    PLATFORM_LIBS += -lwinhttp
-  endif
-endif
-
 # Vendored mbedTLS (self-contained), linked only when CRYPTO=mbedtls. See
 # vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
 MBEDTLS_DIR ?= vendor/mbedtls
