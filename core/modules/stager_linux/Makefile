@@ -209,20 +209,20 @@ DYNLOAD_TRANSPORTS := libcurl libssl
 # Debug logging is compiled out in release builds; the shim has nothing to do.
 DEBUG_SRC =
 ifdef DEBUG
-  DEBUG_SRC = $(C2_SRC)/util/debug.c
+  DEBUG_SRC = $(C2_SRC)/freestanding/debug.c
 endif
 
 # Downloader stage: a separate PIC blob (its own virtual-address space at 0)
 # that the stub maps, runs, then zeroes and unmaps. It holds the transports
 # and the encoded listener config; the payload stays encrypted while in this
 # blob, so no decryption code is needed here.
-DL_SRCS = downloader.c syscalls_indirect.c $(C2_SRC)/util/strings.c $(C2_SRC)/util/system.c \
-          $(C2_SRC)/util/packer.c $(DEBUG_SRC)
+DL_SRCS = downloader.c syscalls_indirect.c $(C2_SRC)/freestanding/strings.c $(C2_SRC)/freestanding/system.c \
+          $(C2_SRC)/freestanding/packer.c $(DEBUG_SRC)
 ifneq ($(filter $(TRANSPORT),$(SOCKET_TRANSPORTS)),)
-  DL_SRCS += $(C2_SRC)/util/net_utils.c
+  DL_SRCS += $(C2_SRC)/freestanding/net_utils.c
 endif
 ifneq ($(filter $(TRANSPORT),$(DYNLOAD_TRANSPORTS)),)
-  DL_SRCS += $(C2_SRC)/util/dynload.c
+  DL_SRCS += $(C2_SRC)/platform/linux/dynload.c
 endif
 DL_SRCS += $(TRANSPORT_SRC)
 
@@ -268,17 +268,17 @@ MASK_DEPS = mask.h mask_ranges.h
 # custom provider can override MASK_EXTRA_SRC.
 STUB_PAYLOAD_SRCS =
 PAYLOAD_EXTRA_SRC =
-MASK_EXTRA_SRC ?= $(C2_SRC)/util/maps.c
+MASK_EXTRA_SRC ?= $(C2_SRC)/freestanding/maps.c
 ifneq ($(PAYLOAD),local)
-  STUB_PAYLOAD_SRCS = $(C2_SRC)/util/dynload.c
+  STUB_PAYLOAD_SRCS = $(C2_SRC)/platform/linux/dynload.c
 else
   # Local payload acquisition wipes the embedded ciphertext using the maps
   # parser, regardless of which mask provider is selected.
-  PAYLOAD_EXTRA_SRC = $(C2_SRC)/util/maps.c
+  PAYLOAD_EXTRA_SRC = $(C2_SRC)/freestanding/maps.c
 endif
-STUB_SRCS = stub.c mask.c $(MASK_SRC) syscalls_indirect.c stager_state.c $(C2_SRC)/util/strings.c \
-            $(C2_SRC)/util/system.c $(sort $(MASK_EXTRA_SRC) $(PAYLOAD_EXTRA_SRC)) \
-            $(C2_SRC)/util/rc4.c $(DEBUG_SRC) $(STUB_PAYLOAD_SRCS)
+STUB_SRCS = stub.c mask.c $(MASK_SRC) syscalls_indirect.c stager_state.c $(C2_SRC)/freestanding/strings.c \
+            $(C2_SRC)/freestanding/system.c $(sort $(MASK_EXTRA_SRC) $(PAYLOAD_EXTRA_SRC)) \
+            $(C2_SRC)/freestanding/rc4.c $(DEBUG_SRC) $(STUB_PAYLOAD_SRCS)
 
 STAGE0_TARGET = stager
 SHELLCODE = stager.bin
@@ -290,7 +290,7 @@ SHARED_LIB = stager.so
 UNPACKER ?= rc4
 UNPACK_DEPS = unpack.h
 ifeq ($(UNPACKER),rc4)
-  UNPACK_SRCS = unpack_stub_rc4.c $(C2_SRC)/util/rc4.c
+  UNPACK_SRCS = unpack_stub_rc4.c $(C2_SRC)/freestanding/rc4.c
 else ifeq ($(UNPACKER),lzss)
   UNPACK_SRCS = unpack_stub_lzss.c
   UNPACK_DEPS += lzss.h

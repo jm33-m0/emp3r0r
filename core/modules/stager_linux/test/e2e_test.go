@@ -1012,13 +1012,13 @@ func runAgentEndToEndLifecycle(t *testing.T, mode string, opts stagerOpts) {
 	// 11. Verify command execution.
 	// -----------------------------------------------------------------------
 	logging.Infof("Verifying command execution...")
-	job := jobs.CreateJob("ls", "command", agent.Tag)
+	job := jobs.CreateJob("__ls", "command", agent.Tag)
 	cmdID := job.ID
 	live.CmdTime.Store(cmdID, time.Now())
-	if err = agents.SendCmd("ls", cmdID, agent); err != nil {
+	if err = agents.SendCmd("__ls", cmdID, agent); err != nil {
 		t.Fatalf("Failed to send command to agent: %v", err)
 	}
-	logging.Infof("Sent 'ls' command to agent %s", agent.Tag)
+	logging.Infof("Sent '__ls' command to agent %s", agent.Tag)
 
 	outputReceived := false
 	for i := 0; i < 20; i++ {

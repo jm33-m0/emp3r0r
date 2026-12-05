@@ -66,10 +66,10 @@
  *     Content-Length or close the connection (the built-in listener does).
  */
 
+#include "platform/linux/dynload.h"
 #include "state.h"
 #include "transport.h"
 #include "util/debug.h"
-#include "util/dynload.h"
 #include "util/net_utils.h"
 #include "util/strings.h"
 #include "util/utils.h"

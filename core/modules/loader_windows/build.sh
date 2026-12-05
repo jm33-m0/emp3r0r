@@ -366,7 +366,7 @@ cp "$SCRIPT_DIR"/loader.c "$SCRIPT_DIR"/selfload.c "$SCRIPT_DIR"/stager.c "$SCRI
 	"$SCRIPT_DIR"/reflect.c "$SCRIPT_DIR"/reflect.h \
 	"$SCRIPT_DIR"/stage_abi.h "$SCRIPT_DIR"/stage_data.h \
 	"$SCRIPT_DIR"/pack.c "$SCRIPT_DIR"/config.h \
-	"$SCRIPT_DIR"/../../c_agent/src/util/rc4.c \
+	"$SCRIPT_DIR"/../../c_agent/src/freestanding/rc4.c \
 	"$SCRIPT_DIR"/../common/ntsys.c "$SCRIPT_DIR"/../common/ntsys.h \
 	"$BUILDDIR"/
 # rc4.c includes its header as "util/rc4.h" (the c_agent util/ layout), so

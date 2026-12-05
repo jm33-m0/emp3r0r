@@ -12,10 +12,10 @@
  * self-signed certificates.
  */
 
+#include "platform/linux/dynload.h"
 #include "state.h"
 #include "transport.h"
 #include "util/debug.h"
-#include "util/dynload.h"
 #include "util/strings.h"
 
 /* Fixed-width rows (not a pointer array) keep this position-independent. */

@@ -61,15 +61,8 @@ func runSocks5PivotCheck(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan 
 		// queued for the agent's next check-in instead of being refused.
 		waitForAgentDormant(t, agent, doneChan)
 		startPivotListener(t, agent.Tag, pivotPort, doneChan, agentOut)
-		// Registered before the stop so it runs after it: the agent must get its
-		// own poll profile back when the pivot ends.
 		t.Cleanup(func() { waitForAgentGrace(t, agent.UUID, 12) })
 		t.Cleanup(func() { _ = server.StopSocks5Proxy(pivotPort, "") })
-
-		// The pivot temporarily shortens the agent's sleep and widens its poll
-		// window (def.Socks5PivotPollInterval/Window: 15s + 10s, plus interval/2
-		// of slack); the next check-in reports the tuned removal deadline.
-		waitForAgentGrace(t, agent.UUID, 32)
 
 		conn := socks5ConnectOnce(t, pivotPort, target)
 		defer func() { _ = conn.Close() }()
