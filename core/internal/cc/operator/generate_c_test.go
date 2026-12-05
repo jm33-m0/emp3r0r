@@ -3,10 +3,13 @@
 package operator
 
 import (
+	"bytes"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/spf13/pflag"
 )
 
 func TestGenerateCmdDoesNotOfferCAgent(t *testing.T) {
@@ -92,4 +95,37 @@ func TestCAgentDynloadForLibc(t *testing.T) {
 	if got := builder.CAgentDynloadForLibc("glibc", "libc_dl", false); got != "libc_dl" {
 		t.Errorf("glibc default dynload changed: %q", got)
 	}
+}
+
+func TestGenerateCAgentHelpGroupsEveryFlag(t *testing.T) {
+	cmd := gen_c_cmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.Help(); err != nil {
+		t.Fatalf("help: %v", err)
+	}
+	help := out.String()
+
+	for _, group := range []string{
+		"Target Options:",
+		"Build Options:",
+		"C2 Connectivity Options:",
+		"Beaconing Options:",
+	} {
+		if !strings.Contains(help, group) {
+			t.Errorf("generate_c help is missing %q:\n%s", group, help)
+		}
+	}
+	for _, flag := range []string{"platform", "format", "crypto", "transport", "cc", "interval", "poll-window"} {
+		if !strings.Contains(help, "--"+flag) {
+			t.Errorf("generate_c help is missing --%s", flag)
+		}
+	}
+
+	// Grouping must not hide a flag from help.
+	cmd.Flags().VisitAll(func(f *pflag.Flag) {
+		if !strings.Contains(help, "--"+f.Name) {
+			t.Errorf("generate_c help omits flag --%s", f.Name)
+		}
+	})
 }
