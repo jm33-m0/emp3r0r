@@ -15,8 +15,8 @@
  * without reserving a general-purpose register (clang has no -ffixed-r15).
  */
 
+#include "platform/linux/dynload.h"
 #include "stager_iface.h"
-#include "util/dynload.h"
 
 /* Dedicated stack for the mask stub, plus space for its local ranges/maps
  * arrays and /proc/self/maps buffer. The whole mapping (state page + this

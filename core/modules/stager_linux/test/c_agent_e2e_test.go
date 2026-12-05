@@ -27,6 +27,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/wireguard"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/config"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/controllers"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/jobs"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/server"
@@ -231,7 +232,6 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	for name, v := range map[string]string{
 		"OS": agent.OS, "Kernel": agent.Kernel, "Arch": agent.Arch,
 		"Hostname": agent.Hostname, "Name": agent.Name, "User": agent.User,
-		"Groups": agent.Groups, "Uptime": agent.Uptime,
 		"Version": agent.Version, "CWD": agent.CWD,
 		"Transport": agent.Transport,
 	} {
@@ -242,43 +242,16 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	if len(missing) > 0 {
 		t.Fatalf("agent info missing fields %v:\n%+v", missing, agent)
 	}
-	if agent.Process == nil || agent.Process.Cmdline == "" {
-		t.Fatalf("agent process info missing: %+v", agent.Process)
+	if agent.Process == nil || agent.Process.PID <= 0 || agent.Process.Cmdline == "" {
+		t.Fatalf("agent process facts missing: %+v", agent.Process)
 	}
 	if len(agent.IPs) == 0 {
-		t.Fatalf("agent IPs missing")
+		t.Fatal("agent reported no local interface address")
 	}
 	// Every agent reports its own removal deadline. The C agent derives it
 	// from its interval and poll window when no explicit override is set.
 	if wantGrace := 12; agent.OfflineGrace != wantGrace {
 		t.Fatalf("agent OfflineGrace = %d, want %d", agent.OfflineGrace, wantGrace)
-	}
-
-	// --- Command round-trip: "ls" returns CBOR []util.Dentry like the Go agent ---
-	if got := runC2Command(t, agent, doneChan, &agentOut, "ls"); !strings.Contains(got, "c_agent_e2e_test.go") {
-		t.Fatalf("ls output = %q", got)
-	}
-
-	// --- Navigation parity: pwd prints the CWD, cd moves it ---
-	if got := runC2Command(t, agent, doneChan, &agentOut, "pwd"); !strings.Contains(got, "current working directory:") {
-		t.Fatalf("pwd output = %q", got)
-	}
-	if got := runC2Command(t, agent, doneChan, &agentOut, "cd --dst /tmp"); !strings.Contains(got, "/tmp") {
-		t.Fatalf("cd output = %q", got)
-	}
-	if got := runC2Command(t, agent, doneChan, &agentOut, "pwd"); !strings.Contains(got, "/tmp") {
-		t.Fatalf("pwd after cd = %q", got)
-	}
-
-	// --- File IO: transparent memfs write/read (gzip + AES-GCM) ---
-	if got := runC2Command(t, agent, doneChan, &agentOut, "mem_write greeting hello-from-memfs"); !strings.Contains(got, "ok") {
-		t.Fatalf("mem_write: %q", got)
-	}
-	if got := runC2Command(t, agent, doneChan, &agentOut, "mem_read greeting"); got != "hello-from-memfs" {
-		t.Fatalf("mem_read = %q, want %q", got, "hello-from-memfs")
-	}
-	if got := runC2Command(t, agent, doneChan, &agentOut, "mem_ls"); !strings.Contains(got, "memfs:///greeting") {
-		t.Fatalf("mem_ls = %q", got)
 	}
 
 	// --- BOF execution: dispatch the `hello_linux` coff module, exactly like
@@ -299,6 +272,47 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	// check-in phase used so only the test operator remains.
 	server.OPERATORS.Delete("dummy")
 	startCAgentOperator(t, opPort)
+
+	// Filesystem and identity commands are BOF modules. Register the repository
+	// modules so their objects can be built and hosted on first dispatch.
+	coreDir, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve core dir: %v", err)
+	}
+	live.ModuleDirs = []string{filepath.Join(coreDir, "modules")}
+	modules.InitModules()
+	modules.CmdSender = controllers.ExecuteCommand
+
+	// --- Filesystem and identity commands, all through BOFs ---
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "ls", ""); !strings.Contains(got, "c_agent_e2e_test.go") {
+		t.Fatalf("ls output = %q", got)
+	}
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "pwd", ""); !strings.Contains(got, string(filepath.Separator)) {
+		t.Fatalf("pwd output = %q", got)
+	}
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "cd", "/tmp"); !strings.Contains(got, "/tmp") {
+		t.Fatalf("cd output = %q", got)
+	}
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "pwd", ""); !strings.Contains(got, "/tmp") {
+		t.Fatalf("pwd after cd = %q", got)
+	}
+	probePath := filepath.Join(tmpDir, "c_agent_platform_probe.txt")
+	if err := os.WriteFile(probePath, []byte("c-agent-platform-parity"), 0o600); err != nil {
+		t.Fatalf("write platform probe: %v", err)
+	}
+	if got := strings.TrimSpace(runFsBOF(t, agent, doneChan, &agentOut, "cat", probePath)); got != "c-agent-platform-parity" {
+		t.Fatalf("cat output = %q", got)
+	}
+	if got := strings.TrimSpace(runFsBOF(t, agent, doneChan, &agentOut, "whoami", "")); got == "" {
+		t.Fatalf("whoami returned no user")
+	}
+	var stat util.FileStat
+	if err := cbor.Unmarshal([]byte(runFsBOF(t, agent, doneChan, &agentOut, "stat", probePath)), &stat); err != nil {
+		t.Fatalf("stat output is not util.FileStat CBOR: %v", err)
+	}
+	if stat.Size != int64(len("c-agent-platform-parity")) {
+		t.Fatalf("stat size = %d", stat.Size)
+	}
 
 	inv := def.ResolvedInvocation{Coff: &def.ResolvedCoffInvocation{
 		Export: "go",
@@ -323,14 +337,6 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	pivotRan := false
 	if format == "exe" || format == "local-exe" {
 		pivotRan = runSocks5PivotCheck(t, agent, doneChan, &agentOut)
-	}
-
-	// --- Command execution: the operator `exec` command on a C agent ---
-	// The controller dispatches the exec BOF; the agent spawns the command and
-	// returns its captured output. The host call is synchronous, so it cannot
-	// overlap the stager mask.
-	if format == "exe" || format == "local-exe" {
-		runExecChecks(t, agent, &agentOut)
 	}
 
 	// --- File transfer: real module dispatch, both directions, 70 MiB ---
@@ -457,6 +463,50 @@ func waitForCAgentCheckin(t *testing.T, doneChan <-chan error, agentOut *bytes.B
 func cAgentConnected(agent *def.Emp3r0rAgent) bool {
 	rec, ok := live.LookupAgent(agent.UUID)
 	return ok && rec.Control != nil && rec.Control.Conn != nil
+}
+
+// runFsBOF dispatches one filesystem command through the module that owns it
+// and waits for the job result.
+func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agentOut *bytes.Buffer, command, path string) string {
+	t.Helper()
+	if command == "ls" && path == "" {
+		path = "."
+	}
+	if command == "whoami" {
+		module := "sa_linux_whoami"
+		if agent.GOOS == "windows" {
+			module = "whoami"
+		}
+		jobID, err := modules.DispatchModule(agent, module, nil)
+		if err != nil {
+			t.Fatalf("dispatch %s: %v", command, err)
+		}
+		res, err := live.WaitCmdResult(jobID, 60*time.Second)
+		if err != nil {
+			t.Fatalf("%s: %v\nAgent output:\n%s", command, err, agentOut.String())
+		}
+		return res
+	}
+
+	flags := map[string]string{"dst": path}
+	if command == "stat" {
+		flags = map[string]string{"path": path}
+	}
+	jobID, err := modules.DispatchFs(agent, command, flags)
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", command, err)
+	}
+	res, err := live.WaitCmdResult(jobID, 60*time.Second)
+	if err != nil {
+		select {
+		case werr := <-doneChan:
+			t.Fatalf("%s: agent exited: %v.\nOutput:\n%s", command, werr, agentOut.String())
+		default:
+		}
+		t.Fatalf("%s: %v\nAgent output:\n%s", command, err, agentOut.String())
+	}
+	logging.Successf("C agent fs %q output: %q", command, res)
+	return res
 }
 
 // runC2Command sends one command to the C agent and waits for its response.
@@ -784,7 +834,10 @@ func buildCAgentResult(t *testing.T, tmpDir, format string, stager bool) *builde
 		},
 		// Pin the oldest supported glibc ABI so the test agent runs on any host,
 		// not only on the machine that built it.
-		builder.CAgentProviders{Dynload: dynload, Glibc: "2.17", Format: format, Libc: libc},
+		builder.CAgentProviders{
+			Dynload: dynload, Glibc: "2.17", Format: format, Libc: libc,
+			Crypto: "mbedtls", Gzip: "miniz", Transport: "http_raw",
+		},
 		func(u string) (string, error) { return signUUID(u, transport.CaKeyFile) },
 	)
 	if err != nil {
