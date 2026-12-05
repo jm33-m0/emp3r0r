@@ -110,11 +110,10 @@ the RV32 Linux ABI for the calls used by musl and common BOFs:
 Unsupported calls return `-ENOSYS`. Adding a capability normally means adding
 a library or a syscall case, not a BOF-specific proxy.
 
-The C agent additionally installs six private host-call syscalls for storage,
-C2 session primitives, relaying and command execution: `ReadFile`, `WriteFile`,
-`UploadFile`, `Sha256Hex`, `RelaySocket` (`0x40000006`) and `ExecCmd`
-(`0x40000007`). `ReadFile`, `UploadFile` and `Sha256Hex` are used by `get_file`;
-`RelaySocket` is used by `socks5`; `ExecCmd` is used by `exec`. When the
+The C agent additionally installs private host-call syscalls for storage, C2
+session primitives and relaying: `ReadFile`, `WriteFile`, `UploadFile`,
+`Sha256Hex` and `RelaySocket` (`0x40000006`). `ReadFile`, `UploadFile` and
+`Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`. When the
 interpreter is run without the host bridge they return `-ENOSYS`.
 
 ## Constraints

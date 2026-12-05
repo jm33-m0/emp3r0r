@@ -65,14 +65,12 @@ started prints the host's reason, for example `exec: cannot fork`,
 ## x86-64 and other architectures
 
 A Linux x86-64 C agent runs the native object through `coffloader_linux`, so its
-libc calls resolve to the host libc. Every other Linux architecture runs the
-same source as an RV32 guest through `rvvm_linux`, with `ExecCmd` forwarded
-through the interpreter's syscall gate. The C2 builds the guest on first use; a
-later `exec` reuses it.
+libc calls resolve to the host libc. The BOF owns `fork`/`exec`; the beacon has
+no process-creation host call. RV32 guests have no `fork`, so process execution
+is not available through `rvvm_linux`.
 
 ## Prerequisites
 
 - The `exec` module must be installed in the operator's module directory.
-- The agent needs BOF support (`BOF=1`) and `coffloader_linux`; non-x86-64
-  agents additionally need `RVVM=1` and `rvvm_linux`.
+- The agent needs x86-64 BOF support (`BOF=1`) and `coffloader_linux`.
 - The C2 needs the pinned zig toolchain to build the module the first time.
