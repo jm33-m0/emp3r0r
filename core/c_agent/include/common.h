@@ -73,15 +73,11 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 /*
- * These are defaults only. The real names are per-build config values and are
- * carried in c2_agent_config.routes (CBOR key 75). An agent MUST use the
- * configured names from its embedded config, not these defaults.
+ * Route names are per-build config values carried in c2_agent_config.routes
+ * (CBOR key 75). The builder always normalizes them, so the agent requires the
+ * check-in and message routes instead of carrying fallback literals that would
+ * ship in every artifact.
  */
-#define C2_ROUTE_DEFAULT_CHECKIN "c2-checkin"
-#define C2_ROUTE_DEFAULT_MSG "c2-msg"
-#define C2_ROUTE_DEFAULT_FTP "c2-ftp"
-#define C2_ROUTE_DEFAULT_WWW "c2-www"
-#define C2_ROUTE_DEFAULT_PROXY "c2-proxy"
 
 /* Default channel wrapper (def.C2ChannelModeDefault). */
 #define C2_CHANNEL_DEFAULT "http_poll"

@@ -6,9 +6,16 @@
 #include "memfile.h"
 
 #include "gzip.h"
+#include "obf.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+/* "memfs://" and "memfs:///", XORed with C2_OBF_KEY. */
+static const uint8_t memfs_scheme[] = {0x37, 0x3f, 0x37, 0x3c,
+                                       0x29, 0x60, 0x75, 0x75};
+static const uint8_t memfs_prefix[] = {0x37, 0x3f, 0x37, 0x3c, 0x29,
+                                       0x60, 0x75, 0x75, 0x75};
 
 static int key_eq(const char *stored, c2_str key) {
   size_t n = strlen(stored);
@@ -54,6 +61,19 @@ void c2_memfile_free(c2_memfile *m) {
   memset(m, 0, sizeof(*m));
 }
 
+size_t c2_memfile_prefix(char *out, size_t cap) {
+  return c2_obf_decode(memfs_prefix, sizeof(memfs_prefix), out, cap);
+}
+
+int c2_memfile_is_path(const char *path) {
+  char scheme[16];
+  size_t n =
+      c2_obf_decode(memfs_scheme, sizeof(memfs_scheme), scheme, sizeof(scheme));
+  if (n == 0 || path == NULL)
+    return 0;
+  return strncmp(path, scheme, n) == 0;
+}
+
 size_t c2_memfile_key(const char *name, size_t name_len, char *out,
                       size_t cap) {
   if (name == NULL || out == NULL || cap == 0)
@@ -67,29 +87,34 @@ size_t c2_memfile_key(const char *name, size_t name_len, char *out,
       break;
     }
   }
-  size_t prefix_len = sizeof(C2_MEMFILE_PREFIX) - 1;
-  if (cap <= prefix_len || base_len >= cap - prefix_len)
+  char prefix[16];
+  size_t prefix_len = c2_memfile_prefix(prefix, sizeof(prefix));
+  if (prefix_len == 0 || cap <= prefix_len || base_len >= cap - prefix_len)
     return 0;
-  memcpy(out, C2_MEMFILE_PREFIX, prefix_len);
+  memcpy(out, prefix, prefix_len);
   memcpy(out + prefix_len, base, base_len);
   out[prefix_len + base_len] = '\0';
   return prefix_len + base_len;
 }
 
 size_t c2_memfile_path_key(const char *path, char *out, size_t cap) {
-  static const char scheme[] = "memfs://";
-  if (path == NULL || out == NULL || cap == 0)
+  char scheme[16];
+  size_t scheme_len =
+      c2_obf_decode(memfs_scheme, sizeof(memfs_scheme), scheme, sizeof(scheme));
+  if (path == NULL || out == NULL || cap == 0 || scheme_len == 0)
     return 0;
-  if (strncmp(path, scheme, sizeof(scheme) - 1) != 0)
+  if (strncmp(path, scheme, scheme_len) != 0)
     return 0;
-  const char *rest = path + sizeof(scheme) - 1;
+  const char *rest = path + scheme_len;
   while (*rest == '/')
     rest++;
   size_t rest_len = strlen(rest);
-  size_t prefix_len = sizeof(C2_MEMFILE_PREFIX) - 1;
-  if (rest_len == 0 || cap <= prefix_len || rest_len >= cap - prefix_len)
+  char prefix[16];
+  size_t prefix_len = c2_memfile_prefix(prefix, sizeof(prefix));
+  if (prefix_len == 0 || rest_len == 0 || cap <= prefix_len ||
+      rest_len >= cap - prefix_len)
     return 0;
-  memcpy(out, C2_MEMFILE_PREFIX, prefix_len);
+  memcpy(out, prefix, prefix_len);
   memcpy(out + prefix_len, rest, rest_len);
   out[prefix_len + rest_len] = '\0';
   return prefix_len + rest_len;

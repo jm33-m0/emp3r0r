@@ -24,8 +24,11 @@
 extern "C" {
 #endif
 
-#define C2_MEMFILE_PREFIX "memfs:///"
 #define C2_MEMFILE_DEFAULT_MAX_BYTES (64u * 1024u * 1024u)
+
+/* Decode the canonical prefix (the memfs URI scheme plus one slash) into
+ * `out`. Returns its length, or 0 when `cap` is too small. */
+size_t c2_memfile_prefix(char *out, size_t cap);
 
 typedef struct {
   char *key;     /* canonical memfs:/// key, NUL-terminated */
@@ -52,9 +55,7 @@ void c2_memfile_free(c2_memfile *m);
 size_t c2_memfile_key(const char *name, size_t name_len, char *out, size_t cap);
 
 /* Whether `path` names a memfs entry rather than a disk path. */
-static inline int c2_memfile_is_path(const char *path) {
-  return path != NULL && strncmp(path, "memfs://", 8) == 0;
-}
+int c2_memfile_is_path(const char *path);
 
 /* Canonical key for a user-supplied memfs path ("memfs:///k" or "memfs://k"),
  * preserving everything after the scheme. Returns the key length, or 0 when

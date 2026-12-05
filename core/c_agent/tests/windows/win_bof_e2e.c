@@ -97,6 +97,8 @@ int main(int argc, char **argv) {
     check(c2_module_sym(mod, "LoadAndRun") != NULL, "resolve LoadAndRun");
     check(c2_module_sym(mod, "no_such_export") == NULL,
           "reject missing export");
+    c2_module_hide(mod);
+    check(c2_module_sym(mod, "LoadAndRun") == NULL, "hide drops export names");
     c2_module_free(mod);
   }
 

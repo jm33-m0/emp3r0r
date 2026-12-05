@@ -129,6 +129,10 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
     return C2_ERR_UNSUPPORTED;
   }
 
+  /* Both exports are resolved; hide the on-disk image metadata before the
+   * loader runs. Its code and data are unaffected. */
+  c2_module_hide(mod);
+
   g_output_len = 0;
   g_output_overflow = 0;
   int rc = run((char *)buf, (uint32_t)total, collect_output);

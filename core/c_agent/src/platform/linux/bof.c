@@ -63,6 +63,10 @@ c2_status c2_bof_run_len(const uint8_t *loader_so, size_t loader_len,
     return C2_ERR_UNSUPPORTED;
   }
 
+  /* Every export is resolved; drop the on-disk image metadata a scanner keys
+   * on. The loader's code and data stay mapped and runnable. */
+  c2_module_hide(mod);
+
   char *o = run(bof, bof_len,
                 (export_name != NULL && export_name[0]) ? export_name : "go",
                 args, (int)args_len);

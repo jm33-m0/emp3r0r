@@ -126,6 +126,9 @@ struct elfload_module {
   uint8_t *map;
   size_t map_len;
   uint16_t machine;
+  size_t hdr_vaddr; /* mapped ELF header, when a PT_LOAD covers offset 0 */
+  int hdr_known;
+  int hdr_prot;
 };
 
 /* Host libraries searched for an undefined (imported) symbol. libc covers
@@ -692,6 +695,9 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
   uint64_t dyn_vaddr = 0;
   uint64_t dyn_memsz = 0;
   int have_dyn = 0;
+  size_t hdr_vaddr = 0;
+  int hdr_known = 0;
+  int hdr_prot = 0;
   for (uint16_t i = 0; i < phnum; i++) {
     const uint8_t *p = image + phoff + (size_t)i * ELF64_PHDR_SIZE;
     uint32_t type = rd32(p);
@@ -719,6 +725,11 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
       }
       if (vaddr + memsz > max_vaddr)
         max_vaddr = vaddr + memsz;
+      if (offset == 0 && filesz >= ELF64_EHDR_SIZE && !hdr_known) {
+        hdr_vaddr = (size_t)vaddr;
+        hdr_prot = prot_from_flags(flags);
+        hdr_known = 1;
+      }
       segs[nsegs].offset = offset;
       segs[nsegs].vaddr = vaddr;
       segs[nsegs].filesz = filesz;
@@ -845,7 +856,7 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
   /* Relocations must run before the segments are made read-only/executable. */
   int rel_ok = 1;
   if (rela_sz != 0) {
-    elfload_module tmp = {map, map_len, machine};
+    elfload_module tmp = {.map = map, .map_len = map_len, .machine = machine};
     rel_ok = apply_rela(&tmp, rela_v, rela_sz, symtab_off, strtab_off, strsz_s);
   }
   if (rel_ok && jmprel_v != 0 && pltrel_sz != 0) {
@@ -854,12 +865,12 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
       munmap(map, map_len);
       return NULL;
     }
-    elfload_module tmp = {map, map_len, machine};
+    elfload_module tmp = {.map = map, .map_len = map_len, .machine = machine};
     rel_ok =
         apply_rela(&tmp, jmprel_v, pltrel_sz, symtab_off, strtab_off, strsz_s);
   }
   if (rel_ok && relr_sz != 0) {
-    elfload_module tmp = {map, map_len, machine};
+    elfload_module tmp = {.map = map, .map_len = map_len, .machine = machine};
     rel_ok = apply_relr(&tmp, relr_v, relr_sz);
   }
   if (!rel_ok) {
@@ -895,6 +906,9 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
   m->map = map;
   m->map_len = map_len;
   m->machine = machine;
+  m->hdr_vaddr = hdr_vaddr;
+  m->hdr_known = hdr_known;
+  m->hdr_prot = hdr_prot;
   registry_add(map, map_len);
 
   if (!run_init(m, &init)) {
@@ -929,11 +943,38 @@ void *elfload_sym(const elfload_module *m, const char *name) {
 #endif
 }
 
+void elfload_hide(elfload_module *m) {
+  if (m == NULL || m->map == NULL || !m->hdr_known)
+    return;
+  if (m->hdr_vaddr > m->map_len || ELF64_EHDR_SIZE > m->map_len - m->hdr_vaddr)
+    return;
+  long page_l = sysconf(_SC_PAGESIZE);
+  size_t page = page_l > 0 ? (size_t)page_l : 4096;
+  uintptr_t start = (uintptr_t)m->map + m->hdr_vaddr;
+  uintptr_t map_end = (uintptr_t)m->map + m->map_len;
+  uintptr_t page_start = start & ~((uintptr_t)page - 1);
+  uintptr_t page_end = page_start + page;
+  if (page_end > map_end)
+    page_end = map_end;
+  if (page_end <= start)
+    return;
+  if (mprotect((void *)page_start, (size_t)(page_end - page_start),
+               PROT_READ | PROT_WRITE) != 0)
+    return;
+  memset((void *)start, 0, ELF64_EHDR_SIZE);
+  (void)mprotect((void *)page_start, (size_t)(page_end - page_start),
+                 m->hdr_prot);
+}
+
 void elfload_free(elfload_module *m) {
   if (m == NULL)
     return;
   if (m->map != NULL) {
     registry_remove(m->map);
+    /* Overwrite the image before the address space is released: a freed
+     * mapping can otherwise be inspected while it is still resident. */
+    if (mprotect(m->map, m->map_len, PROT_READ | PROT_WRITE) == 0)
+      memset(m->map, 0, m->map_len);
     munmap(m->map, m->map_len);
   }
   free(m);

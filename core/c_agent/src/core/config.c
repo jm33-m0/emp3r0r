@@ -212,17 +212,11 @@ c2_status c2_agent_config_decode(CborValue *r, c2_agent_config *cfg) {
   if (st != C2_OK)
     return st;
 
-  /* Fill defaults exactly like def.NormalizeC2Routes + the channel default. */
-  if (!cfg->routes.checkin.ptr)
-    cfg->routes.checkin = c2_str_lit(C2_ROUTE_DEFAULT_CHECKIN);
-  if (!cfg->routes.msg.ptr)
-    cfg->routes.msg = c2_str_lit(C2_ROUTE_DEFAULT_MSG);
-  if (!cfg->routes.ftp.ptr)
-    cfg->routes.ftp = c2_str_lit(C2_ROUTE_DEFAULT_FTP);
-  if (!cfg->routes.www.ptr)
-    cfg->routes.www = c2_str_lit(C2_ROUTE_DEFAULT_WWW);
-  if (!cfg->routes.proxy.ptr)
-    cfg->routes.proxy = c2_str_lit(C2_ROUTE_DEFAULT_PROXY);
+  /* The builder normalizes every route before encrypting the config, so a
+   * missing beacon route is a malformed build, not a case to paper over. */
+  if (cfg->routes.checkin.ptr == NULL || cfg->routes.checkin.len == 0 ||
+      cfg->routes.msg.ptr == NULL || cfg->routes.msg.len == 0)
+    return C2_ERR_PROTO;
   if (!cfg->c2_channel_mode.ptr)
     cfg->c2_channel_mode = c2_str_lit(C2_CHANNEL_DEFAULT);
   return C2_OK;

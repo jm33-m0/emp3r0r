@@ -37,6 +37,12 @@ void *c2_module_sym(const c2_module *m, const char *name) {
   return elfload_sym(m->elf, name);
 }
 
+void c2_module_hide(c2_module *m) {
+  if (m == NULL)
+    return;
+  elfload_hide(m->elf);
+}
+
 void c2_module_free(c2_module *m) {
   if (m == NULL)
     return;

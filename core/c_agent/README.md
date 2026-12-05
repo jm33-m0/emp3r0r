@@ -171,6 +171,8 @@ resolvers with signal handlers, so a faulty image is rejected instead of taking
 the agent down. Remote input is length-checked before use, and decoders never
 panic on malformed CBOR or frames.
 
+Release images carry no mbedTLS self-test vectors, no default route names, and no memfs or dependency-name literals: routes come from the config, and the remaining names are decoded from encoded bytes at use. The in-memory module loader zeroes the image header and import names, then the export names once every export has been resolved, and zeroes the whole mapping again before releasing it. Windows artifacts link through zig's lld without `/Brepro`, so they carry no `.buildid` section or REPRO debug entry, and only the DLL exposes `Run`.
+
 ## Build
 
 ```sh
