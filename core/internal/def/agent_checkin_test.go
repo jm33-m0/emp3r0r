@@ -32,10 +32,15 @@ func TestCheckinFieldsOmitServerState(t *testing.T) {
 			t.Errorf("check-in body is missing key %d", wanted)
 		}
 	}
-	// Booleans are meaningful even when false, so they are always sent.
-	for _, wanted := range []uint64{19, 21, 22} {
-		if _, ok := fields[wanted]; !ok {
-			t.Errorf("check-in body is missing boolean key %d", wanted)
+	// Elevation is measured at check-in, so the boolean is always sent.
+	if _, ok := fields[19]; !ok {
+		t.Error("check-in body is missing boolean key 19")
+	}
+	// Internet/NCSI are not probed at check-in; they must not appear as a
+	// measured false.
+	for _, omitted := range []uint64{21, 22} {
+		if _, ok := fields[omitted]; ok {
+			t.Errorf("check-in body carries unprobed boolean key %d", omitted)
 		}
 	}
 }
