@@ -56,8 +56,12 @@ description or module manifest in the same change.
 
 `builtin.go` maps one tool to one built-in agent command. Use a
 `controllers.Build*Command` helper when one exists, validate arguments with
-`builtinPath` or `ValidateCommandLine`, and call `runBuiltin`. C agents that do
-not run built-in commands are rejected with a directive to use `run_module`.
+`builtinPath` or `ValidateCommandLine`, and call `runBuiltin`. The filesystem
+tools (`ls`, `pwd`, `cd`, `cat`, `cp`, `mv`, `rm`, `mkdir`) use `fsTarget` and
+`runFsCommand` instead: a C agent runs the matching BOF from the `fs`
+collection, while the Go agent keeps the built-in handler. Other tools that
+only a built-in can serve still reject a C agent with a directive to use
+`run_module`.
 
 ### C2 control tools
 
