@@ -431,11 +431,8 @@ func TestMergedToolsetScreensActions(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &payload); err != nil {
 		t.Fatalf("text %q: %v", text, err)
 	}
-	if payload["executed"] != true || payload["job_id"] != "job-builtin" {
-		t.Fatalf("payload = %v", payload)
-	}
-	if len(exec.builtins) != 1 || exec.builtins[0] != `ls --dst "/tmp"` {
-		t.Fatalf("executor = %v", exec.builtins)
+	if payload["executed"] != true {
+		t.Fatalf("payload = %v (the Go agent runs ls natively)", payload)
 	}
 
 	h.send(map[string]any{
@@ -451,8 +448,8 @@ func TestMergedToolsetScreensActions(t *testing.T) {
 	if payload["blocked"] != true || payload["executed"] != false {
 		t.Fatalf("payload = %v", payload)
 	}
-	if len(exec.builtins) != 1 {
-		t.Fatalf("blocked action reached the executor: %v", exec.builtins)
+	if len(exec.builtins) != 1 || exec.builtins[0] != `ls --dst "/tmp"` {
+		t.Fatalf("executor calls = %v", exec.builtins)
 	}
 }
 

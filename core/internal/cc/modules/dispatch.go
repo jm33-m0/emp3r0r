@@ -90,6 +90,14 @@ func buildLocalModule(mod *def.ModuleConfig, flags map[string]string) (string, e
 // The caller is responsible for the target: the server enforces the operator
 // lock when the command reaches it.
 func DispatchModule(target *def.Emp3r0rAgent, moduleName string, flags map[string]string) (string, error) {
+	return dispatchModuleJob(target, moduleName, moduleName, flags, false)
+}
+
+// dispatchModuleJob is DispatchModule with a caller-chosen job name and the
+// optional RV32 fallback. The job name is what the console and the job-output
+// readers use to recognise the command, so a filesystem command dispatched as
+// a BOF still renders exactly like its built-in counterpart.
+func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, flags map[string]string, riscv bool) (string, error) {
 	moduleName = strings.TrimSpace(moduleName)
 	mod, ok := def.GetModule(moduleName)
 	if !ok || mod == nil {
@@ -142,11 +150,23 @@ func DispatchModule(target *def.Emp3r0rAgent, moduleName string, flags map[strin
 		return "", fmt.Errorf("module %q is not available", moduleName)
 	}
 
-	job := jobs.CreateJob(moduleName, moduleName, target.Tag)
+	dispatchFlags := flags
+	if riscv {
+		dispatchFlags = make(map[string]string, len(flags)+2)
+		for name, value := range flags {
+			dispatchFlags[name] = value
+		}
+		// A non-x86-64 Linux agent runs the module as an RV32 guest. The C2
+		// builds and links the guest on first use and reuses it afterwards.
+		dispatchFlags["riscv"] = "1"
+		dispatchFlags["skip_rv_build"] = "1"
+	}
+
+	job := jobs.CreateJob(jobName, moduleName, target.Tag)
 	if job == nil {
 		return "", fmt.Errorf("cannot create a job for %s", util.AgentRef(target.UUID))
 	}
-	ctx := &c2context.C2Context{Target: target, Flags: flags}
+	ctx := &c2context.C2Context{Target: target, Flags: dispatchFlags}
 	jobID := moduleCustomWithJobID(ctx, job.ID)
 	if jobID != job.ID {
 		return "", fmt.Errorf("dispatching %s", moduleName)

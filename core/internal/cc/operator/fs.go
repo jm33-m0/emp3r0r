@@ -16,50 +16,59 @@ func CmdLs(_ *cobra.Command, args []string) {
 	if len(args) != 0 {
 		dst = args[0]
 	}
-	executeCmd(controllers.BuildLsCommand(dst))
+	runFs("ls", controllers.BuildLsCommand(dst), map[string]string{"dst": dst})
 }
 
 func CmdPwd(_ *cobra.Command, _ []string) {
-	executeCmd(controllers.BuildPwdCommand())
+	runFs("pwd", controllers.BuildPwdCommand(), nil)
 }
 
 func CmdCd(_ *cobra.Command, args []string) {
-	activeAgent := agents.MustGetActiveAgent()
-	if activeAgent == nil {
-		logging.Errorf("cd: no active target")
-		return
-	}
-
 	dst := args[0]
-	activeAgent.CWD = dst
-	executeCmd(controllers.BuildCdCommand(dst))
+	if agent := agents.MustGetActiveAgent(); agent != nil {
+		agent.CWD = dst
+	}
+	runFs("cd", controllers.BuildCdCommand(dst), map[string]string{"dst": dst})
 }
 
 func CmdCat(_ *cobra.Command, args []string) {
 	dst := args[0]
-	executeCmd(controllers.BuildCatCommand(dst))
+	runFs("cat", controllers.BuildCatCommand(dst), map[string]string{"dst": dst})
 }
 
 func CmdCp(_ *cobra.Command, args []string) {
-	src := args[0]
-	dst := args[1]
-	executeCmd(controllers.BuildCpCommand(src, dst))
+	src, dst := args[0], args[1]
+	runFs("cp", controllers.BuildCpCommand(src, dst),
+		map[string]string{"src": src, "dst": dst})
 }
 
 func CmdRm(_ *cobra.Command, args []string) {
 	dst := args[0]
-	executeCmd(controllers.BuildRmCommand(dst))
+	runFs("rm", controllers.BuildRmCommand(dst), map[string]string{"dst": dst})
 }
 
 func CmdMkdir(_ *cobra.Command, args []string) {
 	dst := args[0]
-	executeCmd(controllers.BuildMkdirCommand(dst))
+	runFs("mkdir", controllers.BuildMkdirCommand(dst), map[string]string{"dst": dst})
 }
 
 func CmdMv(_ *cobra.Command, args []string) {
-	src := args[0]
-	dst := args[1]
-	executeCmd(controllers.BuildMvCommand(src, dst))
+	src, dst := args[0], args[1]
+	runFs("mv", controllers.BuildMvCommand(src, dst),
+		map[string]string{"src": src, "dst": dst})
+}
+
+// runFs sends one filesystem command to the active target. The Go agent runs
+// the native handler; a C agent runs the matching BOF from the fs collection.
+func runFs(name, builtin string, flags map[string]string) {
+	agent := agents.MustGetActiveAgent()
+	if agent == nil {
+		logging.Errorf("%s: no active target", name)
+		return
+	}
+	if _, err := controllers.ExecuteFsCommand(agent, name, builtin, flags); err != nil {
+		logging.Errorf("%s: %v", name, err)
+	}
 }
 
 func CmdPs(cmd *cobra.Command, args []string) {

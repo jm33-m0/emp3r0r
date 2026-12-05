@@ -153,7 +153,7 @@ func TestDownloadFileRejectsControlCharacters(t *testing.T) {
 	}
 }
 
-func TestBuiltinLsRendersAndDispatches(t *testing.T) {
+func TestBuiltinLsUsesNativeHandler(t *testing.T) {
 	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "linux", AgentImpl: "go"}
 	exec := &recordingExecutor{}
 	actions := &Actions{
@@ -166,8 +166,8 @@ func TestBuiltinLsRendersAndDispatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := out.(map[string]any)
-	if result["executed"] != true || result["job_id"] != "job-builtin" {
-		t.Fatalf("result = %v", result)
+	if result["executed"] != true {
+		t.Fatalf("result = %v (the Go agent runs ls natively)", result)
 	}
 	if len(exec.builtins) != 1 || exec.builtins[0] != `ls --dst "/tmp"` {
 		t.Fatalf("executor = %v", exec.builtins)
@@ -209,15 +209,24 @@ func TestBuiltinRejectsControlCharacters(t *testing.T) {
 	}
 }
 
-func TestBuiltinRejectsCAgent(t *testing.T) {
+func TestBuiltinCAgentUsesFsModule(t *testing.T) {
 	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "linux", AgentImpl: "c"}
+	exec := &recordingExecutor{}
 	actions := &Actions{
 		Target:   func() *def.Emp3r0rAgent { return target },
 		Policy:   opsec.DefaultPolicy(),
-		Executor: &recordingExecutor{},
+		Executor: exec,
 	}
-	if _, err := actions.ls(context.Background(), json.RawMessage(`{}`)); err == nil {
-		t.Fatal("C agent accepted a built-in command tool")
+	out, err := actions.ls(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := out.(map[string]any)
+	if result["executed"] != false {
+		t.Fatalf("C agent ran the builtin ls: %v", result)
+	}
+	if len(exec.builtins) != 0 {
+		t.Fatalf("C agent reached a builtin handler: %v", exec.builtins)
 	}
 }
 

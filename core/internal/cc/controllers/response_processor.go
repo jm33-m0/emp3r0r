@@ -21,6 +21,24 @@ type ProcessedResponse struct {
 	IsBuiltin   bool
 	ShouldShow  bool
 	MessageType string // "success", "error", "warn", "info", "output"
+	// DisplayCommand is the logical command to render and to look up a
+	// response handler for. It is Command except for a module dispatch, where
+	// the job records the command the module implements (an fs BOF named
+	// "ls", for example).
+	DisplayCommand string
+}
+
+// displayCommand returns the command to render for a response. A module
+// dispatch records the logical command in its job record; the raw command
+// slice only carries !custom_module.
+func displayCommand(command, jobID string) string {
+	if !strings.EqualFold(strings.TrimPrefix(command, "!"), "custom_module") {
+		return command
+	}
+	if job := jobs.GetJob(jobID); job != nil && job.Name != "" {
+		return job.Name
+	}
+	return command
 }
 
 // ProcessAgentResponse processes agent data and returns structured response
@@ -75,6 +93,7 @@ func ProcessAgentResponse(data *def.OperatorMsg) (*ProcessedResponse, error) {
 	resp.Command = data.CmdSlice[0]
 	resp.IsBuiltin = strings.HasPrefix(resp.Command, "!")
 	resp.Output = string(data.Response)
+	resp.DisplayCommand = displayCommand(resp.Command, data.JobID)
 
 	// Cache command result
 	live.CmdResults.Store(data.JobID, resp.Output)
@@ -105,8 +124,12 @@ func ProcessAgentResponse(data *def.OperatorMsg) (*ProcessedResponse, error) {
 		target.LastSeen = time.Now()
 	}
 
-	// Determine if output should be shown
-	noNeedToShow := strings.HasPrefix(resp.Command, def.C2CmdListDir)
+	// Completion helpers are internal plumbing. A C agent implements !ls_dir
+	// as the fs ls BOF, whose job name is "ls_dir" without the "!" prefix.
+	lsDir := strings.TrimPrefix(def.C2CmdListDir, "!")
+	noNeedToShow := strings.HasPrefix(resp.Command, def.C2CmdListDir) ||
+		strings.HasPrefix(resp.DisplayCommand, def.C2CmdListDir) ||
+		resp.DisplayCommand == lsDir
 	// Quiet responses (completion queries like `!list_tokens --quiet`) still
 	// carry their data back for the completion machinery, but must not be
 	// rendered in the operator console.
