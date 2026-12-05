@@ -29,8 +29,9 @@ func gen_c_cmd() *cobra.Command {
 
 The default http_poll transport dials the plain HTTP listener on --cc-http-port
 when --cc is a bare hostname. With an explicit https:// URL it uses TLS through the C2 TLS
-frontend or an external TLS front proxy. TLS requires --transport libcurl
-(default) or --transport libssl; http_raw is plain HTTP only. If the C2
+frontend or an external TLS front proxy. The default transport is http_raw
+(plain HTTP) on Linux and Windows; TLS requires --transport libcurl or
+--transport libssl. If the C2
 certificate does not cover the new name, the server adds it there and reloads
 the certificate for new TLS/QUIC handshakes.
 
@@ -52,6 +53,7 @@ Examples:
 		Run: CmdGenerateCAgent,
 	}
 
+	cmd.Flags().String("platform", builder.CAgentPlatforms[0], fmt.Sprintf("Target platform, available: %v", builder.CAgentPlatforms))
 	cmd.Flags().StringP("type", "t", builder.CAgentLibcs[0], fmt.Sprintf("C library variant, available: %v", builder.CAgentLibcs))
 	cmd.Flags().StringP("arch", "a", builder.CAgentArches[0], fmt.Sprintf("Target architecture, available: %v", builder.CAgentArches))
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
@@ -77,6 +79,7 @@ Examples:
 	cmd.MarkFlagRequired("cc")
 
 	carapace.Gen(cmd).FlagCompletion(carapace.ActionMap{
+		"platform":        carapace.ActionValues(builder.CAgentPlatforms...),
 		"type":            carapace.ActionValues(builder.CAgentLibcs...),
 		"arch":            carapace.ActionValues(builder.CAgentArches...),
 		"cc":              carapace.ActionValues(c2AddressCompletions()...),
@@ -101,8 +104,39 @@ Examples:
 // --arch is the C toolchain target, so these flags cannot collide with the Go
 // agent generator's payload type and Go architecture.
 func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
+	platform := flagString(cmd, "platform")
 	libc := flagString(cmd, "type")
+	crypto := flagString(cmd, "crypto")
+	format := flagString(cmd, "format")
+	arch := flagString(cmd, "arch")
+	glibcVersion := flagString(cmd, "glibc-version")
+	rvvm := flagBool(cmd, "rvvm")
 	dynload := builder.CAgentDynloadForLibc(libc, flagString(cmd, "dynload"), cmd.Flags().Changed("dynload"))
+	if platform == "windows" {
+		// Windows has no libc ABI selection, no RV32 runner, and a self-contained
+		// default crypto. Only an explicit operator flag overrides those.
+		if !cmd.Flags().Changed("type") {
+			libc = ""
+		}
+		if !cmd.Flags().Changed("dynload") {
+			dynload = ""
+		}
+		if !cmd.Flags().Changed("glibc-version") {
+			glibcVersion = ""
+		}
+		if !cmd.Flags().Changed("crypto") {
+			crypto = "mbedtls"
+		}
+		if !cmd.Flags().Changed("format") {
+			format = "exe"
+		}
+		if !cmd.Flags().Changed("arch") {
+			arch = "amd64"
+		}
+		if !cmd.Flags().Changed("rvvm") {
+			rvvm = false
+		}
+	}
 	channelMode := flagString(cmd, "c2-channel-mode")
 	if channelMode == "" {
 		channelMode = def.C2ChannelModeDefault
@@ -134,18 +168,19 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		logging.Errorf("Invalid beacon timing: %v", err)
 		return
 	}
-	requestedShellcode := flagString(cmd, "format") == "shellcode"
+	requestedShellcode := format == "shellcode"
 	providers := builder.CAgentProviders{
-		Crypto:               flagString(cmd, "crypto"),
+		Platform:             platform,
+		Crypto:               crypto,
 		Gzip:                 flagString(cmd, "gzip"),
 		Transport:            provider,
 		Dynload:              dynload,
-		Glibc:                flagString(cmd, "glibc-version"),
+		Glibc:                glibcVersion,
 		Libc:                 libc,
-		Arch:                 flagString(cmd, "arch"),
-		Format:               flagString(cmd, "format"),
+		Arch:                 arch,
+		Format:               format,
 		Bof:                  builder.BoolProvider(flagBool(cmd, "bof")),
-		Rvvm:                 builder.BoolProvider(flagBool(cmd, "rvvm")),
+		Rvvm:                 builder.BoolProvider(rvvm),
 		AllowCustomTransport: allowCustom,
 	}
 	if providers.Format == "shellcode" {
