@@ -263,6 +263,30 @@ func agentArtifactName(cfg AgentBuildConfig, runtimeConfig *def.Config) string {
 // when a field was left empty, so the filename describes the artifact that is
 // actually built rather than the operator's sparse flag set.
 func cAgentEffectiveProviders(p CAgentProviders) CAgentProviders {
+	if p.Platform == "" {
+		p.Platform = "linux"
+	}
+	if p.Platform == "windows" {
+		if p.Arch == "" {
+			p.Arch = "amd64"
+		}
+		if p.Format == "" {
+			p.Format = "exe"
+		}
+		if p.Crypto == "" {
+			p.Crypto = "mbedtls"
+		}
+		if p.Gzip == "" {
+			p.Gzip = "miniz"
+		}
+		if p.Transport == "" {
+			p.Transport = CAgentTransportProviders[0]
+		}
+		p.Libc = "none"
+		p.Glibc = ""
+		p.Dynload = ""
+		return p
+	}
 	if p.Arch == "" {
 		p.Arch = CAgentArches[0]
 	}
@@ -304,20 +328,20 @@ func cAgentEffectiveProviders(p CAgentProviders) CAgentProviders {
 //	<gzip>_<dynload>_<endpoint>_<id>.<ext>
 func cAgentArtifactName(providers CAgentProviders, runtimeConfig *def.Config, agentUUID string) string {
 	p := cAgentEffectiveProviders(providers)
-	libcToken := "musl"
-	if p.Libc != "musl" {
-		libcToken = "glibc-" + p.Glibc
-	}
-	parts := []string{
-		"c_agent",
-		"linux",
-		p.Arch,
-		p.Format,
-		artifactToken(libcToken),
-		artifactToken(p.Transport),
-		artifactToken(p.Crypto),
-		artifactToken(p.Gzip),
-		artifactToken(p.Dynload),
+	parts := []string{"c_agent", p.Platform, p.Arch, p.Format}
+	if p.Platform == "windows" {
+		parts = append(parts,
+			artifactToken(p.Crypto), artifactToken(p.Gzip),
+			artifactToken(p.Transport))
+	} else {
+		libcToken := "musl"
+		if p.Libc != "musl" {
+			libcToken = "glibc-" + p.Glibc
+		}
+		parts = append(parts,
+			artifactToken(libcToken), artifactToken(p.Transport),
+			artifactToken(p.Crypto), artifactToken(p.Gzip),
+			artifactToken(p.Dynload))
 	}
 	if runtimeConfig != nil {
 		if token := artifactValue("doh", runtimeConfig.DoHServer); token != "" {
@@ -334,6 +358,10 @@ func cAgentArtifactName(providers CAgentProviders, runtimeConfig *def.Config, ag
 		ext = ".so"
 	case "shellcode":
 		ext = ".bin"
+	case "exe":
+		if p.Platform == "windows" {
+			ext = ".exe"
+		}
 	}
 	return artifactJoin(parts...) + ext
 }

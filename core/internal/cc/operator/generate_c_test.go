@@ -23,13 +23,16 @@ func TestGenerateCmdDoesNotOfferCAgent(t *testing.T) {
 
 func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	cmd := gen_c_cmd()
-	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "c2-channel-mode", "allow-custom-transport", "transport-option", "crypto", "format", "gzip", "transport", "dynload", "glibc-version", "bof", "interval", "jitter", "poll-window", "offline-grace"} {
+	for _, name := range []string{"platform", "type", "arch", "cc", "cc-http-port", "doh", "c2-channel-mode", "allow-custom-transport", "transport-option", "crypto", "format", "gzip", "transport", "dynload", "glibc-version", "bof", "interval", "jitter", "poll-window", "offline-grace"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("generate_c: missing flag --%s", name)
 		}
 	}
 	if got := cmd.Flags().Lookup("type").DefValue; got != builder.CAgentLibcs[0] {
 		t.Errorf("--type default = %q, want libc %q", got, builder.CAgentLibcs[0])
+	}
+	if got := cmd.Flags().Lookup("platform").DefValue; got != builder.CAgentPlatforms[0] {
+		t.Errorf("--platform default = %q, want %q", got, builder.CAgentPlatforms[0])
 	}
 	if got := cmd.Flags().Lookup("arch").DefValue; got != builder.CAgentArches[0] {
 		t.Errorf("--arch default = %q, want %q", got, builder.CAgentArches[0])

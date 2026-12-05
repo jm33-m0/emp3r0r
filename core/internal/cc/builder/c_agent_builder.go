@@ -19,9 +19,9 @@ import (
 // (see core/c_agent/Makefile). They mirror the Makefile's <GROUP>=<name>
 // model; the default for each group is the first entry.
 var (
-	CAgentCryptoProviders    = []string{"openssl", "mbedtls"}
+	CAgentCryptoProviders    = []string{"mbedtls", "openssl"}
 	CAgentGzipProviders      = []string{"miniz", "none"}
-	CAgentTransportProviders = []string{"libcurl", "http_raw", "libssl", "tor"}
+	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
 	// (libc_dl with a runtime fallback to the public names), libc_dl
 	// (__libc_dlopen_mode, glibc < 2.34), or public (dlopen, glibc >= 2.34).
@@ -43,11 +43,15 @@ var (
 	// that the malasada producer wraps as raw PIC. The builder never runs the
 	// producer itself.
 	CAgentFormats = []string{"exe", "so", "shellcode"}
+	// CAgentPlatforms selects the OS backend. Linux keeps the full deliverable
+	// set; Windows supports only a hosted executable.
+	CAgentPlatforms = []string{"linux", "windows"}
 )
 
 // CAgentProviders selects the providers the built C agent links. Empty fields
 // keep the Makefile default.
 type CAgentProviders struct {
+	Platform  string // PLATFORM=linux|windows
 	Crypto    string // CRYPTO=
 	Gzip      string // GZIP=
 	Transport string // TRANSPORT=
@@ -76,6 +80,7 @@ type cAgentProviderSpec struct {
 
 func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 	return []cAgentProviderSpec{
+		{group: "platform", varname: "PLATFORM", value: p.Platform, allowed: CAgentPlatforms},
 		{group: "arch", varname: "ARCH", value: p.Arch, allowed: CAgentArches},
 		{group: "crypto", varname: "CRYPTO", value: p.Crypto, allowed: CAgentCryptoProviders},
 		{group: "gzip", varname: "GZIP", value: p.Gzip, allowed: CAgentGzipProviders},
@@ -159,7 +164,7 @@ func validCustomTransportName(name string) bool {
 	return true
 }
 
-func validateCAgentProviders(p CAgentProviders) error {
+func ValidateCAgentProviders(p CAgentProviders) error {
 	for _, spec := range cAgentProviderSpecs(p) {
 		if spec.value == "" {
 			continue
@@ -181,30 +186,60 @@ func validateCAgentProviders(p CAgentProviders) error {
 			return fmt.Errorf("invalid %s provider %q (available: %v)", spec.group, spec.value, spec.allowed)
 		}
 	}
-	// musl has no libdl and no __libc_dl* names: the public dlopen/dlsym/
-	// dlclose are exported by the loader/libc segment itself, so public is the
-	// only mode that can resolve.
-	if p.Libc == "musl" && p.Dynload != "" && p.Dynload != "public" {
-		return fmt.Errorf("libc musl only provides the public dl* symbols; use dynload=public")
+	platform := p.Platform
+	if platform == "" {
+		platform = "linux"
 	}
-	if p.Format != "" && !slices.Contains(CAgentFormats, p.Format) {
-		return fmt.Errorf("invalid format %q (available: %v)", p.Format, CAgentFormats)
+	switch platform {
+	case "linux", "windows":
+	default:
+		return fmt.Errorf("unknown platform %q (available: %v)", platform, CAgentPlatforms)
 	}
-	// The malasada stage0 resolves glibc's ld-linux by hardcoded path for
-	// x86_64, so the wrapped PIC is glibc/amd64-only. The shared objects
-	// themselves are fine on every supported C agent target.
-	if p.Format == "shellcode" {
-		if p.Libc == "musl" {
-			return fmt.Errorf("raw PIC (malasada) is glibc-only; use format=exe or so with libc=musl")
+	if platform == "windows" {
+		switch p.Arch {
+		case "", "amd64", "386", "arm64":
+		default:
+			return fmt.Errorf("invalid arch %q for windows (available: amd64, 386, arm64)", p.Arch)
 		}
-		if p.Arch != "" && p.Arch != "amd64" {
-			return fmt.Errorf("raw PIC (malasada) is amd64-only; use format=exe or so with arch=%s", p.Arch)
+		if p.Format != "" && p.Format != "exe" {
+			return fmt.Errorf("windows C agent supports only format=exe, got %q", p.Format)
+		}
+		if p.Libc != "" || p.Dynload != "" || p.Glibc != "" {
+			return fmt.Errorf("windows C agent does not use LIBC, DYNLOAD_MODE, or GLIBC_VERSION")
+		}
+		if p.Transport != "" && p.Transport != "libcurl" && p.Transport != "http_raw" {
+			return fmt.Errorf("windows C agent supports only transport=libcurl or http_raw (POSIX transports are Linux-only)")
+		}
+		if p.Rvvm != "" && p.Rvvm != "0" {
+			return fmt.Errorf("RVVM is Linux-only; set rvvm=0 for windows")
 		}
 	}
-	// zig cannot provide glibc for riscv64 at the project's oldest supported
-	// ABI (2.17); the C agent follows the module toolchain and uses musl there.
-	if p.Arch == "riscv64" && p.Libc == "glibc" {
-		return fmt.Errorf("arch riscv64 requires libc musl: zig has no riscv64 glibc 2.17 target")
+	if platform == "linux" {
+		// musl has no libdl and no __libc_dl* names: the public dlopen/dlsym/
+		// dlclose are exported by the loader/libc segment itself, so public is the
+		// only mode that can resolve.
+		if p.Libc == "musl" && p.Dynload != "" && p.Dynload != "public" {
+			return fmt.Errorf("libc musl only provides the public dl* symbols; use dynload=public")
+		}
+		if p.Format != "" && !slices.Contains(CAgentFormats, p.Format) {
+			return fmt.Errorf("invalid format %q (available: %v)", p.Format, CAgentFormats)
+		}
+		// The malasada stage0 resolves glibc's ld-linux by hardcoded path for
+		// x86_64, so the wrapped PIC is glibc/amd64-only. The shared objects
+		// themselves are fine on every supported C agent target.
+		if p.Format == "shellcode" {
+			if p.Libc == "musl" {
+				return fmt.Errorf("raw PIC (malasada) is glibc-only; use format=exe or so with libc=musl")
+			}
+			if p.Arch != "" && p.Arch != "amd64" {
+				return fmt.Errorf("raw PIC (malasada) is amd64-only; use format=exe or so with arch=%s", p.Arch)
+			}
+		}
+		// zig cannot provide glibc for riscv64 at the project's oldest supported
+		// ABI (2.17); the C agent follows the module toolchain and uses musl there.
+		if p.Arch == "riscv64" && p.Libc == "glibc" {
+			return fmt.Errorf("arch riscv64 requires libc musl: zig has no riscv64 glibc 2.17 target")
+		}
 	}
 	return nil
 }
@@ -240,7 +275,7 @@ func cAgentBuildArgs(srcDir, configSrc string, p CAgentProviders) []string {
 // invoked on an editable C agent source tree.
 func cAgentBuildEnv() []string {
 	env := minimalBuildEnv()
-	for _, key := range []string{"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "XDG_CACHE_HOME"} {
+	for _, key := range []string{"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "XDG_CACHE_HOME", "DEBUG"} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = setEnv(env, key, value)
 		}
@@ -261,7 +296,7 @@ func GenerateCAgentWorkflow(opts AgentConfig, providers CAgentProviders, signAge
 // it exposes to the model, so an agent source edit is built and detonated
 // instead of a stale installed copy.
 func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAgentProviders, signAgentFn func(uuid string) (string, error)) (*BuildAgentResult, error) {
-	if err := validateCAgentProviders(providers); err != nil {
+	if err := ValidateCAgentProviders(providers); err != nil {
 		return nil, err
 	}
 	if err := MakeConfig(opts); err != nil {

@@ -3,6 +3,7 @@ package builder
 import (
 	"bytes"
 	"debug/elf"
+	"debug/pe"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,21 +83,21 @@ func TestCAgentBuildTarget(t *testing.T) {
 }
 
 func TestValidateCAgentProviders(t *testing.T) {
-	if err := validateCAgentProviders(CAgentProviders{}); err != nil {
+	if err := ValidateCAgentProviders(CAgentProviders{}); err != nil {
 		t.Fatalf("empty providers should be valid (Makefile defaults): %v", err)
 	}
 	valid := CAgentProviders{Crypto: "openssl", Gzip: "miniz", Transport: "libcurl", Dynload: "auto", Glibc: "2.17", Libc: "glibc", Arch: "arm64", Format: "so"}
-	if err := validateCAgentProviders(valid); err != nil {
+	if err := ValidateCAgentProviders(valid); err != nil {
 		t.Fatalf("valid providers rejected: %v", err)
 	}
 	validMusl := CAgentProviders{Transport: "libcurl", Dynload: "public", Libc: "musl", Arch: "riscv64"}
-	if err := validateCAgentProviders(validMusl); err != nil {
+	if err := ValidateCAgentProviders(validMusl); err != nil {
 		t.Fatalf("valid musl providers rejected: %v", err)
 	}
-	if err := validateCAgentProviders(CAgentProviders{Transport: "tor"}); err != nil {
+	if err := ValidateCAgentProviders(CAgentProviders{Transport: "tor"}); err != nil {
 		t.Fatalf("Tor provider rejected: %v", err)
 	}
-	if err := validateCAgentProviders(CAgentProviders{Transport: "mydns", AllowCustomTransport: true}); err != nil {
+	if err := ValidateCAgentProviders(CAgentProviders{Transport: "mydns", AllowCustomTransport: true}); err != nil {
 		t.Fatalf("custom transport provider rejected: %v", err)
 	}
 	for _, bad := range []CAgentProviders{
@@ -119,7 +120,7 @@ func TestValidateCAgentProviders(t *testing.T) {
 		{Bof: "maybe"},
 		{Rvvm: "maybe"},
 	} {
-		if err := validateCAgentProviders(bad); err == nil {
+		if err := ValidateCAgentProviders(bad); err == nil {
 			t.Errorf("expected error for %+v", bad)
 		}
 	}
@@ -181,7 +182,7 @@ func TestCAgentArtifactName(t *testing.T) {
 
 	// Empty provider fields must describe the Makefile defaults, not an empty
 	// or timestamped name.
-	wantDefault := "c_agent_linux_amd64_exe_glibc-2.17_libcurl_openssl_miniz_auto_11111111"
+	wantDefault := "c_agent_linux_amd64_exe_glibc-2.17_http-raw_mbedtls_miniz_auto_11111111"
 	if got := cAgentArtifactName(CAgentProviders{}, nil, agentUUID); got != wantDefault {
 		t.Fatalf("default artifact name = %q, want %q", got, wantDefault)
 	}
@@ -364,5 +365,66 @@ func TestCAgentBuildEnvFiltersCredentials(t *testing.T) {
 	}
 	if got, ok := lookupEnv(env, "ZIG_GLOBAL_CACHE_DIR"); !ok || got != "/tmp/zig-cache" {
 		t.Fatalf("ZIG_GLOBAL_CACHE_DIR = %q (ok=%v), want /tmp/zig-cache", got, ok)
+	}
+}
+
+func TestCAgentWindowsProviders(t *testing.T) {
+	p := cAgentEffectiveProviders(CAgentProviders{Platform: "windows"})
+	if p.Arch != "amd64" || p.Format != "exe" || p.Libc != "none" ||
+		p.Crypto != "mbedtls" || p.Transport != CAgentTransportProviders[0] {
+		t.Fatalf("windows effective providers = %+v", p)
+	}
+	name := cAgentArtifactName(CAgentProviders{Platform: "windows"}, nil,
+		"11111111-2222-4333-8444-555555555555")
+	if !strings.HasPrefix(name, "c_agent_windows_amd64_exe_") ||
+		!strings.HasSuffix(name, ".exe") {
+		t.Fatalf("windows artifact name = %q", name)
+	}
+	args := strings.Join(cAgentBuildArgs("/src", "/tmp/cfg.c",
+		CAgentProviders{Platform: "windows"}), " ")
+	if !strings.Contains(args, "PLATFORM=windows") {
+		t.Fatalf("windows build args = %q", args)
+	}
+	for _, p := range []CAgentProviders{
+		{Platform: "windows", Format: "so"},
+		{Platform: "windows", Transport: "libssl"},
+		{Platform: "windows", Transport: "tor"},
+		{Platform: "windows", Rvvm: "1"},
+		{Platform: "windows", Libc: "glibc"},
+		{Platform: "windows", Arch: "riscv64"},
+	} {
+		if err := ValidateCAgentProviders(p); err == nil {
+			t.Fatalf("windows providers %+v were accepted", p)
+		}
+	}
+}
+
+// TestGenerateCAgentWindows builds the real Windows agent and checks the PE
+// header. It uses the same on-demand staging path as Linux.
+func TestGenerateCAgentWindows(t *testing.T) {
+	setupCAgentBuildEnv(t)
+	res, err := GenerateCAgentWorkflow(AgentConfig{}, CAgentProviders{
+		Platform: "windows",
+		Crypto:   "mbedtls",
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateCAgentWorkflow(windows): %v", err)
+	}
+	if !strings.HasSuffix(res.OutputFile, ".exe") {
+		t.Fatalf("windows output name = %q, want .exe", res.OutputFile)
+	}
+	f, err := pe.Open(res.OutputFile)
+	if err != nil {
+		t.Fatalf("open windows PE: %v", err)
+	}
+	defer f.Close()
+	if f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		t.Fatalf("windows PE machine = %#x, want amd64", f.Machine)
+	}
+	if _, ok := f.OptionalHeader.(*pe.OptionalHeader64); !ok {
+		t.Fatalf("windows PE is not PE32+: %T", f.OptionalHeader)
+	}
+	if f.Section(".text") == nil {
+		t.Fatal("windows PE has no .text section")
 	}
 }

@@ -114,7 +114,7 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 	}
 	want := builder.CAgentProviders{
 		Crypto: builder.CAgentCryptoProviders[0], Gzip: builder.CAgentGzipProviders[0],
-		Transport: "libcurl", Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
+		Transport: builder.CAgentTransportProviders[0], Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
 		Libc: builder.CAgentLibcs[0], Arch: builder.CAgentArches[0],
 		Format: builder.CAgentFormats[0], Bof: "1", Rvvm: "1",
 	}
@@ -126,6 +126,24 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 	}
 	if spec.Config.PollInterval == nil || *spec.Config.PollInterval != 60 {
 		t.Fatalf("interval = %v", spec.Config.PollInterval)
+	}
+}
+
+func TestNewCBuildSpecWindows(t *testing.T) {
+	spec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := spec.Providers
+	if p.Platform != "windows" || p.Format != "exe" || p.Arch != "amd64" ||
+		p.Crypto != "mbedtls" || p.Libc != "" || p.Dynload != "" || p.Glibc != "" || p.Rvvm != "0" {
+		t.Fatalf("windows providers = %+v", p)
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows", Format: "so"}); err == nil {
+		t.Fatal("windows so accepted")
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "plan9"}); err == nil {
+		t.Fatal("unknown platform accepted")
 	}
 }
 
@@ -198,8 +216,16 @@ func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	if len(format["enum"].([]string)) != len(builder.CAgentFormats) {
 		t.Fatalf("format enum = %v", format["enum"])
 	}
-	if _, ok := tools["generate_c"].Def.Function.Parameters["properties"].(map[string]any)["transport"]; !ok {
+	props := tools["generate_c"].Def.Function.Parameters["properties"].(map[string]any)
+	if _, ok := props["transport"]; !ok {
 		t.Fatal("generate_c schema is missing transport")
+	}
+	platform, ok := props["platform"].(map[string]any)
+	if !ok {
+		t.Fatal("generate_c schema is missing platform")
+	}
+	if len(platform["enum"].([]string)) != len(builder.CAgentPlatforms) {
+		t.Fatalf("platform enum = %v", platform["enum"])
 	}
 }
 

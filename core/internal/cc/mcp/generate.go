@@ -90,12 +90,17 @@ func (a *Actions) generateTools() map[string]Tool {
 				Type: "function",
 				Function: FunctionDef{
 					Name:        "generate_c",
-					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. type is glibc (default) or musl; arch is amd64 (default), 386, arm, arm64, or riscv64; format is exe (default), so, or shellcode. format=shellcode is glibc+amd64 only: it builds the shared object and runs the editable malasada producer to produce raw PIC for stager_linux. transport is libcurl (default), http_raw, libssl, or tor; http_raw cannot use TLS, and a custom c2_channel_mode must match its transport. crypto is openssl (default) or mbedtls; gzip is miniz (default) or none; dynload is auto (default for glibc), libc_dl, or public, and musl forces public; glibc_version is 2.17 (default) or 2.34 and is ignored for musl. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
+					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. platform is linux (default) or windows (exe only); type is glibc (default) or musl; arch is amd64 (default), 386, arm, arm64, or riscv64; format is exe (default), so, or shellcode. format=shellcode is glibc+amd64 only: it builds the shared object and runs the editable malasada producer to produce raw PIC for stager_linux. transport is http_raw (default), libcurl, libssl, or tor; Windows supports libcurl and http_raw, http_raw cannot use TLS, and a custom c2_channel_mode must match its transport. crypto is mbedtls (default) or openssl; gzip is miniz (default) or none; dynload is auto (default for glibc), libc_dl, or public, and musl forces public; glibc_version is 2.17 (default) or 2.34 and is ignored for musl. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
 					Parameters: ObjectSchema(map[string]any{
+						"platform": map[string]any{
+							"type":        "string",
+							"enum":        builder.CAgentPlatforms,
+							"description": "Target OS. Default linux. Windows supports only format=exe and ignores type, dynload, and glibc_version.",
+						},
 						"type": map[string]any{
 							"type":        "string",
 							"enum":        builder.CAgentLibcs,
-							"description": "libc ABI. Default glibc. musl forces dynload=public and ignores glibc_version.",
+							"description": "libc ABI. Default glibc. musl forces dynload=public and ignores glibc_version. Ignored on Windows.",
 						},
 						"arch": map[string]any{
 							"type":        "string",
@@ -112,12 +117,12 @@ func (a *Actions) generateTools() map[string]Tool {
 							"description":          "Custom transport options as key to value.",
 							"additionalProperties": map[string]any{"type": "string"},
 						},
-						"crypto":        map[string]any{"type": "string", "enum": builder.CAgentCryptoProviders, "description": "Crypto provider. Default openssl."},
-						"format":        map[string]any{"type": "string", "enum": builder.CAgentFormats, "description": "Artifact format. Default exe: a deployable ELF. so is a shared object. shellcode is glibc+amd64 raw PIC for stager_linux."},
+						"crypto":        map[string]any{"type": "string", "enum": builder.CAgentCryptoProviders, "description": "Crypto provider. Default mbedtls (vendored)."},
+						"format":        map[string]any{"type": "string", "enum": builder.CAgentFormats, "description": "Artifact format. Default exe. Windows supports only exe; Linux exe is a deployable ELF, so is a shared object, and shellcode is glibc+amd64 raw PIC for stager_linux."},
 						"gzip":          map[string]any{"type": "string", "enum": builder.CAgentGzipProviders, "description": "Compression provider. Default miniz."},
-						"transport":     StringProp("Transport provider: libcurl (default), http_raw, libssl, or tor. http_raw cannot use TLS. A custom c2_channel_mode must match its transport."),
+						"transport":     StringProp("Transport provider: http_raw (default), libcurl, libssl, or tor. http_raw cannot use TLS. A custom c2_channel_mode must match its transport."),
 						"dynload":       map[string]any{"type": "string", "enum": builder.CAgentDynloadModes, "description": "libc dynamic-loader symbols. Default auto for glibc; musl forces public; auto falls back at runtime."},
-						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Oldest glibc ABI to link against. Default 2.17; 2.34 requires dynload=public. Ignored for musl."},
+						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Oldest glibc ABI to link against. Default 2.17; 2.34 requires dynload=public. Ignored for musl and Windows."},
 						"bof":           BooleanProp("Include COFF/BOF support. Default true."),
 						"rvvm":          BooleanProp("Include RISC-V BOF support. Default true."),
 						"interval":      IntegerProp("Beacon interval in seconds. Default 60."),
@@ -341,6 +346,7 @@ func (a *Actions) runGoBuild(spec *goBuildSpec) map[string]any {
 }
 
 type cGenerateArgs struct {
+	Platform             string            `json:"platform"`
 	Type                 string            `json:"type"`
 	Arch                 string            `json:"arch"`
 	CC                   *string           `json:"cc"`
@@ -376,28 +382,50 @@ func newCBuildSpec(args cGenerateArgs) (*cBuildSpec, error) {
 }
 
 func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, error) {
-	libc := defaultAgentChoice(args.Type, builder.CAgentLibcs[0])
+	platform := strings.TrimSpace(args.Platform)
+	if platform != "" && !validChoice(platform, builder.CAgentPlatforms) {
+		return nil, fmt.Errorf("unknown platform %q", platform)
+	}
+	windows := platform == "windows"
+	libcDefault := builder.CAgentLibcs[0]
+	cryptoDefault := builder.CAgentCryptoProviders[0]
+	if windows {
+		if args.Type == "" {
+			libcDefault = ""
+		}
+		if args.Crypto == "" {
+			cryptoDefault = "mbedtls"
+		}
+	}
+	libc := defaultAgentChoice(args.Type, libcDefault)
 	arch := defaultAgentChoice(args.Arch, builder.CAgentArches[0])
-	crypto := defaultAgentChoice(args.Crypto, builder.CAgentCryptoProviders[0])
+	crypto := defaultAgentChoice(args.Crypto, cryptoDefault)
 	format := defaultAgentChoice(args.Format, builder.CAgentFormats[0])
 	gzip := defaultAgentChoice(args.Gzip, builder.CAgentGzipProviders[0])
 	glibc := defaultAgentChoice(args.GlibcVersion, builder.CAgentGlibcVersions[0])
+	if windows && args.GlibcVersion == "" {
+		glibc = ""
+	}
 	channelMode := defaultAgentChoice(pointerValue(args.C2ChannelMode), def.C2ChannelModeDefault)
 	if len(libc) > maxAgentTypeBytes || len(arch) > maxAgentTypeBytes || len(crypto) > maxAgentTypeBytes ||
 		len(format) > maxAgentTypeBytes || len(gzip) > maxAgentTypeBytes || len(glibc) > maxAgentTypeBytes {
 		return nil, fmt.Errorf("a provider choice is too long")
 	}
-	for name, choice := range map[string]struct {
+	type providerChoice struct {
 		value  string
 		values []string
-	}{
-		"type":          {libc, builder.CAgentLibcs},
-		"arch":          {arch, builder.CAgentArches},
-		"crypto":        {crypto, builder.CAgentCryptoProviders},
-		"format":        {format, builder.CAgentFormats},
-		"gzip":          {gzip, builder.CAgentGzipProviders},
-		"glibc_version": {glibc, builder.CAgentGlibcVersions},
-	} {
+	}
+	choices := map[string]providerChoice{
+		"arch":   {arch, builder.CAgentArches},
+		"crypto": {crypto, builder.CAgentCryptoProviders},
+		"format": {format, builder.CAgentFormats},
+		"gzip":   {gzip, builder.CAgentGzipProviders},
+	}
+	if !windows {
+		choices["type"] = providerChoice{libc, builder.CAgentLibcs}
+		choices["glibc_version"] = providerChoice{glibc, builder.CAgentGlibcVersions}
+	}
+	for name, choice := range choices {
 		if !validChoice(choice.value, choice.values) {
 			return nil, fmt.Errorf("unknown %s %q", name, choice.value)
 		}
@@ -423,7 +451,11 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 	if dynloadSet {
 		dynload = strings.TrimSpace(*args.Dynload)
 	}
-	dynload = builder.CAgentDynloadForLibc(libc, dynload, dynloadSet)
+	if !windows || dynloadSet {
+		dynload = builder.CAgentDynloadForLibc(libc, dynload, dynloadSet)
+	} else {
+		dynload = ""
+	}
 
 	interval := intOrDefault(args.Interval, 60)
 	jitter := intOrDefault(args.Jitter, 50)
@@ -445,9 +477,12 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 	rvvm := true
 	if args.Rvvm != nil {
 		rvvm = *args.Rvvm
+	} else if windows {
+		rvvm = false
 	}
 
 	providers := builder.CAgentProviders{
+		Platform:             platform,
 		Crypto:               crypto,
 		Gzip:                 gzip,
 		Transport:            transport,
@@ -473,12 +508,16 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 		Jitter:               &jitter,
 		IsStager:             builder.CAgentStagerMode(providers.Format),
 	}
+	if err := builder.ValidateCAgentProviders(providers); err != nil {
+		return nil, err
+	}
 	return &cBuildSpec{
 		Config:      opts,
 		Providers:   providers,
 		ChannelMode: channelMode,
 		CC:          cc,
 		Flags: map[string]string{
+			"platform":  platform,
 			"type":      libc,
 			"arch":      arch,
 			"cc":        cc,
@@ -524,6 +563,7 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 	endpoint := builder.CAgentEndpoint(live.RuntimeConfig.CCAddress, live.RuntimeConfig.CCHTTPPort, spec.ChannelMode)
 	result := map[string]any{
 		"executed":     err == nil,
+		"platform":     spec.Providers.Platform,
 		"type":         spec.Providers.Libc,
 		"arch":         spec.Providers.Arch,
 		"format":       spec.Providers.Format,
