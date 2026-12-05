@@ -27,6 +27,7 @@ void *beacon_host_dlsym(const char *name);
 /* Captured BeaconPrintf/BeaconOutput data. take transfers ownership. */
 void beacon_output_reset(void);
 char *beacon_output_take(void);
+size_t beacon_output_length(void);
 
 /* Release the environment snapshot taken by getEnviron. */
 void beacon_env_reset(void);

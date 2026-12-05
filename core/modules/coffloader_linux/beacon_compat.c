@@ -54,6 +54,10 @@ void beacon_output_reset(void) {
   output_cap = 0;
 }
 
+size_t beacon_output_length(void) {
+  return output_len;
+}
+
 char *beacon_output_take(void) {
   char *buf = output_buf;
   output_buf = NULL;
@@ -257,13 +261,13 @@ char *BeaconDataExtract(datap *parser, int *size) {
 
 /*
  * BOF imports resolve against the loaded libc, libm and libgcc_s, the same
- * policy src/util/elfload.c applies to its own imports. libdl is never loaded:
+ * policy src/platform/linux/elfload.c applies to its own imports. libdl is never loaded:
  * glibc's __libc_dlsym returns a GNU IFUNC's resolver instead of the
  * implementation a BOF must call, so the lookup reads the module's dynamic
  * symbol table, checks the symbol type, and invokes the resolver.
  *
  * The loader ships on its own (its build cannot reach the agent's sources), so
- * this is a self-contained lookup rather than a link to src/util/dynload.c.
+ * this is a self-contained lookup rather than a link to src/platform/linux/dynload.c.
  */
 
 #define HOST_IFUNC 10
@@ -868,8 +872,6 @@ typedef int (*host_sha256_fn)(void *ctx, const unsigned char *data,
                               unsigned long hex_cap, char *err, int err_cap);
 typedef int (*host_relay_fn)(void *ctx, const char *token, int fd,
                              int idle_seconds, char *err, int err_cap);
-typedef int (*host_exec_fn)(void *ctx, const char *cmd, int shell, char *out,
-                            unsigned long out_cap, char *err, int err_cap);
 
 static void *host_ctx;
 static host_read_fn host_read;
@@ -877,7 +879,6 @@ static host_write_fn host_write;
 static host_upload_fn host_upload;
 static host_sha256_fn host_sha256;
 static host_relay_fn host_relay;
-static host_exec_fn host_exec;
 
 static void set_host_err(char *err, int err_cap, const char *msg) {
   if (err == NULL || err_cap <= 0)
@@ -887,15 +888,14 @@ static void set_host_err(char *err, int err_cap, const char *msg) {
 
 __attribute__((visibility("default"))) void
 SetHostBridge(void *ctx, host_read_fn read, host_write_fn write,
-              host_upload_fn upload, host_sha256_fn sha256, host_relay_fn relay,
-              host_exec_fn exec) {
+              host_upload_fn upload, host_sha256_fn sha256,
+              host_relay_fn relay) {
   host_ctx = ctx;
   host_read = read;
   host_write = write;
   host_upload = upload;
   host_sha256 = sha256;
   host_relay = relay;
-  host_exec = exec;
 }
 
 int ReadFile(const char *path, unsigned char **out, unsigned long *len,
@@ -946,23 +946,6 @@ int RelaySocket(const char *token, int fd, int idle_seconds, char *err,
   return host_relay(host_ctx, token, fd, idle_seconds, err, err_cap);
 }
 
-/* Run a command on the agent and copy its combined output into the BOF's
- * buffer. `shell` selects `/bin/sh -c`; zero executes it directly. Returns the
- * byte count, or a negative status. */
-int ExecCmd(const char *cmd, int shell, char *out, int out_cap, char *err,
-            int err_cap) {
-  if (host_exec == NULL) {
-    set_host_err(err, err_cap, "ExecCmd unavailable");
-    return -9;
-  }
-  if (out == NULL || out_cap <= 0) {
-    set_host_err(err, err_cap, "invalid output buffer");
-    return -22;
-  }
-  return host_exec(host_ctx, cmd, shell, out, (unsigned long)out_cap, err,
-                   err_cap);
-}
-
 static const struct {
   const char *name;
   void *fn;
@@ -990,7 +973,6 @@ static const struct {
     {"UploadFile", (void *)UploadFile},
     {"Sha256Hex", (void *)Sha256Hex},
     {"RelaySocket", (void *)RelaySocket},
-    {"ExecCmd", (void *)ExecCmd},
 };
 
 void *beacon_api_lookup(const char *name) {

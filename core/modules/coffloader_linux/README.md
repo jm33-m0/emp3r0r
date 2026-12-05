@@ -29,7 +29,7 @@ Linux agent with libc mapped. A statically linked agent returns a clear
 
 `loader_linux.c` is the canonical loader, mapped by both agents as the
 `coffloader_linux` dependency (the Go agent through `core/lib/coffloader`
-and `memmod`, the C agent through `core/c_agent/src/util/elfload.c`):
+and `memmod`, the C agent through `core/c_agent/src/platform/linux/elfload.c`):
 
 - Parses an x86_64 `ET_REL` object.
 - Packs `SHF_ALLOC` sections into one anonymous mapping with three page-aligned
@@ -40,7 +40,7 @@ and `memmod`, the C agent through `core/c_agent/src/util/elfload.c`):
 - Resolves undefined symbols to the mocked Beacon API first, then to the loaded
   `libc`, `libm` and `libgcc_s`, building a 16-byte `movabs/jmp` trampoline for
   each. The lookup reads those modules' dynamic symbol tables (the same policy
-  `core/c_agent/src/util/elfload.c` applies to the loader's own imports), checks
+  `core/c_agent/src/platform/linux/elfload.c` applies to the loader's own imports), checks
   the symbol type and invokes a GNU IFUNC's resolver, so `memcpy`, `memset`,
   `strlen`, `strchr`, `strrchr` and `memcmp` resolve to the implementation
   instead of the resolver. `libdl` is never loaded. `getEnviron` and `getOSName`
@@ -69,7 +69,7 @@ The loader implements the Beacon compatibility API that BOFs commonly use:
 ### Host primitives
 
 An agent can install storage, session and relay primitives with
-`SetHostBridge(ctx, read, write, upload, sha256, relay, exec)`. BOFs resolve the
+`SetHostBridge(ctx, read, write, upload, sha256, relay)`. BOFs resolve the
 wrappers below through the same symbol table:
 
 ```c
@@ -83,23 +83,17 @@ int Sha256Hex(const unsigned char *data, unsigned long len, char *hex,
               unsigned long hex_cap, char *err, int err_cap);
 int RelaySocket(const char *token, int fd, int idle_seconds, char *err,
                 int err_cap);
-int ExecCmd(const char *cmd, int shell, char *out, int out_cap, char *err,
-            int err_cap);
-```
-
 Each returns `0` on success and a negative status otherwise. Without installed
 callbacks they return `-9` (unsupported). `UploadFile` streams the named file
 through the registered FTP route from `offset`, so a BOF sends a file without
 holding it in memory; downloads are not a BOF concern, because `put` is an agent
 command. `RelaySocket` takes an already-connected socket and pumps it through the
 C2 stream named by `token`, which lets a BOF own its own address resolution and
-dialing while the transfer runs on agent threads. `ExecCmd` runs the command line in a child process and returns the byte count
-copied into `out` (combined stdout and stderr), or a negative status; `shell`
-selects `/bin/sh -c` or a direct exec of the tokenized command line.
+dialing while the transfer runs on agent threads.
 
 ## Arguments
 
-`core/c_agent/src/bof.c` packs arguments in the Windows COFFLoader wire
+`core/c_agent/src/core/bof_args.c` packs arguments in the Windows COFFLoader wire
 format before calling `Run`: a leading `uint32` body length, then per
 argument `int32`, `int16`, a length-prefixed **NUL-terminated** `char *`
 (`z`/`cstr`/`S`), a length-prefixed NUL-terminated UTF-16LE `wchar_t *`
