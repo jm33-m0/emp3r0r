@@ -80,7 +80,13 @@ func RunLinuxCOFF(payload []byte, export string, args []CoffArg, _ uintptr, opts
 			return fmt.Errorf("linux BOF loader failed")
 		}
 
-		out = readCString(result)
+		// OutputLength preserves embedded NULs in binary BOF results such as
+		// util.FileStat CBOR. Older loaders fall back to the C string.
+		if n, lerr := module.CallExportWithArgs("OutputLength"); lerr == nil && n > 0 && n <= maxLoaderOutput {
+			out = string(unsafe.Slice((*byte)(unsafe.Pointer(result)), int(n)))
+		} else {
+			out = readCString(result)
+		}
 		// The loader allocated the buffer; let it free it while its code is
 		// still mapped.
 		_, _ = module.CallExportWithArgs("Free", result)
