@@ -732,6 +732,7 @@ Pair with the `scshell` BOF to execute an uploaded file on the target.
 | `SA/`                           | A suite of Windows Starlark modules, including token inspection in `whoami.star`.                                          |
 | `SA_linux/`                     | TrustedSec ELFLoader SA BOFs ported to Linux; requires a dynamically linked agent with libc.                               |
 | `file_transfer_bof/`            | `get_file`: streams an agent file to the operator over the registered FTP route; `put` is the operator upload command.        |
+| `fs/`                           | Filesystem commands the Go agent implements natively, built as Linux/Windows/RV32 BOFs for the C agent. See [fs_bof.md](fs_bof.md). |
 | `cifs/`                         | Token/ticket-aware SMB I/O.                                                                                                |
 | `kkyum/`                        | Multi-file Starlark module loading a kernel driver from a companion `.sys` cached in memfs (`module_files_memfs`).         |
 | `injection/`                    | Remote thread injection under an operator-selected token.                                                                  |
