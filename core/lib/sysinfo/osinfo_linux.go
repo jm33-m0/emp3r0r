@@ -16,31 +16,7 @@ import (
 	"strings"
 )
 
-const (
-	osReleaseFile = "/etc/os-release"
-
-	centOS6Template = `NAME="CentOS Linux"
-VERSION="6 %s"
-ID="centos"
-ID_LIKE="rhel fedora"
-VERSION_ID="6"
-PRETTY_NAME="CentOS Linux 6 %s"
-ANSI_COLOR="0;31"
-CPE_NAME="cpe:/o:centos:centos:6"
-HOME_URL="https://www.centos.org/"
-BUG_REPORT_URL="https://bugs.centos.org/"`
-
-	redhat6Template = `NAME="Red Hat Enterprise Linux Server"
-VERSION="%s %s"
-ID="rhel"
-ID_LIKE="fedora"
-VERSION_ID="%s"
-PRETTY_NAME="Red Hat Enterprise Linux"
-ANSI_COLOR="0;31"
-CPE_NAME="cpe:/o:redhat:enterprise_linux:%s:GA:server"
-HOME_URL="https://www.redhat.com/"
-BUG_REPORT_URL="https://bugzilla.redhat.com/"`
-)
+const osReleaseFile = "/etc/os-release"
 
 var (
 	rePrettyName = regexp.MustCompile(`^PRETTY_NAME=(.*)$`)
@@ -48,37 +24,8 @@ var (
 	reVersionID  = regexp.MustCompile(`^VERSION_ID=(.*)$`)
 	reUbuntu     = regexp.MustCompile(`[\( ]([\d\.]+)`)
 	reCentOS     = regexp.MustCompile(`^CentOS( Linux)? release ([\d\.]+) `)
-	reCentOS6    = regexp.MustCompile(`^CentOS release 6\.\d+ (.*)`)
 	reRedhat     = regexp.MustCompile(`[\( ]([\d\.]+)`)
-	reRedhat6    = regexp.MustCompile(`^Red Hat Enterprise Linux Server release (.*) (.*)`)
 )
-
-func genOSRelease() {
-	// CentOS 6.x
-	if release := slurpFile("/etc/centos-release"); release != "" {
-		if m := reCentOS6.FindStringSubmatch(release); m != nil {
-			spewFile(osReleaseFile, fmt.Sprintf(centOS6Template, m[1], m[1]), 0o666)
-			return
-		}
-	}
-
-	// RHEL 6.x
-	if release := slurpFile("/etc/redhat-release"); release != "" {
-		if m := reRedhat6.FindStringSubmatch(release); m != nil {
-			version := "6"
-			code_name := "()"
-			switch l := len(m); l {
-			case 3:
-				code_name = m[2]
-				fallthrough
-			case 2:
-				version = m[1]
-			}
-			spewFile(osReleaseFile, fmt.Sprintf(redhat6Template, version, code_name, version, version), 0o666)
-			return
-		}
-	}
-}
 
 func GetOSInfo() (osinfo *OSInfo) {
 	osinfo = &OSInfo{}
@@ -100,7 +47,17 @@ func GetOSInfo() (osinfo *OSInfo) {
 	}
 
 	if _, err := os.Stat(osReleaseFile); os.IsNotExist(err) {
-		genOSRelease()
+		// Legacy hosts may have no os-release. Read the vendor release file
+		// directly; a beacon must not create or modify system files.
+		if release := slurpFile("/etc/centos-release"); release != "" {
+			osinfo.Vendor = "CentOS"
+			osinfo.Name = release
+		} else if release := slurpFile("/etc/redhat-release"); release != "" {
+			osinfo.Vendor = "Red Hat"
+			osinfo.Name = release
+		}
+		osinfo.Kernel = GetKernelVersion()
+		return osinfo
 	}
 
 	f, err := os.Open(osReleaseFile)
@@ -190,9 +147,4 @@ func slurpFile(path string) string {
 	}
 
 	return strings.TrimSpace(string(data))
-}
-
-// Write one-liner text files, add newline, ignore errors (best effort).
-func spewFile(path, data string, perm os.FileMode) {
-	_ = os.WriteFile(path, []byte(data+"\n"), perm)
 }
