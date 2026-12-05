@@ -41,6 +41,18 @@ typedef struct {
  * session. Every DRBG draw goes through this spinlock. */
 static volatile int drbg_lock;
 
+#ifdef _WIN32
+/* Seed the DRBG from the agent's runtime-resolved RNG. */
+extern int c2_platform_random(uint8_t *buf, size_t len);
+
+static int mb_entropy(void *ctx, unsigned char *out, size_t len) {
+  (void)ctx;
+  return c2_platform_random((uint8_t *)out, len) == 0
+             ? 0
+             : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+}
+#endif
+
 static int mb_drbg_random(void *ctx, unsigned char *out, size_t len) {
   while (__atomic_test_and_set(&drbg_lock, __ATOMIC_ACQUIRE))
     ;
@@ -367,6 +379,14 @@ c2_crypto_backend *c2_crypto_open(void) {
   mbedtls_ctx *c = (mbedtls_ctx *)calloc(1, sizeof(*c));
   if (c == NULL)
     return NULL;
+#ifdef _WIN32
+  mbedtls_ctr_drbg_init(&c->drbg);
+  if (mbedtls_ctr_drbg_seed(&c->drbg, mb_entropy, NULL, NULL, 0) != 0) {
+    mbedtls_ctr_drbg_free(&c->drbg);
+    free(c);
+    return NULL;
+  }
+#else
   mbedtls_entropy_init(&c->entropy);
   mbedtls_ctr_drbg_init(&c->drbg);
   if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy, NULL,
@@ -376,11 +396,14 @@ c2_crypto_backend *c2_crypto_open(void) {
     free(c);
     return NULL;
   }
+#endif
 
   c2_crypto_backend *be = (c2_crypto_backend *)calloc(1, sizeof(*be));
   if (be == NULL) {
     mbedtls_ctr_drbg_free(&c->drbg);
+#ifndef _WIN32
     mbedtls_entropy_free(&c->entropy);
+#endif
     free(c);
     return NULL;
   }
@@ -409,7 +432,9 @@ void c2_crypto_close(c2_crypto_backend *be) {
   mbedtls_ctx *c = (mbedtls_ctx *)be->ctx;
   if (c != NULL) {
     mbedtls_ctr_drbg_free(&c->drbg);
+#ifndef _WIN32
     mbedtls_entropy_free(&c->entropy);
+#endif
     c2_secure_zero(c, sizeof(*c));
     free(c);
   }

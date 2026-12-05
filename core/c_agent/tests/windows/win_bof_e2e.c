@@ -69,6 +69,8 @@ static IMAGE_NT_HEADERS *nt_of(unsigned char *image, size_t len) {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
+  if (c2_win_api_init() != 0)
+    return 1;
   if (argc != 3) {
     printf("usage: win_bof_e2e loader.dll bof.o\n");
     return 2;

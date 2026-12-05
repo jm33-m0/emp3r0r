@@ -168,8 +168,8 @@ static inline CborError fs_cbor_dentry(CborEncoder *parent, const char *name,
 
 /* One util.FileStat: {1:name, 2:permission, 3:checksum, 4:size}. */
 static inline CborError fs_cbor_filestat(CborEncoder *parent, const char *name,
-                                         const char *perm,
-                                         const char *checksum, int64_t size) {
+                                         const char *perm, const char *checksum,
+                                         int64_t size) {
   CborEncoder map;
   CborError err = cbor_encoder_create_map(parent, &map, 4);
   if (err == CborNoError)
@@ -244,8 +244,10 @@ static inline uint32_t fs_go_mode_from_stat(const struct stat *st) {
 #endif
 
 /* Go's Time.String() is "2006-01-02 15:04:05.999999999 -0700 MST"; the
- * nanosecond part is only present when non-zero. Local time is used. */
-static inline void fs_date_string(int64_t seconds, char *out, size_t cap) {
+ * nanosecond part is only present when non-zero and trailing zeros are
+ * trimmed. Local time is used. */
+static inline void fs_date_string(int64_t seconds, long nanos, char *out,
+                                  size_t cap) {
   time_t t = (time_t)seconds;
   struct tm tm;
 #ifdef _WIN32
@@ -255,8 +257,25 @@ static inline void fs_date_string(int64_t seconds, char *out, size_t cap) {
   if (localtime_r(&t, &tm) == NULL)
     goto fallback;
 #endif
-  if (strftime(out, cap, "%Y-%m-%d %H:%M:%S %z %Z", &tm) == 0)
+  char base[32], zone[32];
+  if (strftime(base, sizeof(base), "%Y-%m-%d %H:%M:%S", &tm) == 0)
     goto fallback;
+  zone[0] = '\0';
+  (void)strftime(zone, sizeof(zone), " %z %Z", &tm);
+  if (nanos < 0)
+    nanos = 0;
+  if (nanos > 999999999L)
+    nanos = 999999999L;
+  if (nanos == 0) {
+    snprintf(out, cap, "%s%s", base, zone);
+    return;
+  }
+  char frac[10];
+  snprintf(frac, sizeof(frac), "%09ld", nanos);
+  size_t n = strlen(frac);
+  while (n > 0 && frac[n - 1] == '0')
+    frac[--n] = '\0';
+  snprintf(out, cap, "%s.%s%s", base, frac, zone);
   return;
 fallback:
   snprintf(out, cap, "N/A");
@@ -462,6 +481,7 @@ static inline int fs_copy_path(const char *src, const char *dst) {
 
   if (fs_mkdir_p(dst) != 0)
     return -1;
+  chmod(dst, st.st_mode & 0777);
   DIR *d = opendir(src);
   if (d == NULL)
     return -1;

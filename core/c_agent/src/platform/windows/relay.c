@@ -10,6 +10,8 @@
 #include <windows.h>
 #include <winsock2.h>
 
+#include "api.h"
+
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -178,15 +180,20 @@ int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
   relay_touch(r);
 
   r->threads[0] = CreateThread(NULL, 0, relay_target_to_c2, r, 0, NULL);
-  if (r->threads[0] == NULL)
-    goto fail;
+  if (r->threads[0] == NULL) {
+    free(r);
+    c2_err_set(err, err_cap, "cannot start relay");
+    return C2_ERR_NOMEM;
+  }
   r->thread_count = 1;
   r->threads[1] = CreateThread(NULL, 0, relay_c2_to_target, r, 0, NULL);
   if (r->threads[1] == NULL) {
     c2_secureconn_abort(&r->sc);
     WaitForSingleObject(r->threads[0], INFINITE);
     CloseHandle(r->threads[0]);
-    goto fail;
+    free(r);
+    c2_err_set(err, err_cap, "cannot start relay");
+    return C2_ERR_NOMEM;
   }
   r->thread_count = 2;
 
@@ -197,15 +204,12 @@ int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
       WaitForSingleObject(r->threads[i], INFINITE);
       CloseHandle(r->threads[i]);
     }
-    goto fail;
+    free(r);
+    c2_err_set(err, err_cap, "cannot start relay");
+    return C2_ERR_NOMEM;
   }
   g_relay_threads[g_relay_count++] = manager;
   return C2_OK;
-
-fail:
-  free(r);
-  c2_err_set(err, err_cap, "cannot start relay");
-  return C2_ERR_NOMEM;
 }
 
 void c2_platform_close_socket(int fd) {

@@ -36,6 +36,11 @@
 extern "C" {
 #endif
 
+#ifdef C2_PLATFORM_WINDOWS
+/* Resolve identity/network/adapter/RNG APIs from the PEB and PE exports. */
+int c2_win_api_init(void);
+#endif
+
 #define C2_PATH_MAX 4096
 
 /* ------------------------------------------------------------------------- */
@@ -105,10 +110,19 @@ int c2_platform_random(uint8_t *buf, size_t len);
 typedef struct c2_lib {
   void *handle;
   void *state;
+  int host_loaded; /* opened with the host loader instead of the ELF mapper */
 } c2_lib;
 
 /* Open the first usable name; returns 0 on success. */
 int c2_lib_open(c2_lib *lib, const char *name);
+
+/*
+ * Open a library that is already present on the host through the host dynamic
+ * loader. Used as a fallback for a library whose dependency graph needs what a
+ * manual mapper cannot reproduce (TLS, IFUNC setups). Never used for an image
+ * held in memory.
+ */
+int c2_lib_open_host(c2_lib *lib, const char *name);
 void *c2_lib_sym(const c2_lib *lib, const char *name);
 void c2_lib_close(c2_lib *lib);
 

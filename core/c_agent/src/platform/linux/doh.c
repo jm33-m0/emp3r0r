@@ -89,6 +89,12 @@ static int curl_load(void) {
     if (c2_lib_open(&g_curl.lib, sonames[i]) == 0)
       break;
   }
+  if (g_curl.lib.handle == NULL) {
+    for (size_t i = 0; sonames[i] != NULL; i++) {
+      if (c2_lib_open_host(&g_curl.lib, sonames[i]) == 0)
+        break;
+    }
+  }
   if (g_curl.lib.handle == NULL)
     goto fail;
 

@@ -398,6 +398,14 @@ static void maps_scan_line(MapsScan *s, const char *line) {
       s->end = e;
   } else if (path && *path) {
     s->done = 1; /* a different module: this one's mappings have ended */
+  } else {
+    /* The loader maps a module's zero-filled tail (its .bss) as a separate
+     * anonymous run that starts where the file-backed mapping ends. Symbols
+     * such as glibc's __libc_single_threaded live there, so keep the run. */
+    unsigned long start = parse_hex(line);
+    unsigned long e = maps_line_end(line);
+    if (start == s->end && e > s->end)
+      s->end = e;
   }
 }
 

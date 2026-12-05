@@ -121,6 +121,9 @@ func TestGenerateCAgentHelpGroupsEveryFlag(t *testing.T) {
 			t.Errorf("generate_c help is missing --%s", flag)
 		}
 	}
+	if !strings.Contains(help, "winhttp") {
+		t.Errorf("generate_c help omits the Windows WinHTTP transport:\n%s", help)
+	}
 
 	// Grouping must not hide a flag from help.
 	cmd.Flags().VisitAll(func(f *pflag.Flag) {

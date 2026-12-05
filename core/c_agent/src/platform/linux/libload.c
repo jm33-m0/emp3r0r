@@ -9,14 +9,29 @@
 
 #include "platform.h"
 
+#include "platform/linux/dynload.h"
+
 #include "platform/linux/elfload.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef C2_AGENT_TRACE
+#define LIB_TRACE(...)                                                         \
+  do {                                                                         \
+    fprintf(stderr, __VA_ARGS__);                                              \
+    fflush(stderr);                                                            \
+  } while (0)
+#else
+#define LIB_TRACE(...)                                                         \
+  do {                                                                         \
+  } while (0)
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Dynamic libraries                                                         */
@@ -98,9 +113,26 @@ static int lib_find_path(const char *name, char *out, size_t cap) {
 }
 
 typedef struct {
-  c2_lib deps[8];
+  c2_lib *deps;
   size_t count;
+  size_t cap;
 } lib_deps;
+
+/* Grow the dependency list to hold one more entry. Libraries such as libcurl
+ * carry more DT_NEEDED entries than a fixed array can hold. */
+static c2_lib *lib_deps_push(lib_deps *deps) {
+  if (deps->count == deps->cap) {
+    size_t cap = deps->cap == 0 ? 8 : deps->cap * 2;
+    c2_lib *grown = (c2_lib *)realloc(deps->deps, cap * sizeof(*grown));
+    if (grown == NULL)
+      return NULL;
+    deps->deps = grown;
+    deps->cap = cap;
+  }
+  c2_lib *dep = &deps->deps[deps->count];
+  memset(dep, 0, sizeof(*dep));
+  return dep;
+}
 
 static uint16_t rd16(const uint8_t *p) {
   return (uint16_t)(p[0] | (p[1] << 8));
@@ -177,7 +209,7 @@ static int load_needed(c2_lib *lib, const uint8_t *image, size_t len) {
   size_t strfile = 0;
   if (needed_path(image, len, strtab, &strfile) != 0 || strsz > len - strfile)
     return 0;
-  for (uint64_t off = 0; off + 16 <= dyn_sz && deps->count < 8; off += 16) {
+  for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
     const uint8_t *d = image + dyn_off + off;
     if (rd64(d) != 1) /* DT_NEEDED */
       continue;
@@ -192,10 +224,13 @@ static int load_needed(c2_lib *lib, const uint8_t *image, size_t len) {
         strncmp(name, "libpthread", 11) == 0 ||
         strncmp(name, "libdl.so", 8) == 0 || strncmp(name, "ld-linux", 8) == 0)
       continue;
-    c2_lib *dep = &deps->deps[deps->count];
-    memset(dep, 0, sizeof(*dep));
-    if (c2_lib_open(dep, name) != 0)
+    c2_lib *dep = lib_deps_push(deps);
+    if (dep == NULL)
       continue;
+    if (c2_lib_open(dep, name) != 0) {
+      LIB_TRACE("[libload] dep %s failed\n", name);
+      continue;
+    }
     deps->count++;
   }
   return 0;
@@ -204,12 +239,16 @@ int c2_lib_open(c2_lib *lib, const char *name) {
   if (lib == NULL || name == NULL || name[0] == '\0')
     return -1;
   char path[1024];
-  if (lib_find_path(name, path, sizeof(path)) != 0)
+  if (lib_find_path(name, path, sizeof(path)) != 0) {
+    LIB_TRACE("[libload] %s: not found\n", name);
     return -1;
+  }
   uint8_t *image = NULL;
   size_t image_len = 0;
-  if (lib_read_image(path, &image, &image_len) != 0)
+  if (lib_read_image(path, &image, &image_len) != 0) {
+    LIB_TRACE("[libload] %s: unreadable\n", path);
     return -1;
+  }
   if (load_needed(lib, image, image_len) != 0) {
     free(image);
     return -1;
@@ -218,28 +257,55 @@ int c2_lib_open(c2_lib *lib, const char *name) {
   elfload_module *mod = elfload_map(image, image_len, err, sizeof(err));
   free(image);
   if (mod == NULL) {
+    LIB_TRACE("[libload] %s: %s\n", path, err);
     c2_lib_close(lib);
     return -1;
   }
   lib->handle = mod;
+  LIB_TRACE("[libload] %s ok\n", path);
+  return 0;
+}
+
+/* Process-wide context for the host-loader fallback; the agent is
+ * single-threaded for transport work. */
+static dynload g_host_loader;
+
+int c2_lib_open_host(c2_lib *lib, const char *name) {
+  if (lib == NULL || name == NULL || name[0] == '\0')
+    return -1;
+  void *handle = dynload_open(&g_host_loader, name, RTLD_LAZY | RTLD_LOCAL);
+  if (handle == NULL)
+    return -1;
+  lib->handle = handle;
+  lib->host_loaded = 1;
   return 0;
 }
 
 void *c2_lib_sym(const c2_lib *lib, const char *name) {
   if (lib == NULL || lib->handle == NULL || name == NULL)
     return NULL;
+  if (lib->host_loaded)
+    return dynload_sym(&g_host_loader, lib->handle, name);
   return elfload_sym((const elfload_module *)lib->handle, name);
 }
 
 void c2_lib_close(c2_lib *lib) {
   if (lib == NULL)
     return;
+  if (lib->host_loaded) {
+    if (lib->handle != NULL)
+      (void)dynload_close(&g_host_loader, lib->handle);
+    lib->handle = NULL;
+    lib->host_loaded = 0;
+    return;
+  }
   if (lib->handle != NULL)
     elfload_free((elfload_module *)lib->handle);
   lib_deps *deps = (lib_deps *)lib->state;
   if (deps != NULL) {
     for (size_t i = 0; i < deps->count; i++)
       c2_lib_close(&deps->deps[i]);
+    free(deps->deps);
     free(deps);
   }
   lib->handle = NULL;

@@ -27,8 +27,8 @@ void go(char *args, int len) {
     fs_error("cp: missing src or dst\n");
     return;
   }
-  if (fs_is_mem_path(src) && !fs_is_mem_path(dst)) {
-    fs_error("cp: cannot copy memfs to disk from a BOF\n");
+  if (fs_is_mem_path(src) || fs_is_mem_path(dst)) {
+    fs_error("cp: memfs paths are managed by the agent\n");
     return;
   }
   if (fs_copy_path(src, dst) != 0) {

@@ -76,16 +76,12 @@ static void go_date_string(int64_t seconds, char *out, size_t cap) {
   time_t t = (time_t)seconds;
   struct tm tm;
 #ifdef _WIN32
-  if (localtime_s(&tm, &t) != 0)
-    goto fallback;
+  int ok = localtime_s(&tm, &t) == 0;
 #else
-  if (localtime_r(&t, &tm) == NULL)
-    goto fallback;
+  int ok = localtime_r(&t, &tm) != NULL;
 #endif
-  if (strftime(out, cap, "%Y-%m-%d %H:%M:%S %z %Z", &tm) == 0)
-    goto fallback;
-  return;
-fallback:
+  if (ok && strftime(out, cap, "%Y-%m-%d %H:%M:%S %z %Z", &tm) != 0)
+    return;
   snprintf(out, cap, "N/A");
 }
 
