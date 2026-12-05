@@ -1,0 +1,239 @@
+/*
+ * win_bof_e2e.c — Windows guest test for the PE loader and COFFLoader runner.
+ *
+ * The harness maps the real COFFLoader DLL from memory, exercises export
+ * lookup, rejects malformed PE images, and runs a real COFF object through
+ * LoadAndRun. It is built by `make e2e-windows` and executed inside the
+ * LitterBox guest over SSH; a crash or a missing marker fails the target.
+ */
+
+#include "bof.h"
+#include "platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+static int g_checks;
+static int g_failed;
+
+static void check(int ok, const char *what) {
+  g_checks++;
+  if (!ok) {
+    g_failed++;
+    printf("FAIL: %s\n", what);
+  }
+}
+
+static unsigned char *slurp(const char *path, size_t *len) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL)
+    return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  long n = ftell(f);
+  if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  unsigned char *p = (unsigned char *)malloc((size_t)n);
+  if (p == NULL) {
+    fclose(f);
+    return NULL;
+  }
+  if (fread(p, 1, (size_t)n, f) != (size_t)n) {
+    free(p);
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+  *len = (size_t)n;
+  return p;
+}
+
+static IMAGE_NT_HEADERS *nt_of(unsigned char *image, size_t len) {
+  if (len < sizeof(IMAGE_DOS_HEADER))
+    return NULL;
+  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)image;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+    return NULL;
+  size_t off = (size_t)dos->e_lfanew;
+  if (off > len - sizeof(IMAGE_NT_HEADERS))
+    return NULL;
+  IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(image + off);
+  return nt->Signature == IMAGE_NT_SIGNATURE ? nt : NULL;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  if (argc != 3) {
+    printf("usage: win_bof_e2e loader.dll bof.o\n");
+    return 2;
+  }
+
+  size_t loader_len = 0, bof_len = 0;
+  unsigned char *loader = slurp(argv[1], &loader_len);
+  unsigned char *bof = slurp(argv[2], &bof_len);
+  /* c2_lib uses the in-memory PE mapper, not LoadLibrary/LdrLoadDll. */
+  {
+    c2_lib lib = {0};
+    check(c2_lib_open(&lib, argv[1]) == 0, "c2_lib map DLL");
+    check(c2_lib_sym(&lib, "LoadAndRun") != NULL, "c2_lib resolve export");
+    c2_lib_close(&lib);
+  }
+
+  check(loader != NULL && loader_len > 1024, "load COFFLoader DLL");
+  check(bof != NULL && bof_len > 64, "load COFF object");
+  if (loader == NULL || bof == NULL)
+    return 1;
+
+  char err[160] = {0};
+  c2_module *mod = c2_module_map(loader, loader_len, err, sizeof(err));
+  check(mod != NULL, "map COFFLoader DLL");
+  if (mod != NULL) {
+    check(c2_module_sym(mod, "LoadAndRun") != NULL, "resolve LoadAndRun");
+    check(c2_module_sym(mod, "no_such_export") == NULL,
+          "reject missing export");
+    c2_module_free(mod);
+  }
+
+  /* Parser rejects truncated and corrupted images before any code runs. */
+  check(c2_module_map(loader, 128, err, sizeof(err)) == NULL,
+        "reject truncated image");
+  check(c2_module_map((const uint8_t *)"not a PE image", 14, err,
+                      sizeof(err)) == NULL,
+        "reject non-PE input");
+
+  unsigned char *copy = (unsigned char *)malloc(loader_len);
+  check(copy != NULL, "copy loader for mutation");
+  if (copy != NULL) {
+    memcpy(copy, loader, loader_len);
+    IMAGE_NT_HEADERS *nt = nt_of(copy, loader_len);
+    check(nt != NULL, "read NT headers");
+    if (nt != NULL) {
+      nt->FileHeader.NumberOfSections = 0xffff;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject oversized section count");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->OptionalHeader.SizeOfImage = 0;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject zero SizeOfImage");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->FileHeader.Machine = 0;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject wrong machine");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->OptionalHeader.Magic = 0x10b; /* PE32 on a PE32+ host */
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject wrong optional-header magic");
+
+      memcpy(copy, loader, loader_len);
+      ((IMAGE_DOS_HEADER *)copy)->e_magic = 0;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject bad DOS magic");
+
+      memcpy(copy, loader, loader_len);
+      ((IMAGE_DOS_HEADER *)copy)->e_lfanew = 0x7fffffff;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject out-of-range NT header offset");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->OptionalHeader.SizeOfHeaders = 0xffffffff;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject oversized headers");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]
+          .VirtualAddress = 0xffffffff;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject out-of-range import directory");
+
+      memcpy(copy, loader, loader_len);
+      nt = nt_of(copy, loader_len);
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC]
+          .VirtualAddress = 0xffffffff;
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size =
+          0x1000;
+      check(c2_module_map(copy, loader_len, err, sizeof(err)) == NULL,
+            "reject out-of-range relocation directory");
+    }
+    free(copy);
+  }
+
+  /* Every truncation before the end of the image must be rejected without a
+   * crash. */
+  static const size_t truncations[] = {0, 1, 16, 64, 128, 256, 512, 1024};
+  for (size_t i = 0; i < sizeof(truncations) / sizeof(truncations[0]); i++) {
+    size_t n = truncations[i];
+    if (n < loader_len) {
+      check(c2_module_map(loader, n, err, sizeof(err)) == NULL,
+            "reject truncated image length");
+    }
+  }
+
+  /* The real runner: LoadAndRun with a real COFF object. */
+  char *out = NULL;
+  c2_status st =
+      c2_bof_run(loader, loader_len, bof, bof_len, "go", NULL, 0, NULL, &out);
+  check(st == C2_OK, "run COFF object");
+  check(out != NULL && strstr(out, "BOF_RUNTIME_OK") != NULL,
+        "capture BOF output");
+  if (out != NULL)
+    printf("bof output: %s\n", out);
+  free(out);
+
+  /* Platform contract: real filesystem, clock and CSPRNG. */
+  char base[512], nested[640], probe[640];
+  snprintf(base, sizeof(base), "C:/LitterBox/emp-debug/e2e-fs-%lu",
+           (unsigned long)GetCurrentProcessId());
+  snprintf(nested, sizeof(nested), "%s/a/b", base);
+  snprintf(probe, sizeof(probe), "%s/a/b/probe.txt", base);
+  check(c2_fs_mkdir_p(base) == C2_OK, "mkdir_p base");
+  check(c2_fs_mkdir_parents(probe) == C2_OK, "mkdir_parents");
+  c2_fs_stat fs_st;
+  check(c2_fs_stat_path(nested, &fs_st) == C2_OK && fs_st.is_dir,
+        "stat nested directory");
+  FILE *probe_file = fopen(probe, "wb");
+  check(probe_file != NULL, "create probe file");
+  if (probe_file != NULL) {
+    check(fwrite("windows-platform", 1, 16, probe_file) == 16,
+          "write probe file");
+    fclose(probe_file);
+  }
+  check(c2_fs_stat_path(probe, &fs_st) == C2_OK && fs_st.size == 16,
+        "stat probe file");
+  char cwd[C2_PATH_MAX];
+  check(c2_fs_cwd(cwd, sizeof(cwd)) == C2_OK, "read cwd");
+  check(c2_fs_chdir(nested) == C2_OK, "chdir nested");
+  char nested_cwd[C2_PATH_MAX];
+  check(c2_fs_cwd(nested_cwd, sizeof(nested_cwd)) == C2_OK &&
+            strstr(nested_cwd, "a") != NULL,
+        "read new cwd");
+  check(c2_fs_chdir(cwd) == C2_OK, "restore cwd");
+
+  uint8_t rnd_a[16], rnd_b[16];
+  check(c2_platform_random(rnd_a, sizeof(rnd_a)) == 0 &&
+            c2_platform_random(rnd_b, sizeof(rnd_b)) == 0,
+        "platform random");
+  check(memcmp(rnd_a, rnd_b, sizeof(rnd_a)) != 0, "random is fresh");
+  char user[256];
+  check(c2_platform_username(user, sizeof(user)) == 0 && user[0] != '\0',
+        "platform username");
+  check(c2_platform_monotonic_ms() != 0, "monotonic clock");
+
+  free(loader);
+  free(bof);
+  printf("win_bof_e2e: %d checks, %d failed\n", g_checks, g_failed);
+  return g_failed == 0 ? 0 : 1;
+}
