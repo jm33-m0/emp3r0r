@@ -110,7 +110,7 @@ static char *run_entry(const uint8_t *loader, size_t loader_len,
   size_t packed_len = 0;
   CHECK_EQ_LONG(
       c2_bof_pack_args(args, argc, packed, sizeof(packed), &packed_len), C2_OK);
-  c2_bof_host host = {fake, NULL, NULL, NULL, NULL, fake_relay, NULL};
+  c2_bof_host host = {fake, NULL, NULL, NULL, NULL, fake_relay};
   char *out = NULL;
   c2_status st = c2_bof_run(loader, loader_len, bof, bof_len, "go", packed,
                             packed_len, &host, &out);
@@ -127,7 +127,7 @@ static char *run_rv_entry(const uint8_t *loader, size_t loader_len,
   size_t packed_len = 0;
   CHECK_EQ_LONG(
       c2_bof_pack_args(args, argc, packed, sizeof(packed), &packed_len), C2_OK);
-  c2_bof_host host = {fake, NULL, NULL, NULL, NULL, fake_relay, NULL};
+  c2_bof_host host = {fake, NULL, NULL, NULL, NULL, fake_relay};
   char *out = NULL;
   c2_status st = c2_rv_run(loader, loader_len, image, image_len, packed,
                            packed_len, &host, &out);

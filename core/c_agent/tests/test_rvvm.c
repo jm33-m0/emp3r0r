@@ -9,8 +9,8 @@
 
 #include "test.h"
 
+#include "platform/linux/elfload.h"
 #include "rvvm_abi.h"
-#include "util/elfload.h"
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -19,7 +19,7 @@
  * Build notes:
  *   - C99, freestanding-friendly (only <stdint.h>/<stddef.h>).
  *   - The crypto and channel interfaces are deliberately abstract: a hosted
- *     agent can back them with libcrypto/libcurl resolved through dynload.h,
+ *     agent can back them with libcrypto/libcurl resolved through the platform dependency resolver,
  *     a freestanding agent with a vendored implementation.
  *   - The message codecs never allocate; callers own every buffer and decode
  *     results are borrowed slices into the input.

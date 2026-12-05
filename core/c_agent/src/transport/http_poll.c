@@ -12,11 +12,11 @@
  * other implementation without duplicating the state machine.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
 #include "transport.h"
 
 #include "http_poll.h"
+
+#include "platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,19 +44,20 @@ typedef struct {
   /* Non-zero when a relay set a read deadline (see hp_set_timeout); the main
    * message tunnel leaves it at 0 and keeps the configured poll window. */
   long read_timeout_s;
-  /* Atomic spinlock over pending/plen/poff. A relay reads and writes the same
-   * stream from two threads, and a spinlock keeps pthread out of the agent's
-   * host call graph (a raw PIC image has no -pthread DT_NEEDED to resolve). */
-  volatile int pending_lock;
+  /* Spinlock over pending/plen/poff. A relay reads and writes the same stream
+   * from two threads, and a lock keeps pthread out of the agent's host call
+   * graph (a raw PIC image has no -pthread DT_NEEDED to resolve). */
+  atomic_flag pending_lock;
 } hp_ctx;
 
 static void hp_lock(hp_ctx *h) {
-  while (__atomic_test_and_set(&h->pending_lock, __ATOMIC_ACQUIRE))
+  while (
+      atomic_flag_test_and_set_explicit(&h->pending_lock, memory_order_acquire))
     ;
 }
 
 static void hp_unlock(hp_ctx *h) {
-  __atomic_clear(&h->pending_lock, __ATOMIC_RELEASE);
+  atomic_flag_clear_explicit(&h->pending_lock, memory_order_release);
 }
 
 static void hdr_free(hdr_list *h) {
@@ -255,11 +256,9 @@ static int hp_request(hp_ctx *h, int kind, const uint8_t *body, size_t body_len,
 
 /* ---- c2_stream ops ---- */
 
-/* Milliseconds between two monotonic timestamps. */
-static long long elapsed_ms(const struct timespec *from,
-                            const struct timespec *to) {
-  return (long long)(to->tv_sec - from->tv_sec) * 1000 +
-         (long long)(to->tv_nsec - from->tv_nsec) / 1000000;
+/* Milliseconds between two monotonic clock readings. */
+static long long elapsed_ms(uint64_t from, uint64_t to) {
+  return to >= from ? (long long)(to - from) : 0;
 }
 
 static long hp_read(void *ctx, uint8_t *buf, size_t cap) {
@@ -285,10 +284,8 @@ static long hp_read(void *ctx, uint8_t *buf, size_t cap) {
 
     size_t rlen = 0;
     long status = 0;
-    struct timespec started;
     int timed = h->read_timeout_s > 0;
-    if (timed)
-      clock_gettime(CLOCK_MONOTONIC, &started);
+    uint64_t started = timed ? c2_platform_monotonic_ms() : 0;
     if (hp_request(h, HP_REQ_READ, NULL, 0, resp, 64u * 1024u, &rlen,
                    &status) != 0) {
       if (!timed) {
@@ -300,12 +297,11 @@ static long hp_read(void *ctx, uint8_t *buf, size_t cap) {
       /* A relay read has a deadline, so a fast failure is not a long-poll
        * timeout: the C2 refused or reset the stream and the relay must stop
        * instead of spinning on a dead connection. */
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      long long budget_ms = h->read_timeout_s * 1000;
+      uint64_t now = c2_platform_monotonic_ms();
+      long long budget_ms = (long long)h->read_timeout_s * 1000;
       free(resp);
-      return elapsed_ms(&started, &now) + 1000 < budget_ms ? C2_ERR_IO
-                                                           : C2_STREAM_IDLE;
+      return elapsed_ms(started, now) + 1000 < budget_ms ? C2_ERR_IO
+                                                         : C2_STREAM_IDLE;
     }
     if (status == 404) {
       /* The server closed the stream (the Go channel wrapper treats 404 as a
@@ -406,6 +402,7 @@ static c2_status hp_open(void *ctx, const char *url,
   hp_ctx *h = (hp_ctx *)calloc(1, sizeof(*h));
   if (h == NULL)
     return C2_ERR_NOMEM;
+  atomic_flag_clear(&h->pending_lock);
   h->cfg = cfg;
   size_t ulen = strlen(url);
   h->url = (char *)malloc(ulen + 1);
@@ -418,20 +415,13 @@ static c2_status hp_open(void *ctx, const char *url,
 
   /* Session id is not secret, but it must be unique per stream: a fixed value
    * would collide with the check-in stream's server-side session and let one
-   * stream's close tear down another. Use the kernel CSPRNG. */
+   * stream's close tear down another. A failed CSPRNG is fatal; a weak id is
+   * worse than a failed stream. */
   uint8_t rnd[16];
-  size_t got = 0;
-  FILE *urandom = fopen("/dev/urandom", "rb");
-  if (urandom != NULL) {
-    got = fread(rnd, 1, sizeof(rnd), urandom);
-    fclose(urandom);
-  }
-  if (got != sizeof(rnd)) {
-    /* Fallback: mix the clock so two streams still differ. */
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    for (size_t i = 0; i < sizeof(rnd); i++)
-      rnd[i] = (uint8_t)((ts.tv_nsec >> (i % 8)) ^ (i * 31u + 7u));
+  if (c2_platform_random(rnd, sizeof(rnd)) != 0) {
+    free(h->url);
+    free(h);
+    return C2_ERR_CRYPTO;
   }
   c2_hex_encode(rnd, sizeof(rnd), h->session);
 

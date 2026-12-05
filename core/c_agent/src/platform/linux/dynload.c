@@ -1,7 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "util/dynload.h"
+#include "platform/linux/dynload.h"
 #include "util/strings.h"
 #include "util/utils.h"
 

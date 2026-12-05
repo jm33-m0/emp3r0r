@@ -11,7 +11,7 @@
  *
  * The channel is abstracted behind c2_stream (see secureconn.h). A transport
  * owns its full wire implementation: raw TCP/UDP, self-contained HTTP/TLS, or
- * an HTTP stack loaded from the host (libcurl/libssl) through dynload.h.
+ * an HTTP stack loaded from the host (libcurl/libssl) through the platform dependency resolver.
  */
 
 #include "common.h"

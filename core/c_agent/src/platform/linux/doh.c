@@ -2,16 +2,16 @@
  * doh.c — DNS-over-HTTPS resolver for the raw-socket transports.
  *
  * The DoH endpoint is queried with a minimal DNS wire message carried in an
- * HTTPS POST. libcurl is loaded at runtime through dynload, so a raw/libssl
+ * HTTPS POST. libcurl is loaded at runtime through the platform dependency resolver, so a raw/libssl
  * build does not link curl. This file is only reached when the embedded agent
  * config contains a DoH URL; otherwise transports use libc getaddrinfo().
  */
 
 #define _GNU_SOURCE
 
-#include "util/doh.h"
+#include "platform/linux/doh.h"
 
-#include "util/dynload.h"
+#include "platform.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -64,7 +64,7 @@ typedef void (*curl_slist_free_all_fn)(curl_slist *);
 #define CURLINFO_RESPONSE_CODE 0x200002
 
 static struct {
-  void *lib;
+  c2_lib lib;
   curl_easy_init_fn easy_init;
   curl_easy_setopt_fn easy_setopt;
   curl_easy_perform_fn easy_perform;
@@ -82,21 +82,19 @@ static int curl_load(void) {
   if (g_curl.failed)
     return -1;
 
-  static const char *sonames[] = {"libcurl.so.4", "libcurl.so.5", "libcurl.so",
-                                  NULL};
-  dynload dl;
-  dynload_reset(&dl);
+  static const char *sonames[] = {"libcurl.so.4", "libcurl.so.5",
+                                  "libcurl.so",   "libcurl-x64.dll",
+                                  "libcurl.dll",  NULL};
   for (size_t i = 0; sonames[i] != NULL; i++) {
-    g_curl.lib = dynload_open(&dl, sonames[i], RTLD_LAZY | RTLD_LOCAL);
-    if (g_curl.lib != NULL)
+    if (c2_lib_open(&g_curl.lib, sonames[i]) == 0)
       break;
   }
-  if (g_curl.lib == NULL)
+  if (g_curl.lib.handle == NULL)
     goto fail;
 
 #define LOAD(field, name)                                                      \
   do {                                                                         \
-    void *p_ = dynload_sym(&dl, g_curl.lib, name);                             \
+    void *p_ = c2_lib_sym(&g_curl.lib, name);                                  \
     if (p_ == NULL)                                                            \
       goto fail;                                                               \
     memcpy(&g_curl.field, &p_, sizeof(p_));                                    \
@@ -113,9 +111,7 @@ static int curl_load(void) {
   return 0;
 
 fail:
-  if (g_curl.lib != NULL)
-    dynload_close(&dl, g_curl.lib);
-  g_curl.lib = NULL;
+  c2_lib_close(&g_curl.lib);
   g_curl.failed = 1;
   return -1;
 }

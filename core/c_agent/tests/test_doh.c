@@ -1,7 +1,7 @@
 /* Numeric C2 addresses must bypass the DoH network query; this exercises the
  * resolver's address construction without depending on external DNS. */
 
-#include "util/doh.h"
+#include "platform/linux/doh.h"
 
 #include "test.h"
 

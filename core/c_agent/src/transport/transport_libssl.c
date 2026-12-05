@@ -3,7 +3,7 @@
  *
  * The selected transport implements the whole wire stack itself: plain HTTP
  * URLs use the shared raw HTTP exchange, while https:// URLs add TLS with the
- * host's libssl/libcrypto loaded through dynload.h. It therefore behaves like
+ * host's libssl/libcrypto loaded through the platform dependency resolver. It therefore behaves like
  * the libcurl transport without requiring libcurl: the same agent works
  * against a plain HTTP listener or a TLS-terminating one.
  *
@@ -16,7 +16,7 @@
 #include "http_poll.h"
 #include "http_wire.h"
 
-#include "util/dynload.h"
+#include "platform.h"
 
 #include <arpa/inet.h>
 #include <limits.h>
@@ -67,8 +67,8 @@ typedef int (*openssl_init_ssl_fn)(unsigned long long, const void *);
 typedef int (*ssl_library_init_fn)(void);
 
 static struct {
-  void *ssl_lib;
-  void *crypto_lib;
+  c2_lib ssl_lib;
+  c2_lib crypto_lib;
   tls_client_method_fn tls_client_method;
   tls_client_method_fn sslv23_client_method;
   ssl_ctx_new_fn ctx_new;
@@ -101,8 +101,8 @@ static struct {
   int failed;
 } g_tls;
 
-static int load_one(void *handle, const char *name, void **out) {
-  *out = dynload_sym(dynload_hosted(), handle, name);
+static int load_one(c2_lib *lib, const char *name, void **out) {
+  *out = c2_lib_sym(lib, name);
   return *out == NULL ? -1 : 0;
 }
 
@@ -120,52 +120,67 @@ static int tls_load(void) {
   if (g_tls.failed)
     return -1;
 
-  static const char *ssl_names[] = {"libssl.so.3",  "libssl.so.1.1",
-                                    "libssl.so.10", "libssl.so.1.0.0",
-                                    "libssl.so",    NULL};
-  static const char *crypto_names[] = {"libcrypto.so.3",  "libcrypto.so.1.1",
-                                       "libcrypto.so.10", "libcrypto.so.1.0.0",
-                                       "libcrypto.so",    NULL};
-  dynload *dl = dynload_hosted();
-  for (size_t i = 0; ssl_names[i] != NULL && g_tls.ssl_lib == NULL; i++)
-    g_tls.ssl_lib = dynload_open(dl, ssl_names[i], RTLD_LAZY | RTLD_LOCAL);
-  for (size_t i = 0; crypto_names[i] != NULL && g_tls.crypto_lib == NULL; i++)
-    g_tls.crypto_lib =
-        dynload_open(dl, crypto_names[i], RTLD_LAZY | RTLD_LOCAL);
-  if (g_tls.ssl_lib == NULL || g_tls.crypto_lib == NULL)
+  static const char *ssl_names[] = {"libssl.so.3",
+                                    "libssl.so.1.1",
+                                    "libssl.so.10",
+                                    "libssl.so.1.0.0",
+                                    "libssl.so",
+                                    "libssl-3-x64.dll",
+                                    "libssl-3.dll",
+                                    "libssl-1_1-x64.dll",
+                                    "libssl-1_1.dll",
+                                    "libssl.dll",
+                                    NULL};
+  static const char *crypto_names[] = {"libcrypto.so.3",
+                                       "libcrypto.so.1.1",
+                                       "libcrypto.so.10",
+                                       "libcrypto.so.1.0.0",
+                                       "libcrypto.so",
+                                       "libcrypto-3-x64.dll",
+                                       "libcrypto-3.dll",
+                                       "libcrypto-1_1-x64.dll",
+                                       "libcrypto-1_1.dll",
+                                       "libcrypto.dll",
+                                       NULL};
+  for (size_t i = 0; ssl_names[i] != NULL && g_tls.ssl_lib.handle == NULL; i++)
+    (void)c2_lib_open(&g_tls.ssl_lib, ssl_names[i]);
+  for (size_t i = 0; crypto_names[i] != NULL && g_tls.crypto_lib.handle == NULL;
+       i++)
+    (void)c2_lib_open(&g_tls.crypto_lib, crypto_names[i]);
+  if (g_tls.ssl_lib.handle == NULL || g_tls.crypto_lib.handle == NULL)
     goto fail;
 
-  LOAD_OPT(g_tls.ssl_lib, tls_client_method, "TLS_client_method");
-  LOAD_OPT(g_tls.ssl_lib, sslv23_client_method, "SSLv23_client_method");
+  LOAD_OPT(&g_tls.ssl_lib, tls_client_method, "TLS_client_method");
+  LOAD_OPT(&g_tls.ssl_lib, sslv23_client_method, "SSLv23_client_method");
   if (g_tls.tls_client_method == NULL && g_tls.sslv23_client_method == NULL)
     goto fail;
-  LOAD_REQ(g_tls.ssl_lib, ctx_new, "SSL_CTX_new");
-  LOAD_REQ(g_tls.ssl_lib, ctx_free, "SSL_CTX_free");
-  LOAD_REQ(g_tls.ssl_lib, ctx_set_verify, "SSL_CTX_set_verify");
-  LOAD_OPT(g_tls.ssl_lib, ctx_default_paths,
+  LOAD_REQ(&g_tls.ssl_lib, ctx_new, "SSL_CTX_new");
+  LOAD_REQ(&g_tls.ssl_lib, ctx_free, "SSL_CTX_free");
+  LOAD_REQ(&g_tls.ssl_lib, ctx_set_verify, "SSL_CTX_set_verify");
+  LOAD_OPT(&g_tls.ssl_lib, ctx_default_paths,
            "SSL_CTX_set_default_verify_paths");
-  LOAD_OPT(g_tls.ssl_lib, ctx_set_cert_store, "SSL_CTX_set_cert_store");
-  LOAD_REQ(g_tls.ssl_lib, ssl_new, "SSL_new");
-  LOAD_REQ(g_tls.ssl_lib, ssl_free, "SSL_free");
-  LOAD_REQ(g_tls.ssl_lib, ssl_set_fd, "SSL_set_fd");
-  LOAD_REQ(g_tls.ssl_lib, ssl_connect, "SSL_connect");
-  LOAD_REQ(g_tls.ssl_lib, ssl_read, "SSL_read");
-  LOAD_REQ(g_tls.ssl_lib, ssl_write, "SSL_write");
-  LOAD_REQ(g_tls.ssl_lib, ssl_shutdown, "SSL_shutdown");
-  LOAD_REQ(g_tls.ssl_lib, ssl_get_error, "SSL_get_error");
-  LOAD_OPT(g_tls.ssl_lib, ssl_ctrl, "SSL_ctrl");
-  LOAD_OPT(g_tls.ssl_lib, get0_param, "SSL_get0_param");
-  LOAD_OPT(g_tls.crypto_lib, set1_host, "X509_VERIFY_PARAM_set1_host");
-  LOAD_OPT(g_tls.crypto_lib, set1_ip, "X509_VERIFY_PARAM_set1_ip_asc");
-  LOAD_REQ(g_tls.crypto_lib, store_new, "X509_STORE_new");
-  LOAD_REQ(g_tls.crypto_lib, store_free, "X509_STORE_free");
-  LOAD_REQ(g_tls.crypto_lib, store_add, "X509_STORE_add_cert");
-  LOAD_REQ(g_tls.crypto_lib, x509_free, "X509_free");
-  LOAD_REQ(g_tls.crypto_lib, bio_new_mem, "BIO_new_mem_buf");
-  LOAD_REQ(g_tls.crypto_lib, bio_free, "BIO_free");
-  LOAD_REQ(g_tls.crypto_lib, pem_read_x509, "PEM_read_bio_X509");
-  LOAD_OPT(g_tls.ssl_lib, openssl_init_ssl, "OPENSSL_init_ssl");
-  LOAD_OPT(g_tls.ssl_lib, ssl_library_init, "SSL_library_init");
+  LOAD_OPT(&g_tls.ssl_lib, ctx_set_cert_store, "SSL_CTX_set_cert_store");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_new, "SSL_new");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_free, "SSL_free");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_set_fd, "SSL_set_fd");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_connect, "SSL_connect");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_read, "SSL_read");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_write, "SSL_write");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_shutdown, "SSL_shutdown");
+  LOAD_REQ(&g_tls.ssl_lib, ssl_get_error, "SSL_get_error");
+  LOAD_OPT(&g_tls.ssl_lib, ssl_ctrl, "SSL_ctrl");
+  LOAD_OPT(&g_tls.ssl_lib, get0_param, "SSL_get0_param");
+  LOAD_OPT(&g_tls.crypto_lib, set1_host, "X509_VERIFY_PARAM_set1_host");
+  LOAD_OPT(&g_tls.crypto_lib, set1_ip, "X509_VERIFY_PARAM_set1_ip_asc");
+  LOAD_REQ(&g_tls.crypto_lib, store_new, "X509_STORE_new");
+  LOAD_REQ(&g_tls.crypto_lib, store_free, "X509_STORE_free");
+  LOAD_REQ(&g_tls.crypto_lib, store_add, "X509_STORE_add_cert");
+  LOAD_REQ(&g_tls.crypto_lib, x509_free, "X509_free");
+  LOAD_REQ(&g_tls.crypto_lib, bio_new_mem, "BIO_new_mem_buf");
+  LOAD_REQ(&g_tls.crypto_lib, bio_free, "BIO_free");
+  LOAD_REQ(&g_tls.crypto_lib, pem_read_x509, "PEM_read_bio_X509");
+  LOAD_OPT(&g_tls.ssl_lib, openssl_init_ssl, "OPENSSL_init_ssl");
+  LOAD_OPT(&g_tls.ssl_lib, ssl_library_init, "SSL_library_init");
 #undef LOAD_REQ
 #undef LOAD_OPT
 
@@ -177,11 +192,8 @@ static int tls_load(void) {
   return 0;
 
 fail:
-  if (g_tls.ssl_lib != NULL)
-    dynload_close(dl, g_tls.ssl_lib);
-  if (g_tls.crypto_lib != NULL)
-    dynload_close(dl, g_tls.crypto_lib);
-  g_tls.ssl_lib = g_tls.crypto_lib = NULL;
+  c2_lib_close(&g_tls.ssl_lib);
+  c2_lib_close(&g_tls.crypto_lib);
   g_tls.failed = 1;
   return -1;
 }

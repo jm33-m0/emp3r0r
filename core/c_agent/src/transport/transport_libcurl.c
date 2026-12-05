@@ -1,18 +1,16 @@
 /*
  * transport_libcurl.c — http_poll over the host's libcurl.
  *
- * libcurl is resolved at runtime with dynload.h (the same mechanism the
+ * libcurl is resolved at runtime by the platform dependency resolver (the same mechanism the
  * freestanding stager uses), so there is no build-time dependency on curl.
  * libcurl also provides the TLS stack for an https URL. This transport is
  * selected with TRANSPORT=libcurl and supplies hp_http_perform() to the shared
  * http_poll state machine.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
 #include "http_poll.h"
 
-#include "util/dynload.h"
+#include "platform.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +74,7 @@ typedef CURLcode (*curl_global_init_fn)(long);
 /* libcurl is resolved once and kept for the process lifetime; the agent is
  * single-threaded, so no lock is needed. */
 static struct {
-  void *lib;
+  c2_lib lib;
   curl_easy_init_fn easy_init;
   curl_easy_setopt_fn easy_setopt;
   curl_easy_perform_fn easy_perform;
@@ -94,21 +92,19 @@ static int curl_load(void) {
   if (g_curl.failed)
     return -1;
 
-  static const char *sonames[] = {"libcurl.so.4", "libcurl.so.5", "libcurl.so",
-                                  NULL};
-  dynload dl;
-  dynload_reset(&dl);
+  static const char *sonames[] = {"libcurl.so.4", "libcurl.so.5",
+                                  "libcurl.so",   "libcurl-x64.dll",
+                                  "libcurl.dll",  NULL};
   for (size_t i = 0; sonames[i] != NULL; i++) {
-    g_curl.lib = dynload_open(&dl, sonames[i], RTLD_LAZY | RTLD_LOCAL);
-    if (g_curl.lib != NULL)
+    if (c2_lib_open(&g_curl.lib, sonames[i]) == 0)
       break;
   }
-  if (g_curl.lib == NULL)
+  if (g_curl.lib.handle == NULL)
     goto fail;
 
 #define LOAD(field, name)                                                      \
   do {                                                                         \
-    void *p_ = dynload_sym(&dl, g_curl.lib, name);                             \
+    void *p_ = c2_lib_sym(&g_curl.lib, name);                                  \
     if (p_ == NULL)                                                            \
       goto fail;                                                               \
     memcpy(&g_curl.field, &p_, sizeof(p_));                                    \
@@ -122,8 +118,8 @@ static int curl_load(void) {
   LOAD(slist_free_all, "curl_slist_free_all");
 #undef LOAD
 
-  curl_global_init_fn global_init = (curl_global_init_fn)(uintptr_t)dynload_sym(
-      &dl, g_curl.lib, "curl_global_init");
+  curl_global_init_fn global_init =
+      (curl_global_init_fn)c2_lib_sym(&g_curl.lib, "curl_global_init");
   if (global_init != NULL)
     global_init(CURL_GLOBAL_ALL);
 
@@ -131,9 +127,7 @@ static int curl_load(void) {
   return 0;
 
 fail:
-  if (g_curl.lib != NULL)
-    dynload_close(&dl, g_curl.lib);
-  g_curl.lib = NULL;
+  c2_lib_close(&g_curl.lib);
   g_curl.failed = 1;
   return -1;
 }

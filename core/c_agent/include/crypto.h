@@ -7,7 +7,7 @@
  * The agent needs AES-256-GCM, SHA-256, HMAC/HKDF-SHA256, MD5, P-256 ECDH and
  * P-256 ECDSA/DER. Rather than hard-code one library, the protocol layer takes
  * a small backend vtable. A hosted agent can plug in OpenSSL/libcrypto (loaded
- * with dynload.h in the stager), mbedTLS, or a freestanding implementation;
+ * through the platform dependency resolver), mbedTLS, or a freestanding implementation;
  * the framing and message code never call the library directly.
  *
  * Every method returns 0 (C2_OK) on success and a negative c2_status otherwise.

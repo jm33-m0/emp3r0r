@@ -6,7 +6,7 @@
  * interpreter.
  *
  * The interpreter module (core/modules/rvvm/rvvm.c), both in-memory loaders
- * (core/c_agent/src/rvvm.c and the Go runner), the module tests, the fuzzer
+ * (core/c_agent/src/platform/linux/rvvm.c and the Go runner), the module tests, the fuzzer
  * and the rvvmrun tool all pass this block across the module boundary. The Go
  * mirror is bofArgs in core/lib/rvvm/rvvm.go.
  */

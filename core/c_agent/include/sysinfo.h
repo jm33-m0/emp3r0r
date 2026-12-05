@@ -4,13 +4,11 @@
 /*
  * sysinfo.h — host facts for the Emp3r0rAgent check-in body.
  *
- * Mirrors the Go agent's agentutils.GatherSystemDetails: OS/arch/kernel,
- * identity, process, user/groups, uptime, IPs, memfs listing and the transport
- * label. The agent calls c2_gather_agent_info once before check-in.
- *
- * Everything is best-effort: an unavailable fact is reported as "N/A" (or left
- * unset) rather than failing the check-in. Only PublicKey is required by the
- * server, and c2_session_checkin fills it from the session identity.
+ * The beacon reports identity, cwd, version, its own process facts, one local
+ * interface address and elevation. It does not walk the process table,
+ * enumerate users or groups, query packages, resolve names, or write host
+ * files. Only PublicKey is required by the server, and c2_session_checkin fills
+ * it from the session identity.
  */
 
 #include "common.h"
@@ -38,5 +36,18 @@ typedef struct {
 c2_status c2_gather_agent_info(c2_agent_info *info, const c2_agent_config *cfg,
                                const c2_memfile *mem, const char *version,
                                c2_sysinfo_store *store);
+
+/*
+ * Helpers shared by the OS backends. They borrow from `store`, exactly like
+ * c2_gather_agent_info; the platform file only supplies the host facts.
+ */
+c2_str c2_sysinfo_put(c2_sysinfo_store *st, const char *s, size_t n);
+c2_str c2_sysinfo_cstr(c2_sysinfo_store *st, const char *s);
+c2_str c2_sysinfo_fmt(c2_sysinfo_store *st, const char *fmt, ...);
+void c2_sysinfo_list_push(c2_sysinfo_store *st, const char *s);
+c2_str_list c2_sysinfo_list_since(c2_sysinfo_store *st, size_t start);
+void c2_sysinfo_str_to_c(c2_str s, char *out, size_t cap);
+void c2_sysinfo_transport_label(const c2_agent_config *cfg, char *out,
+                                size_t cap);
 
 #endif /* C2_SYSINFO_H */
