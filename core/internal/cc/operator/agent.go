@@ -2,6 +2,7 @@ package operator
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,9 +111,142 @@ func CmdListAgents(_ *cobra.Command, _ []string) {
 	cli.TmuxSwitchWindow(cli.AgentListPane.WindowID)
 }
 
+// agentColumn describes one agent-list column. Always-visible columns carry
+// the identity of every row; the rest appear only when at least one agent
+// reports a value, so a minimal C agent does not grow empty columns.
+type agentColumn struct {
+	header string
+	always bool
+	value  func(*def.Emp3r0rAgent) string
+}
+
+func agentComputer(a *def.Emp3r0rAgent) string {
+	if a == nil {
+		return ""
+	}
+	if host := strings.TrimSpace(a.Hostname); host != "" {
+		return host
+	}
+	return strings.TrimSpace(a.Name)
+}
+
+func agentProcess(a *def.Emp3r0rAgent) string {
+	if a == nil || a.Process == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.Process.Cmdline)
+}
+
+func agentPID(a *def.Emp3r0rAgent) string {
+	if a == nil || a.Process == nil || a.Process.PID <= 0 {
+		return ""
+	}
+	return strconv.Itoa(a.Process.PID)
+}
+
+func agentArch(a *def.Emp3r0rAgent) string {
+	if a == nil {
+		return ""
+	}
+	if arch := strings.TrimSpace(a.GOArch); arch != "" {
+		return arch
+	}
+	return strings.TrimSpace(a.Arch)
+}
+
+func agentColumns() []agentColumn {
+	return []agentColumn{
+		{header: "ID", always: true, value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.Tag
+		}},
+		{header: "Computer", always: true, value: agentComputer},
+		{header: "User", always: true, value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.User
+		}},
+		{header: "Process", value: agentProcess},
+		{header: "PID", value: agentPID},
+		{header: "Arch", value: agentArch},
+		{header: "Internal IP", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return strings.Join(a.IPs, ", ")
+		}},
+		{header: "OS", always: true, value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.OS
+		}},
+		{header: "Last seen", always: true, value: agentLastSeen},
+		{header: "Operator", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.Owner
+		}},
+		{header: "From", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.From
+		}},
+		{header: "C2", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.Transport
+		}},
+		{header: "Mesh", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.MeshRoute
+		}},
+		{header: "UUID", value: func(a *def.Emp3r0rAgent) string {
+			if a == nil {
+				return ""
+			}
+			return a.UUID
+		}},
+	}
+}
+
+// visibleAgentColumns keeps always-visible columns and optional columns that
+// at least one agent reports. The header and every row are built from the same
+// slice, so columns cannot drift out of alignment.
+func visibleAgentColumns(agents []*def.Emp3r0rAgent) []agentColumn {
+	columns := agentColumns()
+	visible := make([]agentColumn, 0, len(columns))
+	for _, column := range columns {
+		if column.always {
+			visible = append(visible, column)
+			continue
+		}
+		for _, agent := range agents {
+			if agent != nil && strings.TrimSpace(column.value(agent)) != "" {
+				visible = append(visible, column)
+				break
+			}
+		}
+	}
+	return visible
+}
+
 // RenderAgentTable builds and returns a table string for the given agents.
 func RenderAgentTable(agents []*def.Emp3r0rAgent) {
-	// build table data
+	columns := visibleAgentColumns(agents)
+	header := make([]string, len(columns))
+	for i, column := range columns {
+		header[i] = column.header
+	}
+
 	tdata := [][]string{}
 	var tail []string
 
@@ -123,29 +257,9 @@ func RenderAgentTable(agents []*def.Emp3r0rAgent) {
 		if target == nil {
 			continue
 		}
-		procInfo := "unknown"
-		if target.Process != nil {
-			agentProc := *target.Process
-			procInfo = fmt.Sprintf("%s (%d) <- %s (%d)",
-				agentProc.Cmdline, agentProc.PID, agentProc.Parent, agentProc.PPID)
-		}
-		ips := strings.Join(target.IPs, ", ")
-		infoMap := map[string]string{
-			"OS":      target.OS,
-			"Process": procInfo,
-			"User":    target.User,
-			"From":    target.From,
-			"C2":      target.Transport,
-			"Mesh":    target.MeshRoute,
-			"IPs":     ips,
-		}
-		row := []string{
-			target.Tag,
-			target.Name,
-			target.Owner,
-			infoMap["OS"], infoMap["Process"], infoMap["User"], infoMap["IPs"], infoMap["From"], infoMap["C2"], infoMap["Mesh"],
-			target.UUID,
-			agentLastSeen(target),
+		row := make([]string, len(columns))
+		for i, column := range columns {
+			row[i] = column.value(target)
 		}
 		if activeAgent != nil && activeAgent.UUID == target.UUID {
 			tail = row
@@ -240,7 +354,6 @@ func RenderAgentTable(agents []*def.Emp3r0rAgent) {
 		_ = cli.TmuxSetStatusRight(status_right)
 	}
 
-	header := []string{"ID", "Name", "Operator", "OS", "Process", "User", "IPs", "From", "C2", "Mesh", "UUID", "Last seen"}
 	tabStr := cli.BuildTable(header, tdata)
 	if cli.AgentListPane != nil {
 		cli.AgentListPane.Printf(true, "%s", tabStr)

@@ -3,6 +3,8 @@
 package operator
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +32,45 @@ func TestRenderAgentTableWithoutTmux(t *testing.T) {
 
 	// Before the guard this panicked on cli.CommandPane.WindowID.
 	RenderAgentTable([]*def.Emp3r0rAgent{target})
+}
+
+func TestVisibleAgentColumns(t *testing.T) {
+	headers := func(agents []*def.Emp3r0rAgent) []string {
+		cols := visibleAgentColumns(agents)
+		out := make([]string, len(cols))
+		for i, c := range cols {
+			out[i] = c.header
+		}
+		return out
+	}
+
+	minimal := &def.Emp3r0rAgent{Tag: "tag-1", Name: "host/user"}
+	got := headers([]*def.Emp3r0rAgent{minimal})
+	want := []string{"ID", "Computer", "User", "OS", "Last seen"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("minimal columns = %v, want %v", got, want)
+	}
+
+	full := &def.Emp3r0rAgent{
+		Tag:       "tag-2",
+		Hostname:  "host",
+		User:      "user",
+		Owner:     "operator",
+		From:      "203.0.113.7:1234",
+		Transport: "HTTP",
+		MeshRoute: "direct",
+		UUID:      "uuid-2",
+		OS:        "Linux",
+		GOArch:    "amd64",
+		IPs:       []string{"10.0.0.2"},
+		Process:   &def.AgentProcess{PID: 42, Cmdline: "/usr/bin/agent"},
+	}
+	got = headers([]*def.Emp3r0rAgent{full})
+	for _, name := range []string{"Process", "PID", "Arch", "Internal IP", "Operator", "From", "C2", "Mesh", "UUID"} {
+		if !slices.Contains(got, name) {
+			t.Fatalf("full columns %v are missing %q", got, name)
+		}
+	}
 }
 
 func TestFormatIdle(t *testing.T) {
