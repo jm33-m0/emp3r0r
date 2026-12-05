@@ -83,13 +83,13 @@ endif
 
 # Shared linker flags for the freestanding PIC stages. `-static` here only means
 # "no dynamic linker"; -nostdlib on PIC_CFLAGS keeps the runtime out.
-LDFLAGS_COMMON = -static -Wl,--gc-sections $(LDFLAGS_MAGIC) -Wl,--build-id=none
+LDFLAGS_COMMON = -static -Wl,--gc-sections $(LDFLAGS_MAGIC) -Wl,--build-id=none -Wl,-z,noexecstack
 
 # Hosted SO/EXE keep the default page-aligned multi-segment layout (distinct
 # RX/RW LOADs) and link glibc. The executable is position-independent so the
 # kernel applies ASLR and it looks like a normal hosted binary; the shared
 # object is already ET_DYN.
-HOSTED_LDFLAGS = -Wl,--gc-sections -Wl,--build-id=none
+HOSTED_LDFLAGS = -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,noexecstack
 HOSTED_EXE_LDFLAGS = $(HOSTED_LDFLAGS) -pie
 HOSTED_EXE_CFLAGS = $(COMMON_CFLAGS) -fPIE $(HOSTED_TARGET)
 
@@ -357,6 +357,7 @@ $(STAGE0_TARGET): $(STUB_SRCS) $(STUB_DEPS)
 	$(CC) $(HOSTED_EXE_CFLAGS) -DSTAGER_LINKED_LIBC $(HOSTED_EXE_LDFLAGS) -o $@ $(STUB_SRCS)
 	@echo "[+] Exported symbols in $(STAGE0_TARGET):"
 	@nm $@ 2>/dev/null | grep ' [T|g] ' || readelf -W -s $@ 2>/dev/null | grep ' FUNC ' || true
+	@strip --strip-all --strip-debug --strip-unneeded -R .comment -R .note -R .note.gnu.build-id $@ 2>/dev/null || true
 
 # 3. Shared Library (.so)
 so: $(SHARED_LIB)
@@ -366,6 +367,7 @@ $(SHARED_LIB): $(STUB_SRCS) $(STUB_DEPS)
 	@echo "Shared library generated at $(PWD)/$@"
 	@echo "[+] Exported symbols in $(SHARED_LIB):"
 	@nm -D $@ 2>/dev/null | grep ' [T|g] ' || nm $@ 2>/dev/null | grep ' [T|g] ' || readelf -W -s $@ 2>/dev/null | grep ' FUNC ' || true
+	@strip --strip-debug --strip-unneeded -R .comment -R .note -R .note.gnu.build-id $@ 2>/dev/null || true
 
 # ---- mask stub test -----------------------------------------------------
 # Build the mask stub as a shared object (a separate mapping from the test
@@ -387,7 +389,7 @@ test-mask: $(MASK_TEST_LIB) $(MASK_TEST_BIN)
 	./$(MASK_TEST_BIN)
 
 $(MASK_TEST_LIB): mask.c $(MASK_DEPS) $(MASK_SRC) | tests
-	$(CC) -O2 -fPIC -shared -I. -I../../c_agent/include -o $@ mask.c $(MASK_SRC) $(MASK_EXTRA_SRC)
+	$(CC) -O2 -fPIC -shared -DSTAGER_MASK_TEST -I. -I../../c_agent/include -o $@ mask.c $(MASK_SRC) $(MASK_EXTRA_SRC)
 
 $(MASK_TEST_BIN): tests/test_mask.c | tests
 	$(CC) -O2 -I. -o $@ tests/test_mask.c -ldl -pthread

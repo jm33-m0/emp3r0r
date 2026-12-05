@@ -21,4 +21,12 @@ void *reflect_load(const unsigned char *image, size_t image_len);
  */
 void *reflect_export(void *base, const char *name);
 
+/*
+ * reflect_wipe_metadata removes the mapped image's PE headers, import names
+ * and export names after every required export has been resolved. The IAT and
+ * resolved code stay intact; only the strings and directory tables that make
+ * the in-memory image easy to identify are zeroed.
+ */
+void reflect_wipe_metadata(void *base);
+
 #endif /* STAGED_LOADER_REFLECT_H */

@@ -17,11 +17,14 @@ from a Donut sRDI shellcode blob. Operator help is in the module manifest:
   `stager.c`, `bootstrap.c`, `ntsys`, or SilentMoonwalk.
 - `dllhost.c` — DLL host that exports `Run()`.
 - `config.h`, `config.json` — compile-time defaults and module metadata.
+- `winapi.c`, `winapi.h`, `winapi_types.h`, `wl_hashes.h` — hash-resolved loader Win32 entry points.
+- `wide.h`, `loader_compat.c` — wide-string and CRT shims for the import-free link.
 - `stage_abi.h`, `stage_data.h` — ABI shared with the packed stage.
 - `build.sh` — the build contract used by `run_module`.
 
 Shared sources are mirrored into the operator workspace next to the module:
-RC4 from `core/c_agent/`, `ntsys` and SilentMoonwalk from `core/modules/common/`.
+RC4, `api`, `ndll`, `pe_export`, `crt`, and the indirect-syscall backend from
+`core/c_agent/`, plus `ntsys` and SilentMoonwalk from `core/modules/common/`.
 
 ## Build contract
 
@@ -46,6 +49,8 @@ sacrificial process, verification loop, `ntsys` layer, or SilentMoonwalk.
 `nasm` is required for the default SilentMoonwalk path on x64 `apc`/`ct`
 builds. `smw=off` must remain a build without that dependency, and `self` never
 requires it.
+
+Release images carry no `.buildid` or `.comment` section, no debug-directory entry, and a zero COFF timestamp. Both DLL forms export only `Run`. Host executables and the stage DLL have an empty import table: kernel32 and advapi32 entry points are resolved by DJB2 hash from the PEB export tables, while memory, sleep, wait, thread, and injection operations use `core/c_agent`'s indirect-syscall backend. SilentMoonwalk resolves KernelBase, kernel32, and ntdll through the same resolver. After the embedded blob is decrypted, the host wipes the ciphertext and RC4 key; the reflectively mapped stage likewise drops its PE headers, import names, and export directory once `Run` has been resolved.
 
 ## Extending
 

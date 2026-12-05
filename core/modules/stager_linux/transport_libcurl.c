@@ -125,7 +125,7 @@ static size_t libcurl_download(const char *host, const char *port,
   easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_cb);
   easy_setopt(easy, CURLOPT_WRITEDATA, &ctx);
   easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
-  easy_setopt(easy, CURLOPT_USERAGENT, "stager");
+  easy_setopt(easy, CURLOPT_USERAGENT, "");
   easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
   easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 10L);
   easy_setopt(easy, CURLOPT_TIMEOUT, 30L);

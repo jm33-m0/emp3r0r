@@ -27,9 +27,12 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #include <windows.h>
+#include <winsock2.h>
 
+#include "api.h"
 #include "bootstrap.h"
 #include "stage_data.h"
+#include "winapi.h"
 
 static int run_stage(int argc, wchar_t **argv) {
   return staged_loader_bootstrap(
@@ -45,13 +48,7 @@ static int run_stage(int argc, wchar_t **argv) {
 
 __declspec(dllexport) int __cdecl Run(void) {
   wchar_t *argv[] = {L""};
+  if (c2_win_api_init() != 0 || wl_winapi_init() != 0)
+    return 1;
   return run_stage(1, argv);
-}
-
-BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
-  (void)reserved;
-  if (reason == DLL_PROCESS_ATTACH) {
-    DisableThreadLibraryCalls(inst);
-  }
-  return TRUE;
 }
