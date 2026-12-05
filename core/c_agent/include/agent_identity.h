@@ -14,6 +14,9 @@
  * recycled child must restore the exact scalar rather than generate a new one.
  * These helpers are only called when the build config says the agent runs under
  * a stager; on a standalone agent the descriptors do not exist.
+ *
+ * The descriptor contract is Linux-specific. The Windows backend always
+ * reports "no supervisor" and always generates a fresh identity.
  */
 
 #include "crypto.h"

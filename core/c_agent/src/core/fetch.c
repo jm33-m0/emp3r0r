@@ -6,30 +6,18 @@
  * file instead of each re-implementing the transfer, the hash and the commit.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
 #include "fetch.h"
 
 #include "gzip.h"
+#include "platform.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
 
 /* A memfs destination is memory by definition, so it is buffered; disk
  * destinations are streamed and unbounded. */
 #define C2_FETCH_MEM_MAX (64u * 1024u * 1024u)
-
-static void set_err(char *err, int cap, const char *msg) {
-  if (err != NULL && cap > 0)
-    snprintf(err, (size_t)cap, "%s", msg);
-}
 
 /* The digest the C2 compares against is the one it computed over the bytes it
  * serves, so it is checked before anything is unwrapped or written. */
@@ -66,13 +54,13 @@ c2_status c2_fetch_payload(c2_agent_session *s, c2_str name,
 
   uint8_t *gz = (uint8_t *)malloc(gz_cap);
   if (gz == NULL) {
-    set_err(err, err_cap, "out of memory");
+    c2_err_set(err, err_cap, "out of memory");
     return C2_ERR_NOMEM;
   }
   size_t gz_len = 0;
   c2_status st = c2_session_download(s, name, gz, gz_cap, &gz_len);
   if (st != C2_OK) {
-    set_err(err, err_cap, "download failed");
+    c2_err_set(err, err_cap, "download failed");
     free(gz);
     return st;
   }
@@ -80,9 +68,9 @@ c2_status c2_fetch_payload(c2_agent_session *s, c2_str name,
   if (!checksum_on_image) {
     st = check_sha256(s, gz, gz_len, checksum, NULL, 0);
     if (st != C2_OK) {
-      set_err(err, err_cap,
-              st == C2_ERR_CRYPTO ? "checksum mismatch"
-                                  : "checksum unavailable");
+      c2_err_set(err, err_cap,
+                 st == C2_ERR_CRYPTO ? "checksum mismatch"
+                                     : "checksum unavailable");
       free(gz);
       return st;
     }
@@ -90,7 +78,7 @@ c2_status c2_fetch_payload(c2_agent_session *s, c2_str name,
 
   uint8_t *obj = (uint8_t *)malloc(obj_cap);
   if (obj == NULL) {
-    set_err(err, err_cap, "out of memory");
+    c2_err_set(err, err_cap, "out of memory");
     free(gz);
     return C2_ERR_NOMEM;
   }
@@ -98,39 +86,22 @@ c2_status c2_fetch_payload(c2_agent_session *s, c2_str name,
   st = c2_gzip_decompress(gz, gz_len, obj, obj_cap, &obj_len);
   free(gz);
   if (st != C2_OK) {
-    set_err(err, err_cap, "decompress failed");
+    c2_err_set(err, err_cap, "decompress failed");
     free(obj);
     return st;
   }
   if (checksum_on_image) {
     st = check_sha256(s, obj, obj_len, checksum, NULL, 0);
     if (st != C2_OK) {
-      set_err(err, err_cap,
-              st == C2_ERR_CRYPTO ? "checksum mismatch"
-                                  : "checksum unavailable");
+      c2_err_set(err, err_cap,
+                 st == C2_ERR_CRYPTO ? "checksum mismatch"
+                                     : "checksum unavailable");
       free(obj);
       return st;
     }
   }
   *out = obj;
   *out_len = obj_len;
-  return C2_OK;
-}
-
-static c2_status ensure_parent_dirs(const char *path) {
-  char tmp[PATH_MAX];
-  size_t len = strlen(path);
-  if (len == 0 || len >= sizeof(tmp))
-    return C2_ERR_ARG;
-  memcpy(tmp, path, len + 1);
-  for (char *p = tmp + 1; *p != '\0'; p++) {
-    if (*p != '/')
-      continue;
-    *p = '\0';
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
-      return C2_ERR_IO;
-    *p = '/';
-  }
   return C2_OK;
 }
 
@@ -175,7 +146,7 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
                           size_t got_cap, char *err, int err_cap) {
   if (s == NULL || name.ptr == NULL || name.len == 0 || dest == NULL ||
       dest[0] == '\0') {
-    set_err(err, err_cap, "invalid argument");
+    c2_err_set(err, err_cap, "invalid argument");
     return C2_ERR_ARG;
   }
   if (checksum == NULL)
@@ -193,18 +164,18 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
   if (want_hash) {
     if (be == NULL || be->sha256_new == NULL || be->sha256_update == NULL ||
         be->sha256_final == NULL) {
-      set_err(err, err_cap, "sha256 unavailable");
+      c2_err_set(err, err_cap, "sha256 unavailable");
       return C2_ERR_UNSUPPORTED;
     }
     sink.hash = be->sha256_new(be_ctx);
     if (sink.hash == NULL) {
-      set_err(err, err_cap, "sha256 unavailable");
+      c2_err_set(err, err_cap, "sha256 unavailable");
       return C2_ERR_NOMEM;
     }
   }
 
   int mem_dest = c2_memfile_is_path(dest);
-  char part[PATH_MAX];
+  char part[C2_PATH_MAX];
   part[0] = '\0';
 
   if (mem_dest) {
@@ -212,25 +183,25 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
     sink.buf = (uint8_t *)malloc(sink.cap);
     if (sink.buf == NULL) {
       hash_abort(be, be_ctx, sink.hash);
-      set_err(err, err_cap, "out of memory");
+      c2_err_set(err, err_cap, "out of memory");
       return C2_ERR_NOMEM;
     }
   } else {
-    if (ensure_parent_dirs(dest) != C2_OK) {
+    if (c2_fs_mkdir_parents(dest) != C2_OK) {
       hash_abort(be, be_ctx, sink.hash);
-      set_err(err, err_cap, "cannot create destination directory");
+      c2_err_set(err, err_cap, "cannot create destination directory");
       return C2_ERR_IO;
     }
     int n = snprintf(part, sizeof(part), "%s.part", dest);
     if (n < 0 || (size_t)n >= sizeof(part)) {
       hash_abort(be, be_ctx, sink.hash);
-      set_err(err, err_cap, "destination path too long");
+      c2_err_set(err, err_cap, "destination path too long");
       return C2_ERR_ARG;
     }
     sink.f = fopen(part, "wb");
     if (sink.f == NULL) {
       hash_abort(be, be_ctx, sink.hash);
-      set_err(err, err_cap, "cannot create destination file");
+      c2_err_set(err, err_cap, "cannot create destination file");
       return C2_ERR_IO;
     }
   }
@@ -259,17 +230,17 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
 
   if (st == C2_OK && sink.len == 0) {
     st = C2_ERR_PROTO;
-    set_err(err, err_cap, "the C2 served no data");
+    c2_err_set(err, err_cap, "the C2 served no data");
   }
   if (st == C2_OK && checksum[0] != '\0' &&
       (!have_digest || !c2_str_eq_ci(got, checksum))) {
     st = C2_ERR_CRYPTO;
-    set_err(err, err_cap, "checksum mismatch");
+    c2_err_set(err, err_cap, "checksum mismatch");
   }
 
   if (st == C2_OK) {
     if (mem_dest) {
-      char key[PATH_MAX];
+      char key[C2_PATH_MAX];
       size_t key_len = c2_memfile_path_key(dest, key, sizeof(key));
       if (key_len == 0) {
         st = C2_ERR_ARG;
@@ -286,8 +257,9 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
       (void)remove(part);
     free(sink.buf);
     if (err != NULL && err_cap > 0 && err[0] == '\0')
-      set_err(err, err_cap,
-              st == C2_ERR_IO ? "cannot write destination" : c2_status_str(st));
+      c2_err_set(err, err_cap,
+                 st == C2_ERR_IO ? "cannot write destination"
+                                 : c2_status_str(st));
     return st;
   }
 

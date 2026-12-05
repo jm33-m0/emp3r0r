@@ -2,7 +2,7 @@
 #define UTIL_DOH_H
 
 /*
- * util/doh.h — optional DNS-over-HTTPS resolution for transports that own
+ * platform/linux/doh.h — optional DNS-over-HTTPS resolution for transports that own
  * their socket (http_raw, libssl). libcurl has its own resolver and uses
  * CURLOPT_DOH_URL directly.
  *

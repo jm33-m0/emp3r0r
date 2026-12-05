@@ -15,7 +15,7 @@
  *
  * The resolved pointers are caller-owned because the freestanding stager image
  * is mapped RX and cannot hold a writable global. A hosted agent can use the
- * process-wide context from src/util/dynload_hosted.c.
+ * process-wide context from src/platform/linux/dynload_hosted.c.
  */
 
 typedef void *(*dlopen_fn)(const char *, int);
@@ -103,7 +103,7 @@ int dynload_close(dynload *dl, void *handle);
 
 /*
  * Process-wide context for hosted binaries. Defined only by
- * src/util/dynload_hosted.c, which freestanding payloads must not link (it has a
+ * src/platform/linux/dynload_hosted.c, which freestanding payloads must not link (it has a
  * writable global). First use is not thread-safe.
  */
 dynload *dynload_hosted(void);

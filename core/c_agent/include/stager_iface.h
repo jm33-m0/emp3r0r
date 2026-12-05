@@ -14,6 +14,9 @@
  * random key, sleeps, and restores it before returning. The agent MUST have
  * joined or stopped every other thread first: the mask runs on this thread and
  * nothing may execute agent code while the image is masked.
+ *
+ * This ABI is Linux-specific. The Windows backend reports "not installed" and
+ * the agent falls back to a plain idle sleep.
  */
 
 #include <stddef.h>

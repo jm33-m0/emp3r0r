@@ -1,4 +1,4 @@
--std=c99
+-std=c11
 -Wall
 -Wextra
 -Werror

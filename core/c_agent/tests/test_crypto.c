@@ -83,6 +83,10 @@ static void test_hash_kdf(c2_crypto_backend *be) {
 static void test_gcm(c2_crypto_backend *be) {
   uint8_t key[C2_AES_KEY_BYTES];
   uint8_t nonce[C2_GCM_NONCE_BYTES];
+  /* SecureConn padding can exceed one CTR_DRBG request; the backend must
+   * chunk large random requests instead of failing. */
+  uint8_t bulk[8192];
+  CHECK_EQ_LONG(be->random(be->ctx, bulk, sizeof(bulk)), 0);
   CHECK_EQ_LONG(be->random(be->ctx, key, sizeof(key)), 0);
   CHECK_EQ_LONG(be->random(be->ctx, nonce, sizeof(nonce)), 0);
 

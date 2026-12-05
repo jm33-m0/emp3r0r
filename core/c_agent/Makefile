@@ -23,14 +23,20 @@
 CC = zig cc
 HOSTCC ?= zig cc
 AR ?= ar
-WARN = -Wall -Wextra -Werror -std=c99
+WARN = -Wall -Wextra -Werror -std=c11
 
 # ---- hosted ABI ------------------------------------------------------------
+# PLATFORM selects the OS backend under src/platform/<platform>. The protocol
+# layer in src/core is identical for every platform; only the backend and the
+# link target change.
+PLATFORM ?= linux
+ARCH ?= amd64
+
+ifeq ($(PLATFORM),linux)
 # ARCH selects the target architecture the hosted agent and library are
 # cross-built for. The names are the operator-facing Go-style names; zig uses
 # its own target spelling, mapped below. Only architectures the hosted agent
 # supports are listed.
-ARCH ?= amd64
 ifeq ($(ARCH),amd64)
   ZIG_ARCH = x86_64
 else ifeq ($(ARCH),386)
@@ -49,9 +55,9 @@ endif
 #   glibc (default) : glibc, dynamically linked and pinned to GLIBC_VERSION.
 #   musl            : musl, dynamically linked against zig's bundled musl.
 # Neither is ever linked statically: the agent loads libcrypto/libcurl at
-# runtime through dynload, which needs a dynamic loader and a /proc/self/maps
-# libc segment. zig's musl default is a static binary (no loader, no dlopen),
-# so the musl target adds -dynamic.
+# runtime through the dep resolver, which needs a dynamic loader and a
+# /proc/self/maps libc segment. zig's musl default is a static binary (no
+# loader, no dlopen), so the musl target adds -dynamic.
 #
 # GLIBC_VERSION pins the oldest glibc ABI to link against; zig then uses its
 # bundled glibc headers/stubs for that version, so the build is host-independent
@@ -60,7 +66,7 @@ endif
 # from <string.h>). It is ignored when LIBC=musl: musl keeps a stable ABI, so
 # the agent runs on any musl host that provides /lib/ld-musl-<arch>.so.1.
 #
-# DYNLOAD_MODE picks which libc symbols dynload resolves at runtime:
+# DYNLOAD_MODE picks which libc symbols the resolver uses at runtime:
 #   libc_dl : __libc_dlopen_mode/__libc_dlsym/__libc_dlclose (glibc < 2.34)
 #   public  : dlopen/dlsym/dlclose (moved into libc.so.6 in glibc 2.34)
 #   auto    : resolve libc_dl, then fall back to the public names
@@ -118,6 +124,30 @@ ifeq ($(ARCH),riscv64)
 endif
 
 HOSTED_CFLAGS = $(HOSTED_TARGET) $(DYNLOAD_MODE_CFLAG)
+PLATFORM_LIBS =
+PLATFORM_LDFLAGS =
+
+else ifeq ($(PLATFORM),windows)
+ifeq ($(ARCH),amd64)
+  ZIG_ARCH = x86_64
+else ifeq ($(ARCH),386)
+  ZIG_ARCH = x86
+else ifeq ($(ARCH),arm64)
+  ZIG_ARCH = aarch64
+else
+  $(error unsupported ARCH=$(ARCH) for PLATFORM=windows; available: amd64, 386, arm64)
+endif
+LIBC = none
+GLIBC_VERSION =
+DYNLOAD_MODE_CFLAG =
+HOSTED_TARGET ?= -target $(ZIG_ARCH)-windows-gnu
+HOSTED_CFLAGS = $(HOSTED_TARGET)
+PLATFORM_LIBS = -ladvapi32 -lws2_32 -liphlpapi -lbcrypt
+PLATFORM_LDFLAGS = -Wl,--gc-sections -s
+
+else
+$(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
+endif
 
 # ---- provider selection ----------------------------------------------------
 # CRYPTO:    openssl (default, system libcrypto via dynload) | mbedtls (vendored)
@@ -125,9 +155,16 @@ HOSTED_CFLAGS = $(HOSTED_TARGET) $(DYNLOAD_MODE_CFLAG)
 # TRANSPORT: libcurl (default, HTTP poll via dynload) | http_raw (raw TCP) |
 #            libssl (raw TCP + TLS via dynload) | tor (SOCKS5 duplex stream) |
 #            transport_<name>.c you add
-CRYPTO ?= openssl
+ifeq ($(PLATFORM),windows)
+# Vendored mbedTLS is self-contained, so a Windows agent needs no libcrypto
+# DLL on the target. OpenSSL stays available with CRYPTO=openssl.
+CRYPTO ?= mbedtls
+else
+# The default agent needs no runtime libraries fetched from the host.
+CRYPTO ?= mbedtls
+endif
 GZIP ?= miniz
-TRANSPORT ?= libcurl
+TRANSPORT ?= http_raw
 
 CRYPTO_SRC = src/crypto/$(CRYPTO).c
 GZIP_SRC = src/gzip/$(GZIP).c
@@ -156,7 +193,7 @@ HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
 # vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
 MBEDTLS_DIR ?= vendor/mbedtls
 MBEDTLS_INC = -I$(MBEDTLS_DIR)/include
-MBEDTLS_CRYPTO_LIB = $(MBEDTLS_DIR)/library/libmbedcrypto.a
+MBEDTLS_CRYPTO_LIB = $(BUILD)/mbedtls/libmbedcrypto.a
 
 # Vendored miniz amalgamation (MIT), compiled only when GZIP=miniz. See
 # vendor/miniz/README.emp3r0r.md.
@@ -165,35 +202,58 @@ MINIZ_DEFS = -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ARCHIVE_WRITING_APIS \
              -DMINIZ_NO_STDIO -DMINIZ_NO_ZLIB_APIS \
              -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
 
-# In-memory module runners. BOF runs Linux relocatable objects through the
-# coffloader_linux dependency; RVVM runs RV32IMA guests through the rvvm_linux
-# dependency. Either can be compiled out; both share the invocation decoder
-# (src/module.c) and the in-memory ELF loader (src/util/elfload.c).
+# In-memory module runners. BOF maps the platform loader dependency
+# (coffloader_linux on Linux, the COFFLoader DLL on Windows); RVVM runs RV32IMA
+# guests through the Linux rvvm_linux dependency. Either can be compiled out.
 #
 # BOF=0/RVVM=0 also drops the `bof`/`rv` console commands and the matching
 # `!custom_module` type; unsupported requests fall through to the normal
-# "unsupported command" reply.
+# "unsupported command" reply. RVVM is always off on Windows: its syscall gate
+# is Linux-only.
 BOF ?= 1
 RVVM ?= 1
+ifeq ($(PLATFORM),windows)
+  RVVM = 0
+endif
+PLATFORM_DIR = src/platform/$(PLATFORM)
 BOF_SRC =
 RVVM_SRC =
-MODULE_SUPPORT_SRC =
+DOH_SRC =
 ifeq ($(BOF),1)
-  BOF_SRC = src/bof.c
+  BOF_SRC = $(PLATFORM_DIR)/bof.c
 endif
 ifeq ($(RVVM),1)
-  RVVM_SRC = src/rvvm.c
-endif
-ifneq ($(filter 1,$(BOF) $(RVVM)),)
-  MODULE_SUPPORT_SRC = src/module.c src/util/elfload.c src/bof_args.c
+  RVVM_SRC = $(PLATFORM_DIR)/rvvm.c
 endif
 
 # DoH is implemented by the raw-socket transports and by libssl (which reuses
 # the raw HTTP helper). libcurl uses its native CURLOPT_DOH_URL support, so the
 # standalone resolver is not linked in that build.
-DOH_SRC ?=
 ifneq ($(TRANSPORT),libcurl)
-  DOH_SRC = src/util/doh.c
+  ifeq ($(PLATFORM),linux)
+    DOH_SRC = $(PLATFORM_DIR)/doh.c
+  endif
+endif
+
+# OS backends. Every platform provides the same files; Linux additionally
+# carries the ELF/loader pair.
+PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
+               $(PLATFORM_DIR)/relay.c $(PLATFORM_DIR)/sysinfo.c \
+               $(PLATFORM_DIR)/stager_iface.c $(PLATFORM_DIR)/agent_identity.c \
+               $(PLATFORM_DIR)/dynload.c
+ifeq ($(PLATFORM),linux)
+  PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c
+endif
+ifeq ($(PLATFORM),windows)
+  PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c
+endif
+
+# Windows provides raw WinSock HTTP and runtime libcurl. TLS and Tor keep
+# their POSIX implementations.
+ifeq ($(PLATFORM),windows)
+  ifneq ($(filter $(TRANSPORT),libssl tor),)
+    $(error TRANSPORT=$(TRANSPORT) is POSIX-only; use TRANSPORT=http_raw or libcurl for PLATFORM=windows)
+  endif
 endif
 
 EXTRA_SRC =
@@ -222,15 +282,17 @@ TINYCBOR_SRC = vendor/tinycbor/cborencoder.c \
                vendor/tinycbor/cborerrorstrings.c \
                vendor/tinycbor/cborvalidation.c
 
-# Protocol layer plus the selected providers. util/strings.c / util/system.c /
-# util/net_utils.c are freestanding-only (they override libc) and are excluded.
-PORTABLE_SRC = src/util/rc4.c src/util/packer.c src/util/dynload.c src/util/dynload_hosted.c \
-               src/util/debug.c src/common.c src/crypto.c \
-               src/messages.c src/agent_info.c src/config.c \
-               src/secureconn.c src/session.c src/memfile.c src/bof_host.c \
-               src/fetch.c \
-               src/sysinfo.c src/agent_identity.c src/stager_iface.c \
-               $(BOF_SRC) $(RVVM_SRC) $(MODULE_SUPPORT_SRC) $(DOH_SRC) \
+# Shared protocol/runtime. The OS backends and the platform loader are added by
+# PLATFORM_SRC/BOF_SRC below, so this list is identical for every platform.
+# Freestanding stager helpers under src/freestanding are never part of the
+# hosted agent.
+CORE_SRC = src/core/common.c src/core/fs.c src/core/crypto.c \
+           src/core/messages.c src/core/agent_info.c src/core/config.c \
+           src/core/secureconn.c src/core/session.c src/core/memfile.c \
+           src/core/bof_host.c src/core/fetch.c src/core/bof_args.c \
+           src/core/module.c src/core/agent_args.c src/core/sysinfo.c
+
+PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
                $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
                $(EXTRA_SRC)
 
@@ -242,14 +304,19 @@ TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV)
 
 BUILD = build
 
-.PHONY: all lib agent so test test-mbedtls vendor-mbedtls fuzz coverage clean
+.PHONY: all lib agent so test test-mbedtls vendor-mbedtls fuzz coverage clean e2e-windows
 
 all: lib
 
 # ---- vendored mbedTLS ------------------------------------------------------
-$(MBEDTLS_CRYPTO_LIB):
+# The archive lives under $(BUILD), so a Linux and a Windows build never reuse
+# each other's objects.
+$(MBEDTLS_CRYPTO_LIB): | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(MAKE) -C $(MBEDTLS_DIR)/library clean
 	$(MAKE) -C $(MBEDTLS_DIR)/library \
-		CC="$(CC) $(HOSTED_TARGET)" libmbedcrypto.a libmbedtls.a
+		CC="$(CC) $(HOSTED_TARGET)" libmbedcrypto.a
+	cp $(MBEDTLS_DIR)/library/libmbedcrypto.a $@
 
 vendor-mbedtls: $(MBEDTLS_CRYPTO_LIB)
 
@@ -262,7 +329,7 @@ $(BUILD):
 $(BUILD)/libagent.a: $(PORTABLE_SRC) $(TINYCBOR_SRC) | $(BUILD)
 	@rm -rf $(BUILD)/lib && mkdir -p $(BUILD)/lib
 	@set -e; for s in $(PORTABLE_SRC) $(TINYCBOR_SRC); do \
-		o=$(BUILD)/lib/$$(basename $$s .c).o; \
+		o=$(BUILD)/lib/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
 		$(CC) $(WARN) -O2 -g $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
 	$(AR) rcs $@ $(BUILD)/lib/*.o
@@ -278,25 +345,20 @@ $(BUILD)/libagent.a: $(PORTABLE_SRC) $(TINYCBOR_SRC) | $(BUILD)
 # startup (it has nothing to decrypt).
 CONFIG_SRC ?=
 
-# The agent links only what it reaches at runtime. rc4, packer and the debug
-# shim are stager/test-only; four of the six vendored tinycbor translation units
-# are never called by the agent. Dropping them by name keeps the binary small
-# even before --gc-sections.
-AGENT_COMMON_SRC = src/agent_args.c src/util/dynload.c src/util/dynload_hosted.c \
-                   src/crypto.c src/messages.c src/common.c \
-                   src/agent_info.c src/config.c src/secureconn.c \
-                   src/session.c src/memfile.c src/bof_host.c src/fetch.c \
-                   src/sysinfo.c \
-                   src/agent_identity.c src/stager_iface.c
+# The agent links only what it reaches at runtime. Freestanding helpers, rc4,
+# packer and the debug shim are stager/test-only; four of the six vendored
+# tinycbor translation units are never called by the agent. Dropping them by
+# name keeps the binary small even before --gc-sections.
+AGENT_COMMON_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC)
 TINYCBOR_MIN_SRC = vendor/tinycbor/cborencoder.c vendor/tinycbor/cborparser.c
 
 AGENT_CONFIG_SRC =
 ifneq ($(strip $(CONFIG_SRC)),)
   AGENT_CONFIG_SRC = $(CONFIG_SRC)
 endif
-AGENT_SRC = $(AGENT_COMMON_SRC) $(BOF_SRC) $(RVVM_SRC) $(MODULE_SUPPORT_SRC) $(DOH_SRC) \
+AGENT_SRC = $(AGENT_COMMON_SRC) \
             $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
-            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) src/agent.c \
+            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) src/core/agent.c \
             $(AGENT_CONFIG_SRC)
 
 # Release flags: shrink for size, one section per function/data so
@@ -308,7 +370,14 @@ AGENT_CFLAGS = -Os -DNDEBUG -DC2_AGENT_ENABLE_BOF=$(BOF) \
                -ffunction-sections -fdata-sections -fno-ident \
                -fno-asynchronous-unwind-tables -fno-unwind-tables \
                -fno-stack-protector -fvisibility=hidden
+ifdef DEBUG
+AGENT_CFLAGS += -DC2_AGENT_TRACE
+endif
+ifeq ($(PLATFORM),windows)
+AGENT_LDFLAGS = $(PLATFORM_LDFLAGS)
+else
 AGENT_LDFLAGS = -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,noexecstack -s
+endif
 # The linker's .comment ident is not needed at runtime. Removing it needs
 # binutils strip; it is best-effort so the build still works without it.
 STRIP ?= strip
@@ -317,9 +386,11 @@ agent: $(BUILD)/agent
 
 $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) $(AGENT_LDFLAGS) \
-	  $(AGENT_SRC) $(EXTRA_LIBS) -o $@
+	  $(AGENT_SRC) $(EXTRA_LIBS) $(PLATFORM_LIBS) -o $@
+ifeq ($(PLATFORM),linux)
 	@command -v $(STRIP) >/dev/null 2>&1 && \
 	  $(STRIP) --remove-section=.comment $@ || true
+endif
 
 # ---- shared object ---------------------------------------------------------
 # The same agent as a PIC ET_DYN, for in-process loading (dlopen/injection) and
@@ -333,12 +404,18 @@ AGENT_SO_CFLAGS = $(AGENT_CFLAGS) -fPIC
 AGENT_SO_LDFLAGS = -shared -Wl,--gc-sections -Wl,--build-id \
                    -Wl,-z,noexecstack -Wl,-u,main -s
 
+ifeq ($(PLATFORM),windows)
+so:
+	$(error `so` is a Linux shared-object target; use PLATFORM=linux)
+else
 so: $(BUILD)/agent.so
 
 $(BUILD)/agent.so: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(CC) $(WARN) $(AGENT_SO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) \
 	  $(AGENT_SO_LDFLAGS) $(AGENT_SRC) $(EXTRA_LIBS) -o $@
+endif
 
+ifeq ($(PLATFORM),linux)
 # ---- unit tests ------------------------------------------------------------
 # test_dynload needs the real dynamic loader and libc, so it is not linked with
 # strings.c (which would override libc's strstr/strcmp). The gzip round-trip
@@ -396,7 +473,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
       $(BUILD)/test_net_parse $(BUILD)/test_dynload $(BUILD)/test_maps \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
-      $(BUILD)/test_sysinfo $(BUILD)/test_module \
+      $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
@@ -407,36 +484,39 @@ test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
 test-mbedtls: vendor-mbedtls $(BUILD)/test_crypto_mbedtls
 	@echo "--- $(BUILD)/test_crypto_mbedtls"; ./$(BUILD)/test_crypto_mbedtls
 
-$(BUILD)/test_strings: tests/test_strings.c src/util/strings.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/util/strings.c -o $@
+$(BUILD)/test_strings: tests/test_strings.c src/freestanding/strings.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/strings.c -o $@
 
-$(BUILD)/test_rc4: tests/test_rc4.c src/util/rc4.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/util/rc4.c -o $@
+$(BUILD)/test_rc4: tests/test_rc4.c src/freestanding/rc4.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/rc4.c -o $@
 
-$(BUILD)/test_packer: tests/test_packer.c src/util/packer.c src/util/strings.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/util/packer.c src/util/strings.c -o $@
+$(BUILD)/test_packer: tests/test_packer.c src/freestanding/packer.c src/freestanding/strings.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/packer.c src/freestanding/strings.c -o $@
 
-$(BUILD)/test_net_parse: tests/test_net_parse.c src/util/net_utils.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/util/net_utils.c -o $@
+$(BUILD)/test_net_parse: tests/test_net_parse.c src/freestanding/net_utils.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/net_utils.c -o $@
 
-$(BUILD)/test_dynload: tests/test_dynload.c src/util/dynload.c src/util/dynload_hosted.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/util/dynload.c src/util/dynload_hosted.c -o $@
+$(BUILD)/test_dynload: tests/test_dynload.c src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
-$(BUILD)/test_maps: tests/test_maps.c tests/test.h src/util/maps.c | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/util/maps.c -o $@
+$(BUILD)/test_maps: tests/test_maps.c tests/test.h src/freestanding/maps.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/maps.c -o $@
 
-C2_TEST_SRC = src/messages.c src/agent_info.c src/config.c \
-              src/crypto.c src/common.c $(TINYCBOR_SRC)
+C2_TEST_SRC = src/core/messages.c src/core/agent_info.c src/core/config.c \
+              src/core/crypto.c src/core/common.c $(TINYCBOR_SRC)
 STUB_SRC = tests/stub_crypto.c
 
-CRYPTO_COMMON_SRC = src/crypto.c src/common.c
+CRYPTO_COMMON_SRC = src/core/crypto.c src/core/common.c
 
 $(BUILD)/test_crypto_openssl: tests/test_crypto.c tests/test.h \
                                   $(CRYPTO_COMMON_SRC) \
                                   src/crypto/openssl.c \
-                                  src/util/dynload.c src/util/dynload_hosted.c | $(BUILD)
+                                  src/platform/linux/os.c src/platform/linux/libload.c \
+                                  src/platform/linux/elfload.c \
+                                  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_crypto.c $(CRYPTO_COMMON_SRC) \
-		src/crypto/openssl.c src/util/dynload.c src/util/dynload_hosted.c -o $@
+		src/crypto/openssl.c src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/elfload.c src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/test_crypto_mbedtls: tests/test_crypto.c tests/test.h \
                                  $(CRYPTO_COMMON_SRC) \
@@ -452,33 +532,63 @@ $(BUILD)/test_auth: tests/test_auth.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 $(BUILD)/test_messages: tests/test_messages.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< $(C2_TEST_SRC) -o $@
 
-$(BUILD)/test_doh: tests/test_doh.c src/util/doh.c src/common.c \
-                   src/util/dynload.c src/util/dynload_hosted.c \
+$(BUILD)/test_doh: tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/core/common.c \
+                   src/platform/linux/libload.c src/platform/linux/elfload.c \
+                   src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                    tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_doh.c src/util/doh.c src/common.c \
-		src/util/dynload.c src/util/dynload_hosted.c -o $@
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/core/common.c \
+		src/platform/linux/libload.c src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/test_agent_info: tests/test_agent_info.c tests/test.h \
-                             src/agent_info.c src/common.c \
+                             src/core/agent_info.c src/core/common.c \
                              $(TINYCBOR_SRC) | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_agent_info.c src/agent_info.c \
-		src/common.c $(TINYCBOR_SRC) -o $@
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_agent_info.c src/core/agent_info.c \
+		src/core/common.c $(TINYCBOR_SRC) -o $@
 
 $(BUILD)/test_config: tests/test_config.c tests/test.h \
-                         src/config.c src/crypto.c src/common.c \
+                         src/core/config.c src/core/crypto.c src/core/common.c \
                          src/crypto/openssl.c \
-                         src/util/dynload.c src/util/dynload_hosted.c \
+                         src/platform/linux/os.c src/platform/linux/libload.c \
+                         src/platform/linux/elfload.c \
+                         src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                          $(TINYCBOR_SRC) | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_config.c src/config.c \
-		src/crypto.c src/common.c src/crypto/openssl.c \
-		src/util/dynload.c src/util/dynload_hosted.c $(TINYCBOR_SRC) -o $@
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_config.c src/core/config.c \
+		src/core/crypto.c src/core/common.c src/crypto/openssl.c \
+		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c $(TINYCBOR_SRC) -o $@
 
-$(BUILD)/test_secureconn: tests/test_secureconn.c src/secureconn.c src/common.c $(STUB_SRC) tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/secureconn.c src/common.c $(STUB_SRC) -o $@
+$(BUILD)/test_sysinfo: tests/test_sysinfo.c tests/test.h src/core/sysinfo.c \
+                         src/platform/linux/sysinfo.c src/platform/linux/os.c \
+                         src/platform/linux/libload.c src/platform/linux/elfload.c \
+                         src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
+                         $(C2_TEST_SRC) | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_sysinfo.c src/core/sysinfo.c \
+		src/platform/linux/sysinfo.c src/platform/linux/os.c \
+		src/platform/linux/libload.c src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
+		$(C2_TEST_SRC) -o $@
+
+$(BUILD)/test_secureconn: tests/test_secureconn.c src/core/secureconn.c src/core/common.c $(STUB_SRC) tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/core/secureconn.c src/core/common.c $(STUB_SRC) -o $@
+
+$(BUILD)/platform_fixture.so: tests/platform_fixture.c | $(BUILD)
+	$(HOSTCC) -shared -fPIC -O2 -nostdlib -o $@ $<
+
+$(BUILD)/test_platform: tests/test_platform.c tests/test.h src/core/fs.c \
+                          src/platform/linux/os.c src/platform/linux/libload.c src/platform/linux/image.c \
+                          src/platform/linux/elfload.c src/platform/linux/dynload.c \
+                          src/platform/linux/dynload_hosted.c \
+                          $(BUILD)/platform_fixture.so | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -DPLATFORM_FIXTURE_PATH='"$(BUILD)/platform_fixture.so"' \
+	  tests/test_platform.c src/core/fs.c src/platform/linux/os.c src/platform/linux/libload.c \
+	  src/platform/linux/image.c src/platform/linux/elfload.c \
+	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/test_gzip: tests/test_gzip.c $(GZIP_SRC) $(EXTRA_SRC) \
-                       src/common.c tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< $(GZIP_SRC) $(EXTRA_SRC) src/common.c -o $@
+                       src/core/common.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< $(GZIP_SRC) $(EXTRA_SRC) src/core/common.c -o $@
 
 $(BUILD)/coffloader_linux.so: $(BOF_MODULE_DIR)/loader_linux.c \
                                    $(BOF_MODULE_DIR)/beacon_compat.c \
@@ -499,15 +609,15 @@ $(BUILD)/hello_linux.o: $(BOF_HELLO_DIR)/hello_linux.c | $(BUILD)
 	cp $(BOF_HELLO_DIR)/hello_linux.o $@
 	$(MAKE) -C $(BOF_HELLO_DIR) clean >/dev/null
 
-$(BUILD)/test_bof: tests/test_bof.c src/bof.c src/bof_args.c src/util/dynload.c \
-                      src/util/elfload.c $(BUILD)/coffloader_linux.so \
+$(BUILD)/test_bof: tests/test_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/dynload.c \
+                      src/platform/linux/elfload.c $(BUILD)/coffloader_linux.so \
                       $(BUILD)/hello_linux.o $(BUILD)/ifunc_bof.o tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
 	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
 	  -DBOF_OBJ_PATH='"$(BUILD)/hello_linux.o"' \
 	  -DBOF_IFUNC_PATH='"$(BUILD)/ifunc_bof.o"' \
-	  tests/test_bof.c src/bof.c src/bof_args.c src/util/dynload.c \
-	  src/util/elfload.c -o $@
+	  tests/test_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/dynload.c \
+	  src/platform/linux/elfload.c -o $@
 
 $(BUILD)/get_file.o: $(XFER_BOF_DIR)/file_transfer_bof.c | $(BUILD)
 	$(MAKE) -C $(XFER_BOF_DIR) get_file.o >/dev/null
@@ -526,9 +636,9 @@ $(BUILD)/get_file.rv: $(BUILD)/get_file.rv.o $(RVVM_GUEST_DIR)/main.c \
 	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
 	  $< -femit-bin=$@
 
-$(BUILD)/test_file_transfer_bof: tests/test_file_transfer_bof.c src/bof.c \
-                                 src/bof_args.c src/rvvm.c src/util/dynload.c \
-                                 src/util/elfload.c $(BUILD)/coffloader_linux.so \
+$(BUILD)/test_file_transfer_bof: tests/test_file_transfer_bof.c src/platform/linux/bof.c \
+                                 src/core/bof_args.c src/platform/linux/rvvm.c src/platform/linux/image.c src/platform/linux/dynload.c \
+                                 src/platform/linux/elfload.c $(BUILD)/coffloader_linux.so \
                                  $(BUILD)/rvvm_linux.so $(BUILD)/get_file.o \
                                  $(BUILD)/get_file.rv tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
@@ -536,8 +646,22 @@ $(BUILD)/test_file_transfer_bof: tests/test_file_transfer_bof.c src/bof.c \
 	  -DBOF_GET_PATH='"$(BUILD)/get_file.o"' \
 	  -DRVVM_LOADER_PATH='"$(BUILD)/rvvm_linux.so"' \
 	  -DRV_GET_PATH='"$(BUILD)/get_file.rv"' \
-	  tests/test_file_transfer_bof.c src/bof.c src/bof_args.c src/rvvm.c \
-	  src/util/dynload.c src/util/elfload.c -o $@
+	  tests/test_file_transfer_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/rvvm.c \
+	  src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
+
+$(BUILD)/exec.o: $(EXEC_BOF_DIR)/exec.c | $(BUILD)
+	$(MAKE) -C $(EXEC_BOF_DIR) exec.o >/dev/null
+	cp $(EXEC_BOF_DIR)/exec.o $@
+	$(MAKE) -C $(EXEC_BOF_DIR) clean >/dev/null
+
+$(BUILD)/test_exec_bof: tests/test_exec_bof.c src/platform/linux/bof.c \
+                         src/core/bof_args.c src/platform/linux/image.c \
+                         src/platform/linux/dynload.c src/platform/linux/elfload.c \
+                         $(BUILD)/coffloader_linux.so $(BUILD)/exec.o tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) \
+	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
+	  -DEXEC_BOF_PATH='"$(BUILD)/exec.o"' \
+	  tests/test_exec_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
 $(BUILD)/socks5.o: $(SOCKS5_BOF_DIR)/socks5.c | $(BUILD)
 	$(MAKE) -C $(SOCKS5_BOF_DIR) socks5.o >/dev/null
@@ -556,8 +680,9 @@ $(BUILD)/socks5.rv: $(BUILD)/socks5.rv.o $(RVVM_GUEST_DIR)/main.c \
 	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
 	  $< -femit-bin=$@
 
-$(BUILD)/test_socks5_bof: tests/test_socks5_bof.c src/bof.c src/bof_args.c \
-                          src/rvvm.c src/util/dynload.c src/util/elfload.c \
+$(BUILD)/test_socks5_bof: tests/test_socks5_bof.c src/platform/linux/bof.c src/core/bof_args.c \
+                          src/platform/linux/image.c src/platform/linux/rvvm.c \
+                          src/platform/linux/dynload.c src/platform/linux/elfload.c \
                           $(BUILD)/coffloader_linux.so $(BUILD)/rvvm_linux.so \
                           $(BUILD)/socks5.o $(BUILD)/socks5.rv tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
@@ -565,120 +690,10 @@ $(BUILD)/test_socks5_bof: tests/test_socks5_bof.c src/bof.c src/bof_args.c \
 	  -DBOF_SOCKS5_PATH='"$(BUILD)/socks5.o"' \
 	  -DRVVM_LOADER_PATH='"$(BUILD)/rvvm_linux.so"' \
 	  -DRV_SOCKS5_PATH='"$(BUILD)/socks5.rv"' \
-	  tests/test_socks5_bof.c src/bof.c src/bof_args.c src/rvvm.c \
-	  src/util/dynload.c src/util/elfload.c -o $@
+	  tests/test_socks5_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/rvvm.c \
+	  src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
-$(BUILD)/exec.o: $(EXEC_BOF_DIR)/exec.c | $(BUILD)
-	$(MAKE) -C $(EXEC_BOF_DIR) exec.o >/dev/null
-	cp $(EXEC_BOF_DIR)/exec.o $@
-	$(MAKE) -C $(EXEC_BOF_DIR) clean >/dev/null
 
-$(BUILD)/exec.rv.o: $(EXEC_BOF_DIR)/exec.c | $(BUILD)
-	$(MAKE) -C $(EXEC_BOF_DIR) exec.rv.o >/dev/null
-	cp $(EXEC_BOF_DIR)/exec.rv.o $@
-	$(MAKE) -C $(EXEC_BOF_DIR) clean >/dev/null
-
-$(BUILD)/exec.rv: $(BUILD)/exec.rv.o $(RVVM_GUEST_DIR)/main.c \
-                  $(RVVM_GUEST_DIR)/guest.ld | $(BUILD)
-	$(ZIG) build-exe -target riscv32-linux-musl -mcpu=generic_rv32+a \
-	  -static -O ReleaseSmall -fno-entry -fstrip -lc \
-	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
-	  $< -femit-bin=$@
-
-$(BUILD)/test_exec_bof: tests/test_exec_bof.c src/bof.c src/bof_args.c \
-                        src/rvvm.c src/util/dynload.c src/util/elfload.c \
-                        $(BUILD)/coffloader_linux.so $(BUILD)/rvvm_linux.so \
-                        $(BUILD)/exec.o $(BUILD)/exec.rv tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) \
-	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
-	  -DBOF_EXEC_PATH='"$(BUILD)/exec.o"' \
-	  -DRVVM_LOADER_PATH='"$(BUILD)/rvvm_linux.so"' \
-	  -DRV_EXEC_PATH='"$(BUILD)/exec.rv"' \
-	  tests/test_exec_bof.c src/bof.c src/bof_args.c src/rvvm.c \
-	  src/util/dynload.c src/util/elfload.c -o $@
-
-$(BUILD)/test_elfload: tests/test_elfload.c src/util/elfload.c \
-                          src/util/dynload.c $(BUILD)/coffloader_linux.so \
-                          $(BUILD)/faulty_ctor.so tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) \
-	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
-	  -DFAULTY_CTOR_PATH='"$(BUILD)/faulty_ctor.so"' \
-	  tests/test_elfload.c src/util/elfload.c src/util/dynload.c -o $@
-
-# Deliberately faulting constructor, for the loader crash-guard regression test.
-# -nostdlib keeps the image free of undefined crt symbols the loader would have
-# to resolve before it can reach the constructor.
-$(BUILD)/faulty_ctor.so: tests/faulty_ctor.c | $(BUILD)
-	$(HOSTCC) -shared -fPIC -O0 -nostdlib -o $@ $<
-
-$(BUILD)/rvvm_linux.so: $(RVVM_MODULE_DIR)/rvvm.c | $(BUILD)
-	$(MAKE) -C $(RVVM_MODULE_DIR) >/dev/null
-	cp $(RVVM_MODULE_DIR)/rvvm_linux.so $@
-	$(MAKE) -C $(RVVM_MODULE_DIR) clean >/dev/null
-
-# Each guest source builds to an RV32 ET_REL object, and any of those objects
-# can be linked with the guest entry shim into a static musl executable.
-$(BUILD)/rv_%.o: $(RVVM_MODULE_DIR)/tests/guests/%.c | $(BUILD)
-	$(ZIG) cc $(RVVM_BOF_CFLAGS) -c -o $@ $<
-
-$(BUILD)/rv_%_exec: $(BUILD)/rv_%.o $(RVVM_GUEST_DIR)/main.c \
-                    $(RVVM_GUEST_DIR)/guest.ld | $(BUILD)
-	$(ZIG) build-exe -target riscv32-linux-musl -mcpu=generic_rv32+a \
-	  -static -O ReleaseSmall -fno-entry -fstrip -lc \
-	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
-	  $< -femit-bin=$@
-
-$(BUILD)/test_rvvm: tests/test_rvvm.c $(BUILD)/rvvm_linux.so \
-                      $(RVVM_BOF_GUESTS) tests/test.h include/rvvm_abi.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) \
-	  -DRVVM_MODULE_PATH='"$(BUILD)/rvvm_linux.so"' \
-	  -DRVVM_BOF_EXEC_PATH='"$(BUILD)/rv_bof_exec"' \
-	  -DRVVM_BOF_SPAM_EXEC_PATH='"$(BUILD)/rv_bof_spam_exec"' \
-	  -DRVVM_BOF_TIME_EXEC_PATH='"$(BUILD)/rv_bof_time_exec"' \
-	  -DRVVM_BOF_NET_EXEC_PATH='"$(BUILD)/rv_bof_net_exec"' \
-	  -DRVVM_BOF_LOCK_EXEC_PATH='"$(BUILD)/rv_bof_lock_exec"' \
-	  -DRVVM_BOF_IOV_EXEC_PATH='"$(BUILD)/rv_bof_iov_exec"' \
-	  -DRVVM_BOF_BOUNDS_EXEC_PATH='"$(BUILD)/rv_bof_bounds_exec"' \
-	  -DRVVM_BOF_RANDOM_EXEC_PATH='"$(BUILD)/rv_bof_random_exec"' \
-	  tests/test_rvvm.c src/util/elfload.c src/util/dynload.c \
-	  src/util/dynload_hosted.c -o $@
-
-$(BUILD)/test_module: tests/test_module.c tests/test.h \
-                       src/module.c src/common.c \
-                       $(TINYCBOR_SRC) | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_module.c src/module.c \
-		src/common.c $(TINYCBOR_SRC) -o $@
-
-$(BUILD)/test_memfile: tests/test_memfile.c tests/test.h \
-                          src/memfile.c $(GZIP_SRC) $(EXTRA_SRC) \
-                          src/crypto.c src/common.c \
-                          src/crypto/openssl.c \
-                          src/util/dynload.c src/util/dynload_hosted.c | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_memfile.c src/memfile.c \
-		$(GZIP_SRC) $(EXTRA_SRC) src/crypto.c src/common.c \
-		src/crypto/openssl.c src/util/dynload.c src/util/dynload_hosted.c -o $@
-
-$(BUILD)/test_identity: tests/test_identity.c tests/test.h src/agent_identity.c \
-                         $(STUB_SRC) | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) -Itests tests/test_identity.c src/agent_identity.c \
-		$(STUB_SRC) -o $@
-
-$(BUILD)/test_stager_iface: tests/test_stager_iface.c tests/test.h \
-                              src/stager_iface.c | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_stager_iface.c src/stager_iface.c -o $@
-
-$(BUILD)/test_sysinfo: tests/test_sysinfo.c tests/test.h \
-                          src/sysinfo.c src/memfile.c \
-                          src/messages.c src/agent_info.c \
-                          src/crypto.c src/common.c $(GZIP_SRC) \
-                          $(EXTRA_SRC) src/crypto/openssl.c \
-                          src/util/dynload.c src/util/dynload_hosted.c \
-                          $(TINYCBOR_SRC) | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_sysinfo.c src/sysinfo.c \
-		src/memfile.c src/messages.c src/agent_info.c \
-		src/crypto.c src/common.c $(GZIP_SRC) $(EXTRA_SRC) \
-		src/crypto/openssl.c src/util/dynload.c src/util/dynload_hosted.c \
-		$(TINYCBOR_SRC) -o $@
 
 # ---- fuzzing ---------------------------------------------------------------
 # Coverage-guided fuzzing with libFuzzer is the primary mode:
@@ -724,7 +739,7 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(GZIP_FUZZ) $(BOF_FUZZ) $(RVVM_FUZZ) $(BUILD)/fuzz_dynload $(BUILD)/fuzz_maps \
       $(BUILD)/fuzz_mask_maps $(BUILD)/fuzz_mask_ranges \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
-      $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_lzss
+      $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -734,14 +749,14 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
 	    FUZZ_CRASH=$(BUILD)/crash/$$name.bin ./$$t $(FUZZ_ARGS) $(FUZZ_INPUTS); \
 	done
 
-$(BUILD)/fuzz_rc4: fuzz/fuzz_rc4.c $(FUZZ_DRIVER) src/util/rc4.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/util/rc4.c -o $@
+$(BUILD)/fuzz_rc4: fuzz/fuzz_rc4.c $(FUZZ_DRIVER) src/freestanding/rc4.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/freestanding/rc4.c -o $@
 
-$(BUILD)/fuzz_packer: fuzz/fuzz_packer.c $(FUZZ_DRIVER) src/util/packer.c src/util/strings.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/util/packer.c src/util/strings.c -o $@
+$(BUILD)/fuzz_packer: fuzz/fuzz_packer.c $(FUZZ_DRIVER) src/freestanding/packer.c src/freestanding/strings.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/freestanding/packer.c src/freestanding/strings.c -o $@
 
-$(BUILD)/fuzz_inet_aton: fuzz/fuzz_inet_aton.c $(FUZZ_DRIVER) src/util/net_utils.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/util/net_utils.c -o $@
+$(BUILD)/fuzz_inet_aton: fuzz/fuzz_inet_aton.c $(FUZZ_DRIVER) src/freestanding/net_utils.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/freestanding/net_utils.c -o $@
 
 $(BUILD)/fuzz_messages: fuzz/fuzz_messages.c $(FUZZ_DRIVER) $(C2_TEST_SRC) fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) $(C2_TEST_SRC) -o $@
@@ -753,32 +768,32 @@ $(BUILD)/fuzz_config: fuzz/fuzz_config.c $(FUZZ_DRIVER) $(C2_TEST_SRC) fuzz/fuzz
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) $(C2_TEST_SRC) -o $@
 
 $(BUILD)/fuzz_config_decrypt: fuzz/fuzz_config_decrypt.c $(FUZZ_DRIVER) \
-                               src/config.c src/crypto.c src/common.c \
+                               src/core/config.c src/core/crypto.c src/core/common.c \
                                $(STUB_SRC) $(TINYCBOR_SRC) fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) src/config.c \
-		src/crypto.c src/common.c $(STUB_SRC) $(TINYCBOR_SRC) -o $@
+	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) src/core/config.c \
+		src/core/crypto.c src/core/common.c $(STUB_SRC) $(TINYCBOR_SRC) -o $@
 
 $(BUILD)/fuzz_session: fuzz/fuzz_session.c $(FUZZ_DRIVER) $(C2_TEST_SRC) \
-                       src/session.c src/secureconn.c $(GZIP_SRC) $(EXTRA_SRC) \
+                       src/core/session.c src/core/secureconn.c $(GZIP_SRC) $(EXTRA_SRC) \
                        $(STUB_SRC) fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) $(C2_TEST_SRC) \
-		src/session.c src/secureconn.c $(GZIP_SRC) $(EXTRA_SRC) \
+		src/core/session.c src/core/secureconn.c $(GZIP_SRC) $(EXTRA_SRC) \
 		$(STUB_SRC) -o $@
 
 $(BUILD)/fuzz_command_args: fuzz/fuzz_command_args.c $(FUZZ_DRIVER) \
-                            src/agent_args.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/agent_args.c -o $@
+                            src/core/agent_args.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/core/agent_args.c -o $@
 
 $(BUILD)/fuzz_http_poll: fuzz/fuzz_http_poll.c $(FUZZ_DRIVER) \
-                         src/transport/http_poll.c src/common.c \
+                         src/transport/http_poll.c src/core/common.c \
                          fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/transport $< $(FUZZ_DRIVER) \
-		src/transport/http_poll.c src/common.c -o $@
+		src/transport/http_poll.c src/core/common.c -o $@
 
 $(BUILD)/fuzz_secureconn: fuzz/fuzz_secureconn.c $(FUZZ_DRIVER) $(STUB_SRC) \
-                         src/secureconn.c src/common.c fuzz/fuzz_common.h | $(BUILD)
+                         src/core/secureconn.c src/core/common.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) $(STUB_SRC) \
-		src/secureconn.c src/common.c -o $@
+		src/core/secureconn.c src/core/common.c -o $@
 
 $(BUILD)/fuzz_text: fuzz/fuzz_text.c $(FUZZ_DRIVER) $(C2_TEST_SRC) fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) $(C2_TEST_SRC) -o $@
@@ -787,22 +802,22 @@ $(BUILD)/fuzz_encdec: fuzz/fuzz_encdec.c $(FUZZ_DRIVER) $(C2_TEST_SRC) fuzz/fuzz
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) $(C2_TEST_SRC) -o $@
 
 $(BUILD)/fuzz_gzip: fuzz/fuzz_gzip.c $(FUZZ_DRIVER) $(GZIP_SRC) $(EXTRA_SRC) \
-                    src/common.c fuzz/fuzz_common.h | $(BUILD)
+                    src/core/common.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) $(GZIP_SRC) $(EXTRA_SRC) \
-		src/common.c -o $@
+		src/core/common.c -o $@
 
-$(BUILD)/fuzz_memfile: fuzz/fuzz_memfile.c $(FUZZ_DRIVER) src/memfile.c \
-                       $(GZIP_SRC) $(EXTRA_SRC) src/crypto.c \
-                       src/common.c $(STUB_SRC) fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) src/memfile.c \
-		$(GZIP_SRC) $(EXTRA_SRC) src/crypto.c src/common.c $(STUB_SRC) -o $@
+$(BUILD)/fuzz_memfile: fuzz/fuzz_memfile.c $(FUZZ_DRIVER) src/core/memfile.c \
+                       $(GZIP_SRC) $(EXTRA_SRC) src/core/crypto.c \
+                       src/core/common.c $(STUB_SRC) fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) src/core/memfile.c \
+		$(GZIP_SRC) $(EXTRA_SRC) src/core/crypto.c src/core/common.c $(STUB_SRC) -o $@
 
-$(BUILD)/fuzz_bof: fuzz/fuzz_bof.c $(FUZZ_DRIVER) src/bof.c \
-                   src/util/dynload.c src/util/elfload.c \
+$(BUILD)/fuzz_bof: fuzz/fuzz_bof.c $(FUZZ_DRIVER) src/platform/linux/bof.c \
+                   src/platform/linux/image.c src/platform/linux/dynload.c src/platform/linux/elfload.c \
                    $(BUILD)/coffloader_linux.so fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -DELFLOAD_NO_EXEC \
 		-DFUZZ_BOF_LOADER='"$(BUILD)/coffloader_linux.so"' \
-		$< $(FUZZ_DRIVER) src/bof.c src/util/dynload.c src/util/elfload.c -o $@
+		$< $(FUZZ_DRIVER) src/platform/linux/bof.c src/platform/linux/image.c src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
 $(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c \
                     $(BUILD)/rv_bof_exec fuzz/fuzz_common.h include/rvvm_abi.h \
@@ -812,40 +827,44 @@ $(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c \
 	  -DRVVM_SEED='"$(BUILD)/rv_bof_exec"' \
 	  $< $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c -o $@
 
-$(BUILD)/fuzz_dynload: fuzz/fuzz_dynload.c $(FUZZ_DRIVER) src/util/dynload.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/util/dynload.c -o $@
+$(BUILD)/fuzz_dynload: fuzz/fuzz_dynload.c $(FUZZ_DRIVER) src/platform/linux/dynload.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/platform/linux/dynload.c -o $@
 
-$(BUILD)/fuzz_maps: fuzz/fuzz_maps.c $(FUZZ_DRIVER) src/util/dynload.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/util/dynload.c -o $@
+$(BUILD)/fuzz_maps: fuzz/fuzz_maps.c $(FUZZ_DRIVER) src/platform/linux/dynload.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/platform/linux/dynload.c -o $@
 
-$(BUILD)/fuzz_mask_maps: fuzz/fuzz_mask_maps.c $(FUZZ_DRIVER) src/util/maps.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/util/maps.c -o $@
+$(BUILD)/fuzz_mask_maps: fuzz/fuzz_mask_maps.c $(FUZZ_DRIVER) src/freestanding/maps.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/freestanding/maps.c -o $@
 
 $(BUILD)/fuzz_mask_ranges: fuzz/fuzz_mask_ranges.c $(FUZZ_DRIVER) \
                            ../modules/stager_linux/mask_ranges.h fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -I../modules/stager_linux $< $(FUZZ_DRIVER) -o $@
 
-$(BUILD)/fuzz_module: fuzz/fuzz_module.c $(FUZZ_DRIVER) src/module.c \
-                      src/common.c $(TINYCBOR_SRC) fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/module.c \
-		src/common.c $(TINYCBOR_SRC) -o $@
+$(BUILD)/fuzz_module: fuzz/fuzz_module.c $(FUZZ_DRIVER) src/core/module.c \
+                      src/core/common.c $(TINYCBOR_SRC) fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/core/module.c \
+		src/core/common.c $(TINYCBOR_SRC) -o $@
 
-$(BUILD)/fuzz_strings: fuzz/fuzz_strings.c $(FUZZ_DRIVER) src/util/strings.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/util/strings.c -o $@
+$(BUILD)/fuzz_strings: fuzz/fuzz_strings.c $(FUZZ_DRIVER) src/freestanding/strings.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/freestanding/strings.c -o $@
 
-$(BUILD)/fuzz_doh: fuzz/fuzz_doh.c $(FUZZ_DRIVER) src/util/doh.c \
-                  src/util/dynload.c src/util/dynload_hosted.c \
+$(BUILD)/fuzz_doh: fuzz/fuzz_doh.c $(FUZZ_DRIVER) src/platform/linux/doh.c \
+                  src/platform/linux/libload.c src/platform/linux/elfload.c \
+                  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                   fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -DDOH_FUZZ $< $(FUZZ_DRIVER) \
-		src/util/doh.c src/util/dynload.c src/util/dynload_hosted.c -o $@
+		src/platform/linux/doh.c src/platform/linux/libload.c src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/fuzz_http_raw: fuzz/fuzz_http_raw.c $(FUZZ_DRIVER) \
-                        src/transport/transport_http_raw.c src/util/doh.c \
-                        src/util/dynload.c src/util/dynload_hosted.c \
+                        src/transport/transport_http_raw.c src/platform/linux/doh.c \
+                        src/platform/linux/libload.c src/platform/linux/elfload.c \
+                        src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                         fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -DHTTP_RAW_FUZZ -Isrc/transport $< $(FUZZ_DRIVER) \
-		src/transport/transport_http_raw.c src/util/doh.c \
-		src/util/dynload.c src/util/dynload_hosted.c -o $@
+		src/transport/transport_http_raw.c src/platform/linux/doh.c \
+		src/platform/linux/libload.c src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/fuzz_lzss: fuzz/fuzz_lzss.c $(FUZZ_DRIVER) \
                     ../modules/stager_linux/lzss.h fuzz/fuzz_common.h | $(BUILD)
@@ -853,10 +872,65 @@ $(BUILD)/fuzz_lzss: fuzz/fuzz_lzss.c $(FUZZ_DRIVER) \
 
 # The image is untrusted, so the fuzz build records (rather than runs)
 # image-supplied constructors and IFUNC/IRELATIVE resolvers.
-$(BUILD)/fuzz_elfload: fuzz/fuzz_elfload.c $(FUZZ_DRIVER) src/util/elfload.c \
-                       src/util/dynload.c fuzz/fuzz_common.h | $(BUILD)
+$(BUILD)/fuzz_elfload: fuzz/fuzz_elfload.c $(FUZZ_DRIVER) src/platform/linux/elfload.c \
+                       src/platform/linux/dynload.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -DELFLOAD_NO_EXEC $< $(FUZZ_DRIVER) \
-		src/util/elfload.c src/util/dynload.c -o $@
+		src/platform/linux/elfload.c src/platform/linux/dynload.c -o $@
+
+
+$(BUILD)/fuzz_image: fuzz/fuzz_image.c $(FUZZ_DRIVER) src/platform/linux/image.c \
+                     src/core/common.c fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Iinclude $< $(FUZZ_DRIVER) \
+		src/platform/linux/image.c src/core/common.c -o $@
+
+# ---- Windows guest e2e -----------------------------------------------------
+# Build the real PE loader and COFFLoader runner for x86_64-windows and run
+# them in the LitterBox guest over SSH. The full C2 e2e lives in the Go test
+# TestCAgentWindowsEndToEnd and drives this guest through a C2 check-in.
+WINDOWS_GUEST ?= litterbox-vm
+WINDOWS_STAGE ?= C:/LitterBox/emp-debug
+WINDOWS_SSH ?= ssh -F $(HOME)/.ssh/config -o BatchMode=yes
+WINDOWS_SCP ?= scp -F $(HOME)/.ssh/config -o BatchMode=yes
+WIN_BUILD = $(BUILD)/windows
+
+$(WIN_BUILD)/win_bof.o: tests/windows/win_bof.c | $(BUILD)
+	@mkdir -p $(WIN_BUILD)
+	$(CC) -target x86_64-windows-gnu -c -O2 -fno-stack-protector \
+	  -fno-asynchronous-unwind-tables -fno-unwind-tables \
+	  -I../modules/coffloader $< -o $@
+
+$(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
+                                src/platform/windows/image.c \
+                                src/platform/windows/dynload.c \
+                                src/platform/windows/bof.c \
+                                src/platform/windows/os.c \
+                                src/platform/windows/relay.c \
+                                src/platform/windows/ndll.c \
+                                src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c | $(BUILD)
+	@mkdir -p $(WIN_BUILD)
+	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include \
+	  tests/windows/win_bof_e2e.c src/platform/windows/image.c \
+	  src/platform/windows/dynload.c src/platform/windows/bof.c \
+	  src/platform/windows/os.c src/platform/windows/relay.c \
+	  src/platform/windows/ndll.c \
+	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
+	  -ladvapi32 -lws2_32 -lbcrypt -o $@
+
+e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
+	@test -f ../modules/coffloader/COFFLoader.x64.dll || \
+	  (echo "missing ../modules/coffloader/COFFLoader.x64.dll" && exit 1)
+	$(WINDOWS_SSH) $(WINDOWS_GUEST) 'New-Item -ItemType Directory -Force -Path "$(WINDOWS_STAGE)" | Out-Null'
+	$(WINDOWS_SCP) $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o \
+	  ../modules/coffloader/COFFLoader.x64.dll \
+	  $(WINDOWS_GUEST):$(WINDOWS_STAGE)/
+	$(WINDOWS_SSH) $(WINDOWS_GUEST) '& "$(WINDOWS_STAGE)/win_bof_e2e.exe" "$(WINDOWS_STAGE)/COFFLoader.x64.dll" "$(WINDOWS_STAGE)/win_bof.o"; exit $$LASTEXITCODE'
+
+endif # PLATFORM=linux test/fuzz/coverage
+
+ifeq ($(PLATFORM),windows)
+test fuzz:
+	$(error PLATFORM=windows has no host test target; cross-build with `make agent PLATFORM=windows`)
+endif
 
 # ---- coverage --------------------------------------------------------------
 # `make coverage` rebuilds the unit tests with gcov (sanitizers off) and prints

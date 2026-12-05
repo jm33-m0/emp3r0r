@@ -1,4 +1,4 @@
-#include "util/doh.h"
+#include "platform/linux/doh.h"
 
 #include "fuzz_common.h"
 

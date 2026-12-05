@@ -29,6 +29,8 @@
 #include "common.h"
 #include "crypto.h"
 
+#include <stdatomic.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -89,7 +91,7 @@ typedef struct {
 
   /* Set by c2_secureconn_abort from another thread: the next read returns 0
    * (clean EOF) so a relay worker blocked in read() can be torn down. */
-  int abort;
+  atomic_int abort;
 } c2_secureconn;
 
 /* Initialise a SecureConn over an already-open raw stream, using `key`. */

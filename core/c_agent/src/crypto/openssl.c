@@ -1,7 +1,7 @@
 /*
  * openssl.c — c2_crypto_backend over the system libcrypto.
  *
- * Every symbol is resolved at runtime through dynload.h, so the agent neither
+ * Every symbol is resolved at runtime through the platform dependency resolver, so the agent neither
  * links against libcrypto nor needs its headers at build time. Only the stable,
  * public OpenSSL ABI is used (EVP for AES-GCM/HMAC/PBKDF2, the EC/ECDSA
  * primitives for P-256). libcrypto.so.3 (OpenSSL 3.x), libcrypto.so.1.1 and
@@ -14,7 +14,7 @@
 
 #include "crypto.h"
 
-#include "util/dynload.h"
+#include "platform.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -41,8 +41,7 @@ typedef struct bn_ctx_st BN_CTX;
 typedef struct ecdsa_sig_st ECDSA_SIG;
 
 typedef struct {
-  dynload dl;
-  void *handle;
+  c2_lib lib;
 
   int (*RAND_bytes)(unsigned char *, int);
   unsigned char *(*SHA256)(const unsigned char *, size_t, unsigned char *);
@@ -121,7 +120,7 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 
 static void *sym(openssl_ctx *c, const char *name) {
-  return dynload_sym(&c->dl, c->handle, name);
+  return c2_lib_sym(&c->lib, name);
 }
 
 #define LOAD(field, name)                                                      \
@@ -679,32 +678,27 @@ fail:
 /* ------------------------------------------------------------------------- */
 
 c2_crypto_backend *c2_crypto_open(void) {
-  static const char *names[] = {"libcrypto.so.3",
-                                "libcrypto.so.1.1",
-                                "libcrypto.so.10",
-                                "libcrypto.so.1.0.0",
-                                "libcrypto.so.1.0.2",
-                                "libcrypto.so",
-                                NULL};
+  static const char *names[] = {
+      "libcrypto.so.3",      "libcrypto.so.1.1",   "libcrypto.so.10",
+      "libcrypto.so.1.0.0",  "libcrypto.so.1.0.2", "libcrypto.so",
+      "libcrypto-3-x64.dll", "libcrypto-3.dll",    "libcrypto-1_1-x64.dll",
+      "libcrypto-1_1.dll",   "libcrypto.dll",      NULL};
   openssl_ctx *c = (openssl_ctx *)calloc(1, sizeof(*c));
   if (c == NULL)
     return NULL;
-  dynload_reset(&c->dl);
   for (size_t i = 0; names[i] != NULL; i++) {
-    c->handle = dynload_open(&c->dl, names[i], RTLD_LAZY | RTLD_LOCAL);
-    if (c->handle != NULL)
+    if (c2_lib_open(&c->lib, names[i]) == 0)
       break;
   }
-  if (c->handle == NULL || load_symbols(c) != 0) {
-    if (c->handle)
-      dynload_close(&c->dl, c->handle);
+  if (c->lib.handle == NULL || load_symbols(c) != 0) {
+    c2_lib_close(&c->lib);
     free(c);
     return NULL;
   }
 
   c2_crypto_backend *be = (c2_crypto_backend *)calloc(1, sizeof(*be));
   if (be == NULL) {
-    dynload_close(&c->dl, c->handle);
+    c2_lib_close(&c->lib);
     free(c);
     return NULL;
   }
@@ -732,8 +726,7 @@ void c2_crypto_close(c2_crypto_backend *be) {
     return;
   openssl_ctx *c = (openssl_ctx *)be->ctx;
   if (c != NULL) {
-    if (c->handle != NULL)
-      dynload_close(&c->dl, c->handle);
+    c2_lib_close(&c->lib);
     c2_secure_zero(c, sizeof(*c));
     free(c);
   }

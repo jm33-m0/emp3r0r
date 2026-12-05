@@ -55,7 +55,17 @@ static int mb_drbg_random(void *ctx, unsigned char *out, size_t len) {
 
 static int mb_random(void *vctx, uint8_t *buf, size_t len) {
   mbedtls_ctx *c = (mbedtls_ctx *)vctx;
-  return mb_drbg_random(&c->drbg, buf, len) == 0 ? 0 : -1;
+  /* CTR_DRBG rejects a single request over its maximum request size; the
+   * secureconn padding length is attacker-independent but can be several KiB. */
+  while (len > 0) {
+    size_t n =
+        len < MBEDTLS_CTR_DRBG_MAX_REQUEST ? len : MBEDTLS_CTR_DRBG_MAX_REQUEST;
+    if (mb_drbg_random(&c->drbg, buf, n) != 0)
+      return -1;
+    buf += n;
+    len -= n;
+  }
+  return 0;
 }
 
 static int mb_sha256(void *vctx, const uint8_t *data, size_t len,

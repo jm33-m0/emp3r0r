@@ -5,7 +5,7 @@ CompileFlags:
   Remove: [-target]
 
 # Do not let the LSP rewrite includes: the C tree relies on the current include
-# order and on freestanding overrides in src/util.
+# order and on freestanding overrides in src/freestanding.
 Diagnostics:
   UnusedIncludes: None
 

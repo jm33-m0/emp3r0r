@@ -43,7 +43,9 @@ static c2_status sb_puts(c2_sb *s, c2_str v) {
   return sb_put(s, v.ptr, v.len);
 }
 
-static c2_status sb_putc(c2_sb *s, char c) { return sb_put(s, &c, 1); }
+static c2_status sb_putc(c2_sb *s, char c) {
+  return sb_put(s, &c, 1);
+}
 
 static c2_status sb_put_i64(c2_sb *s, int64_t v) {
   char tmp[20];
@@ -82,7 +84,7 @@ c2_status c2_auth_canonical(c2_str agent_uuid, int64_t timestamp, c2_str nonce,
     return C2_ERR_ARG;
 
   /* Reserve one byte for the trailing NUL. */
-  c2_sb sb = { out, out_cap - 1, 0 };
+  c2_sb sb = {out, out_cap - 1, 0};
   c2_status st;
   if ((st = sb_puts(&sb, agent_uuid)) != C2_OK)
     return st;

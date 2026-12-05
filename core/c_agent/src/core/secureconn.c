@@ -15,7 +15,20 @@
 
 #include "util/strings.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+
+#ifdef C2_AGENT_TRACE
+#define SC_TRACE(...)                                                          \
+  do {                                                                         \
+    fprintf(stderr, __VA_ARGS__);                                              \
+    fflush(stderr);                                                            \
+  } while (0)
+#else
+#define SC_TRACE(...)                                                          \
+  do {                                                                         \
+  } while (0)
+#endif
 
 /* Read exactly len bytes. *clean_eof is set only when the stream ended before
  * any byte of this read; a partial read is an error. *idle (when non-NULL) is
@@ -103,7 +116,7 @@ void c2_secureconn_init(c2_secureconn *sc, const c2_crypto_backend *be,
   sc->rxlen = 0;
   sc->rxoff = 0;
   sc->rx_owned = 0;
-  sc->abort = 0;
+  atomic_init(&sc->abort, 0);
 }
 
 void c2_secureconn_set_key(c2_secureconn *sc,
@@ -145,7 +158,7 @@ c2_status c2_secureconn_set_timeout(c2_secureconn *sc, int seconds) {
 void c2_secureconn_abort(c2_secureconn *sc) {
   if (sc == NULL)
     return;
-  __atomic_store_n(&sc->abort, 1, __ATOMIC_RELAXED);
+  atomic_store_explicit(&sc->abort, 1, memory_order_relaxed);
 }
 
 void c2_secureconn_close(c2_secureconn *sc) {
@@ -194,8 +207,10 @@ c2_status c2_secureconn_encode_frame(c2_secureconn *sc, const uint8_t *payload,
   c2_be32_store(plain, (uint32_t)payload_len);
   if (payload_len)
     memcpy(plain + 4, payload, payload_len);
+  SC_TRACE("[secureconn] encode payload=%zu pad=%zu\n", payload_len, pad_len);
   c2_status st = fill_random(sc->be, plain + 4 + payload_len, pad_len);
   if (st != C2_OK) {
+    SC_TRACE("[secureconn] pad random failed st=%d\n", (int)st);
     free(plain);
     return st;
   }
@@ -203,6 +218,7 @@ c2_status c2_secureconn_encode_frame(c2_secureconn *sc, const uint8_t *payload,
   uint8_t nonce[C2_GCM_NONCE_BYTES];
   st = fill_random(sc->be, nonce, sizeof(nonce));
   if (st != C2_OK) {
+    SC_TRACE("[secureconn] nonce random failed st=%d\n", (int)st);
     free(plain);
     return st;
   }
@@ -213,6 +229,8 @@ c2_status c2_secureconn_encode_frame(c2_secureconn *sc, const uint8_t *payload,
                                    blob + C2_GCM_NONCE_BYTES,
                                    enc_len - C2_GCM_NONCE_BYTES, &ct_len);
   free(plain);
+  SC_TRACE("[secureconn] seal rc=%d ct=%zu want=%zu\n", rc, ct_len,
+           pt_len + C2_GCM_TAG_BYTES);
   if (rc != 0)
     return C2_ERR_CRYPTO;
   if (ct_len != pt_len + C2_GCM_TAG_BYTES)
@@ -398,7 +416,7 @@ long c2_secureconn_read(c2_secureconn *sc, uint8_t *buf, size_t cap) {
     return C2_ERR_ARG;
 
   for (;;) {
-    if (__atomic_load_n(&sc->abort, __ATOMIC_RELAXED))
+    if (atomic_load_explicit(&sc->abort, memory_order_relaxed))
       return 0;
     if (sc->rxoff < sc->rxlen) {
       size_t avail = sc->rxlen - sc->rxoff;
@@ -418,7 +436,7 @@ long c2_secureconn_read(c2_secureconn *sc, uint8_t *buf, size_t cap) {
     if (st == C2_ERR_TIMEOUT) {
       /* idle long-poll: a streaming reader just keeps waiting, unless another
        * thread aborted this stream while it was blocked. */
-      if (__atomic_load_n(&sc->abort, __ATOMIC_RELAXED))
+      if (atomic_load_explicit(&sc->abort, memory_order_relaxed))
         return 0;
       continue;
     }

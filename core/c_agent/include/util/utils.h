@@ -7,10 +7,10 @@
  * Two families live here:
  *   - compile-time mmap/mprotect constants and page helpers, usable anywhere;
  *   - raw-syscall-backed replacements for a handful of libc entry points
- *     (write/close/exit/open/read/mmap/...), implemented in src/util/system.c.
+ *     (write/close/exit/open/read/mmap/...), implemented in src/freestanding/system.c.
  *
  * The libc replacements are for -nostdlib payloads only. A hosted agent links
- * libc and must not link src/util/system.c; include this header freely for the
+ * libc and must not link src/freestanding/system.c; include this header freely for the
  * constants, but link the matching source only in freestanding builds.
  *
  * This header intentionally does not re-export util/strings.h or util/debug.h: include
@@ -46,7 +46,7 @@
 #define O_RDONLY 0
 #endif
 
-// Libc replacements (src/util/system.c). Only for -nostdlib payloads.
+// Libc replacements (src/freestanding/system.c). Only for -nostdlib payloads.
 long write(int fd, const void *buf, size_t count);
 long close(int fd);
 void exit(int error_code);

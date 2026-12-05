@@ -8,9 +8,9 @@
 /* MAP_ANONYMOUS under -std=c99. */
 #define _GNU_SOURCE
 
-#include "util/elfload.h"
+#include "platform/linux/elfload.h"
 
-#include "util/dynload.h"
+#include "platform/linux/dynload.h"
 
 #include <setjmp.h>
 #include <signal.h>
@@ -60,6 +60,9 @@
 #define DT_RELA 7
 #define DT_RELASZ 8
 #define DT_RELAENT 9
+#define DT_RELRSZ 35
+#define DT_RELR 36
+#define DT_RELRENT 37
 #define DT_STRSZ 10
 #define DT_SYMENT 11
 #define DT_INIT 12
@@ -132,6 +135,35 @@ static const char *const host_libs[] = {
     "libc.so", "libc-", "libc.musl",   "ld-musl",
     "libm.so", "libm-", "libgcc_s.so", "libgcc_s-",
 };
+
+/* Modules mapped by elfload are not in /proc/self/maps, so keep a registry
+ * for their exported symbols. A library such as libcrypto imports zError from
+ * a memmod-mapped libz and must resolve it here. */
+#define ELFLOAD_REGISTRY_MAX 16
+static struct {
+  const uint8_t *map;
+  size_t len;
+} g_registry[ELFLOAD_REGISTRY_MAX];
+static size_t g_registry_len;
+
+static void registry_add(const uint8_t *map, size_t len) {
+  if (map == NULL || g_registry_len >= ELFLOAD_REGISTRY_MAX)
+    return;
+  g_registry[g_registry_len].map = map;
+  g_registry[g_registry_len].len = len;
+  g_registry_len++;
+}
+
+static void registry_remove(const uint8_t *map) {
+  for (size_t i = 0; i < g_registry_len; i++) {
+    if (g_registry[i].map != map)
+      continue;
+    for (size_t j = i + 1; j < g_registry_len; j++)
+      g_registry[j - 1] = g_registry[j];
+    g_registry_len--;
+    return;
+  }
+}
 
 /* glibc before 2.34 keeps the dl* entry points in a separate library; libc
  * exports the internal __libc_* equivalents. Resolve those instead. */
@@ -264,6 +296,14 @@ static void *lookup_host_libs(const char *name) {
       continue;
     return ((info & 0xf) == STT_GNU_IFUNC) ? ifunc_resolve(addr) : addr;
   }
+  for (size_t i = 0; i < g_registry_len; i++) {
+    uint8_t info = 0;
+    void *addr = dynload_lookup_module(g_registry[i].map, g_registry[i].len,
+                                       name, &info);
+    if (addr == NULL)
+      continue;
+    return ((info & 0xf) == STT_GNU_IFUNC) ? ifunc_resolve(addr) : addr;
+  }
   return NULL;
 }
 
@@ -335,6 +375,10 @@ static void *reloc_symbol(const uint8_t *map, size_t map_len, size_t symtab_off,
   }
   void *addr = host_symbol(name);
   if (addr == NULL) {
+    /* Weak undefined symbols are allowed to remain zero, as the dynamic
+     * linker does; __gmon_start__ is the usual example. */
+    if ((st_info >> 4) == 2)
+      return NULL;
     *ok = 0;
     return NULL;
   }
@@ -470,6 +514,40 @@ static int apply_reloc(elfload_module *m, uint64_t off, uint32_t type,
   }
 }
 
+/* DT_RELR (compact relative relocations). The first word is either a plain
+ * offset or, when odd, an offset followed by a 63-bit bitmap of following
+ * addresses. libcrypto relies on this format. */
+static int apply_relr(elfload_module *m, uint64_t relr_off, uint64_t relr_sz) {
+  if (relr_off > m->map_len || relr_sz > m->map_len - relr_off ||
+      relr_sz % sizeof(uint64_t) != 0)
+    return 0;
+  uintptr_t base = (uintptr_t)m->map;
+  uint64_t where = 0;
+  for (uint64_t i = 0; i < relr_sz / sizeof(uint64_t); i++) {
+    uint64_t entry = 0;
+    memcpy(&entry, m->map + relr_off + i * sizeof(uint64_t), sizeof(entry));
+    if ((entry & 1u) == 0) {
+      where = entry;
+      if (where > m->map_len || sizeof(uint64_t) > m->map_len - where)
+        return 0;
+      if (!wr64(m->map, m->map_len, where, rd64(m->map + where) + base))
+        return 0;
+      where += sizeof(uint64_t);
+      continue;
+    }
+    for (unsigned bit = 0; bit < 63; bit++) {
+      if ((entry & (1ull << (bit + 1))) == 0)
+        continue;
+      uint64_t off = where + bit * sizeof(uint64_t);
+      if (off > m->map_len || sizeof(uint64_t) > m->map_len - off)
+        return 0;
+      if (!wr64(m->map, m->map_len, off, rd64(m->map + off) + base))
+        return 0;
+    }
+    where += 63 * sizeof(uint64_t);
+  }
+  return 1;
+}
 static int apply_rela(elfload_module *m, uint64_t rela_off, uint64_t rela_sz,
                       size_t symtab_off, size_t strtab_off, size_t strsz) {
   if (rela_sz == 0)
@@ -690,6 +768,8 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
   uint64_t strsz = 0;
   uint64_t rela_v = 0;
   uint64_t rela_sz = 0;
+  uint64_t relr_v = 0;
+  uint64_t relr_sz = 0;
   uint64_t jmprel_v = 0;
   uint64_t pltrel_sz = 0;
   uint64_t pltrel = 0;
@@ -722,6 +802,12 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
       break;
     case DT_RELASZ:
       rela_sz = val;
+      break;
+    case DT_RELR:
+      relr_v = val;
+      break;
+    case DT_RELRSZ:
+      relr_sz = val;
       break;
     case DT_JMPREL:
       jmprel_v = val;
@@ -772,6 +858,10 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
     rel_ok =
         apply_rela(&tmp, jmprel_v, pltrel_sz, symtab_off, strtab_off, strsz_s);
   }
+  if (rel_ok && relr_sz != 0) {
+    elfload_module tmp = {map, map_len, machine};
+    rel_ok = apply_relr(&tmp, relr_v, relr_sz);
+  }
   if (!rel_ok) {
     set_err(err, err_cap,
             "relocation failed (unsupported type or unresolved symbol)");
@@ -805,6 +895,7 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
   m->map = map;
   m->map_len = map_len;
   m->machine = machine;
+  registry_add(map, map_len);
 
   if (!run_init(m, &init)) {
     munmap(map, map_len);
@@ -841,7 +932,9 @@ void *elfload_sym(const elfload_module *m, const char *name) {
 void elfload_free(elfload_module *m) {
   if (m == NULL)
     return;
-  if (m->map != NULL)
+  if (m->map != NULL) {
+    registry_remove(m->map);
     munmap(m->map, m->map_len);
+  }
   free(m);
 }

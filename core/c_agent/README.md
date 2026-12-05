@@ -1,10 +1,13 @@
 # emp3r0r C agent
 
-The C agent is the Linux counterpart of emp3r0r's Go agent: one hosted binary,
-PIC shared object, or raw PIC payload that speaks the same CBOR C2 protocol and
-runs the same command surface. It builds with the project's pinned `zig`
-toolchain and, by default, links no crypto or HTTP library at build time;
-`libcrypto`/`libcurl` are resolved at runtime through `dynload`.
+The C agent is the native counterpart of emp3r0r's Go agent for Linux and
+Windows: one hosted binary or PIC shared object (Linux), or one executable
+(Windows), speaking the same CBOR C2 protocol and running the same command
+surface. It builds with the project's pinned `zig` toolchain and, by default,
+links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read
+into memory and mapped by the platform memmod-equivalent loader. Standard
+`dlopen`/`LoadLibraryA` paths are not used for dependencies, and each library is
+unmapped by `c2_lib_close` when its user finishes.
 
 ## Design
 
@@ -27,14 +30,43 @@ c2_agent_config  ->  c2_transport  ->  c2_secureconn  ->  c2_messages
 The wire format is normative in [PROTOCOL.md](./PROTOCOL.md); the C headers in
 [`include/`](include/) are its machine-readable form.
 
+### Platform boundary
+
+The protocol and the agent command layer are platform-neutral and live in
+`src/core`. Every OS call goes through [`include/platform.h`](include/platform.h);
+an OS backend in `src/platform/<name>` implements that contract:
+
+| Contract                | Linux backend                                    | Windows backend                         |
+| ----------------------- | ------------------------------------------------ | --------------------------------------- |
+| Dependency resolver     | `libload.c` + `elfload.c` (ELF, memmod)           | `dynload.c` + `ndll.c` + `image.c` (PE, memmod) |
+| BOF runner              | `bof.c` (`coffloader_linux` shared object)       | `bof.c` (COFFLoader DLL, `LoadAndRun`)  |
+| RV32 BOF runner         | `rvvm.c` (`rvvm_linux`)                          | not built (syscall gate is Linux-only)  |
+| Socket relay            | `relay.c` (libc `pthread` resolved at runtime)   | `relay.c` (`CreateThread`, Winsock)     |
+| Host facts              | `sysinfo.c` (hostname, user, cwd)                | `sysinfo.c` (Win32 hostname, user, cwd) |
+| Stager identity handoff | `stager_iface.c`, `agent_identity.c`             | capability absent, explicit no-op       |
+
+The beacon does not create processes or files at startup. It collects only
+hostname, user, cwd, version and transport; process, interface and group
+enumeration is deliberately absent. The BOF loader maps images in memory, and
+`ExecCmd` is not a host primitive: the exec BOF performs its own process
+creation when an operator explicitly dispatches it. Only explicit file uploads
+write to disk; everything else stays in memfs.
+
+Only the backend changes when a platform is added; `src/core` is shared byte for
+byte. The dependency resolver is deliberately the thickest part of the boundary:
+Linux maps an ELF image and resolves libc's `dl*` entry points from the mapped
+libc segment, while Windows maps a PE image and resolves imports through the PEB
+and ntdll's `LdrLoadDll`. Both expose the same `c2_lib` and `c2_module` contracts, so crypto and
+transport providers, BOF dispatch, and module caching are identical.
+
 ### Providers
 
-| Group     | Selector    | Providers                                           |
-| --------- | ----------- | --------------------------------------------------- |
-| Libc      | `LIBC`      | `glibc` (default), `musl`                           |
-| Crypto    | `CRYPTO`    | `openssl` (runtime libcrypto), `mbedtls` (vendored) |
-| Gzip      | `GZIP`      | `miniz` (vendored), `none`                          |
-| Transport | `TRANSPORT` | `libcurl`, `http_raw`, `libssl`, `tor`, or `transport_<name>.c` |
+| Group     | Selector    | Providers                                                             |
+| --------- | ----------- | --------------------------------------------------------------------- |
+| Libc      | `LIBC`      | Linux: `glibc` (default), `musl`; ignored on Windows                  |
+| Crypto    | `CRYPTO`    | `mbedtls` (vendored; default both), `openssl` (runtime libcrypto via memmod) |
+| Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
+| Transport | `TRANSPORT` | `http_raw` (default both), `libcurl`, `libssl`/`tor` (Linux only; runtime libs via memmod), or `transport_<name>.c` |
 
 Crypto, gzip, and transport providers are one file each in the matching `src/`
 directory. A custom transport implements `c2_transport_create()` and
@@ -42,8 +74,10 @@ directory. A custom transport implements `c2_transport_create()` and
 `c2_agent_config_option(cfg, "key")`, and returns a raw `c2_stream`. The Tor
 SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
 
-The hosted agent links libc dynamically; static libc is not supported because
-`dynload` needs a dynamic loader and `/proc/self/maps`.
+On Linux the hosted agent links libc dynamically; static libc is not supported
+because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
+The Windows default crypto is vendored mbedTLS, so the agent needs no libcrypto
+DLL; libcurl, when selected, is read and mapped in memory like on Linux.
 
 ### Lifecycle
 
@@ -66,19 +100,21 @@ the message tunnel before masking, so no network traffic happens while masked.
 
 Two dependency-backed runners execute module payloads in memory:
 
-- **BOF** (`BOF=1`, default): a Linux relocatable object is mapped and run by
-  the `coffloader_linux` dependency (`Run`), cached in memfs as
-  `memfs:///coffloader_linux.so`. Console command: `bof`.
-- **RV32IMA BOFs** (`RVVM=1`, default): an RV32 static musl BOF executable is
-  interpreted by the `rvvm_linux` dependency (`Run`), cached in memfs as
-  `memfs:///rvvm_linux.so`. The interpreter starts musl, runs the BOF, and
-  forwards Linux syscalls through one gate. There is no standalone
-  `rv` command: an `rv` payload is always a BOF dispatched through
+- **BOF** (`BOF=1`, default): a relocatable object is mapped and run by the
+  platform loader dependency (`coffloader_linux` on Linux, the COFFLoader DLL on
+  Windows), cached in memfs as `memfs:///<loader>.<so|dll>`. Console command:
+  `bof`.
+- **RV32IMA BOFs** (`RVVM=1`, default, Linux only): an RV32 static musl BOF
+  executable is interpreted by the `rvvm_linux` dependency (`Run`), cached in
+  memfs as `memfs:///rvvm_linux.so`. The interpreter starts musl, runs the BOF,
+  and forwards Linux syscalls through one gate. There is no standalone `rv`
+  command: an `rv` payload is always a BOF dispatched through
   `!custom_module`. See [`docs/rvvm.md`](../../docs/rvvm.md).
 
-Both are reached by the C2's `!custom_module --type <coff|rv> ...` dispatch
-and share `src/module.c` (invocation decoding) and `src/util/elfload.c`. Set
-`BOF=0`/`RVVM=0` to compile either out.
+Both are reached by the C2's `!custom_module --type <coff|rv> ...` dispatch.
+The invocation decoder (`src/core/module.c`) and argument packing
+(`src/core/bof_args.c`) are shared; the loader itself is the platform backend.
+Set `BOF=0`/`RVVM=0` to compile either out.
 
 A third entry point needs no dispatch: `!proxy_start --token <t> --target
 <host:port>` is the SOCKS5 pivot command the C2 sends to every agent. The agent
@@ -88,15 +124,10 @@ entry with the token and target. See
 [`docs/socks5_bof.md`](../../docs/socks5_bof.md).
 
 The BOF host bridge exposes `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`,
-`RelaySocket` and `ExecCmd`. `UploadFile` streams the named file through the FTP
+`RelaySocket`. `UploadFile` streams the named file through the FTP
 route in chunks, so the `get_file` BOF never holds the file in memory; the same
 BOF runs as an RV32 guest, with the primitives forwarded through the `rvvm_linux`
-syscall gate. `ExecCmd` runs a command line in a child process — through `/bin/sh -c`, or
-directly after word splitting — and returns its combined output; it is
-synchronous, so the message loop waits for the child. The operator's `exec` command dispatches the `exec` module
-for a C agent; see [`docs/exec_bof.md`](../../docs/exec_bof.md).
-
-`RelaySocket` is the one host primitive that outlives the BOF call: it takes an
+syscall gate. `RelaySocket` is the one host primitive that outlives the BOF call: it takes an
 already-connected socket and pumps it through a C2 stream until either side ends
 or the relay goes idle. Everything up to that socket — argument handling, name
 resolution, the dial and its deadline, error reporting — belongs to the BOF, and
@@ -105,13 +136,13 @@ because the loader unmaps the BOF object when its entry point returns and the
 RV32 guest is single threaded. Relay managers are the agent's only worker
 threads; `agent_sleep` joins every finished one and refuses to mask while any is
 still alive, because the stager mask encrypts the heap and every thread stack.
-`pthread` is resolved from the loaded libc at run time, so neither the
-shared-object nor the raw PIC build gains a `libpthread` dependency. See
-[`docs/socks5_bof.md`](../../docs/socks5_bof.md).
+Linux resolves `pthread` from the loaded libc at run time, so neither the
+shared-object nor the raw PIC build gains a `libpthread` dependency; Windows
+uses `CreateThread`. See [`docs/socks5_bof.md`](../../docs/socks5_bof.md).
 
 Operator uploads (`put`) need no BOF, and no code of their own: the agent
 handles `put` with the same fetch every module payload and dependency image
-takes (`src/fetch.c`), which streams the body to the destination, verifies the
+takes (`src/core/fetch.c`), which streams the body to the destination, verifies the
 digest the C2 supplied and only then commits the file. Every download is
 operator-registered: the C2 refuses a name no operator registered for this
 agent. See [`docs/file_transfer_bof.md`](../../docs/file_transfer_bof.md).
@@ -143,10 +174,17 @@ make -C core/c_agent coverage        # gcov coverage
 `ARCH` selects `amd64`, `386`, `arm`, `arm64`, or `riscv64`; `riscv64`
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
+`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
+(default) or `TRANSPORT=libcurl`; `libssl` and `tor` are POSIX-only. RVVM is
+not built for Windows. The operator builds the same executable with
+`generate_c --platform windows --cc <host>`.
+
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
 make -C core/c_agent agent BOF=0 RVVM=0
+make -C core/c_agent agent PLATFORM=windows ARCH=amd64
+make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 
 ### Config embedding
@@ -182,8 +220,13 @@ the project style. The stager and Linux modules have their own
 
 ## Test
 
-`make test` runs the unit tests under ASan/UBSan. `make fuzz` runs the
-mutational fallback; with clang installed, use libFuzzer:
+`make test` runs the unit tests under ASan/UBSan. `test_platform` exercises the
+real backend: it creates files and symlinks, maps a real ET_DYN fixture, resolves
+`getpid` from the host libc and checks the shared mode/time/mkdir helpers.
+`fuzz_image` drives `c2_module_map` with arbitrary images, and the existing
+`fuzz_elfload` target covers the ELF parser.
+
+`make fuzz` runs the mutational fallback; with clang installed, use libFuzzer:
 
 ```sh
 make -C core/c_agent fuzz FUZZER=libfuzzer HOSTCC=clang FUZZ_TIME=60
@@ -191,6 +234,37 @@ make -C core/c_agent fuzz FUZZER=libfuzzer HOSTCC=clang FUZZ_TIME=60
 
 Corpus entries persist under `build/corpus/<target>/`, and crashes are written
 to `build/crash/`.
+
+### Windows guest e2e
+
+The Windows backend cannot run on the Linux build host. `e2e-windows` builds the
+real PE loader, `LoadAndRun` runner and Windows platform calls with zig, uploads
+them to the LitterBox guest over SSH, and runs them there:
+
+```sh
+make -C core/c_agent e2e-windows
+```
+
+The default guest is the `litterbox-vm` SSH alias (the same endpoint
+`detect_loop`'s `GuestSSH` tool uses); override it with
+`WINDOWS_GUEST=user@host:port`, `WINDOWS_STAGE=C:/path`, or the `WINDOWS_SSH` /
+`WINDOWS_SCP` commands. The harness maps the shipped `COFFLoader.x64.dll`, runs a
+real COFF object, rejects truncated and header-corrupted PE images, and
+exercises Windows filesystem, CSPRNG and clock. A crash or a
+missing `BOF_RUNTIME_OK` marker fails the target.
+
+`TestCAgentWindowsEndToEnd` in `core/modules/stager_linux/test` is the full C2
+e2e: it builds a Windows `http_raw` agent, forwards the C2 port to the guest,
+uploads and starts the PE, waits for check-in, and drives commands, memfs and a
+real COFF BOF through the COFFLoader DLL. It is skipped unless
+`EMP3R0R_WINDOWS_E2E=1`:
+
+```sh
+cd core
+EMP3R0R_WINDOWS_E2E=1 CGO_ENABLED=1 go test -run TestCAgentWindowsEndToEnd ./modules/stager_linux/test
+```
+
+The `e2e-windows` target above remains the lower-level PE/loader smoke test.
 
 ## Protocol
 

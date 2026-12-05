@@ -7,7 +7,7 @@
  * single-threaded startup (or protect it with the caller's own lock).
  */
 
-#include "util/dynload.h"
+#include "platform/linux/dynload.h"
 
 static dynload g_hosted;
 

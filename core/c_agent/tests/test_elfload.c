@@ -5,7 +5,7 @@
  * the loader maps and relocates the actual dependency and resolves its exports.
  */
 
-#include "util/elfload.h"
+#include "platform/linux/elfload.h"
 
 #include "test.h"
 
