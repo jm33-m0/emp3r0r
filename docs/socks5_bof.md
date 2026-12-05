@@ -68,8 +68,9 @@ guest if needed and hosts it under the same stable name, `socks5.<arch>.gz`.
 - The agent needs BOF support (`BOF=1`) and `coffloader_linux`; non-x86-64
   agents additionally need `RVVM=1` and `rvvm_linux`.
 - The agent's transport must support a read deadline. The built-in `http_poll`
-  transports (`libcurl`, `http_raw`, `libssl`) and `tor` do; a custom transport
-  without one refuses the relay with an unsupported error.
+  transports (`libcurl`, `http_raw`, `libssl`, `winhttp` on Windows) and `tor`
+  do; a custom transport without one refuses the relay with an unsupported
+  error.
 
 ## Stealth cost
 

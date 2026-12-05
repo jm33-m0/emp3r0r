@@ -21,7 +21,7 @@ import (
 var (
 	CAgentCryptoProviders    = []string{"mbedtls", "openssl"}
 	CAgentGzipProviders      = []string{"miniz", "none"}
-	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor"}
+	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor", "winhttp"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
 	// (libc_dl with a runtime fallback to the public names), libc_dl
 	// (__libc_dlopen_mode, glibc < 2.34), or public (dlopen, glibc >= 2.34).
@@ -206,14 +206,20 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		if p.Libc != "" || p.Dynload != "" || p.Glibc != "" {
 			return fmt.Errorf("windows C agent does not use LIBC, DYNLOAD_MODE, or GLIBC_VERSION")
 		}
-		if p.Transport != "" && p.Transport != "libcurl" && p.Transport != "http_raw" {
-			return fmt.Errorf("windows C agent supports only transport=libcurl or http_raw (POSIX transports are Linux-only)")
+		if p.Crypto != "" && p.Crypto != "mbedtls" {
+			return fmt.Errorf("windows C agent supports only crypto=mbedtls")
+		}
+		if p.Transport != "" && p.Transport != "http_raw" && p.Transport != "winhttp" {
+			return fmt.Errorf("windows C agent supports only transport=http_raw or winhttp (libcurl and libssl are not native Windows transports)")
 		}
 		if p.Rvvm != "" && p.Rvvm != "0" {
 			return fmt.Errorf("RVVM is Linux-only; set rvvm=0 for windows")
 		}
 	}
 	if platform == "linux" {
+		if p.Transport == "winhttp" {
+			return fmt.Errorf("transport winhttp is Windows-only")
+		}
 		// musl has no libdl and no __libc_dl* names: the public dlopen/dlsym/
 		// dlclose are exported by the loader/libc segment itself, so public is the
 		// only mode that can resolve.

@@ -202,8 +202,9 @@ typedef struct {
  * a custom provider may ignore both and use its ctx instead.
  *
  * Built-ins: libcurl (HTTP/HTTPS via dynload), http_raw (plain HTTP over libc
- * sockets), libssl (plain HTTP plus HTTPS via libssl/libcrypto), and tor (a
- * Tor SOCKS5 stream to a hidden service). The built-in HTTP providers supply
+ * sockets), libssl (plain HTTP plus HTTPS via libssl/libcrypto), tor (a Tor
+ * SOCKS5 stream to a hidden service), and winhttp (native Windows HTTP/TLS).
+ * The built-in HTTP providers supply
  * hp_http_perform() to the shared state machine.
  *
  * Add a provider by dropping src/transport/transport_<name>.c into the tree

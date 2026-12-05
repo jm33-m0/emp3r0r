@@ -35,9 +35,10 @@ of the agent, so the loader must call it on its own thread.
 
 The default http_poll transport dials the plain HTTP listener on --cc-http-port
 when --cc is a bare hostname. With an explicit https:// URL it uses TLS through
-the C2 TLS frontend or an external TLS front proxy. The default transport is
-http_raw (plain HTTP) on Linux and Windows; TLS requires --transport libcurl or
---transport libssl. Windows supports http_raw and libcurl.
+the C2 TLS frontend or an external TLS front proxy. Linux uses http_raw by
+default; TLS requires --transport libcurl or libssl. Windows uses http_raw or
+native WinHTTP/Windows TLS with --transport winhttp; libcurl and libssl are not
+Windows transports.
 
 A custom transport is one --transport choice:
   --transport <name> --transport-option key=value
@@ -54,6 +55,7 @@ Examples:
   generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format dll
   generate_c --cc https://front.example.com --type linux_glibc --arch amd64 --transport libssl
   generate_c --cc https://c2.example.com:8443 --type linux_glibc --arch amd64 --transport libcurl
+  generate_c --cc https://c2.example.com:8443 --type windows_gnu --arch amd64 --transport winhttp
   generate_c --cc c2.example.com --interval 60 --jitter 50
   generate_c --cc abcdef.onion:80 --type linux_glibc --transport tor \
     --transport-option socks5=127.0.0.1:9050`,
@@ -64,7 +66,7 @@ Examples:
 	cmd.Flags().StringP("arch", "a", builder.CAgentArches[0], fmt.Sprintf("Target architecture, available: %v (Windows: amd64, 386, arm64)", builder.CAgentArches))
 	cmd.Flags().String("format", builder.CAgentFormats[0], fmt.Sprintf("Output format, available: %v (Windows: exe or dll; Linux: exe, so or shellcode)", builder.CAgentFormats))
 
-	cmd.Flags().String("crypto", builder.CAgentCryptoProviders[0], fmt.Sprintf("Crypto provider, available: %v", builder.CAgentCryptoProviders))
+	cmd.Flags().String("crypto", builder.CAgentCryptoProviders[0], fmt.Sprintf("Crypto provider, available: %v (Windows: mbedtls)", builder.CAgentCryptoProviders))
 	cmd.Flags().String("gzip", builder.CAgentGzipProviders[0], fmt.Sprintf("Compression provider, available: %v", builder.CAgentGzipProviders))
 	cmd.Flags().Bool("bof", true, "Include COFF/BOF support (--bof=false compiles it out)")
 
@@ -74,7 +76,7 @@ Examples:
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
 	cmd.Flags().String("cc-http-port", live.RuntimeConfig.CCHTTPPort, "Port for HTTP polling/beaconing")
 	cmd.Flags().String("doh", "", "DNS over HTTPS resolver URL. Example: https://1.1.1.1/dns-query")
-	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider or custom transport name, available: %v (Windows: http_raw or libcurl)", builder.CAgentTransportProviders))
+	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider or custom transport name, available: %v (Windows: winhttp or http_raw)", builder.CAgentTransportProviders))
 	cmd.Flags().StringSlice("transport-option", nil, "Custom transport option as key=value (repeatable)")
 
 	cmd.Flags().Int("interval", 60, "C2 beacon interval in seconds")
@@ -248,7 +250,11 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		logging.Infof("C agent transport: channel=%s transport=%s endpoint=%s",
 			channelMode, providers.Transport, endpoint)
 		if strings.HasPrefix(endpoint, "https://") && providers.Transport == "http_raw" {
-			logging.Warningf("http_raw does not support TLS; use --transport libcurl or --transport libssl")
+			if providers.Platform == "windows" {
+				logging.Warningf("http_raw does not support TLS; use --transport winhttp")
+			} else {
+				logging.Warningf("http_raw does not support TLS; use --transport libcurl or --transport libssl")
+			}
 		}
 	}()
 }

@@ -64,9 +64,9 @@ transport providers, BOF dispatch, and module caching are identical.
 | Group     | Selector    | Providers                                                             |
 | --------- | ----------- | --------------------------------------------------------------------- |
 | Libc      | `LIBC`      | Linux: `glibc` (default), `musl`; ignored on Windows                  |
-| Crypto    | `CRYPTO`    | `mbedtls` (vendored; default both), `openssl` (runtime libcrypto via memmod) |
+| Crypto    | `CRYPTO`    | `mbedtls` (vendored; default and the only Windows choice), `openssl` (Linux; runtime libcrypto via memmod) |
 | Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
-| Transport | `TRANSPORT` | `http_raw` (default both), `libcurl`, `libssl`/`tor` (Linux only; runtime libs via memmod), or `transport_<name>.c` |
+| Transport | `TRANSPORT` | `http_raw` (default), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux; runtime libs via memmod), or `transport_<name>.c` |
 
 Crypto, gzip, and transport providers are one file each in the matching `src/`
 directory. A custom transport implements `c2_transport_create()` and
@@ -77,7 +77,7 @@ SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
 The Windows default crypto is vendored mbedTLS, so the agent needs no libcrypto
-DLL; libcurl, when selected, is read and mapped in memory like on Linux.
+DLL. Windows HTTP/TLS uses native WinHTTP; libcurl, libssl and Tor are Linux-only.
 
 ### Lifecycle
 
@@ -184,8 +184,9 @@ make -C core/c_agent coverage        # gcov coverage
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
 `PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
-(default) or `TRANSPORT=libcurl`; `libssl` and `tor` are POSIX-only. RVVM is
-not built for Windows. The operator builds the executable with
+(default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`,
+`libssl` and `tor` are Linux-only. RVVM is not built for Windows. The operator
+builds the executable with
 `generate_c --type windows_gnu --cc <host>`, or the DLL with
 `generate_c --type windows_gnu --cc <host> --format dll`.
 
@@ -193,8 +194,8 @@ not built for Windows. The operator builds the executable with
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
 make -C core/c_agent agent BOF=0 RVVM=0
-make -C core/c_agent agent PLATFORM=windows ARCH=amd64
-make -C core/c_agent dll PLATFORM=windows ARCH=amd64
+make -C core/c_agent agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
+make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
 make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 
