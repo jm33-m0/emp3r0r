@@ -161,31 +161,24 @@ func remoteDirListing(prefix, raw string) []string {
 }
 
 func listRemoteDirWorker(prefix, pathToList string, agentTag string) (names []string) {
-	names = make([]string, 0) // listing to return
+	agent := agents.GetAgentByTag(agentTag)
+	if agent == nil {
+		return []string{}
+	}
 	cmd := fmt.Sprintf("%s --path %s", def.C2CmdListDir, strconv.Quote(pathToList))
-	job_id := uuid.NewString()
-	// Register a ready channel before sending the command so we don't miss the signal.
-	resultReady := make(chan struct{}, 1)
-	live.CmdResultsReady.Store(job_id, resultReady)
-
-	err := controllers.ExecuteCommand(cmd, job_id, agentTag)
+	jobID, err := controllers.ExecuteFsCommand(agent, "ls_dir", cmd,
+		map[string]string{"dst": pathToList})
 	if err != nil {
-		live.CmdResultsReady.Delete(job_id) // clean up if we never send
 		logging.Debugf("Cannot list remote directory: %v", err)
-		return names
+		return []string{}
 	}
-	listingCtx, listingCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer listingCancel()
-	select {
-	case <-resultReady:
-		if res, ok := live.CmdResultString(job_id); ok {
-			names = remoteDirListing(prefix, res)
-			live.CmdResults.Delete(job_id)
-		}
-	case <-listingCtx.Done():
-		live.CmdResultsReady.Delete(job_id) // timed out, clean up orphaned channel
-		logging.Debugf("listRemoteDirWorker: timeout waiting for result")
+	res, err := live.WaitCmdResult(jobID, 5*time.Second)
+	if err != nil {
+		logging.Debugf("listRemoteDirWorker: %v", err)
+		return []string{}
 	}
+	live.CmdResults.Delete(jobID)
+	names = remoteDirListing(prefix, res)
 	if len(names) == 0 {
 		logging.Debugf("Nothing in remote directory")
 	}

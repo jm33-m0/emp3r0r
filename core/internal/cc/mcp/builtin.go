@@ -220,6 +220,20 @@ func (a *Actions) builtinTarget() (*def.Emp3r0rAgent, error) {
 	return target, nil
 }
 
+// fsTarget accepts both agent implementations: the Go agent runs the command
+// natively, the C agent runs the fs BOF collection. Only the native path needs
+// the builtin executor.
+func (a *Actions) fsTarget() (*def.Emp3r0rAgent, error) {
+	target := a.target()
+	if target == nil {
+		return nil, fmt.Errorf("no active target; call list_agents and select_agent")
+	}
+	if !modules.CanRunFsBOF(target) && a.Executor == nil {
+		return nil, fmt.Errorf("executor is not configured")
+	}
+	return target, nil
+}
+
 func (a *Actions) runBuiltin(ctx context.Context, tool, command string, target *def.Emp3r0rAgent, review def.OpsecReview) (any, error) {
 	decision, auditErr := a.screen(tool, "", command, target, review)
 	if !decision.Allowed {
@@ -227,6 +241,27 @@ func (a *Actions) runBuiltin(ctx context.Context, tool, command string, target *
 	}
 	jobID, err := a.Executor.RunBuiltin(ctx, target, command)
 	result := a.actionResult(tool, command, "", target, review, decision, auditErr, jobID, err, err == nil)
+	if err == nil {
+		result["note"] = "The target runs the command on its next poll; read the job output with read_job_output."
+	}
+	return result, nil
+}
+
+func (a *Actions) runFsCommand(ctx context.Context, tool, display, command, builtin string, flags map[string]string, target *def.Emp3r0rAgent, review def.OpsecReview) (any, error) {
+	decision, auditErr := a.screen(tool, "", display, target, review)
+	if !decision.Allowed {
+		return actionBlocked(tool, display, "", target, review, decision, auditErr), nil
+	}
+	var (
+		jobID string
+		err   error
+	)
+	if modules.CanRunFsBOF(target) {
+		jobID, err = modules.DispatchFs(target, command, flags)
+	} else {
+		jobID, err = a.Executor.RunBuiltin(ctx, target, builtin)
+	}
+	result := a.actionResult(tool, display, "", target, review, decision, auditErr, jobID, err, err == nil)
 	if err == nil {
 		result["note"] = "The target runs the command on its next poll; read the job output with read_job_output."
 	}
@@ -264,21 +299,23 @@ func (a *Actions) ls(ctx context.Context, raw json.RawMessage) (any, error) {
 	if path == "" {
 		path = "."
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
-	command := controllers.BuildLsCommand(path)
-	return a.runBuiltin(ctx, "ls", command, target, ReviewBuiltin(command, target))
+	display := "ls " + path
+	return a.runFsCommand(ctx, "ls", display, "ls",
+		controllers.BuildLsCommand(path), map[string]string{"dst": path}, target,
+		ReviewBuiltin(display, target))
 }
 
 func (a *Actions) pwd(ctx context.Context, _ json.RawMessage) (any, error) {
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
-	command := controllers.BuildPwdCommand()
-	return a.runBuiltin(ctx, "pwd", command, target, ReviewBuiltin(command, target))
+	return a.runFsCommand(ctx, "pwd", "pwd", "pwd",
+		controllers.BuildPwdCommand(), nil, target, ReviewBuiltin("pwd", target))
 }
 
 func (a *Actions) cd(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -292,12 +329,14 @@ func (a *Actions) cd(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
-	command := controllers.BuildCdCommand(path)
-	return a.runBuiltin(ctx, "cd", command, target, ReviewBuiltin(command, target))
+	display := "cd " + path
+	return a.runFsCommand(ctx, "cd", display, "cd",
+		controllers.BuildCdCommand(path), map[string]string{"dst": path}, target,
+		ReviewBuiltin(display, target))
 }
 
 func (a *Actions) cat(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -311,12 +350,14 @@ func (a *Actions) cat(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
-	command := controllers.BuildCatCommand(path)
-	return a.runBuiltin(ctx, "cat", command, target, ReviewBuiltin(command, target))
+	display := "cat " + path
+	return a.runFsCommand(ctx, "cat", display, "cat",
+		controllers.BuildCatCommand(path), map[string]string{"dst": path}, target,
+		ReviewBuiltin(display, target))
 }
 
 func (a *Actions) ps(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -366,12 +407,15 @@ func (a *Actions) cp(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
 	command := controllers.BuildCpCommand(path["src"], path["dst"])
-	return a.runBuiltin(ctx, "cp", command, target, ReviewBuiltin(command, target))
+	display := "cp " + path["src"] + " " + path["dst"]
+	return a.runFsCommand(ctx, "cp", display, "cp", command,
+		map[string]string{"src": path["src"], "dst": path["dst"]}, target,
+		ReviewBuiltin(display, target))
 }
 
 func (a *Actions) mv(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -386,12 +430,15 @@ func (a *Actions) mv(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
 	command := controllers.BuildMvCommand(path["src"], path["dst"])
-	return a.runBuiltin(ctx, "mv", command, target, ReviewBuiltin(command, target))
+	display := "mv " + path["src"] + " " + path["dst"]
+	return a.runFsCommand(ctx, "mv", display, "mv", command,
+		map[string]string{"src": path["src"], "dst": path["dst"]}, target,
+		ReviewBuiltin(display, target))
 }
 
 func (a *Actions) rm(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -405,14 +452,16 @@ func (a *Actions) rm(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
 	command := controllers.BuildRmCommand(path)
-	review := ReviewBuiltin(command, target)
+	display := "rm " + path
+	review := ReviewBuiltin(display, target)
 	addOperatorRule(&review, "destructive", "deletes target state")
-	return a.runBuiltin(ctx, "rm", command, target, review)
+	return a.runFsCommand(ctx, "rm", display, "rm", command,
+		map[string]string{"dst": path}, target, review)
 }
 
 func (a *Actions) mkdir(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -426,12 +475,14 @@ func (a *Actions) mkdir(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, err := a.builtinTarget()
+	target, err := a.fsTarget()
 	if err != nil {
 		return nil, err
 	}
 	command := controllers.BuildMkdirCommand(path)
-	return a.runBuiltin(ctx, "mkdir", command, target, ReviewBuiltin(command, target))
+	display := "mkdir " + path
+	return a.runFsCommand(ctx, "mkdir", display, "mkdir", command,
+		map[string]string{"dst": path}, target, ReviewBuiltin(display, target))
 }
 
 func (a *Actions) kill(ctx context.Context, raw json.RawMessage) (any, error) {

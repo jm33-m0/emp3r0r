@@ -186,7 +186,7 @@ func processAgentData(data *def.OperatorMsg) {
 	}
 
 	// Handle special command processing
-	lookupCmd := strings.TrimPrefix(resp.Command, "!")
+	lookupCmd := strings.TrimPrefix(resp.DisplayCommand, "!")
 	if h, ok := CommandHandlers.Load(lookupCmd); ok {
 		switch handler := h.(type) {
 		case CommandHandler:
@@ -201,12 +201,12 @@ func processAgentData(data *def.OperatorMsg) {
 	stripped := sanitize.SanitizeText(resp.Output)
 	agentOutput := fmt.Sprintf("\n[%s] %s:\n%s\n",
 		color.CyanString("%s - %s", resp.Agent.Tag, resp.Agent.Name),
-		color.HiMagentaString("%s", resp.Command),
+		color.HiMagentaString("%s", resp.DisplayCommand),
 		color.HiWhiteString(stripped))
 
 	// Report command/module time. Completion helpers are internal plumbing and
 	// stay silent; real commands and modules report their turnaround.
-	if resp.TimeSpent > 0 && commandReportsTime(resp.Command) {
+	if resp.TimeSpent > 0 && commandReportsTime(resp.DisplayCommand) {
 		agentOutput = fmt.Sprintf("%s\n%s", agentOutput,
 			color.HiCyanString("Time spent: %s\n\n", resp.TimeSpent.Round(time.Millisecond)))
 	}

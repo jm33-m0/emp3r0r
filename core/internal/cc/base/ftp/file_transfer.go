@@ -28,6 +28,10 @@ type ExecCmdFunc func(string, string, string) (string, error)
 // Inject this function to send command to agent
 var ExecCmd ExecCmdFunc
 
+// StatFileViaBOF asks a C agent for util.FileStat CBOR through its stat BOF.
+// The Go agent keeps the built-in !stat command and never calls it.
+var StatFileViaBOF func(string, *def.Emp3r0rAgent) (string, error)
+
 func sendCommand(cmd, jobID, tag string) error {
 	_, err := ExecCmd(cmd, jobID, tag)
 	return err
@@ -35,11 +39,16 @@ func sendCommand(cmd, jobID, tag string) error {
 
 // StatFile Get stat info of a file on agent
 func StatFile(filepath string, a *def.Emp3r0rAgent) (fi *util.FileStat, err error) {
-	cmd := fmt.Sprintf("%s --path %s", def.C2CmdStat, strconv.Quote(filepath))
-	jobID := uuid.NewString()
-	res, err := live.AwaitCmdResult(jobID, live.AgentReplyTimeout(), func() error {
-		return sendCommand(cmd, jobID, a.Tag)
-	})
+	var res string
+	if StatFileViaBOF != nil && a != nil && strings.EqualFold(a.AgentImpl, "c") {
+		res, err = StatFileViaBOF(filepath, a)
+	} else {
+		cmd := fmt.Sprintf("%s --path %s", def.C2CmdStat, strconv.Quote(filepath))
+		jobID := uuid.NewString()
+		res, err = live.AwaitCmdResult(jobID, live.AgentReplyTimeout(), func() error {
+			return sendCommand(cmd, jobID, a.Tag)
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", filepath, err)
 	}
