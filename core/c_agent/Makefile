@@ -150,15 +150,18 @@ $(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
 endif
 
 # ---- provider selection ----------------------------------------------------
-# CRYPTO:    openssl (default, system libcrypto via dynload) | mbedtls (vendored)
+# CRYPTO:    mbedtls (default, vendored) | openssl (Linux, system libcrypto)
 # GZIP:      miniz (default, vendored) | none
-# TRANSPORT: libcurl (default, HTTP poll via dynload) | http_raw (raw TCP) |
+# TRANSPORT: http_raw (default, raw TCP) | libcurl (HTTP poll via dynload) |
 #            libssl (raw TCP + TLS via dynload) | tor (SOCKS5 duplex stream) |
-#            transport_<name>.c you add
+#            winhttp (native Windows HTTP/TLS) | transport_<name>.c you add
 ifeq ($(PLATFORM),windows)
-# Vendored mbedTLS is self-contained, so a Windows agent needs no libcrypto
-# DLL on the target. OpenSSL stays available with CRYPTO=openssl.
+# Windows uses the vendored mbedTLS; host-specific OpenSSL DLLs are not part of
+# the native Windows build.
 CRYPTO ?= mbedtls
+ifneq ($(CRYPTO),mbedtls)
+  $(error PLATFORM=windows supports only CRYPTO=mbedtls)
+endif
 else
 # The default agent needs no runtime libraries fetched from the host.
 CRYPTO ?= mbedtls
@@ -172,7 +175,7 @@ TRANSPORT_SRC = src/transport/transport_$(TRANSPORT).c
 # Transports that only supply the HTTP engine reuse the shared http_poll state
 # machine. A fully custom transport implements c2_transport_create() and
 # c2_transport_name() itself and needs no entry here.
-HTTP_POLL_TRANSPORTS := libcurl http_raw libssl
+HTTP_POLL_TRANSPORTS := libcurl http_raw libssl winhttp
 TRANSPORT_CFLAG =
 TRANSPORT_SUPPORT_SRC =
 ifneq ($(filter $(TRANSPORT),$(HTTP_POLL_TRANSPORTS)),)
@@ -188,6 +191,12 @@ else ifeq ($(TRANSPORT),tor)
   TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
 endif
 HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
+
+ifeq ($(PLATFORM),windows)
+  ifeq ($(TRANSPORT),winhttp)
+    PLATFORM_LIBS += -lwinhttp
+  endif
+endif
 
 # Vendored mbedTLS (self-contained), linked only when CRYPTO=mbedtls. See
 # vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
@@ -248,11 +257,15 @@ ifeq ($(PLATFORM),windows)
   PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c
 endif
 
-# Windows provides raw WinSock HTTP and runtime libcurl. TLS and Tor keep
-# their POSIX implementations.
+# Windows provides raw WinSock HTTP and native WinHTTP (HTTP and TLS). libcurl,
+# libssl and Tor are POSIX-only.
 ifeq ($(PLATFORM),windows)
-  ifneq ($(filter $(TRANSPORT),libssl tor),)
-    $(error TRANSPORT=$(TRANSPORT) is POSIX-only; use TRANSPORT=http_raw or libcurl for PLATFORM=windows)
+  ifneq ($(filter $(TRANSPORT),libcurl libssl tor),)
+    $(error Windows C agent supports only TRANSPORT=http_raw or winhttp)
+  endif
+else
+  ifeq ($(TRANSPORT),winhttp)
+    $(error TRANSPORT=winhttp is Windows-only)
   endif
 endif
 

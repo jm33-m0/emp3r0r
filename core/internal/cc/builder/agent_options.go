@@ -84,7 +84,7 @@ func CAgentEndpoint(cc, httpPort, channelMode string) string {
 // into the C agent. Custom providers use their own name as the channel mode.
 func IsBuiltinCAgentTransport(transport string) bool {
 	switch transport {
-	case "http_raw", "libcurl", "libssl":
+	case "http_raw", "libcurl", "libssl", "winhttp":
 		return true
 	default:
 		return false

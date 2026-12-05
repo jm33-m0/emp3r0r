@@ -389,6 +389,9 @@ func TestCAgentWindowsProviders(t *testing.T) {
 	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Format: "dll"}); err != nil {
 		t.Fatalf("windows dll rejected: %v", err)
 	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Transport: "winhttp"}); err != nil {
+		t.Fatalf("windows winhttp rejected: %v", err)
+	}
 	dllName := cAgentArtifactName(CAgentProviders{Platform: "windows", Format: "dll"}, nil,
 		"11111111-2222-4333-8444-555555555555")
 	if !strings.HasPrefix(dllName, "c_agent_windows_amd64_dll_") || !strings.HasSuffix(dllName, ".dll") {
@@ -396,11 +399,14 @@ func TestCAgentWindowsProviders(t *testing.T) {
 	}
 	for _, p := range []CAgentProviders{
 		{Platform: "windows", Format: "so"},
+		{Platform: "windows", Transport: "libcurl"},
 		{Platform: "windows", Transport: "libssl"},
 		{Platform: "windows", Transport: "tor"},
+		{Platform: "windows", Crypto: "openssl"},
 		{Platform: "windows", Rvvm: "1"},
 		{Platform: "windows", Libc: "glibc"},
 		{Platform: "windows", Arch: "riscv64"},
+		{Platform: "linux", Transport: "winhttp"},
 	} {
 		if err := ValidateCAgentProviders(p); err == nil {
 			t.Fatalf("windows providers %+v were accepted", p)

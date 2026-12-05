@@ -90,7 +90,7 @@ func (a *Actions) generateTools() map[string]Tool {
 				Type: "function",
 				Function: FunctionDef{
 					Name:        "generate_c",
-					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. type is the target type: linux_glibc (default), linux_musl, or windows_gnu. The type encodes OS, libc ABI and toolchain; arch is amd64 (default); Linux also supports 386, arm, arm64, and riscv64, Windows supports 386 and arm64. format is exe (default), dll, so, or shellcode; Windows supports exe and dll, and shellcode is Linux glibc+amd64 only. transport is http_raw (default), libcurl, libssl, or tor; Windows supports libcurl and http_raw. A custom provider is selected by transport. crypto is mbedtls (default) or openssl; gzip is miniz (default) or none; glibc_version is 2.17 (default) or 2.34 and applies only to linux_glibc. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
+					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. type is the target type: linux_glibc (default), linux_musl, or windows_gnu. The type encodes OS, libc ABI and toolchain; arch is amd64 (default); Linux also supports 386, arm, arm64, and riscv64, Windows supports 386 and arm64. format is exe (default), dll, so, or shellcode; Windows supports exe and dll, and shellcode is Linux glibc+amd64 only. transport is http_raw (default), libcurl, libssl, tor, or winhttp; Windows supports http_raw and native WinHTTP/TLS via winhttp. A custom provider is selected by transport. crypto is mbedtls (default) or openssl (Linux only); gzip is miniz (default) or none; glibc_version is 2.17 (default) or 2.34 and applies only to linux_glibc. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
 					Parameters: ObjectSchema(map[string]any{
 						"type": map[string]any{
 							"type":        "string",
@@ -110,10 +110,10 @@ func (a *Actions) generateTools() map[string]Tool {
 							"description":          "Custom transport options as key to value.",
 							"additionalProperties": map[string]any{"type": "string"},
 						},
-						"crypto":        map[string]any{"type": "string", "enum": builder.CAgentCryptoProviders, "description": "Crypto provider. Default mbedtls (vendored)."},
+						"crypto":        map[string]any{"type": "string", "enum": builder.CAgentCryptoProviders, "description": "Crypto provider. Default mbedtls (vendored); Windows supports only mbedtls."},
 						"format":        map[string]any{"type": "string", "enum": builder.CAgentFormats, "description": "Artifact format. Default exe. Windows supports exe and dll; Linux exe is a deployable ELF, so is a shared object, and shellcode is glibc+amd64 raw PIC for stager_linux."},
 						"gzip":          map[string]any{"type": "string", "enum": builder.CAgentGzipProviders, "description": "Compression provider. Default miniz."},
-						"transport":     StringProp("Transport provider: http_raw (default), libcurl, libssl, tor, or a custom transport_<name>.c provider. Windows supports http_raw and libcurl."),
+						"transport":     StringProp("Transport provider: http_raw (default), libcurl, libssl, tor, winhttp, or a custom transport_<name>.c provider. Windows supports http_raw and winhttp; libcurl and libssl are Linux-only."),
 						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Linux oldest glibc ABI. Default 2.17. Ignored for musl and Windows."},
 						"bof":           BooleanProp("Include COFF/BOF support. Default true."),
 						"rvvm":          BooleanProp("Include RISC-V BOF support. Linux only. Default true."),
@@ -574,7 +574,11 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 		result["error"] = err.Error()
 	}
 	if strings.HasPrefix(endpoint, "https://") && spec.Providers.Transport == "http_raw" {
-		result["warnings"] = []string{"http_raw does not support TLS; use transport libcurl or libssl"}
+		if spec.Providers.Platform == "windows" {
+			result["warnings"] = []string{"http_raw does not support TLS; use transport winhttp"}
+		} else {
+			result["warnings"] = []string{"http_raw does not support TLS; use transport libcurl or libssl"}
+		}
 	}
 	if auditErr != nil {
 		result["audit_error"] = auditErr.Error()
