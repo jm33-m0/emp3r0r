@@ -10,6 +10,7 @@
 
 #include "platform.h"
 
+#include "obf.h"
 #include "platform/linux/dynload.h"
 #include "platform/linux/elfload.h"
 
@@ -69,8 +70,12 @@ const char *c2_platform_module_ext(void) {
   return "so";
 }
 
-const char *c2_platform_bof_dependency(void) {
-  return "coffloader_linux";
+size_t c2_platform_bof_dependency(char *out, size_t cap) {
+  /* "coffloader_linux", XORed with C2_OBF_KEY. */
+  static const uint8_t name[] = {0x39, 0x35, 0x3c, 0x3c, 0x36, 0x35,
+                                 0x3b, 0x3e, 0x3f, 0x28, 0x05, 0x36,
+                                 0x33, 0x34, 0x2f, 0x22};
+  return c2_obf_decode(name, sizeof(name), out, cap);
 }
 
 int c2_platform_username(char *out, size_t cap) {

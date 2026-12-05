@@ -17,7 +17,10 @@ int c2_module_cache_key(const char *checksum, char *key, size_t cap) {
           (*p >= 'A' && *p <= 'F')))
       return 0;
   }
-  int n = snprintf(key, cap, "memfs:///modules/%s.bin", checksum);
+  char prefix[16];
+  if (c2_memfile_prefix(prefix, sizeof(prefix)) == 0)
+    return 0;
+  int n = snprintf(key, cap, "%smodules/%s.bin", prefix, checksum);
   return n > 0 && (size_t)n < cap;
 }
 

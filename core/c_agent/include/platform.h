@@ -46,9 +46,11 @@ extern "C" {
 const char *c2_platform_goos(void);
 const char *c2_platform_goarch(void);
 
-/* Module image extension and BOF loader dependency name. */
+/* Module image extension and BOF loader dependency name. The dependency name
+ * is decoded into `out` so the literal does not ship in the artifact. Returns
+ * the name length, or 0 when `cap` is too small. */
 const char *c2_platform_module_ext(void);
-const char *c2_platform_bof_dependency(void);
+size_t c2_platform_bof_dependency(char *out, size_t cap);
 
 /* NUL-terminated current user name. Returns 0, or -1 when unavailable. */
 int c2_platform_username(char *out, size_t cap);
@@ -124,6 +126,13 @@ typedef struct c2_module c2_module;
 c2_module *c2_module_map(const uint8_t *image, size_t len, char *err,
                          size_t err_cap);
 void *c2_module_sym(const c2_module *m, const char *name);
+
+/* Drop map-time metadata once every export has been resolved: the image
+ * header, import names and export names. The mapped code stays executable and
+ * runnable, but no further c2_module_sym lookup can succeed. Call it after the
+ * last lookup and before running the module. */
+void c2_module_hide(c2_module *m);
+
 void c2_module_free(c2_module *m);
 
 /* ------------------------------------------------------------------------- */

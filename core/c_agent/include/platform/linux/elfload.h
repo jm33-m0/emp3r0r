@@ -28,6 +28,10 @@ elfload_module *elfload_map(const uint8_t *image, size_t len, char *err,
 /* Resolve an exported dynamic symbol in the mapped module, or NULL. */
 void *elfload_sym(const elfload_module *m, const char *name);
 
+/* Zero the mapped ELF header once every symbol has been resolved. Terminal:
+ * later elfload_sym calls fail. The loaded code is untouched. */
+void elfload_hide(elfload_module *m);
+
 /* Unmap the module. NULL is a no-op. */
 void elfload_free(elfload_module *m);
 

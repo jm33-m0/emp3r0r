@@ -45,6 +45,13 @@ static int rva_ok(size_t image_size, DWORD rva, size_t len) {
   return (size_t)rva <= image_size && len <= image_size - (size_t)rva;
 }
 
+static int rva_array_ok(size_t image_size, DWORD rva, uint32_t count,
+                        size_t element) {
+  if ((size_t)rva > image_size)
+    return 0;
+  return count <= (image_size - (size_t)rva) / element;
+}
+
 static int machine_matches_host(WORD machine) {
 #if defined(_M_ARM64)
   return machine == IMAGE_FILE_MACHINE_ARM64;
@@ -311,6 +318,113 @@ static void protect_sections(c2_module *m, IMAGE_NT_HEADERS *nt) {
   }
 }
 
+/* Protection protect_sections gave the section containing `rva`. The image is
+ * no longer writable there, so a zeroing pass temporarily restores it. */
+static DWORD section_protection(const c2_module *m, DWORD rva) {
+  IMAGE_NT_HEADERS *nt = nt_headers(m->base, m->size);
+  if (nt == NULL)
+    return PAGE_READONLY;
+  IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    DWORD va = sec[i].VirtualAddress;
+    DWORD span = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData
+                     ? sec[i].Misc.VirtualSize
+                     : sec[i].SizeOfRawData;
+    if (rva < va || rva - va >= span)
+      continue;
+    if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+      return (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)
+                 ? PAGE_EXECUTE_READWRITE
+                 : PAGE_EXECUTE_READ;
+    if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)
+      return PAGE_READWRITE;
+    return PAGE_READONLY;
+  }
+  return PAGE_READONLY;
+}
+
+static void zero_region(void *addr, size_t len, DWORD prot) {
+  DWORD old = 0;
+  if (!VirtualProtect(addr, len, PAGE_READWRITE, &old))
+    return;
+  memset(addr, 0, len);
+  DWORD restore = 0;
+  (void)VirtualProtect(addr, len, prot, &restore);
+}
+
+static void zero_rva_string(c2_module *m, DWORD rva) {
+  if (m == NULL || rva == 0 || !rva_ok(m->size, rva, 1))
+    return;
+  const char *s = (const char *)(m->base + rva);
+  const char *nul = (const char *)memchr(s, '\0', m->size - rva);
+  if (nul != NULL)
+    zero_region((void *)s, (size_t)(nul - s) + 1, section_protection(m, rva));
+}
+
+void c2_module_hide(c2_module *m) {
+  if (m == NULL || m->base == NULL || m->size == 0)
+    return;
+  IMAGE_NT_HEADERS *nt = nt_headers(m->base, m->size);
+  if (nt == NULL)
+    return;
+
+  /* Import names, then the descriptor table itself. OriginalFirstThunk is
+   * read-only after load; the bound IAT holds addresses, not names. */
+  IMAGE_DATA_DIRECTORY imp =
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (imp.Size != 0 && rva_ok(m->size, imp.VirtualAddress, imp.Size)) {
+    IMAGE_IMPORT_DESCRIPTOR *desc =
+        (IMAGE_IMPORT_DESCRIPTOR *)(m->base + imp.VirtualAddress);
+    size_t count = imp.Size / sizeof(*desc);
+    for (size_t i = 0; i < count && desc[i].Name != 0; i++) {
+      zero_rva_string(m, desc[i].Name);
+      if (desc[i].OriginalFirstThunk == 0 ||
+          !rva_ok(m->size, desc[i].OriginalFirstThunk,
+                  sizeof(IMAGE_THUNK_DATA)))
+        continue;
+      IMAGE_THUNK_DATA *lookup =
+          (IMAGE_THUNK_DATA *)(m->base + desc[i].OriginalFirstThunk);
+      size_t max =
+          (m->size - desc[i].OriginalFirstThunk) / sizeof(IMAGE_THUNK_DATA);
+      for (size_t t = 0; t < max; t++) {
+        ULONG_PTR value = lookup[t].u1.AddressOfData;
+        if (value == 0)
+          break;
+        if ((value & IMAGE_ORDINAL_FLAG) != 0)
+          continue;
+        DWORD name_rva = (DWORD)value;
+        if (rva_ok(m->size, name_rva, sizeof(WORD)))
+          zero_rva_string(m, name_rva + (DWORD)sizeof(WORD));
+      }
+    }
+    zero_region(m->base + imp.VirtualAddress, imp.Size,
+                section_protection(m, imp.VirtualAddress));
+  }
+
+  /* Export module and symbol names. The tables stay; every lookup after this
+   * call fails because the names are gone. */
+  IMAGE_DATA_DIRECTORY exp =
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+  if (exp.Size != 0 &&
+      rva_ok(m->size, exp.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) {
+    IMAGE_EXPORT_DIRECTORY *ed =
+        (IMAGE_EXPORT_DIRECTORY *)(m->base + exp.VirtualAddress);
+    zero_rva_string(m, ed->Name);
+    if (ed->NumberOfNames != 0 &&
+        rva_array_ok(m->size, ed->AddressOfNames, ed->NumberOfNames,
+                     sizeof(DWORD))) {
+      DWORD *names = (DWORD *)(m->base + ed->AddressOfNames);
+      for (DWORD i = 0; i < ed->NumberOfNames; i++)
+        zero_rva_string(m, names[i]);
+    }
+  }
+
+  /* The MZ/PE headers and section names go last; nt_headers stops working. */
+  DWORD hdr = nt->OptionalHeader.SizeOfHeaders;
+  if (hdr != 0 && hdr <= m->size)
+    zero_region(m->base, hdr, PAGE_READONLY);
+}
+
 c2_module *c2_module_map(const uint8_t *image, size_t len, char *err,
                          size_t err_cap) {
   if (image == NULL || len == 0)
@@ -480,7 +594,11 @@ void c2_module_free(c2_module *m) {
     ((dll_main_fn)m->entry)((HINSTANCE)m->base, DLL_PROCESS_DETACH, NULL);
     m->initialized = 0;
   }
-  if (m->base != NULL)
+  if (m->base != NULL) {
+    DWORD old = 0;
+    if (VirtualProtect(m->base, m->size, PAGE_READWRITE, &old))
+      memset(m->base, 0, m->size);
     VirtualFree(m->base, 0, MEM_RELEASE);
+  }
   free(m);
 }

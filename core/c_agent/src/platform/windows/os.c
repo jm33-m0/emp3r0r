@@ -9,6 +9,7 @@
 
 #include "platform.h"
 
+#include "obf.h"
 // clang-format off
 #include <winsock2.h>
 #include <windows.h>
@@ -39,8 +40,11 @@ const char *c2_platform_module_ext(void) {
   return "dll";
 }
 
-const char *c2_platform_bof_dependency(void) {
-  return "coffloader";
+size_t c2_platform_bof_dependency(char *out, size_t cap) {
+  /* "coffloader", XORed with C2_OBF_KEY. */
+  static const uint8_t name[] = {0x39, 0x35, 0x3c, 0x3c, 0x36,
+                                 0x35, 0x3b, 0x3e, 0x3f, 0x28};
+  return c2_obf_decode(name, sizeof(name), out, cap);
 }
 
 int c2_platform_username(char *out, size_t cap) {

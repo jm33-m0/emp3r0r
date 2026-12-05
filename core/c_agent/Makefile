@@ -21,6 +21,7 @@
 # Tests and the fallback fuzz runner also use zig cc, with ASan/UBSan. Use
 # HOSTCC=clang for libFuzzer, or override HOSTCC for a custom test toolchain.
 CC = zig cc
+ZIG ?= zig
 HOSTCC ?= zig cc
 AR ?= ar
 WARN = -Wall -Wextra -Werror -std=c11
@@ -130,10 +131,13 @@ PLATFORM_LDFLAGS =
 else ifeq ($(PLATFORM),windows)
 ifeq ($(ARCH),amd64)
   ZIG_ARCH = x86_64
+  WINDOWS_MACHINE = X64
 else ifeq ($(ARCH),386)
   ZIG_ARCH = x86
+  WINDOWS_MACHINE = X86
 else ifeq ($(ARCH),arm64)
   ZIG_ARCH = aarch64
+  WINDOWS_MACHINE = ARM64
 else
   $(error unsupported ARCH=$(ARCH) for PLATFORM=windows; available: amd64, 386, arm64)
 endif
@@ -141,9 +145,15 @@ LIBC = none
 GLIBC_VERSION =
 DYNLOAD_MODE_CFLAG =
 HOSTED_TARGET ?= -target $(ZIG_ARCH)-windows-gnu
-HOSTED_CFLAGS = $(HOSTED_TARGET)
-PLATFORM_LIBS = -ladvapi32 -lws2_32 -liphlpapi -lbcrypt
-PLATFORM_LDFLAGS = -Wl,--gc-sections -s
+HOSTED_CFLAGS = $(HOSTED_TARGET) -D_errno=crt_errno -fno-builtin \
+                -Wno-inconsistent-dllimport
+PLATFORM_LIBS =
+PLATFORM_LDFLAGS =
+# Link with the lld bundled in zig, not the cc driver: the driver always adds
+# /Brepro, which emits a .buildid section and a REPRO debug entry that no
+# release PE should carry. Timestamp 0 keeps the image reproducible.
+WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
+                  -STACK:16777216 -TIMESTAMP:0 -NOIMPLIB
 
 else
 $(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
@@ -318,11 +328,20 @@ all: lib
 # ---- vendored mbedTLS ------------------------------------------------------
 # The archive lives under $(BUILD), so a Linux and a Windows build never reuse
 # each other's objects.
+#
+# include/mbedtls_agent_config.h disables self-tests for every platform and
+# supplies the Windows-only CRT constraints. One function and datum per
+# section lets --gc-sections drop anything the agent never reaches.
+MBEDTLS_USER_CFLAGS = -DMBEDTLS_USER_CONFIG_FILE='\"mbedtls_agent_config.h\"' \
+                      -I$(CURDIR)/include
+MBEDTLS_CC = $(CC) $(HOSTED_TARGET) $(MBEDTLS_USER_CFLAGS) \
+             -ffunction-sections -fdata-sections
+
 $(MBEDTLS_CRYPTO_LIB): | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(MAKE) -C $(MBEDTLS_DIR)/library clean
 	$(MAKE) -C $(MBEDTLS_DIR)/library \
-		CC="$(CC) $(HOSTED_TARGET)" libmbedcrypto.a
+		CC="$(MBEDTLS_CC)" libmbedcrypto.a
 	cp $(MBEDTLS_DIR)/library/libmbedcrypto.a $@
 
 vendor-mbedtls: $(MBEDTLS_CRYPTO_LIB)
@@ -380,9 +399,7 @@ AGENT_CFLAGS = -Os -DNDEBUG -DC2_AGENT_ENABLE_BOF=$(BOF) \
 ifdef DEBUG
 AGENT_CFLAGS += -DC2_AGENT_TRACE
 endif
-ifeq ($(PLATFORM),windows)
-AGENT_LDFLAGS = $(PLATFORM_LDFLAGS)
-else
+ifeq ($(PLATFORM),linux)
 AGENT_LDFLAGS = -Wl,--gc-sections -Wl,--build-id=none -Wl,-z,noexecstack -s
 endif
 # The linker's .comment ident is not needed at runtime. Removing it needs
@@ -391,10 +408,20 @@ STRIP ?= strip
 
 agent: $(BUILD)/agent
 
+ifeq ($(PLATFORM),windows)
+WINDOWS_AGENT_OBJ = $(BUILD)/windows-agent
+$(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
+	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
+	@set -e; for s in $(AGENT_SRC); do \
+	  o=$(WINDOWS_AGENT_OBJ)/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  $(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	done
+	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -SUBSYSTEM:CONSOLE -ENTRY:main \
+	  -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o $(EXTRA_LIBS) $(PLATFORM_LIBS)
+else
 $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) $(AGENT_LDFLAGS) \
 	  $(AGENT_SRC) $(EXTRA_LIBS) $(PLATFORM_LIBS) -o $@
-ifeq ($(PLATFORM),linux)
 	@command -v $(STRIP) >/dev/null 2>&1 && \
 	  $(STRIP) --remove-section=.comment $@ || true
 endif
@@ -420,8 +447,15 @@ so:
 dll: $(BUILD)/agent.dll
 
 $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
-	$(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) \
-	  -shared $(AGENT_LDFLAGS) $(AGENT_SRC) $(EXTRA_LIBS) $(PLATFORM_LIBS) -o $@
+	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
+	@set -e; for s in $(AGENT_SRC); do \
+	  o=$(WINDOWS_AGENT_OBJ)/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  $(CC) $(WARN) $(AGENT_CFLAGS) -DC2_AGENT_DLL_EXPORTS=1 $(INCLUDES) \
+	    $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	done
+	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -DLL -SUBSYSTEM:WINDOWS \
+	  -ENTRY:DllMainCRTStartup -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o \
+	  $(EXTRA_LIBS) $(PLATFORM_LIBS)
 else
 so: $(BUILD)/agent.so
 

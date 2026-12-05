@@ -193,7 +193,10 @@ static void test_clock_random_and_wipe(void) {
   CHECK(strcmp(c2_platform_goos(), "linux") == 0);
   CHECK(strcmp(c2_platform_goarch(), "unknown") != 0);
   CHECK(strcmp(c2_platform_module_ext(), "so") == 0);
-  CHECK(strcmp(c2_platform_bof_dependency(), "coffloader_linux") == 0);
+  char dependency[32];
+  CHECK(c2_platform_bof_dependency(dependency, sizeof(dependency)) ==
+        strlen("coffloader_linux"));
+  CHECK(strcmp(dependency, "coffloader_linux") == 0);
 
   uint8_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -243,6 +246,13 @@ static void test_lib_and_module(void) {
     if (name != NULL)
       CHECK(strcmp(name(), "fixture") == 0);
     CHECK(c2_module_sym(m, "definitely_not_a_symbol") == NULL);
+
+    /* Hiding drops the image metadata and is terminal for lookups, but the
+     * already-resolved code still runs. */
+    c2_module_hide(m);
+    CHECK(c2_module_sym(m, "c2_fixture_value") == NULL);
+    if (value != NULL)
+      CHECK_EQ_LONG(value(), 4242);
     c2_module_free(m);
   }
 

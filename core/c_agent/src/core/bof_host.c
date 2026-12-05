@@ -125,7 +125,7 @@ static int bof_write_impl(void *vctx, const char *path, const uint8_t *data,
     char key[C2_PATH_MAX];
     size_t key_len = c2_memfile_path_key(path, key, sizeof(key));
     if (key_len == 0) {
-      c2_err_set(err, err_cap, "invalid memfs path");
+      c2_err_set(err, err_cap, "invalid path");
       return C2_ERR_ARG;
     }
     c2_status st =
@@ -195,7 +195,7 @@ static int bof_upload_impl(void *vctx, const char *token, const char *path,
     char key[C2_PATH_MAX];
     size_t key_len = c2_memfile_path_key(path, key, sizeof(key));
     if (key_len == 0) {
-      c2_err_set(err, err_cap, "invalid memfs path");
+      c2_err_set(err, err_cap, "invalid path");
       return C2_ERR_ARG;
     }
     uint8_t *data = NULL;

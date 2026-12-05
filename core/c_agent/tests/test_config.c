@@ -167,7 +167,8 @@ int main(void) {
   {
     CborEncoder e, m;
     cbor_encoder_init(&e, buf, sizeof(buf), 0);
-    CHECK(cbor_encoder_create_map(&e, &m, 1) == CborNoError);
+    CHECK(cbor_encoder_create_map(&e, &m, 2) == CborNoError);
+    enc_routes(&m);
     CHECK(cbor_encode_uint(&m, C2_KEY_CFG_TRANSPORT_OPTIONS) == CborNoError);
     CHECK(cbor_encode_null(&m) == CborNoError);
     CHECK(cbor_encoder_close_container(&e, &m) == CborNoError);
@@ -178,7 +179,8 @@ int main(void) {
     CHECK(c2_agent_config_option(&cfg, "socks5").len == 0);
   }
 
-  /* Empty config: the decoder fills the Go defaults (NormalizeC2Routes). */
+  /* Routes are build data: a config that omits the beacon routes is rejected
+   * instead of falling back to literals that would ship in the artifact. */
   {
     CborEncoder e, m;
     cbor_encoder_init(&e, buf, sizeof(buf), 0);
@@ -186,20 +188,30 @@ int main(void) {
     CHECK(cbor_encoder_close_container(&e, &m) == CborNoError);
     size_t n = cbor_encoder_get_buffer_size(&e, buf);
     memset(&cfg, 0, sizeof(cfg));
-    CHECK(decode_cfg(buf, n, &cfg) == C2_OK);
-    CHECK(c2_str_equal(cfg.routes.checkin, C2_ROUTE_DEFAULT_CHECKIN));
-    CHECK(c2_str_equal(cfg.routes.msg, C2_ROUTE_DEFAULT_MSG));
-    CHECK(c2_str_equal(cfg.routes.ftp, C2_ROUTE_DEFAULT_FTP));
-    CHECK(c2_str_equal(cfg.routes.www, C2_ROUTE_DEFAULT_WWW));
-    CHECK(c2_str_equal(cfg.routes.proxy, C2_ROUTE_DEFAULT_PROXY));
-    CHECK(c2_str_equal(cfg.c2_channel_mode, C2_CHANNEL_DEFAULT));
+    CHECK(decode_cfg(buf, n, &cfg) == C2_ERR_PROTO);
+  }
+
+  /* A route map without the message route is still incomplete. */
+  {
+    CborEncoder e, m, r;
+    cbor_encoder_init(&e, buf, sizeof(buf), 0);
+    CHECK(cbor_encoder_create_map(&e, &m, 1) == CborNoError);
+    CHECK(cbor_encode_uint(&m, C2_KEY_CFG_C2_ROUTES) == CborNoError);
+    CHECK(cbor_encoder_create_map(&m, &r, 1) == CborNoError);
+    enc_text(&r, C2_KEY_ROUTE_CHECKIN, "r-checkin");
+    CHECK(cbor_encoder_close_container(&m, &r) == CborNoError);
+    CHECK(cbor_encoder_close_container(&e, &m) == CborNoError);
+    size_t n = cbor_encoder_get_buffer_size(&e, buf);
+    memset(&cfg, 0, sizeof(cfg));
+    CHECK(decode_cfg(buf, n, &cfg) == C2_ERR_PROTO);
   }
 
   /* Custom headers that do not fit the caller's array: C2_ERR_NOMEM. */
   {
     CborEncoder e, m;
     cbor_encoder_init(&e, buf, sizeof(buf), 0);
-    CHECK(cbor_encoder_create_map(&e, &m, 1) == CborNoError);
+    CHECK(cbor_encoder_create_map(&e, &m, 2) == CborNoError);
+    enc_routes(&m);
     enc_profile(&m, 3);
     CHECK(cbor_encoder_close_container(&e, &m) == CborNoError);
     size_t n = cbor_encoder_get_buffer_size(&e, buf);

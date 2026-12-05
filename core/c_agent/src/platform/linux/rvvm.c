@@ -57,6 +57,8 @@ c2_status c2_rv_run(const uint8_t *loader_so, size_t loader_len,
     return C2_ERR_UNSUPPORTED;
   }
 
+  c2_module_hide(mod);
+
   /* Hand the guest the agent environment, like a native BOF sees. */
   size_t env_len = 0;
   if (environ != NULL) {
