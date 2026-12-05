@@ -76,6 +76,29 @@ func SendMessageToAgent(msg_data *def.MsgTunData, agent *def.Emp3r0rAgent) (err 
 	return out.Encode(msg_data)
 }
 
+// SetActiveAgentCWD updates the active agent's working directory and
+// republishes the registry snapshot the prompt reads. The CWD is part of the
+// prompt, so mutating only the caller's copy would leave it stale.
+func SetActiveAgentCWD(cwd string) bool {
+	active := MustGetActiveAgent()
+	if active == nil || active.UUID == "" {
+		return false
+	}
+	rec, ok := live.LookupAgent(active.UUID)
+	if !ok {
+		return false
+	}
+	updated := *active
+	updated.CWD = cwd
+	live.PublishAgent(&live.AgentRecord{
+		Agent:     &updated,
+		Control:   rec.Control,
+		Announced: rec.Announced,
+	})
+	live.SetActiveAgent(&updated)
+	return true
+}
+
 // SetActiveAgent set the active agent as the target
 func SetActiveAgent(identifier string) {
 	parsedArgs := util.ParseCmd(identifier)
