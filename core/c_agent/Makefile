@@ -286,7 +286,7 @@ TINYCBOR_SRC = vendor/tinycbor/cborencoder.c \
 # PLATFORM_SRC/BOF_SRC below, so this list is identical for every platform.
 # Freestanding stager helpers under src/freestanding are never part of the
 # hosted agent.
-CORE_SRC = src/core/common.c src/core/fs.c src/core/crypto.c \
+CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/crypto.c \
            src/core/messages.c src/core/agent_info.c src/core/config.c \
            src/core/secureconn.c src/core/session.c src/core/memfile.c \
            src/core/bof_host.c src/core/fetch.c src/core/bof_args.c \
@@ -485,7 +485,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_rc4 $(BUILD)/test_packer \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
-      $(BUILD)/test_secureconn $(BUILD)/test_identity \
+      $(BUILD)/test_fs_cmds $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
       $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
@@ -586,6 +586,17 @@ $(BUILD)/test_secureconn: tests/test_secureconn.c src/core/secureconn.c src/core
 
 $(BUILD)/platform_fixture.so: tests/platform_fixture.c | $(BUILD)
 	$(HOSTCC) -shared -fPIC -O2 -nostdlib -o $@ $<
+
+$(BUILD)/test_fs_cmds: tests/test_fs_cmds.c tests/test.h src/core/fs_cmds.c \
+                        src/platform/linux/os.c src/platform/linux/libload.c \
+                        src/platform/linux/elfload.c src/platform/linux/dynload.c \
+                        src/platform/linux/dynload_hosted.c src/core/common.c \
+                        $(TINYCBOR_SRC) | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_fs_cmds.c src/core/fs_cmds.c \
+		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/elfload.c src/platform/linux/dynload.c \
+		src/platform/linux/dynload_hosted.c src/core/common.c \
+		$(TINYCBOR_SRC) -o $@
 
 $(BUILD)/test_platform: tests/test_platform.c tests/test.h src/core/fs.c \
                           src/platform/linux/os.c src/platform/linux/libload.c src/platform/linux/image.c \

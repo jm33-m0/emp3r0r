@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
+
 	agentmodules "github.com/jm33-m0/emp3r0r/core/internal/agent/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/crypto"
@@ -194,6 +196,47 @@ func TestBOFFullLifecycle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFSListBOFOutput runs the real fs_ls_windows object through the cached
+// COFFLoader and requires valid []util.Dentry CBOR. A loader that cannot
+// resolve the object's CRT imports returns only an error banner, which fails
+// the decode here.
+func TestFSListBOFOutput(t *testing.T) {
+	skipUnderRace(t)
+
+	modulesRoot := modulesRootFromTest(t)
+	dll := readOrSkip(t, filepath.Join(modulesRoot, "coffloader", "COFFLoader.x64.dll"))
+	cacheCoffLoaderArchive(t, dll)
+
+	configPath := filepath.Join(modulesRoot, "fs", "config.json")
+	configs, err := readModConfigs(configPath)
+	if err != nil {
+		t.Fatalf("readModConfigs(%s): %v", configPath, err)
+	}
+	config := findConfig(t, configs, "fs_ls_windows")
+	config.Path = filepath.Dir(configPath)
+	invocation, err := resolveInvocation(config, map[string]string{"dst": "."})
+	if err != nil {
+		t.Fatalf("resolveInvocation: %v", err)
+	}
+	if invocation.Coff == nil || invocation.Coff.Export == "" {
+		t.Fatal("fs_ls_windows did not resolve a COFF invocation")
+	}
+	if len(config.AgentConfig.Files) == 0 {
+		t.Fatal("fs_ls_windows has no agent files")
+	}
+	bof := readOrSkip(t, filepath.Join(config.Path, config.AgentConfig.Files[0]))
+	compressedPath, checksum := hostBOFFile(t, bof)
+	out := agentmodules.ModuleHandler("", compressedPath, "coff", "fs_ls_windows", checksum, invocation)
+
+	var dents []util.Dentry
+	if err := cbor.Unmarshal([]byte(out), &dents); err != nil {
+		t.Fatalf("fs_ls_windows output is not []util.Dentry CBOR: %v (output %q)", err, out)
+	}
+	if len(dents) == 0 {
+		t.Fatal("fs_ls_windows returned an empty directory listing")
 	}
 }
 

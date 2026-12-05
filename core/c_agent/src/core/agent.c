@@ -36,6 +36,7 @@
 #endif
 #include "bof_host.h"
 #include "fetch.h"
+#include "fs_cmds.h"
 #if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
 #include "module.h"
 #endif
@@ -504,7 +505,56 @@ static void run_proxy_start(c2_agent_session *s, c2_memfile *mem,
 #endif
   free(bof);
 }
+#endif /* C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM */
 
+/* `!ls_dir --path <dir>`: native operator path completion. This is an
+ * internal API, not a BOF, so a shell user typing a path never downloads and
+ * runs a COFF object. */
+static void run_ls_dir(const c2_str_list *cmd, obuf *out) {
+  char path[C2_PATH_MAX] = "";
+  c2_cmd_pick_flag(cmd, "--path", path, sizeof(path));
+  if (path[0] == '\0')
+    c2_cmd_pick_flag(cmd, "--dst", path, sizeof(path));
+  if (path[0] == '\0')
+    snprintf(path, sizeof(path), ".");
+
+  uint8_t *cbor = NULL;
+  size_t cbor_len = 0;
+  c2_status st = c2_fs_ls_dir_cbor(path, &cbor, &cbor_len);
+  if (st == C2_OK && cbor != NULL) {
+    obuf_append(out, (const char *)cbor, cbor_len);
+  } else {
+    static const char msg[] = "ls_dir failed\n";
+    obuf_append(out, msg, sizeof(msg) - 1);
+  }
+  free(cbor);
+}
+
+/* `!stat --path <path>`: native file-transfer sizing metadata. */
+static void run_stat(const c2_str_list *cmd, obuf *out) {
+  char path[C2_PATH_MAX] = "";
+  c2_cmd_pick_flag(cmd, "--path", path, sizeof(path));
+  if (path[0] == '\0')
+    c2_cmd_pick_flag(cmd, "--dst", path, sizeof(path));
+  if (path[0] == '\0') {
+    static const char msg[] = "stat: missing path\n";
+    obuf_append(out, msg, sizeof(msg) - 1);
+    return;
+  }
+
+  uint8_t *cbor = NULL;
+  size_t cbor_len = 0;
+  c2_status st = c2_fs_stat_cbor(path, &cbor, &cbor_len);
+  if (st == C2_OK && cbor != NULL) {
+    obuf_append(out, (const char *)cbor, cbor_len);
+  } else {
+    static const char msg[] = "stat failed\n";
+    obuf_append(out, msg, sizeof(msg) - 1);
+  }
+  free(cbor);
+}
+
+#if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
 /* `!custom_module --mod_name X --type coff --file_to_download Y.gz
  *  --checksum <sha256> --invocation <base64 CBOR>`: the C2's module dispatch.
  * Download + verify + decompress the payload, decode the invocation, run the
@@ -679,6 +729,10 @@ static void dispatch(const c2_msgtun *m, c2_agent_session *s, c2_memfile *mem,
   if (cmd_eq(name, "download") || cmd_eq(name, "put")) {
     /* An operator upload is the module-payload fetch with a destination. */
     run_download(s, mem, &m->cmd_slice, out);
+  } else if (cmd_eq(name, "ls_dir")) {
+    run_ls_dir(&m->cmd_slice, out);
+  } else if (cmd_eq(name, "stat")) {
+    run_stat(&m->cmd_slice, out);
 #if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
   } else if (cmd_eq(name, "proxy_start")) {
     run_proxy_start(s, mem, &m->cmd_slice, out);

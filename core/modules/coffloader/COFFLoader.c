@@ -6,6 +6,7 @@
  * and maybe be useful.
  */
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -172,6 +173,18 @@ static BOOL starts_with(const char *string, const char *substring)
  * internal functions you want to have available. */
 
 #if defined(_WIN32)
+/* MinGW emits a bare snprintf import, but msvcrt.dll exports _snprintf and
+ * ucrtbase does not consistently export snprintf by that name. Route it back
+ * into the loader's own CRT, where the symbol was resolved at link time. */
+static int coff_snprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 /* Resolve a bare CRT/system import (e.g. memcpy, memset, strlen) that mingw
  * emitted without a library prefix. These live in the C runtime DLLs. */
 static void *resolve_crt_symbol(const char *name)
@@ -187,6 +200,10 @@ static void *resolve_crt_symbol(const char *name)
     if (name == NULL || name[0] == '\0')
     {
         return NULL;
+    }
+    if (strcmp(name, "snprintf") == 0)
+    {
+        return (void *)coff_snprintf;
     }
 
     for (i = 0; i < sizeof(crt_dlls) / sizeof(crt_dlls[0]); i++)
@@ -622,12 +639,19 @@ int RunCOFF(char *functionname, unsigned char *coff_data, uint32_t filesize, uns
 #ifdef _WIN64
                     stub[0] = 0x48; /* mov rax, imm64 */
                     stub[1] = 0xB8;
-                    *(uint64_t *)(stub + 2) = (uint64_t)(uintptr_t)funcptrlocation;
+                    /* The opcode bytes make the immediate unaligned. */
+                    {
+                        uint64_t target = (uint64_t)(uintptr_t)funcptrlocation;
+                        memcpy(stub + 2, &target, sizeof(target));
+                    }
                     stub[10] = 0xFF; /* jmp rax */
                     stub[11] = 0xE0;
 #else
                     stub[0] = 0xB8; /* mov eax, imm32 */
-                    *(uint32_t *)(stub + 1) = (uint32_t)(uintptr_t)funcptrlocation;
+                    {
+                        uint32_t target = (uint32_t)(uintptr_t)funcptrlocation;
+                        memcpy(stub + 1, &target, sizeof(target));
+                    }
                     stub[5] = 0xFF; /* jmp eax */
                     stub[6] = 0xE0;
 #endif
