@@ -27,6 +27,100 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// flagGroup is one section of a grouped command help.
+type flagGroup struct {
+	Title string
+	Flags string
+}
+
+// addFlagToGroup tags a flag so groupedFlagHelp renders it under group.
+func addFlagToGroup(cmd *cobra.Command, group string, flags ...string) {
+	for _, name := range flags {
+		f := cmd.Flags().Lookup(name)
+		if f == nil {
+			continue
+		}
+		if f.Annotations == nil {
+			f.Annotations = map[string][]string{}
+		}
+		f.Annotations["group"] = []string{group}
+	}
+}
+
+// groupedFlagHelp installs a help/usage renderer that prints flags by group,
+// preserving the command's Short, Long and Example text.
+func groupedFlagHelp(cmd *cobra.Command, groups []string) {
+	cmd.SetHelpTemplate(`{{.Short}}
+{{if .Long}}
+{{.Long}}
+{{end}}
+Usage:
+  {{.CommandPath}} [flags]
+
+{{range .Groups}}
+{{.Title}}:
+{{.Flags}}{{end}}
+Example:
+  {{.Example}}
+`)
+	renderHelp := func(cmd *cobra.Command) {
+		var groupData []flagGroup
+		for _, g := range groups {
+			fset := &pflag.FlagSet{}
+			cmd.Flags().VisitAll(func(f *pflag.Flag) {
+				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
+					fset.AddFlag(f)
+				}
+			})
+			if fset.HasFlags() {
+				groupData = append(groupData, flagGroup{
+					Title: g,
+					Flags: fset.FlagUsages(),
+				})
+			}
+		}
+
+		fset := &pflag.FlagSet{}
+		cmd.Flags().VisitAll(func(f *pflag.Flag) {
+			hasGroup := false
+			for _, g := range groups {
+				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
+					hasGroup = true
+					break
+				}
+			}
+			if !hasGroup {
+				fset.AddFlag(f)
+			}
+		})
+		if fset.HasFlags() {
+			groupData = append(groupData, flagGroup{
+				Title: "Miscellaneous Options",
+				Flags: fset.FlagUsages(),
+			})
+		}
+
+		t := template.Must(template.New("help").Parse(cmd.HelpTemplate()))
+		if err := t.Execute(cmd.OutOrStdout(), struct {
+			*cobra.Command
+			Groups []flagGroup
+		}{
+			Command: cmd,
+			Groups:  groupData,
+		}); err != nil {
+			logging.Errorf("render help: %v", err)
+		}
+	}
+
+	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+		renderHelp(cmd)
+	})
+	cmd.SetUsageFunc(func(cmd *cobra.Command) error {
+		renderHelp(cmd)
+		return nil
+	})
+}
+
 type Command struct {
 	Name   string
 	Help   string
@@ -625,22 +719,15 @@ Examples:
 		Run: CmdGenerateAgent,
 	}
 
-	// Helper to add flags to groups
-	addFlagToGroup := func(group string, flags ...string) {
-		for _, f := range flags {
-			genAgentCmd.Flags().Lookup(f).Annotations = map[string][]string{"group": {group}}
-		}
-	}
-
 	// Group 1: Payload & Target
 	genAgentCmd.Flags().StringP("type", "t", builder.PayloadTypeLinuxSO, fmt.Sprintf("Payload type, available: %v+ (linux_so and windows_dll support CGO)", builder.PayloadTypeList))
 	genAgentCmd.Flags().StringP("arch", "a", "amd64", fmt.Sprintf("Target architecture, available: %v+", builder.ArchListAll))
-	addFlagToGroup("Payload & Target Options", "type", "arch")
+	addFlagToGroup(genAgentCmd, "Payload & Target Options", "type", "arch")
 
 	// Agent feature tags: an exact opt-in set for the Go build.
 	genAgentCmd.Flags().StringSlice("agent-tags", nil, "Exact Go agent feature-tag set; omit to derive from the selected transport, empty for the slim agent. See --list-agent-tags")
 	genAgentCmd.Flags().Bool("list-agent-tags", false, "List the available Go agent feature tags and exit")
-	addFlagToGroup("Agent Build Options", "agent-tags", "list-agent-tags")
+	addFlagToGroup(genAgentCmd, "Agent Build Options", "agent-tags", "list-agent-tags")
 
 	// Group 2: C2 Connectivity & Transport
 	genAgentCmd.Flags().StringP("cc", "", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for a TLS front proxy (Required)")
@@ -652,12 +739,12 @@ Examples:
 	genAgentCmd.Flags().StringP("proxy", "", "", "Hard coded proxy URL for agent's C2 transport. Example: socks5://127.0.0.1:9050")
 	genAgentCmd.Flags().StringP("doh", "", "", "DNS over HTTPS server to use for DNS resolution. Example: https://1.1.1.1/dns-query")
 	genAgentCmd.Flags().StringP("ech", "", "", "Enable ECH for C2 TLS: DNS name whose HTTPS RR carries the ECHConfigList, fetched over --doh. Example: c2.example.com. Use it when C2 TLS terminates at an ECH-capable CDN edge")
-	addFlagToGroup("C2 Transport Options", "cc", "c2-channel-mode", "allow-custom-transport", "transport-option", "quic-standard-key", "cc-http-port", "proxy", "doh", "ech")
+	addFlagToGroup(genAgentCmd, "C2 Transport Options", "cc", "c2-channel-mode", "allow-custom-transport", "transport-option", "quic-standard-key", "cc-http-port", "proxy", "doh", "ech")
 
 	// Group 3: Beaconing (Polling/Beaconing Mode Only)
 	genAgentCmd.Flags().IntP("interval", "i", 60, "C2 beacon interval in seconds")
 	genAgentCmd.Flags().IntP("jitter", "j", 20, "C2 beacon jitter percentage (0-100)")
-	addFlagToGroup("Beaconing Options (HTTP Mode)", "interval", "jitter")
+	addFlagToGroup(genAgentCmd, "Beaconing Options (HTTP Mode)", "interval", "jitter")
 
 	// Group 4: Mesh / P2P
 	genAgentCmd.Flags().BoolP("p2p", "", false, "Enable P2P mesh networking")
@@ -667,32 +754,17 @@ Examples:
 	genAgentCmd.Flags().BoolP("direct-c2", "", false, "Gateway mode: contacts C2 directly AND relays for Silent Nodes")
 	genAgentCmd.Flags().BoolP("persistent-router", "", false, "Keep the current router while it is alive")
 	genAgentCmd.Flags().StringSliceP("peers", "", nil, "Gossip bootstrap peers in ip:port format. Example: --peers 1.2.3.4:7946")
-	addFlagToGroup("Mesh networking (P2P) Options", "p2p", "p2p-transport", "p2p-relay-port", "mesh-gossip-port", "direct-c2", "persistent-router", "peers")
+	addFlagToGroup(genAgentCmd, "Mesh networking (P2P) Options", "p2p", "p2p-transport", "p2p-relay-port", "mesh-gossip-port", "direct-c2", "persistent-router", "peers")
 
 	// Group 5: Stealth & Connectivity
 	genAgentCmd.Flags().BoolP("stager", "", false, "Built for stager (enables memory encryption and suspension)")
 	genAgentCmd.Flags().BoolP("NCSI", "", false, "Use NCSI to check for Internet connectivity before connecting to C2")
 	genAgentCmd.Flags().IntP("operator-idle-timeout", "", 1800, "Operator idle timeout in seconds before C2 refuses agent connections (0 disables idle timeout)")
-	addFlagToGroup("Stealth & Connectivity Options", "stager", "NCSI", "operator-idle-timeout")
+	addFlagToGroup(genAgentCmd, "Stealth & Connectivity Options", "stager", "NCSI", "operator-idle-timeout")
 
 	// CC is required for a build; --list-agent-tags is handled before it.
 
 	// Help Template for flag grouping
-	genAgentCmd.SetHelpTemplate(`{{.Short}}
-{{if .Long}}
-{{.Long}}
-{{end}}
-Usage:
-  {{.CommandPath}} [flags]
-
-{{range .Groups}}
-{{.Title}}:
-{{.Flags}}{{end}}
-Example:
-  {{.Example}}
-`)
-
-	// help / usage categories
 	groups := []string{
 		"Payload & Target Options",
 		"Agent Build Options",
@@ -701,71 +773,7 @@ Example:
 		"Mesh networking (P2P) Options",
 		"Stealth & Connectivity Options",
 	}
-
-	// help and usage functions
-	type flagGroup struct {
-		Title string
-		Flags string
-	}
-	renderHelp := func(cmd *cobra.Command) {
-		var groupData []flagGroup
-		for _, g := range groups {
-			fset := &pflag.FlagSet{}
-			cmd.Flags().VisitAll(func(f *pflag.Flag) {
-				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
-					fset.AddFlag(f)
-				}
-			})
-			if fset.HasFlags() {
-				groupData = append(groupData, flagGroup{
-					Title: g,
-					Flags: fset.FlagUsages(),
-				})
-			}
-		}
-
-		// miscellaneous flags
-		fset := &pflag.FlagSet{}
-		cmd.Flags().VisitAll(func(f *pflag.Flag) {
-			hasGroup := false
-			for _, g := range groups {
-				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
-					hasGroup = true
-					break
-				}
-			}
-			if !hasGroup {
-				fset.AddFlag(f)
-			}
-		})
-		if fset.HasFlags() {
-			groupData = append(groupData, flagGroup{
-				Title: "Miscellaneous Options",
-				Flags: fset.FlagUsages(),
-			})
-		}
-
-		// render the template
-		t := template.Must(template.New("help").Parse(cmd.HelpTemplate()))
-		err := t.Execute(cmd.OutOrStdout(), struct {
-			*cobra.Command
-			Groups []flagGroup
-		}{
-			Command: cmd,
-			Groups:  groupData,
-		})
-		if err != nil {
-			logging.Errorf("render help: %v", err)
-		}
-	}
-
-	genAgentCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
-		renderHelp(cmd)
-	})
-	genAgentCmd.SetUsageFunc(func(cmd *cobra.Command) error {
-		renderHelp(cmd)
-		return nil
-	})
+	groupedFlagHelp(genAgentCmd, groups)
 
 	// completers
 	_ = genAgentCmd.RegisterFlagCompletionFunc("agent-tags", completeFlagValues(builder.AllAgentTags()...))

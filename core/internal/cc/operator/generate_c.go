@@ -43,8 +43,12 @@ core/c_agent/src/transport/transport_<name>.c. Tor is shipped as the reference:
 The shellcode format is marked stager-run so stager_linux can bind its sleep
 mask; other formats stay standalone.
 
+Windows builds a hosted PE executable only. --type, --dynload,
+--glibc-version and --rvvm are Linux-only and are ignored for Windows.
+
 Examples:
   generate_c --cc c2.example.com --type glibc --arch amd64
+  generate_c --cc c2.example.com --platform windows --arch amd64
   generate_c --cc https://front.example.com --type glibc --arch amd64 --transport libssl
   generate_c --cc https://c2.example.com:8443 --type glibc --arch amd64 --transport libcurl
   generate_c --cc c2.example.com --interval 60 --jitter 50
@@ -53,8 +57,8 @@ Examples:
 		Run: CmdGenerateCAgent,
 	}
 
-	cmd.Flags().String("platform", builder.CAgentPlatforms[0], fmt.Sprintf("Target platform, available: %v", builder.CAgentPlatforms))
-	cmd.Flags().StringP("type", "t", builder.CAgentLibcs[0], fmt.Sprintf("C library variant, available: %v", builder.CAgentLibcs))
+	cmd.Flags().String("platform", builder.CAgentPlatforms[0], fmt.Sprintf("Target platform, available: %v (Windows is a hosted exe only)", builder.CAgentPlatforms))
+	cmd.Flags().StringP("type", "t", builder.CAgentLibcs[0], fmt.Sprintf("Linux C library variant, available: %v", builder.CAgentLibcs))
 	cmd.Flags().StringP("arch", "a", builder.CAgentArches[0], fmt.Sprintf("Target architecture, available: %v", builder.CAgentArches))
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
 	cmd.Flags().String("cc-http-port", live.RuntimeConfig.CCHTTPPort, "Port for HTTP Polling/Beaconing C2 transport")
@@ -64,17 +68,28 @@ Examples:
 	cmd.Flags().StringSlice("transport-option", nil, "Custom transport option as key=value (repeatable)")
 
 	cmd.Flags().String("crypto", builder.CAgentCryptoProviders[0], fmt.Sprintf("Crypto provider. Available: %v", builder.CAgentCryptoProviders))
-	cmd.Flags().String("format", builder.CAgentFormats[0], fmt.Sprintf("Output format. Available: %v", builder.CAgentFormats))
+	cmd.Flags().String("format", builder.CAgentFormats[0], fmt.Sprintf("Output format, available: %v (Windows supports only exe)", builder.CAgentFormats))
 	cmd.Flags().String("gzip", builder.CAgentGzipProviders[0], fmt.Sprintf("Compression provider. Available: %v", builder.CAgentGzipProviders))
-	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider. Available: %v", builder.CAgentTransportProviders))
-	cmd.Flags().String("dynload", builder.CAgentDynloadModes[0], fmt.Sprintf("libc dynamic-loader symbols. Available: %v", builder.CAgentDynloadModes))
-	cmd.Flags().String("glibc-version", builder.CAgentGlibcVersions[0], fmt.Sprintf("Oldest glibc ABI to link against. Available: %v", builder.CAgentGlibcVersions))
+	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider, available: %v (Windows supports http_raw and libcurl)", builder.CAgentTransportProviders))
+	cmd.Flags().String("dynload", builder.CAgentDynloadModes[0], fmt.Sprintf("Linux libc dynamic-loader symbols, available: %v", builder.CAgentDynloadModes))
+	cmd.Flags().String("glibc-version", builder.CAgentGlibcVersions[0], fmt.Sprintf("Linux oldest glibc ABI to link against, available: %v", builder.CAgentGlibcVersions))
 	cmd.Flags().Bool("bof", true, "Include COFF/BOF support (--bof=false compiles it out)")
-	cmd.Flags().Bool("rvvm", true, "Include RISC-V BOF support (--rvvm=false compiles it out)")
+	cmd.Flags().Bool("rvvm", true, "Include RISC-V BOF support, Linux only (--rvvm=false compiles it out)")
 	cmd.Flags().Int("interval", 60, "C2 beacon interval in seconds")
 	cmd.Flags().Int("jitter", 50, "Beacon jitter percentage (0-100); sleeps in [interval*(1-jitter%), interval]")
 	cmd.Flags().Int("poll-window", 5, "Seconds to wait for commands after hello before entering masked sleep")
 	cmd.Flags().Int("offline-grace", 0, "Seconds a sleeping agent stays listed before removal (0 derives from interval and poll window)")
+
+	addFlagToGroup(cmd, "Target Options", "platform", "type", "arch", "format")
+	addFlagToGroup(cmd, "Build Options", "crypto", "gzip", "transport", "dynload", "glibc-version", "bof", "rvvm")
+	addFlagToGroup(cmd, "C2 Connectivity Options", "cc", "cc-http-port", "c2-channel-mode", "allow-custom-transport", "transport-option", "doh")
+	addFlagToGroup(cmd, "Beaconing Options", "interval", "jitter", "poll-window", "offline-grace")
+	groupedFlagHelp(cmd, []string{
+		"Target Options",
+		"Build Options",
+		"C2 Connectivity Options",
+		"Beaconing Options",
+	})
 
 	cmd.MarkFlagRequired("cc")
 
