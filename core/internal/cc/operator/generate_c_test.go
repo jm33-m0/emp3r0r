@@ -26,16 +26,18 @@ func TestGenerateCmdDoesNotOfferCAgent(t *testing.T) {
 
 func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	cmd := gen_c_cmd()
-	for _, name := range []string{"platform", "type", "arch", "cc", "cc-http-port", "doh", "c2-channel-mode", "allow-custom-transport", "transport-option", "crypto", "format", "gzip", "transport", "dynload", "glibc-version", "bof", "interval", "jitter", "poll-window", "offline-grace"} {
+	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "transport-option", "crypto", "format", "gzip", "transport", "glibc-version", "bof", "rvvm", "interval", "jitter", "poll-window", "offline-grace"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("generate_c: missing flag --%s", name)
 		}
 	}
-	if got := cmd.Flags().Lookup("type").DefValue; got != builder.CAgentLibcs[0] {
-		t.Errorf("--type default = %q, want libc %q", got, builder.CAgentLibcs[0])
+	for _, retired := range []string{"platform", "libc", "dynload", "c2-channel-mode", "allow-custom-transport"} {
+		if cmd.Flags().Lookup(retired) != nil {
+			t.Errorf("generate_c: redundant flag --%s still exists", retired)
+		}
 	}
-	if got := cmd.Flags().Lookup("platform").DefValue; got != builder.CAgentPlatforms[0] {
-		t.Errorf("--platform default = %q, want %q", got, builder.CAgentPlatforms[0])
+	if got := cmd.Flags().Lookup("type").DefValue; got != builder.CAgentTargets[0] {
+		t.Errorf("--type default = %q, want target %q", got, builder.CAgentTargets[0])
 	}
 	if got := cmd.Flags().Lookup("arch").DefValue; got != builder.CAgentArches[0] {
 		t.Errorf("--arch default = %q, want %q", got, builder.CAgentArches[0])
@@ -45,9 +47,6 @@ func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	}
 	if got := cmd.Flags().Lookup("jitter").DefValue; got != "50" {
 		t.Errorf("--jitter default = %q, want 50", got)
-	}
-	if got := cmd.Flags().Lookup("c2-channel-mode").DefValue; got != "http_poll" {
-		t.Errorf("--c2-channel-mode default = %q, want http_poll", got)
 	}
 }
 
@@ -84,7 +83,7 @@ func TestCAgentStagerMode(t *testing.T) {
 }
 
 func TestCAgentDynloadForLibc(t *testing.T) {
-	// An unset --dynload must follow the chosen libc, not the glibc default.
+	// An unset dynload choice must follow the chosen libc, not the glibc default.
 	if got := builder.CAgentDynloadForLibc("musl", "libc_dl", false); got != "public" {
 		t.Errorf("musl with default dynload = %q, want public", got)
 	}
@@ -109,14 +108,15 @@ func TestGenerateCAgentHelpGroupsEveryFlag(t *testing.T) {
 	for _, group := range []string{
 		"Target Options:",
 		"Build Options:",
-		"C2 Connectivity Options:",
+		"Linux Options:",
+		"C2 Options:",
 		"Beaconing Options:",
 	} {
 		if !strings.Contains(help, group) {
 			t.Errorf("generate_c help is missing %q:\n%s", group, help)
 		}
 	}
-	for _, flag := range []string{"platform", "format", "crypto", "transport", "cc", "interval", "poll-window"} {
+	for _, flag := range []string{"type", "format", "crypto", "transport", "cc", "interval", "poll-window"} {
 		if !strings.Contains(help, "--"+flag) {
 			t.Errorf("generate_c help is missing --%s", flag)
 		}
@@ -128,4 +128,54 @@ func TestGenerateCAgentHelpGroupsEveryFlag(t *testing.T) {
 			t.Errorf("generate_c help omits flag --%s", f.Name)
 		}
 	})
+}
+
+func TestGenerateCAgentHelpSeparatesPlatforms(t *testing.T) {
+	cmd := gen_c_cmd()
+	var linux bytes.Buffer
+	cmd.SetOut(&linux)
+	if err := cmd.Help(); err != nil {
+		t.Fatalf("linux help: %v", err)
+	}
+	if !strings.Contains(linux.String(), "Linux Options:") ||
+		!strings.Contains(linux.String(), "--glibc-version") {
+		t.Fatalf("linux help lost Linux-only flags:\n%s", linux.String())
+	}
+
+	if err := cmd.Flags().Set("type", "windows_gnu"); err != nil {
+		t.Fatal(err)
+	}
+	var windows bytes.Buffer
+	cmd.SetOut(&windows)
+	if err := cmd.Help(); err != nil {
+		t.Fatalf("windows help: %v", err)
+	}
+	help := windows.String()
+	for _, hidden := range []string{"Linux Options:", "--glibc-version", "--rvvm"} {
+		if strings.Contains(help, hidden) {
+			t.Errorf("windows help still shows %q:\n%s", hidden, help)
+		}
+	}
+	if !strings.Contains(help, "--type") || !strings.Contains(help, "--format") {
+		t.Errorf("windows help lost common flags:\n%s", help)
+	}
+}
+
+func TestGenerateCAgentHelpHidesGlibcFlagForMusl(t *testing.T) {
+	cmd := gen_c_cmd()
+	if err := cmd.Flags().Set("type", "linux_musl"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.Help(); err != nil {
+		t.Fatalf("musl help: %v", err)
+	}
+	help := out.String()
+	if strings.Contains(help, "--glibc-version") {
+		t.Errorf("musl help still shows --glibc-version:\n%s", help)
+	}
+	if !strings.Contains(help, "--rvvm") {
+		t.Errorf("musl help lost --rvvm:\n%s", help)
+	}
 }

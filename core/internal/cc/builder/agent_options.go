@@ -8,6 +8,26 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 )
 
+// CAgentTargets are the operator-facing target types. A type encodes the OS,
+// the libc ABI and, on Windows, the toolchain ABI, so the CLI does not need a
+// separate --platform flag. windows_vc can be added when the toolchain exists.
+var CAgentTargets = []string{"linux_glibc", "linux_musl", "windows_gnu"}
+
+// ParseCAgentTarget splits a target type into the builder's platform and libc
+// fields. Windows currently builds with the GNU toolchain.
+func ParseCAgentTarget(target string) (platform, libc string, err error) {
+	switch target {
+	case "linux_glibc":
+		return "linux", "glibc", nil
+	case "linux_musl":
+		return "linux", "musl", nil
+	case "windows_gnu":
+		return "windows", "", nil
+	default:
+		return "", "", fmt.Errorf("unknown target type %q (available: %v)", target, CAgentTargets)
+	}
+}
+
 // BoolProvider renders a boolean switch as the Makefile's 0/1 provider.
 func BoolProvider(value bool) string {
 	if value {
@@ -60,33 +80,36 @@ func CAgentEndpoint(cc, httpPort, channelMode string) string {
 	return fmt.Sprintf("http://%s:%s", cc, httpPort)
 }
 
+// IsBuiltinCAgentTransport reports whether transport is a provider compiled
+// into the C agent. Custom providers use their own name as the channel mode.
+func IsBuiltinCAgentTransport(transport string) bool {
+	switch transport {
+	case "http_raw", "libcurl", "libssl":
+		return true
+	default:
+		return false
+	}
+}
+
 // ResolveCAgentTransport applies the channel/transport pairing rules shared by
 // the console and MCP generators. It returns the provider to build with.
-func ResolveCAgentTransport(channelMode, transport string, transportSet, allowCustom bool) (string, error) {
+func ResolveCAgentTransport(channelMode, transport string, transportSet bool) (string, error) {
 	if channelMode == "" {
 		channelMode = def.C2ChannelModeDefault
 	}
 	if !def.IsBuiltinC2ChannelMode(channelMode) {
-		if !allowCustom {
-			return "", fmt.Errorf("invalid c2-channel-mode %q: add --allow-custom-transport", channelMode)
-		}
 		switch {
 		case !transportSet || transport == "":
 			return channelMode, nil
 		case transport != channelMode:
-			return "", fmt.Errorf("custom channel mode %q requires --transport %q", channelMode, channelMode)
+			return "", fmt.Errorf("custom transport %q must be selected with --transport %q", channelMode, channelMode)
 		}
 		return transport, nil
 	}
 	if !transportSet || transport == "" {
 		transport = CAgentTransportProviders[0]
 	}
-	switch transport {
-	case "libcurl", "http_raw", "libssl":
-		return transport, nil
-	default:
-		return "", fmt.Errorf("transport %q is a custom provider: select --c2-channel-mode %q", transport, transport)
-	}
+	return transport, nil
 }
 
 // DescribeGoAgentTransport describes the endpoint baked into a generated Go

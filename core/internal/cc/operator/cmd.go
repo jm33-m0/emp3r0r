@@ -47,6 +47,73 @@ func addFlagToGroup(cmd *cobra.Command, group string, flags ...string) {
 	}
 }
 
+// markFlagPlatform hides a flag from help for other platforms. The flag still
+// parses; validation in the command rejects a Linux-only flag on Windows.
+func markFlagPlatform(cmd *cobra.Command, platform string, flags ...string) {
+	for _, name := range flags {
+		f := cmd.Flags().Lookup(name)
+		if f == nil {
+			continue
+		}
+		if f.Annotations == nil {
+			f.Annotations = map[string][]string{}
+		}
+		f.Annotations["platform"] = []string{platform}
+	}
+}
+
+// markFlagTargetTypes hides a flag from help unless --type is one of the
+// listed target types.
+func markFlagTargetTypes(cmd *cobra.Command, targetTypes []string, flags ...string) {
+	for _, name := range flags {
+		f := cmd.Flags().Lookup(name)
+		if f == nil {
+			continue
+		}
+		if f.Annotations == nil {
+			f.Annotations = map[string][]string{}
+		}
+		f.Annotations["target-types"] = targetTypes
+	}
+}
+
+// flagForPlatform reports whether the current target includes f. generate_c
+// selects the target from --type; commands without platform annotations see
+// every flag.
+func flagForPlatform(cmd *cobra.Command, f *pflag.Flag) bool {
+	platforms := f.Annotations["platform"]
+	targetTypes := f.Annotations["target-types"]
+	if len(platforms) == 0 && len(targetTypes) == 0 {
+		return true
+	}
+	current, _ := cmd.Flags().GetString("type")
+	if current == "" {
+		current = "linux_glibc"
+	}
+	if len(targetTypes) > 0 {
+		found := false
+		for _, targetType := range targetTypes {
+			if targetType == current {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	platform := current
+	if i := strings.IndexByte(platform, '_'); i > 0 {
+		platform = platform[:i]
+	}
+	for _, allowed := range platforms {
+		if allowed == platform {
+			return true
+		}
+	}
+	return len(platforms) == 0
+}
+
 // groupedFlagHelp installs a help/usage renderer that prints flags by group,
 // preserving the command's Short, Long and Example text.
 func groupedFlagHelp(cmd *cobra.Command, groups []string) {
@@ -68,7 +135,8 @@ Example:
 		for _, g := range groups {
 			fset := &pflag.FlagSet{}
 			cmd.Flags().VisitAll(func(f *pflag.Flag) {
-				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
+				if flagForPlatform(cmd, f) &&
+					f.Annotations["group"] != nil && f.Annotations["group"][0] == g {
 					fset.AddFlag(f)
 				}
 			})
@@ -82,6 +150,9 @@ Example:
 
 		fset := &pflag.FlagSet{}
 		cmd.Flags().VisitAll(func(f *pflag.Flag) {
+			if !flagForPlatform(cmd, f) {
+				return
+			}
 			hasGroup := false
 			for _, g := range groups {
 				if f.Annotations["group"] != nil && f.Annotations["group"][0] == g {

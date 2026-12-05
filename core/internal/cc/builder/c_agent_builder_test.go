@@ -61,8 +61,7 @@ func TestCAgentBuildArgsOmitsEmptyProviders(t *testing.T) {
 
 func TestCAgentBuildArgsCustomTransport(t *testing.T) {
 	args := cAgentBuildArgs("/src", "/cfg", CAgentProviders{
-		Transport:            "mydns",
-		AllowCustomTransport: true,
+		Transport: "mydns",
 	})
 	if !strings.Contains(strings.Join(args, " "), "TRANSPORT=mydns") {
 		t.Fatalf("custom transport missing from build args: %v", args)
@@ -99,16 +98,15 @@ func TestValidateCAgentProviders(t *testing.T) {
 	if err := ValidateCAgentProviders(CAgentProviders{Transport: "tor"}); err != nil {
 		t.Fatalf("Tor provider rejected: %v", err)
 	}
-	if err := ValidateCAgentProviders(CAgentProviders{Transport: "mydns", AllowCustomTransport: true}); err != nil {
+	if err := ValidateCAgentProviders(CAgentProviders{Transport: "mydns"}); err != nil {
 		t.Fatalf("custom transport provider rejected: %v", err)
 	}
 	for _, bad := range []CAgentProviders{
 		{Crypto: "bogus"},
 		{Gzip: "zlib"},
 		{Transport: "quic"},
-		{Transport: "mydns"},
-		{Transport: "../mydns", AllowCustomTransport: true},
-		{Transport: "MyDNS", AllowCustomTransport: true},
+		{Transport: "../mydns"},
+		{Transport: "MyDNS"},
 		{Dynload: "magic"},
 		{Glibc: "1.0"},
 		{Libc: "uclibc"},
@@ -219,7 +217,7 @@ func TestGenerateCAgentCustomTransport(t *testing.T) {
 		C2ChannelMode:        &mode,
 		AllowCustomTransport: true,
 		TransportOptions:     map[string]string{"socks5": "127.0.0.1:9050"},
-	}, CAgentProviders{Transport: "tor", AllowCustomTransport: true}, nil)
+	}, CAgentProviders{Transport: "tor"}, nil)
 	if err != nil {
 		t.Fatalf("GenerateCAgentWorkflow(tor): %v", err)
 	}
@@ -558,4 +556,28 @@ func peExportNames(path string, f *pe.File) ([]string, error) {
 		names = append(names, string(name))
 	}
 	return names, nil
+}
+
+func TestParseCAgentTarget(t *testing.T) {
+	for _, tc := range []struct {
+		target   string
+		platform string
+		libc     string
+		ok       bool
+	}{
+		{"linux_glibc", "linux", "glibc", true},
+		{"linux_musl", "linux", "musl", true},
+		{"windows_gnu", "windows", "", true},
+		{"windows_", "", "", false},
+		{"linux", "", "", false},
+	} {
+		platform, libc, err := ParseCAgentTarget(tc.target)
+		if (err == nil) != tc.ok {
+			t.Errorf("ParseCAgentTarget(%q) error = %v, want ok=%v", tc.target, err, tc.ok)
+			continue
+		}
+		if tc.ok && (platform != tc.platform || libc != tc.libc) {
+			t.Errorf("ParseCAgentTarget(%q) = %q/%q, want %q/%q", tc.target, platform, libc, tc.platform, tc.libc)
+		}
+	}
 }

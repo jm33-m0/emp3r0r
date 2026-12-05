@@ -181,8 +181,8 @@ requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; t
 `PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
 (default) or `TRANSPORT=libcurl`; `libssl` and `tor` are POSIX-only. RVVM is
 not built for Windows. The operator builds the executable with
-`generate_c --platform windows --cc <host>`, or the DLL with
-`generate_c --platform windows --cc <host> --format dll`.
+`generate_c --type windows_gnu --cc <host>`, or the DLL with
+`generate_c --type windows_gnu --cc <host> --format dll`.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
@@ -206,13 +206,12 @@ Without `CONFIG_SRC` the agent links with empty defaults and exits at startup.
 From the operator console, `generate_c` does this automatically:
 
 ```text
-generate_c --type glibc --arch amd64 --cc your.domain.com
-generate_c --type musl --arch arm64 --cc your.domain.com \
+generate_c --type linux_glibc --arch amd64 --cc your.domain.com
+generate_c --type linux_musl --arch arm64 --cc your.domain.com \
   --crypto mbedtls --gzip miniz --transport http_raw
 
 # Custom Tor transport (bridge on the C2 host)
-generate_c --cc abcdefghijklmnop.onion:80 \
-  --c2-channel-mode tor --allow-custom-transport \
+generate_c --cc abcdefghijklmnop.onion:80 --type linux_glibc \
   --transport tor --transport-option socks5=127.0.0.1:9050
 ```
 
