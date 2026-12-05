@@ -39,6 +39,13 @@ extern "C" {
 #ifdef C2_PLATFORM_WINDOWS
 /* Resolve identity/network/adapter/RNG APIs from the PEB and PE exports. */
 int c2_win_api_init(void);
+
+/* Resolve an invocation's --token/--user/--ticket context and impersonate the
+ * selected token on the calling thread. Must run and end on the module worker
+ * thread. Returns 0, or -1 with an error in err. */
+int c2_win_token_context_begin(const char *token, const char *user,
+                               const char *ticket, char *err, int err_cap);
+void c2_win_token_context_end(void);
 #endif
 
 #define C2_PATH_MAX 4096
@@ -90,6 +97,10 @@ int c2_platform_is_elevated(void);
 /* ------------------------------------------------------------------------- */
 
 void c2_platform_sleep_ms(uint32_t ms);
+
+/* Run fn(arg) on a detached thread. Returns 0 on success, -1 when the
+ * platform cannot provide one; the caller then runs inline. */
+int c2_platform_thread_start(void *(*fn)(void *), void *arg);
 
 /* Monotonic milliseconds since an unspecified epoch. */
 uint64_t c2_platform_monotonic_ms(void);

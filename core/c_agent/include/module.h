@@ -30,6 +30,20 @@ c2_status c2_coff_invocation_parse(const char *b64, size_t b64len,
                                    size_t tokens_cap, char *buf, size_t buf_cap,
                                    size_t *buf_used);
 
+/* Module execution context (ResolvedInvocation keys 5, 11, 12). Windows uses
+ * it to impersonate --token/--user and import a --ticket before the payload
+ * runs; other platforms carry the values but do not act on them. */
+#define C2_MODULE_TOKEN_MAX 256
+#define C2_MODULE_TICKET_MAX (64u * 1024u)
+typedef struct {
+  char token[C2_MODULE_TOKEN_MAX];
+  char session_user[C2_MODULE_TOKEN_MAX];
+  char ticket[C2_MODULE_TICKET_MAX];
+} c2_module_context;
+
+c2_status c2_module_context_parse(const char *b64, size_t b64len,
+                                  c2_module_context *out);
+
 /* One companion file of a multi-file module (ResolvedInvocation.ModuleFiles,
  * key 10). Files are downloaded to encrypted memfs. */
 #define C2_MODULE_FILE_MAX 8

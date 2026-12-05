@@ -117,6 +117,7 @@ void c2_secureconn_init(c2_secureconn *sc, const c2_crypto_backend *be,
   sc->rxoff = 0;
   sc->rx_owned = 0;
   atomic_init(&sc->abort, 0);
+  atomic_flag_clear_explicit(&sc->write_lock, memory_order_release);
 }
 
 void c2_secureconn_set_key(c2_secureconn *sc,
@@ -286,16 +287,22 @@ c2_status c2_secureconn_decode_frame(c2_secureconn *sc, const uint8_t *enc,
 
 static c2_status write_frame(c2_secureconn *sc, const uint8_t *payload,
                              size_t len, size_t pad_len) {
+  while (
+      atomic_flag_test_and_set_explicit(&sc->write_lock, memory_order_acquire))
+    ;
   size_t frame_cap = 4 + C2_FRAME_OVERHEAD + len + pad_len;
   uint8_t *frame = (uint8_t *)malloc(frame_cap);
-  if (frame == NULL)
+  if (frame == NULL) {
+    atomic_flag_clear_explicit(&sc->write_lock, memory_order_release);
     return C2_ERR_NOMEM;
+  }
   size_t frame_len = 0;
   c2_status st = c2_secureconn_encode_frame(sc, payload, len, pad_len, frame,
                                             frame_cap, &frame_len);
   if (st == C2_OK)
     st = write_all(&sc->stream, frame, frame_len);
   free(frame);
+  atomic_flag_clear_explicit(&sc->write_lock, memory_order_release);
   return st;
 }
 

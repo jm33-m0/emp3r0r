@@ -11,6 +11,7 @@
 
 #include "cbor.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static void enc_arg_map(CborEncoder *arr, const char *wire, const char *text,
@@ -186,6 +187,63 @@ int main(void) {
     CHECK(strcmp(files[0].name, "mod.lib.rv.o.gz") == 0);
     CHECK(strcmp(files[0].mem_path, "memfs:///mod/lib.rv.o") == 0);
     CHECK(strcmp(files[0].checksum, "deadbeef") == 0);
+  }
+
+  /* ResolvedInvocation keys 5/11/12: --token, --user, --ticket must survive
+   * into the C agent's module context. */
+  {
+    uint8_t ctx_cbor[256];
+    CborEncoder ce, cm;
+    cbor_encoder_init(&ce, ctx_cbor, sizeof(ctx_cbor), 0);
+    CHECK_EQ_LONG(cbor_encoder_create_map(&ce, &cm, 3), CborNoError);
+    cbor_encode_uint(&cm, 5);
+    cbor_encode_text_stringz(&cm, "CORP/alice");
+    cbor_encode_uint(&cm, 11);
+    cbor_encode_text_stringz(&cm, "CORP/bob");
+    cbor_encode_uint(&cm, 12);
+    cbor_encode_text_stringz(&cm, "dGlja2V0");
+    cbor_encoder_close_container(&ce, &cm);
+    size_t ctx_len = cbor_encoder_get_buffer_size(&ce, ctx_cbor);
+    char ctx_b64[512];
+    size_t ctx_b64_len =
+        c2_base64url_encode(ctx_cbor, ctx_len, ctx_b64, sizeof(ctx_b64));
+    CHECK(ctx_b64_len > 0);
+    c2_module_context ctx;
+    CHECK_EQ_LONG(c2_module_context_parse(ctx_b64, ctx_b64_len, &ctx), C2_OK);
+    CHECK(strcmp(ctx.token, "CORP/alice") == 0);
+    CHECK(strcmp(ctx.session_user, "CORP/bob") == 0);
+    CHECK(strcmp(ctx.ticket, "dGlja2V0") == 0);
+  }
+
+  /* A ticket larger than the context buffer is rejected before the copy. */
+  {
+    size_t big_len = C2_MODULE_TICKET_MAX + 8;
+    char *big = (char *)malloc(big_len + 1);
+    uint8_t *cbor_buf = (uint8_t *)malloc(big_len + 64);
+    CHECK(big != NULL && cbor_buf != NULL);
+    if (big != NULL && cbor_buf != NULL) {
+      memset(big, 'A', big_len);
+      big[big_len] = '\0';
+      CborEncoder ce, cm;
+      cbor_encoder_init(&ce, cbor_buf, big_len + 64, 0);
+      CHECK_EQ_LONG(cbor_encoder_create_map(&ce, &cm, 1), CborNoError);
+      cbor_encode_uint(&cm, 12);
+      cbor_encode_text_string(&cm, big, big_len);
+      cbor_encoder_close_container(&ce, &cm);
+      size_t cbor_len = cbor_encoder_get_buffer_size(&ce, cbor_buf);
+      char *b64 = (char *)malloc(cbor_len * 2 + 8);
+      CHECK(b64 != NULL);
+      if (b64 != NULL) {
+        size_t b64_len =
+            c2_base64url_encode(cbor_buf, cbor_len, b64, cbor_len * 2 + 8);
+        CHECK(b64_len > 0);
+        c2_module_context ctx;
+        CHECK(c2_module_context_parse(b64, b64_len, &ctx) != C2_OK);
+        free(b64);
+      }
+    }
+    free(big);
+    free(cbor_buf);
   }
 
   TEST_DONE();

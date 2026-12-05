@@ -43,7 +43,8 @@ static c2_status coff_arg_token(CborValue *v, char wire, char *buf, size_t cap,
       return st;
     if (tn + s.len >= sizeof(tmp))
       return C2_ERR_NOMEM;
-    memcpy(tmp + tn, s.ptr, s.len);
+    if (s.len > 0)
+      memcpy(tmp + tn, s.ptr, s.len);
     tn += s.len;
     break;
   }
@@ -381,7 +382,8 @@ c2_status c2_module_files_parse(const char *b64, size_t b64len,
           break;
         if (v.len >= cap)
           v.len = cap - 1;
-        memcpy(dst, v.ptr, v.len);
+        if (v.len > 0)
+          memcpy(dst, v.ptr, v.len);
         dst[v.len] = '\0';
       }
       if (st == C2_OK)
@@ -398,6 +400,62 @@ c2_status c2_module_files_parse(const char *b64, size_t b64len,
   }
   if (st == C2_OK)
     st = c2_cbor_dc(cbor_value_leave_container(&it, &map));
+  free(raw);
+  return st;
+}
+
+c2_status c2_module_context_parse(const char *b64, size_t b64len,
+                                  c2_module_context *out) {
+  if (b64 == NULL || out == NULL)
+    return C2_ERR_ARG;
+  memset(out, 0, sizeof(*out));
+
+  uint8_t *raw = NULL;
+  CborParser p;
+  CborValue it;
+  c2_status st = invocation_open(b64, b64len, &raw, &p, &it);
+  if (st != C2_OK)
+    return st;
+  CborValue map;
+  st = c2_cbor_map_enter(&it, &map);
+  if (st != C2_OK) {
+    free(raw);
+    return st;
+  }
+
+  int done = 0;
+  uint64_t key = 0;
+  while ((st = c2_cbor_map_key(&map, &key, &done)) == C2_OK && !done) {
+    char *dst = NULL;
+    size_t cap = 0;
+    if (key == 5) {
+      dst = out->token;
+      cap = sizeof(out->token);
+    } else if (key == 11) {
+      dst = out->session_user;
+      cap = sizeof(out->session_user);
+    } else if (key == 12) {
+      dst = out->ticket;
+      cap = sizeof(out->ticket);
+    }
+    if (dst == NULL) {
+      st = c2_cbor_map_skip(&map);
+      if (st != C2_OK)
+        break;
+      continue;
+    }
+    c2_str text;
+    st = c2_cbor_read_text(&map, &text);
+    if (st != C2_OK)
+      break;
+    if (text.len >= cap) {
+      st = C2_ERR_NOMEM;
+      break;
+    }
+    if (text.len > 0)
+      memcpy(dst, text.ptr, text.len);
+    dst[text.len] = '\0';
+  }
   free(raw);
   return st;
 }

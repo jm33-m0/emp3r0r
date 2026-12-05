@@ -56,7 +56,12 @@
 #define C2_ADVAPI32_APIS(X)                                                    \
   X(GetUserNameA, get_user_name_a, C2_HASH_GETUSERNAMEA)                       \
   X(OpenProcessToken, open_process_token, C2_HASH_OPENPROCESSTOKEN)            \
-  X(GetTokenInformation, get_token_information, C2_HASH_GETTOKENINFORMATION)
+  X(GetTokenInformation, get_token_information, C2_HASH_GETTOKENINFORMATION)   \
+  X(LogonUserA, logon_user_a, C2_HASH_LOGONUSERA)                              \
+  X(DuplicateTokenEx, duplicate_token_ex, C2_HASH_DUPLICATETOKENEX)            \
+  X(ImpersonateLoggedOnUser, impersonate_logged_on_user,                       \
+    C2_HASH_IMPERSONATELOGGEDONUSER)                                           \
+  X(RevertToSelf, revert_to_self, C2_HASH_REVERTTOSELF)
 
 #define C2_IPHLPAPI_APIS(X)                                                    \
   X(GetAdaptersAddresses, get_adapters_addresses, C2_HASH_GETADAPTERSADDRESSES)

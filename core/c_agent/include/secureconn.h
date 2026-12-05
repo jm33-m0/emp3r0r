@@ -92,6 +92,9 @@ typedef struct {
   /* Set by c2_secureconn_abort from another thread: the next read returns 0
    * (clean EOF) so a relay worker blocked in read() can be torn down. */
   atomic_int abort;
+
+  /* Serializes whole-frame writes from relay/module workers. */
+  atomic_flag write_lock;
 } c2_secureconn;
 
 /* Initialise a SecureConn over an already-open raw stream, using `key`. */
