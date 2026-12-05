@@ -143,8 +143,8 @@ func (a *Emp3r0rAgent) CheckinFields() map[uint64]any {
 	}
 	putStr(18, a.User)
 	fields[19] = a.HasRoot
-	fields[21] = a.HasInternet
-	fields[22] = a.NCSIEnabled
+	// Internet/NCSI (21/22) are not probed at check-in, so they are not
+	// reported as a measured false.
 	if a.Process != nil {
 		fields[23] = a.Process
 	}

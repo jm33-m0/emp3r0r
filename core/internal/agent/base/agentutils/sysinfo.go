@@ -66,12 +66,6 @@ func GatherSystemDetails() *def.Emp3r0rAgent {
 	info.Version = def.BuildVersion
 	info.Kernel = osinfo.Kernel
 	info.Arch = osinfo.Architecture
-	// Minimal: skip hardware info
-	info.CPU = "N/A"
-	info.GPU = "N/A"
-	info.Mem = "N/A"
-	info.Hardware = "N/A"
-	info.Container = "N/A" // sysinfo.CheckContainer() might be light, but skipping for minimal
 	info.Transport = genC2TransportString()
 	info.P2PRelayPort = common.RuntimeConfig.P2PRelayPort
 	info.MeshGossipPort = common.RuntimeConfig.MeshGossipPort
@@ -99,39 +93,22 @@ func GatherSystemDetails() *def.Emp3r0rAgent {
 	// process
 	info.Process = getAgentProcess()
 
-	// user account info
-	u, err := user.Current()
-	if err != nil {
-		logging.Errorf("%v", err)
-		info.User = "Not available"
+	// The user name is part of the basic host identity. Home directory and
+	// numeric IDs are not check-in fields.
+	if u, err := user.Current(); err == nil {
+		info.User = u.Username
+	} else {
+		logging.Infof("user.Current: %v", err)
 	}
-	info.User = fmt.Sprintf("%s (%s), uid=%s, gid=%s", u.Username, u.HomeDir, u.Uid, u.Gid)
 
-	// User groups
-	gids, err := u.GroupIds()
-	if err != nil {
-		logging.Infof("GroupIds: %v", err)
+	// Internal addresses are one local interface query; no name service or
+	// external lookup is involved.
+	if ips := netutil.IPa(); len(ips) > 0 && ips[0] != "Unknown" {
+		info.IPs = ips
 	}
-	info.Groups = strings.Join(gids, ",")
 
-	// Uptime
-	info.Uptime = GetUptime()
-
-	// has internet?
-	// Minimal: skip connectivity test
-	info.HasInternet = false
-	info.NCSIEnabled = false
-
-	// IP address?
-	info.IPs = netutil.IPa()
-
-	// arp -a ?
-	// Minimal: skip ARP
-	info.ARP = []string{}
-
-	// exes in PATH
-	// Minimal: skip PATH scan
-	info.Exes = []string{}
+	// ARP, PATH executables, groups and connectivity probes are deliberately
+	// absent: they shell out, walk other processes, or trigger network I/O.
 
 	return &info
 }
