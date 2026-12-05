@@ -98,12 +98,11 @@ static int copy_image(c2_module *m, const uint8_t *image, size_t len,
       nt->OptionalHeader.SizeOfHeaders > size_of_image)
     return 0;
 
-  m->base = (uint8_t *)VirtualAlloc(
-      (void *)(uintptr_t)nt->OptionalHeader.ImageBase, size_of_image,
-      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  m->base =
+      (uint8_t *)c2_win_alloc((void *)(uintptr_t)nt->OptionalHeader.ImageBase,
+                              size_of_image, PAGE_READWRITE);
   if (m->base == NULL)
-    m->base = (uint8_t *)VirtualAlloc(NULL, size_of_image,
-                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    m->base = (uint8_t *)c2_win_alloc(NULL, size_of_image, PAGE_READWRITE);
   if (m->base == NULL)
     return 0;
   PE_TRACE("pe: preferred=%p actual=%p\n",
@@ -320,11 +319,11 @@ static void protect_sections(c2_module *m, IMAGE_NT_HEADERS *nt) {
     else if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)
       prot = PAGE_READWRITE;
     DWORD old = 0;
-    VirtualProtect(m->base + va, span, prot, &old);
+    c2_win_protect(m->base + va, span, prot, &old);
   }
   if (nt->OptionalHeader.SizeOfHeaders != 0) {
     DWORD old = 0;
-    VirtualProtect(m->base, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY,
+    c2_win_protect(m->base, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY,
                    &old);
   }
 }
@@ -356,11 +355,11 @@ static DWORD section_protection(const c2_module *m, DWORD rva) {
 
 static void zero_region(void *addr, size_t len, DWORD prot) {
   DWORD old = 0;
-  if (!VirtualProtect(addr, len, PAGE_READWRITE, &old))
+  if (!c2_win_protect(addr, len, PAGE_READWRITE, &old))
     return;
   memset(addr, 0, len);
   DWORD restore = 0;
-  (void)VirtualProtect(addr, len, prot, &restore);
+  (void)c2_win_protect(addr, len, prot, &restore);
 }
 
 static void zero_rva_string(c2_module *m, DWORD rva) {
@@ -610,9 +609,9 @@ void c2_module_free(c2_module *m) {
   }
   if (m->base != NULL) {
     DWORD old = 0;
-    if (VirtualProtect(m->base, m->size, PAGE_READWRITE, &old))
+    if (c2_win_protect(m->base, m->size, PAGE_READWRITE, &old))
       memset(m->base, 0, m->size);
-    VirtualFree(m->base, 0, MEM_RELEASE);
+    c2_win_free(m->base);
   }
   free(m);
 }

@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "obf.h"
 #include "platform/linux/dynload.h"
 #include "util/strings.h"
 #include "util/utils.h"
@@ -463,16 +464,29 @@ unsigned long dynload_find_module(const char *needle, unsigned long *end) {
 }
 
 unsigned long dynload_find_libc(unsigned long *end) {
-  unsigned long base = maps_find("libc.so", end);
-  if (base == 0)
-    base = maps_find("libc-", end);
+  /* libc/libc-/ld-musl/libc.musl probes, XORed with C2_OBF_KEY. */
+  static const uint8_t names_enc[] = {
+      0x36, 0x33, 0x38, 0x39, 0x74, 0x29, 0x35, 0x5a, 0x36, 0x33, 0x38,
+      0x39, 0x77, 0x5a, 0x36, 0x3e, 0x77, 0x37, 0x2f, 0x29, 0x36, 0x5a,
+      0x36, 0x33, 0x38, 0x39, 0x74, 0x37, 0x2f, 0x29, 0x36, 0x5a,
+  };
+  char names_buf[64];
+  const char *names[4];
+  size_t names_count =
+      c2_obf_list(names_enc, sizeof(names_enc), names_buf, sizeof(names_buf),
+                  names, sizeof(names) / sizeof(names[0]));
+  unsigned long base = 0;
+  if (names_count > 0)
+    base = maps_find(names[0], end);
+  if (base == 0 && names_count > 1)
+    base = maps_find(names[1], end);
   /* musl keeps libc and the dynamic loader in a single file, mapped from
    * /lib/ld-musl-<arch>.so.1 (SONAME libc.musl-<arch>.so.1). The public
    * dlopen/dlsym/dlclose are exported from that segment. */
-  if (base == 0)
-    base = maps_find("ld-musl", end);
-  if (base == 0)
-    base = maps_find("libc.musl", end);
+  if (base == 0 && names_count > 2)
+    base = maps_find(names[2], end);
+  if (base == 0 && names_count > 3)
+    base = maps_find(names[3], end);
   return base;
 }
 

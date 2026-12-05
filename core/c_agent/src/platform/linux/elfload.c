@@ -10,6 +10,7 @@
 
 #include "platform/linux/elfload.h"
 
+#include "obf.h"
 #include "platform/linux/dynload.h"
 
 #include <setjmp.h>
@@ -146,10 +147,15 @@ struct elfload_module {
 
 /* Host libraries searched for an undefined (imported) symbol. libc covers
  * glibc and musl; the soname and the dashed real filename are both listed
- * because /proc/self/maps shows the latter on RHEL/CentOS. */
-static const char *const host_libs[] = {
-    "libc.so", "libc-", "libc.musl",   "ld-musl",
-    "libm.so", "libm-", "libgcc_s.so", "libgcc_s-",
+ * because /proc/self/maps shows the latter on RHEL/CentOS. Encoded with
+ * C2_OBF_KEY and decoded per lookup so the literals are not in the artifact. */
+static const uint8_t host_libs_enc[] = {
+    0x36, 0x33, 0x38, 0x39, 0x74, 0x29, 0x35, 0x5a, 0x36, 0x33, 0x38, 0x39,
+    0x77, 0x5a, 0x36, 0x33, 0x38, 0x39, 0x74, 0x37, 0x2f, 0x29, 0x36, 0x5a,
+    0x36, 0x3e, 0x77, 0x37, 0x2f, 0x29, 0x36, 0x5a, 0x36, 0x33, 0x38, 0x37,
+    0x74, 0x29, 0x35, 0x5a, 0x36, 0x33, 0x38, 0x37, 0x77, 0x5a, 0x36, 0x33,
+    0x38, 0x3d, 0x39, 0x39, 0x05, 0x29, 0x74, 0x29, 0x35, 0x5a, 0x36, 0x33,
+    0x38, 0x3d, 0x39, 0x39, 0x05, 0x29, 0x77, 0x5a,
 };
 
 /* Modules mapped by elfload are not in /proc/self/maps, so keep a registry
@@ -300,7 +306,12 @@ static void *ifunc_resolve(void *resolver) {
 }
 
 static void *lookup_host_libs(const char *name) {
-  for (size_t i = 0; i < sizeof(host_libs) / sizeof(host_libs[0]); i++) {
+  char host_buf[128];
+  const char *host_libs[8];
+  size_t host_count = c2_obf_list(host_libs_enc, sizeof(host_libs_enc),
+                                  host_buf, sizeof(host_buf), host_libs,
+                                  sizeof(host_libs) / sizeof(host_libs[0]));
+  for (size_t i = 0; i < host_count; i++) {
     unsigned long end = 0;
     unsigned long base = dynload_find_module(host_libs[i], &end);
     if (base == 0 || end <= base)

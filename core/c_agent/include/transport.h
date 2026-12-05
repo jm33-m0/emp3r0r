@@ -165,12 +165,12 @@ c2_str c2_agent_config_option(const c2_agent_config *cfg, const char *key);
  * Decrypt def.AgentConfig:
  *
  *   salt[16] || nonce[12] || AES-256-GCM ciphertext||tag
- *   key = PBKDF2-HMAC-SHA256(password = MagicString, salt, 100000, 32)
+ *   key = PBKDF2-HMAC-SHA256(password = per-build config key, salt, 100000, 32)
  *
  * The Go agent builds this with crypto.AES_GCM_Decrypt. Returns C2_OK and the
  * CBOR plaintext in out.
  */
-c2_status c2_config_decrypt(const c2_crypto_backend *be, c2_str magic,
+c2_status c2_config_decrypt(const c2_crypto_backend *be, c2_str password,
                             const uint8_t *enc, size_t enc_len, uint8_t *out,
                             size_t out_cap, size_t *out_len);
 

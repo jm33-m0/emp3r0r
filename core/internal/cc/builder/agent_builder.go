@@ -98,6 +98,9 @@ type AgentBuildConfig struct {
 	AgentUUIDSig string   // Provided by operator (signed by server)
 	BuildTags    []string // Optional Go build tags selected from the agent config
 	SourceDir    string   // Editable Go agent source; empty uses GoAgentSourceDir
+	// ConfigPassword overrides the config encryption password. It is empty
+	// for Go agents (MagicString) and a fresh per-build key for the C agent.
+	ConfigPassword []byte
 }
 
 // GenerateFilePaths determines stub and output file paths. The output name is
@@ -135,8 +138,13 @@ func EncryptAgentConfig(cfg AgentBuildConfig) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("marshal config to CBOR: %w", err)
 	}
 
-	// Encrypt
-	encryptedBytes, err := crypto.AES_GCM_Encrypt([]byte(def.MagicString), cborBytes)
+	// Encrypt. The C agent passes its own per-build key so the batch-wide
+	// MagicString never doubles as a config password.
+	password := cfg.ConfigPassword
+	if len(password) == 0 {
+		password = []byte(def.MagicString)
+	}
+	encryptedBytes, err := crypto.AES_GCM_Encrypt(password, cborBytes)
 	if err != nil {
 		return nil, "", fmt.Errorf("encrypt config: %w", err)
 	}

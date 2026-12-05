@@ -153,11 +153,30 @@ func setupCAgentBuildEnv(t *testing.T) {
 	live.RuntimeConfig = &def.Config{}
 }
 
-// TestGenerateCAgentWorkflow exercises the full operator path: shared config
-// plumbing, MagicString-encrypted config, on-demand `make`, and the copied
-// artifact. It is skipped unless the pinned zig toolchain and the C agent
-// source are available, and is otherwise covered end to end by the stager
-// suite's TestCAgentEndToEnd.
+// TestCAgentTransportForEndpoint keeps the transport provider consistent with
+// the endpoint scheme the C agent will actually dial.
+func TestCAgentTransportForEndpoint(t *testing.T) {
+	cases := []struct {
+		platform, transport, endpoint, channel, want string
+	}{
+		{"linux", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
+		{"linux", "http_raw", "https://c2:8443", "http_poll", "libssl"},
+		{"linux", "", "https://c2:8443", "http_poll", "libssl"},
+		{"windows", "http_raw", "https://c2:8443", "http_poll", "winhttp"},
+		{"windows", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
+		{"linux", "http_raw", "c2", "h2conn", "libssl"},
+		{"windows", "http_raw", "c2", "quic", "winhttp"},
+		{"linux", "tor", "https://c2:8443", "http_poll", "tor"},
+		{"windows", "winhttp", "http://c2", "http_poll", "winhttp"},
+	}
+	for _, c := range cases {
+		if got := cAgentTransportForEndpoint(c.platform, c.transport, c.endpoint, c.channel); got != c.want {
+			t.Errorf("platform=%s transport=%s endpoint=%s channel=%s: got %s, want %s",
+				c.platform, c.transport, c.endpoint, c.channel, got, c.want)
+		}
+	}
+}
+
 func TestCAgentArtifactName(t *testing.T) {
 	agentUUID := "11111111-2222-4333-8444-555555555555"
 	runtimeConfig := &def.Config{
@@ -189,6 +208,11 @@ func TestCAgentArtifactName(t *testing.T) {
 	}
 }
 
+// TestGenerateCAgentWorkflow exercises the full operator path: shared config
+// plumbing, per-build config key, on-demand `make`, and the copied artifact.
+// It is skipped unless the pinned zig toolchain and the C agent source are
+// available, and is otherwise covered end to end by the stager suite's
+// TestCAgentEndToEnd.
 func TestGenerateCAgentWorkflow(t *testing.T) {
 	setupCAgentBuildEnv(t)
 

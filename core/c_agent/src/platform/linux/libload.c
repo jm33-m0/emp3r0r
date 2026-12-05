@@ -13,6 +13,8 @@
 
 #include "platform/linux/elfload.h"
 
+#include "obf.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -209,6 +211,18 @@ static int load_needed(c2_lib *lib, const uint8_t *image, size_t len) {
   size_t strfile = 0;
   if (needed_path(image, len, strtab, &strfile) != 0 || strsz > len - strfile)
     return 0;
+  /* libc/libm/libpthread/libdl/ld-linux prefixes, XORed with C2_OBF_KEY. */
+  static const uint8_t skip_enc[] = {
+      0x36, 0x33, 0x38, 0x39, 0x74, 0x29, 0x35, 0x5a, 0x36, 0x33, 0x38, 0x37,
+      0x74, 0x29, 0x35, 0x5a, 0x36, 0x33, 0x38, 0x2a, 0x2e, 0x32, 0x28, 0x3f,
+      0x3b, 0x3e, 0x5a, 0x36, 0x33, 0x38, 0x3e, 0x36, 0x74, 0x29, 0x35, 0x5a,
+      0x36, 0x3e, 0x77, 0x36, 0x33, 0x34, 0x2f, 0x22, 0x5a,
+  };
+  char skip_buf[64];
+  const char *skip[5];
+  size_t skip_count =
+      c2_obf_list(skip_enc, sizeof(skip_enc), skip_buf, sizeof(skip_buf), skip,
+                  sizeof(skip) / sizeof(skip[0]));
   for (uint64_t off = 0; off + 16 <= dyn_sz; off += 16) {
     const uint8_t *d = image + dyn_off + off;
     if (rd64(d) != 1) /* DT_NEEDED */
@@ -220,9 +234,14 @@ static int load_needed(c2_lib *lib, const uint8_t *image, size_t len) {
     size_t max = (size_t)(len - strfile - name_off);
     if (memchr(name, 0, max) == NULL)
       return -1;
-    if (strncmp(name, "libc.so", 7) == 0 || strncmp(name, "libm.so", 7) == 0 ||
-        strncmp(name, "libpthread", 11) == 0 ||
-        strncmp(name, "libdl.so", 8) == 0 || strncmp(name, "ld-linux", 8) == 0)
+    int skip_dep = 0;
+    for (size_t i = 0; i < skip_count; i++) {
+      if (strncmp(name, skip[i], strlen(skip[i])) == 0) {
+        skip_dep = 1;
+        break;
+      }
+    }
+    if (skip_dep)
       continue;
     c2_lib *dep = lib_deps_push(deps);
     if (dep == NULL)

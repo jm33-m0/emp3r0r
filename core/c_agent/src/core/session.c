@@ -210,6 +210,7 @@ void c2_session_cleanup(c2_agent_session *s) {
   c2_secure_zero(s->pfs_priv, sizeof(s->pfs_priv));
   c2_secure_zero(s->session_key, sizeof(s->session_key));
   c2_secure_zero(s->psk, sizeof(s->psk));
+  c2_secure_zero(s->rxbuf, s->rxcap);
   free(s->rxbuf);
   s->rxbuf = NULL;
   s->rxcap = 0;
@@ -480,6 +481,7 @@ c2_status c2_session_send_result(c2_agent_session *s, c2_secureconn *msg,
   if (st != C2_OK)
     return st;
   st = c2_secureconn_write_bulk(msg, buf, buf_len);
+  c2_secure_zero(buf, buf_len);
   free(buf);
   return st;
 }
@@ -525,6 +527,8 @@ c2_status c2_session_upload_stream(c2_agent_session *s, c2_str token,
       break;
   }
 
+  c2_secure_zero(in, chunk);
+  c2_secure_zero(gz, gz_cap);
   free(in);
   free(gz);
   c2_secureconn_close(&sc);
@@ -561,6 +565,7 @@ c2_status c2_session_download_stream(c2_agent_session *s, c2_str name,
       break;
   }
 
+  c2_secure_zero(buf, chunk);
   free(buf);
   c2_secureconn_close(&sc);
   return st;

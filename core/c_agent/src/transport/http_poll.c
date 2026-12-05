@@ -97,6 +97,47 @@ static int ci_eq(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
+/* Case-insensitive header-name check on a built line ("Name: value"). */
+static int hdr_has(const hdr_list *h, const char *name) {
+  size_t n = strlen(name);
+  for (size_t i = 0; i < h->count; i++) {
+    const char *line = h->lines[i];
+    size_t j = 0;
+    for (; j < n && line[j]; j++) {
+      char c = line[j];
+      if (c >= 'A' && c <= 'Z')
+        c = (char)(c + 32);
+      if (c != name[j])
+        break;
+    }
+    if (j == n && line[j] == ':')
+      return 1;
+  }
+  return 0;
+}
+
+/* Fallback User-Agent for a profile that omits one. The browser major and
+ * build numbers vary per process so the fallback is not one fixed signature. */
+static void hp_default_ua(char *out, size_t cap) {
+  uint32_t r = 0;
+  if (c2_platform_random((uint8_t *)&r, sizeof(r)) != 0)
+    r = (uint32_t)time(NULL);
+  unsigned major = 118u + (r % 8u);
+  unsigned build = 5000u + ((r >> 8) % 5000u);
+  unsigned patch = 50u + ((r >> 16) % 150u);
+#ifdef C2_PLATFORM_WINDOWS
+  snprintf(out, cap,
+           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/%u.0.%u.%u Safari/537.36",
+           major, build, patch);
+#else
+  snprintf(out, cap,
+           "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/%u.0.%u.%u Safari/537.36",
+           major, build, patch);
+#endif
+}
+
 /* Expand "%s" in a malleable value with the session id. */
 static void fmt_value(c2_str in, const char *session, char *out, size_t cap) {
   size_t o = 0;
@@ -173,6 +214,15 @@ static int build_headers(const hp_ctx *h, int kind, hdr_list *out) {
   if (kind == 3 && add_header(out, p->close_header, p->close_value, h->session,
                               cookie, sizeof(cookie)) != 0)
     return -1;
+  /* A profile without a User-Agent would let WinHTTP send its own branded
+   * default. The Go builder always supplies one; keep the fallback generic. */
+  if (!hdr_has(out, "user-agent")) {
+    char ua[160];
+    hp_default_ua(ua, sizeof(ua));
+    if (add_header(out, c2_str_lit("User-Agent"), c2_str_of(ua, strlen(ua)),
+                   h->session, cookie, sizeof(cookie)) != 0)
+      return -1;
+  }
   if (cookie[0]) {
     size_t cl = strlen(cookie);
     char *line = (char *)malloc(cl + 8 + 1);
