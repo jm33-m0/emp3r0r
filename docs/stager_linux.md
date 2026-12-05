@@ -46,3 +46,5 @@ test that covers the changed path.
 
 The build result is the deliverable. Do not execute it on the operator host;
 verify by inspecting the returned path and size.
+
+Hosted artifacts are stripped of symbols, comments, notes, and build IDs; the shared object exports only `main`. Release builds keep debug strings and the transport name out of the image.

@@ -24,9 +24,12 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #include <windows.h>
+#include <winsock2.h>
 
+#include "api.h"
 #include "bootstrap.h"
 #include "stage_data.h"
+#include "winapi.h"
 #else
 #include <stddef.h>
 #include <wchar.h>
@@ -91,6 +94,9 @@ static int split_command_line(wchar_t *line, wchar_t **argv, int max) {
 #ifndef STAGER_UNIT_TEST
 int main(void) {
   wchar_t *line;
+
+  if (c2_win_api_init() != 0 || wl_winapi_init() != 0)
+    return 1;
   int argc;
   int ret;
 

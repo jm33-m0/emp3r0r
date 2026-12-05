@@ -17,7 +17,15 @@
  * the stub stack. Only %rbp needs saving: entry rsp is 8 mod 16, one push
  * restores the 16-byte alignment required before `call`.
  */
-__attribute__((naked, used, visibility("default"))) int
+/* The hosted mask test loads this symbol from its own shared object. A
+ * released stager keeps it hidden and exports only main. */
+#if defined(STAGER_MASK_TEST)
+#define STAGER_MASK_EXPORT __attribute__((visibility("default")))
+#else
+#define STAGER_MASK_EXPORT
+#endif
+
+__attribute__((naked, used)) STAGER_MASK_EXPORT int
 stager_mask_run_on_stack(unsigned seconds, uintptr_t probe, void *stack_top,
                          uintptr_t keep_start, uintptr_t keep_end) {
   __asm__ __volatile__("pushq %rbp\n"
