@@ -76,7 +76,7 @@ func TestCAgentStagerMode(t *testing.T) {
 	if !builder.CAgentStagerMode("shellcode") {
 		t.Error("shellcode is the local stager payload and must enable stager mode")
 	}
-	for _, format := range []string{"exe", "so", ""} {
+	for _, format := range []string{"exe", "dll", "so", ""} {
 		if builder.CAgentStagerMode(format) {
 			t.Errorf("%q is not a stager-embedded artifact", format)
 		}

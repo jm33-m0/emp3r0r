@@ -362,6 +362,10 @@ func cAgentArtifactName(providers CAgentProviders, runtimeConfig *def.Config, ag
 		if p.Platform == "windows" {
 			ext = ".exe"
 		}
+	case "dll":
+		if p.Platform == "windows" {
+			ext = ".dll"
+		}
 	}
 	return artifactJoin(parts...) + ext
 }

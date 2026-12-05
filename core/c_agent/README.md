@@ -1,8 +1,8 @@
 # emp3r0r C agent
 
 The C agent is the native counterpart of emp3r0r's Go agent for Linux and
-Windows: one hosted binary or PIC shared object (Linux), or one executable
-(Windows), speaking the same CBOR C2 protocol and running the same command
+Windows: one hosted binary or PIC shared object (Linux), or an executable or
+DLL (Windows), speaking the same CBOR C2 protocol and running the same command
 surface. It builds with the project's pinned `zig` toolchain and, by default,
 links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read
 into memory and mapped by the platform memmod-equivalent loader. Standard
@@ -153,6 +153,10 @@ agent. See [`docs/file_transfer_bof.md`](../../docs/file_transfer_bof.md).
 `main`, and `shellcode` is the shared object passed through malasada into raw
 PIC. The shared object keeps a `PT_NOTE` for malasada's stage0 segment.
 
+On Windows, `agent` is a console PE and `dll` is a PE DLL exporting `Run`.
+`Run` blocks for the life of the agent, so a loader must invoke it on its own
+thread; there is no loader-lock work in `DllMain`.
+
 ### Hardening
 
 ELF images are mapped with `mmap` and relocated in memory. The loader guards constructors and IFUNC/IRELATIVE
@@ -176,14 +180,16 @@ requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; t
 
 `PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
 (default) or `TRANSPORT=libcurl`; `libssl` and `tor` are POSIX-only. RVVM is
-not built for Windows. The operator builds the same executable with
-`generate_c --platform windows --cc <host>`.
+not built for Windows. The operator builds the executable with
+`generate_c --platform windows --cc <host>`, or the DLL with
+`generate_c --platform windows --cc <host> --format dll`.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
 make -C core/c_agent agent BOF=0 RVVM=0
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64
+make -C core/c_agent dll PLATFORM=windows ARCH=amd64
 make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 

@@ -304,7 +304,7 @@ TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV)
 
 BUILD = build
 
-.PHONY: all lib agent so test test-mbedtls vendor-mbedtls fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll test test-mbedtls vendor-mbedtls fuzz coverage clean e2e-windows
 
 all: lib
 
@@ -407,12 +407,23 @@ AGENT_SO_LDFLAGS = -shared -Wl,--gc-sections -Wl,--build-id \
 ifeq ($(PLATFORM),windows)
 so:
 	$(error `so` is a Linux shared-object target; use PLATFORM=linux)
+
+# A Windows DLL exporting Run. The entry point blocks for the life of the
+# agent, so the loader must call it on its own thread.
+dll: $(BUILD)/agent.dll
+
+$(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
+	$(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) \
+	  -shared $(AGENT_LDFLAGS) $(AGENT_SRC) $(EXTRA_LIBS) $(PLATFORM_LIBS) -o $@
 else
 so: $(BUILD)/agent.so
 
 $(BUILD)/agent.so: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(CC) $(WARN) $(AGENT_SO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) \
 	  $(AGENT_SO_LDFLAGS) $(AGENT_SRC) $(EXTRA_LIBS) -o $@
+
+dll:
+	$(error `dll` is a Windows target; use PLATFORM=windows)
 endif
 
 ifeq ($(PLATFORM),linux)

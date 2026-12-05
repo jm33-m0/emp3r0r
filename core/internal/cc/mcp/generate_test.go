@@ -139,6 +139,13 @@ func TestNewCBuildSpecWindows(t *testing.T) {
 		p.Crypto != "mbedtls" || p.Libc != "" || p.Dynload != "" || p.Glibc != "" || p.Rvvm != "0" {
 		t.Fatalf("windows providers = %+v", p)
 	}
+	dllSpec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows", Format: "dll"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dllSpec.Providers.Format != "dll" {
+		t.Fatalf("windows dll format = %q", dllSpec.Providers.Format)
+	}
 	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Platform: "windows", Format: "so"}); err == nil {
 		t.Fatal("windows so accepted")
 	}

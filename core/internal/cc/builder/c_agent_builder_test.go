@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"debug/pe"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,6 +73,7 @@ func TestCAgentBuildTarget(t *testing.T) {
 	for format, want := range map[string]string{
 		"":          "agent",
 		"exe":       "agent",
+		"dll":       "dll",
 		"so":        "so",
 		"shellcode": "so",
 	} {
@@ -114,6 +116,7 @@ func TestValidateCAgentProviders(t *testing.T) {
 		{Libc: "musl", Dynload: "libc_dl"},
 		{Libc: "musl", Dynload: "auto"},
 		{Format: "elf"},
+		{Format: "dll"},
 		{Libc: "musl", Format: "shellcode"},
 		{Arch: "arm64", Format: "shellcode"},
 		{Libc: "glibc", Arch: "riscv64"},
@@ -385,6 +388,14 @@ func TestCAgentWindowsProviders(t *testing.T) {
 	if !strings.Contains(args, "PLATFORM=windows") {
 		t.Fatalf("windows build args = %q", args)
 	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Format: "dll"}); err != nil {
+		t.Fatalf("windows dll rejected: %v", err)
+	}
+	dllName := cAgentArtifactName(CAgentProviders{Platform: "windows", Format: "dll"}, nil,
+		"11111111-2222-4333-8444-555555555555")
+	if !strings.HasPrefix(dllName, "c_agent_windows_amd64_dll_") || !strings.HasSuffix(dllName, ".dll") {
+		t.Fatalf("windows dll artifact name = %q", dllName)
+	}
 	for _, p := range []CAgentProviders{
 		{Platform: "windows", Format: "so"},
 		{Platform: "windows", Transport: "libssl"},
@@ -427,4 +438,124 @@ func TestGenerateCAgentWindows(t *testing.T) {
 	if f.Section(".text") == nil {
 		t.Fatal("windows PE has no .text section")
 	}
+}
+
+func TestGenerateCAgentWindowsDLL(t *testing.T) {
+	setupCAgentBuildEnv(t)
+	res, err := GenerateCAgentWorkflow(AgentConfig{}, CAgentProviders{
+		Platform: "windows",
+		Format:   "dll",
+		Crypto:   "mbedtls",
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateCAgentWorkflow(windows dll): %v", err)
+	}
+	if !strings.HasSuffix(res.OutputFile, ".dll") {
+		t.Fatalf("windows dll output name = %q, want .dll", res.OutputFile)
+	}
+	f, err := pe.Open(res.OutputFile)
+	if err != nil {
+		t.Fatalf("open windows DLL: %v", err)
+	}
+	defer f.Close()
+	if f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		t.Fatalf("windows DLL machine = %#x, want amd64", f.Machine)
+	}
+	if f.Characteristics&pe.IMAGE_FILE_DLL == 0 {
+		t.Fatal("windows output is not marked as a DLL")
+	}
+	if _, ok := f.OptionalHeader.(*pe.OptionalHeader64); !ok {
+		t.Fatalf("windows DLL is not PE32+: %T", f.OptionalHeader)
+	}
+	if f.Section(".text") == nil {
+		t.Fatal("windows DLL has no .text section")
+	}
+	names, err := peExportNames(res.OutputFile, f)
+	if err != nil {
+		t.Fatalf("read windows DLL exports: %v", err)
+	}
+	found := false
+	for _, name := range names {
+		if name == "Run" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("windows DLL exports = %v, want Run", names)
+	}
+}
+
+func peRVAOffset(f *pe.File, rva uint32) (uint32, bool) {
+	for _, section := range f.Sections {
+		size := section.VirtualSize
+		if size == 0 {
+			size = section.Size
+		}
+		if rva >= section.VirtualAddress && rva < section.VirtualAddress+size {
+			return section.Offset + (rva - section.VirtualAddress), true
+		}
+	}
+	return 0, false
+}
+
+func peExportNames(path string, f *pe.File) ([]string, error) {
+	var dir pe.DataDirectory
+	switch oh := f.OptionalHeader.(type) {
+	case *pe.OptionalHeader64:
+		if len(oh.DataDirectory) <= pe.IMAGE_DIRECTORY_ENTRY_EXPORT {
+			return nil, nil
+		}
+		dir = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_EXPORT]
+	case *pe.OptionalHeader32:
+		if len(oh.DataDirectory) <= pe.IMAGE_DIRECTORY_ENTRY_EXPORT {
+			return nil, nil
+		}
+		dir = oh.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_EXPORT]
+	default:
+		return nil, nil
+	}
+	if dir.VirtualAddress == 0 || dir.Size == 0 {
+		return nil, nil
+	}
+	off, ok := peRVAOffset(f, dir.VirtualAddress)
+	if !ok {
+		return nil, nil
+	}
+	raw, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+
+	header := make([]byte, 40)
+	if _, err := raw.ReadAt(header, int64(off)); err != nil {
+		return nil, err
+	}
+	count := binary.LittleEndian.Uint32(header[24:])
+	namesOff, ok := peRVAOffset(f, binary.LittleEndian.Uint32(header[32:]))
+	if !ok {
+		return nil, nil
+	}
+	names := make([]string, 0, count)
+	for i := uint32(0); i < count; i++ {
+		var ptr [4]byte
+		if _, err := raw.ReadAt(ptr[:], int64(namesOff+4*i)); err != nil {
+			return nil, err
+		}
+		nameOff, ok := peRVAOffset(f, binary.LittleEndian.Uint32(ptr[:]))
+		if !ok {
+			continue
+		}
+		name := make([]byte, 256)
+		n, err := raw.ReadAt(name, int64(nameOff))
+		if err != nil && n == 0 {
+			return nil, err
+		}
+		if end := bytes.IndexByte(name[:n], 0); end >= 0 {
+			name = name[:end]
+		}
+		names = append(names, string(name))
+	}
+	return names, nil
 }
