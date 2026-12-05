@@ -39,12 +39,12 @@ var (
 	// without widening what the Go builder accepts.
 	CAgentArches = []string{"amd64", "386", "arm", "arm64", "riscv64"}
 	// CAgentFormats selects the artifact the build prepares: a hosted
-	// executable, a shared object (dlopen/injection), or the shared object
-	// that the malasada producer wraps as raw PIC. The builder never runs the
-	// producer itself.
-	CAgentFormats = []string{"exe", "so", "shellcode"}
+	// executable, a Windows DLL, a shared object (dlopen/injection), or the
+	// shared object that the malasada producer wraps as raw PIC. The builder
+	// never runs the producer itself.
+	CAgentFormats = []string{"exe", "dll", "so", "shellcode"}
 	// CAgentPlatforms selects the OS backend. Linux keeps the full deliverable
-	// set; Windows supports only a hosted executable.
+	// set; Windows supports a hosted executable or a DLL.
 	CAgentPlatforms = []string{"linux", "windows"}
 )
 
@@ -201,8 +201,8 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		default:
 			return fmt.Errorf("invalid arch %q for windows (available: amd64, 386, arm64)", p.Arch)
 		}
-		if p.Format != "" && p.Format != "exe" {
-			return fmt.Errorf("windows C agent supports only format=exe, got %q", p.Format)
+		if p.Format != "" && p.Format != "exe" && p.Format != "dll" {
+			return fmt.Errorf("windows C agent supports only format=exe or dll, got %q", p.Format)
 		}
 		if p.Libc != "" || p.Dynload != "" || p.Glibc != "" {
 			return fmt.Errorf("windows C agent does not use LIBC, DYNLOAD_MODE, or GLIBC_VERSION")
@@ -223,6 +223,9 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		}
 		if p.Format != "" && !slices.Contains(CAgentFormats, p.Format) {
 			return fmt.Errorf("invalid format %q (available: %v)", p.Format, CAgentFormats)
+		}
+		if p.Format == "dll" {
+			return fmt.Errorf("format dll is Windows-only")
 		}
 		// The malasada stage0 resolves glibc's ld-linux by hardcoded path for
 		// x86_64, so the wrapped PIC is glibc/amd64-only. The shared objects
@@ -248,10 +251,14 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 // intermediate artifact: the executable, or the shared object that malasada
 // wraps for raw PIC.
 func cAgentMakeTarget(format string) string {
-	if format == "so" || format == "shellcode" {
+	switch format {
+	case "so", "shellcode":
 		return "so"
+	case "dll":
+		return "dll"
+	default:
+		return "agent"
 	}
-	return "agent"
 }
 
 // cAgentBuildArgs is the deterministic `make` argument vector for the on-demand
@@ -373,8 +380,11 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		providers.Format = "so"
 	}
 	built := filepath.Join(buildDir, "agent")
-	if cAgentMakeTarget(providers.Format) == "so" {
+	switch cAgentMakeTarget(providers.Format) {
+	case "so":
 		built = filepath.Join(buildDir, "agent.so")
+	case "dll":
+		built = filepath.Join(buildDir, "agent.dll")
 	}
 	if !util.IsFileExist(built) {
 		return nil, fmt.Errorf("build reported success but %s was not produced", built)

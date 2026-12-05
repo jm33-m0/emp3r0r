@@ -694,10 +694,7 @@ static void dispatch(const c2_msgtun *m, c2_agent_session *s, c2_memfile *mem,
 /* main */
 /* ------------------------------------------------------------------------- */
 
-/* Exported so a shared-object build (and malasada's raw PIC) can resolve the
- * entry from .dynsym; the agent is built with -fvisibility=hidden, which would
- * otherwise drop it. Harmless for the executable. */
-__attribute__((visibility("default"))) int main(void) {
+static int agent_run(void) {
   TRACE("[agent] start\n");
   c2_crypto_backend *be = c2_crypto_open();
   if (be == NULL) {
@@ -865,3 +862,19 @@ __attribute__((visibility("default"))) int main(void) {
     agent_sleep(&cfg, c2_poll_sleep_seconds(be, &cfg));
   }
 }
+
+/*
+ * Linux: exported so a shared-object build (and malasada's raw PIC) can resolve
+ * the entry from .dynsym; the agent is built with -fvisibility=hidden.
+ * Windows: the DLL exports Run for in-memory or LoadLibrary callers. Run blocks
+ * for the life of the agent, so a loader must call it on its own thread.
+ */
+__attribute__((visibility("default"))) int main(void) {
+  return agent_run();
+}
+
+#ifdef _WIN32
+__declspec(dllexport) int __cdecl Run(void) {
+  return agent_run();
+}
+#endif
