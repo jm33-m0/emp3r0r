@@ -114,3 +114,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     stream.ops->close(stream.ctx);
   return 0;
 }
+
+/* The transport backend is exercised without a platform layer; supply the
+ * two primitives it needs so the fuzzer links against the real HTTP parser. */
+uint64_t c2_platform_monotonic_ms(void) {
+  return 0;
+}
+
+int c2_platform_random(uint8_t *buf, size_t len) {
+  if (buf == NULL && len > 0)
+    return -1;
+  for (size_t i = 0; i < len; i++)
+    buf[i] = (uint8_t)(i * 131u + 17u);
+  return 0;
+}

@@ -488,9 +488,12 @@ func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agen
 		return res
 	}
 
-	flags := map[string]string{"dst": path}
-	if command == "stat" {
-		flags = map[string]string{"path": path}
+	flags := map[string]string{}
+	switch command {
+	case "cd", "ls", "cat":
+		flags["dst"] = path
+	case "stat":
+		flags["path"] = path
 	}
 	jobID, err := modules.DispatchFs(agent, command, flags)
 	if err != nil {

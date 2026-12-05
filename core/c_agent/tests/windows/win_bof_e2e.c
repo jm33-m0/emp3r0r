@@ -294,6 +294,19 @@ int main(int argc, char **argv) {
         "platform username");
   int elevated = c2_platform_is_elevated();
   check(elevated == 0 || elevated == 1, "token elevation");
+  char token_err[128];
+  check(c2_win_token_context_begin("missing-token", NULL, NULL, token_err,
+                                   sizeof(token_err)) != 0 &&
+            strstr(token_err, "not found") != NULL,
+        "unknown module token rejected");
+  check(c2_win_token_context_begin(NULL, NULL, NULL, token_err,
+                                   sizeof(token_err)) == 0,
+        "empty module token context");
+  check(c2_win_token_context_begin(NULL, NULL, "AAAA", token_err,
+                                   sizeof(token_err)) != 0 &&
+            strstr(token_err, "unavailable") == NULL,
+        "module ticket reaches LSA");
+  c2_win_token_context_end();
   check(c2_platform_monotonic_ms() != 0, "monotonic clock");
 
   free(loader);

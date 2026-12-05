@@ -36,11 +36,13 @@ static void session_init_once(void) {
   g_config.magic_string = c2_str_of(magic, strlen(magic));
   g_config.agent_uuid = c2_str_of(uuid, strlen(uuid));
   g_config.agent_tag = c2_str_of(tag, strlen(tag));
-  g_config.routes.checkin = c2_str_lit(C2_ROUTE_DEFAULT_CHECKIN);
-  g_config.routes.msg = c2_str_lit(C2_ROUTE_DEFAULT_MSG);
-  g_config.routes.ftp = c2_str_lit(C2_ROUTE_DEFAULT_FTP);
-  g_config.routes.www = c2_str_lit(C2_ROUTE_DEFAULT_WWW);
-  g_config.routes.proxy = c2_str_lit(C2_ROUTE_DEFAULT_PROXY);
+  /* The session only compares routes for equality; the fuzzer supplies its
+   * own non-empty paths instead of the build-time C2 profile. */
+  g_config.routes.checkin = c2_str_lit("/checkin");
+  g_config.routes.msg = c2_str_lit("/msg");
+  g_config.routes.ftp = c2_str_lit("/ftp");
+  g_config.routes.www = c2_str_lit("/www");
+  g_config.routes.proxy = c2_str_lit("/proxy");
   c2_transport no_transport = {0};
   if (c2_session_init(&g_session, &g_be, no_transport, &g_config, NULL) !=
       C2_OK) {

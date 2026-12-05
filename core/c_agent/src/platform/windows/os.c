@@ -128,7 +128,7 @@ static int adapter_ipv4(IP_ADAPTER_ADDRESSES *addrs, char *out, size_t cap) {
 int c2_platform_primary_ip(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  if (c2_win_api_ensure(C2_WIN_API_IPHLPAPI) != 0)
+  if (c2_win_api_ensure(C2_WIN_API_IPHLPAPI | C2_WIN_API_WS2_32) != 0)
     return -1;
   ULONG size = 0;
   DWORD flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
@@ -150,9 +150,7 @@ int c2_platform_primary_ip(char *out, size_t cap) {
 }
 
 int c2_platform_kernel(char *out, size_t cap) {
-  (void)out;
-  (void)cap;
-  return -1; /* the OS version string carries the Windows build number */
+  return c2_platform_os_version(out, cap);
 }
 
 typedef LONG(WINAPI *c2_rtl_get_version_fn)(OSVERSIONINFOW *);

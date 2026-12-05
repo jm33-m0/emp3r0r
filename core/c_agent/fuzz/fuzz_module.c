@@ -21,6 +21,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   char export_name[64];
   c2_str tokens[16];
   char buf[8192];
+  c2_module_context ctx;
+  c2_module_file files[C2_MODULE_FILE_MAX];
+  size_t file_count = 0;
 
   /* Encode the input so arbitrary bytes reach the CBOR decoder. */
   size_t b64len = c2_base64url_encode(data, size, b64, sizeof(b64));
@@ -34,6 +37,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)c2_coff_invocation_parse(b64, b64len, export_name, export_cap, tokens,
                                    &tokenc, tokens_cap, buf, buf_cap,
                                    &buf_used);
+    (void)c2_module_context_parse(b64, b64len, &ctx);
+    (void)c2_module_files_parse(b64, b64len, files, &file_count);
   }
 
   /* The input as base64 text, with full capacities. */
@@ -43,6 +48,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                                    sizeof(export_name), tokens, &tokenc,
                                    sizeof(tokens) / sizeof(tokens[0]), buf,
                                    sizeof(buf), &buf_used);
+    (void)c2_module_context_parse((const char *)data, size, &ctx);
+    (void)c2_module_files_parse((const char *)data, size, files, &file_count);
   }
 
   return 0;

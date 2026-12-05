@@ -12,6 +12,7 @@
 #include "test.h"
 
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -263,6 +264,21 @@ static void test_lib_and_module(void) {
   free(image);
 }
 
+static void *thread_flag(void *arg) {
+  atomic_store_explicit((atomic_int *)arg, 1, memory_order_release);
+  return NULL;
+}
+
+static void test_thread_start(void) {
+  atomic_int flag;
+  atomic_init(&flag, 0);
+  CHECK(c2_platform_thread_start(thread_flag, &flag) == 0);
+  for (int i = 0;
+       i < 2000 && atomic_load_explicit(&flag, memory_order_acquire) == 0; i++)
+    c2_platform_sleep_ms(1);
+  CHECK(atomic_load_explicit(&flag, memory_order_acquire) == 1);
+}
+
 int main(void) {
   setenv("TZ", "UTC", 1);
   tzset();
@@ -270,5 +286,6 @@ int main(void) {
   test_filesystem();
   test_clock_random_and_wipe();
   test_lib_and_module();
+  test_thread_start();
   TEST_DONE();
 }

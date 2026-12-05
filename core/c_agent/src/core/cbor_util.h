@@ -94,6 +94,10 @@ static inline c2_status c2_cbor_write_str_list(CborEncoder *w, uint64_t key,
  * and reassembling chunks would break zero-copy.
  */
 static inline c2_status c2_cbor_read_text(CborValue *it, c2_str *out) {
+  /* A previous chunked-string read that failed halfway leaves the iterator
+   * flagged as iterating. TinyCBOR asserts on a second begin; reject instead. */
+  if ((it->flags & CborIteratorFlag_IteratingStringChunks) != 0)
+    return C2_ERR_PROTO;
   if (!cbor_value_is_text_string(it))
     return C2_ERR_PROTO;
   CborValue cur = *it;
@@ -129,6 +133,8 @@ static inline c2_status c2_cbor_read_text(CborValue *it, c2_str *out) {
 }
 
 static inline c2_status c2_cbor_read_bytes(CborValue *it, c2_bytes *out) {
+  if ((it->flags & CborIteratorFlag_IteratingStringChunks) != 0)
+    return C2_ERR_PROTO;
   /* Go encodes a nil []byte as CBOR null; treat it as an empty slice. */
   if (cbor_value_is_null(it)) {
     out->ptr = NULL;

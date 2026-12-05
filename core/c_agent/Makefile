@@ -252,16 +252,19 @@ endif
 # OS backends. Every platform provides the same files; Linux additionally
 # carries the ELF/loader pair.
 PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
-               $(PLATFORM_DIR)/relay.c $(PLATFORM_DIR)/sysinfo.c \
+               $(PLATFORM_DIR)/relay.c $(PLATFORM_DIR)/thread.c \
+               $(PLATFORM_DIR)/sysinfo.c \
                $(PLATFORM_DIR)/stager_iface.c $(PLATFORM_DIR)/agent_identity.c \
                $(PLATFORM_DIR)/dynload.c
 ifeq ($(PLATFORM),linux)
-  PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c
+  PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c \
+                  $(PLATFORM_DIR)/dynload_hosted.c
 endif
 ifeq ($(PLATFORM),windows)
   PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
                   $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
-                  $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c
+                  $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c \
+                  $(PLATFORM_DIR)/token.c
 endif
 ifeq ($(PLATFORM),windows)
 ifeq ($(ARCH),amd64)
@@ -688,6 +691,11 @@ $(BUILD)/test_fs_cmds: tests/test_fs_cmds.c tests/test.h src/core/fs_cmds.c \
 		src/platform/linux/dynload_hosted.c src/core/common.c \
 		$(TINYCBOR_SRC) -o $@
 
+$(BUILD)/test_module: tests/test_module.c tests/test.h src/core/module.c \
+                       src/core/common.c $(TINYCBOR_SRC) | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_module.c src/core/module.c \
+		src/core/common.c $(TINYCBOR_SRC) -o $@
+
 $(BUILD)/test_module_cache: tests/test_module_cache.c tests/test.h \
                               src/core/module_cache.c src/core/memfile.c \
                               src/core/common.c src/core/crypto.c \
@@ -698,12 +706,12 @@ $(BUILD)/test_module_cache: tests/test_module_cache.c tests/test.h \
 
 $(BUILD)/test_platform: tests/test_platform.c tests/test.h src/core/fs.c \
                           src/platform/linux/os.c src/platform/linux/libload.c src/platform/linux/image.c \
-                          src/platform/linux/elfload.c src/platform/linux/dynload.c \
+                          src/platform/linux/thread.c src/platform/linux/elfload.c src/platform/linux/dynload.c \
                           src/platform/linux/dynload_hosted.c \
                           $(BUILD)/platform_fixture.so | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -DPLATFORM_FIXTURE_PATH='"$(BUILD)/platform_fixture.so"' \
 	  tests/test_platform.c src/core/fs.c src/platform/linux/os.c src/platform/linux/libload.c \
-	  src/platform/linux/image.c src/platform/linux/elfload.c \
+	  src/platform/linux/thread.c src/platform/linux/image.c src/platform/linux/elfload.c \
 	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/test_gzip: tests/test_gzip.c $(GZIP_SRC) $(EXTRA_SRC) \
@@ -1024,9 +1032,11 @@ $(BUILD)/fuzz_elfload: fuzz/fuzz_elfload.c $(FUZZ_DRIVER) src/platform/linux/elf
 
 
 $(BUILD)/fuzz_image: fuzz/fuzz_image.c $(FUZZ_DRIVER) src/platform/linux/image.c \
+                     src/platform/linux/elfload.c src/platform/linux/dynload.c \
                      src/core/common.c fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -Iinclude $< $(FUZZ_DRIVER) \
-		src/platform/linux/image.c src/core/common.c -o $@
+	$(HOSTCC) $(FUZZ_CFLAGS) -DELFLOAD_NO_EXEC -Iinclude $< $(FUZZ_DRIVER) \
+		src/platform/linux/image.c src/platform/linux/elfload.c \
+		src/platform/linux/dynload.c src/core/common.c -o $@
 
 # ---- Windows guest e2e -----------------------------------------------------
 # Build the real PE loader and COFFLoader runner for x86_64-windows and run
@@ -1057,6 +1067,7 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
                                 src/platform/windows/crt_format.c \
                                 src/platform/windows/bcrypt_shim.c \
                                 src/platform/windows/syscall.c \
+                                src/platform/windows/token.c \
                                 src/platform/windows/syscall_amd64.S \
                                 src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
@@ -1067,7 +1078,8 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
 	  src/platform/windows/ndll.c src/platform/windows/pe_export.c \
 	  src/platform/windows/api.c src/platform/windows/crt.c src/platform/windows/crt_format.c \
 	  src/platform/windows/bcrypt_shim.c \
-	  src/platform/windows/syscall.c src/platform/windows/syscall_amd64.S \
+	  src/platform/windows/syscall.c src/platform/windows/token.c \
+	  src/platform/windows/syscall_amd64.S \
 	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
 	  -o $@
 
