@@ -37,6 +37,7 @@
 #include "bof_host.h"
 #include "fetch.h"
 #include "fs_cmds.h"
+#include "module_cache.h"
 #if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
 #include "module.h"
 #endif
@@ -601,13 +602,13 @@ static void run_custom_module(c2_agent_session *s, c2_memfile *mem,
   }
 
   /* The C2 hashes the hosted archive, so the digest is checked before the
-   * payload is unwrapped. */
+   * payload is unwrapped. A cached object is keyed by the same digest. */
   uint8_t *obj = NULL;
   size_t obj_len = 0;
   char fetch_err[128] = {0};
-  c2_status st = c2_fetch_payload(s, c2_str_of(file, strlen(file)), checksum, 0,
-                                  32u * 1024u * 1024u, 64u * 1024u * 1024u,
-                                  &obj, &obj_len, fetch_err, sizeof(fetch_err));
+  c2_status st = c2_module_cache_fetch(s, mem, file, checksum,
+                                       c2_fetch_payload, &obj, &obj_len,
+                                       fetch_err, sizeof(fetch_err));
   if (st != C2_OK) {
     TRACE("[agent] custom_module: fetch %s failed: %d\n", file, st);
     char msg[192];

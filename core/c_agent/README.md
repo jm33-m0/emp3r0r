@@ -116,6 +116,11 @@ The invocation decoder (`src/core/module.c`) and argument packing
 (`src/core/bof_args.c`) are shared; the loader itself is the platform backend.
 Set `BOF=0`/`RVVM=0` to compile either out.
 
+Module payloads are content-addressed in memfs by the C2 archive SHA-256
+(`memfs:///modules/<sha256>.bin`). A repeat run skips the www download and
+gunzip; the first run stores the decompressed object, and a cache write that
+exceeds the memfs budget leaves the object usable for the current run.
+
 A third entry point needs no dispatch: `!proxy_start --token <t> --target
 <host:port>` is the SOCKS5 pivot command the C2 sends to every agent. The agent
 fetches the `socks5` BOF by its stable hosted name (`socks5.<arch>.gz`, which the
