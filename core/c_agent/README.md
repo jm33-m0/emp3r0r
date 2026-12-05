@@ -68,12 +68,15 @@ transport providers, BOF dispatch, and module caching are identical.
 | Crypto    | `CRYPTO`    | `mbedtls` (vendored; default and the only Windows choice), `openssl` (Linux; runtime libcrypto via memmod) |
 | Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
 | Transport | `TRANSPORT` | `http_raw` (default), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux; runtime libs via memmod), or `transport_<name>.c` |
+| Stack spoof | `SPOOF` | `smw` (default on Windows amd64; requires `nasm`), `none`, or `spoof_<name>.c` |
 
 Crypto, gzip, and transport providers are one file each in the matching `src/`
 directory. A custom transport implements `c2_transport_create()` and
 `c2_transport_name()`, reads `cfg->cc_address` and
 `c2_agent_config_option(cfg, "key")`, and returns a raw `c2_stream`. The Tor
 SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
+
+Windows stack-spoofing providers are one file each in `src/platform/windows/spoof_<name>.c` and implement `c2_stackspoof_invoke()` from `include/stackspoof.h`. The syscall backend offers every indirect call to the provider first and falls back to the plain `syscall; ret` path when the provider declines it. SilentMoonwalk (`spoof_smw.c`) is the first provider; its desync frame supports up to eight arguments, so wider calls use the fallback. `SPOOF=none` disables stack spoofing; stack spoofing is x64-only.
 
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
@@ -206,7 +209,8 @@ make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
 make -C core/c_agent agent BOF=0 RVVM=0
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
-make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
+make -C core/c_agent agent PLATFORM=windows ARCH=amd64 SPOOF=smw
+make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none
 make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 

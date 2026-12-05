@@ -23,6 +23,7 @@ var (
 	CAgentCryptoProviders    = []string{"mbedtls", "openssl"}
 	CAgentGzipProviders      = []string{"miniz", "none"}
 	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor", "winhttp"}
+	CAgentSpoofProviders     = []string{"smw", "none"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
 	// (libc_dl with a runtime fallback to the public names), libc_dl
 	// (__libc_dlopen_mode, glibc < 2.34), or public (dlopen, glibc >= 2.34).
@@ -63,6 +64,7 @@ type CAgentProviders struct {
 	Format    string // exe|so|shellcode (post-build artifact)
 	Bof       string // BOF=0|1 (1 keeps the COFF/BOF command surface)
 	Rvvm      string // RVVM=0|1 (1 keeps the RISC-V guest command surface)
+	Spoof     string // SPOOF=smw|none (Windows amd64 stack-spoofing provider)
 }
 
 // cAgentProviderSpec maps one operator choice to its Makefile variable. A
@@ -87,6 +89,7 @@ func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 		{group: "libc", varname: "LIBC", value: p.Libc, allowed: CAgentLibcs},
 		{group: "bof", varname: "BOF", value: p.Bof, allowed: []string{"0", "1"}},
 		{group: "rvvm", varname: "RVVM", value: p.Rvvm, allowed: []string{"0", "1"}},
+		{group: "spoof", varname: "SPOOF", value: p.Spoof, allowed: CAgentSpoofProviders},
 	}
 }
 
@@ -110,6 +113,16 @@ func stageCAgentSource(srcDir, dstDir string) error {
 		}
 		if err := copyStageSource(src, filepath.Join(dstDir, name)); err != nil {
 			return fmt.Errorf("stage C agent %s: %w", name, err)
+		}
+	}
+	// Windows stack-spoofing providers live in modules/common so the loader
+	// and every payload share one implementation. Keep the relative path the
+	// Makefile uses when the agent is built from its own source tree.
+	smwSrc := filepath.Join(srcDir, "..", "modules", "common", "smw")
+	if util.IsExist(smwSrc) {
+		smwDst := filepath.Join(dstDir, "..", "modules", "common", "smw")
+		if err := copyStageSource(smwSrc, smwDst); err != nil {
+			return fmt.Errorf("stage C agent smw: %w", err)
 		}
 	}
 	return nil

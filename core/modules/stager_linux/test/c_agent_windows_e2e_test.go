@@ -36,6 +36,14 @@ import (
 // BOF through the COFFLoader DLL. The guest reaches the test C2 through an SSH
 // remote forward, so no host firewall or guest network routing is involved.
 func TestCAgentWindowsEndToEnd(t *testing.T) {
+	runWindowsCAgentE2E(t, "http_raw")
+}
+
+func TestCAgentWindowsEndToEndWinHTTP(t *testing.T) {
+	runWindowsCAgentE2E(t, "winhttp")
+}
+
+func runWindowsCAgentE2E(t *testing.T, transportName string) {
 	if os.Getenv("EMP3R0R_WINDOWS_E2E") != "1" {
 		t.Skip("set EMP3R0R_WINDOWS_E2E=1 to run the Windows guest e2e")
 	}
@@ -57,13 +65,19 @@ func TestCAgentWindowsEndToEnd(t *testing.T) {
 	// C2 server must also use. The agent embeds the guest-forwarded port, while
 	// the C2 listener keeps the port reserved by setup.
 	guestPort := strconv.Itoa(freeLoopbackPort(t))
-	result := buildWindowsCAgent(t, tmpDir, guestPort)
-	t.Logf("guest=%s c2_port=%s guest_forward_port=%s", guest, c2HTTPPortStr, guestPort)
+	result := buildWindowsCAgent(t, tmpDir, guestPort, transportName)
+	c2TLSPort := live.RuntimeConfig.CCH2Port
+	t.Logf("guest=%s transport=%s c2_port=%s guest_forward_port=%s", guest, transportName, c2HTTPPortStr, guestPort)
 	live.RuntimeConfig.CCHTTPPort = c2HTTPPortStr
 	defer startCAgentC2(t, c2HTTPPortStr)()
 
 	// The guest's loopback port is forwarded to the C2 listener on this host.
-	tunnel := startGuestForward(t, guest, guestPort, c2HTTPPortStr)
+	forwardTarget := c2HTTPPortStr
+	if transportName == "winhttp" {
+		forwardTarget = c2TLSPort
+	}
+	t.Logf("forward target port=%s", forwardTarget)
+	tunnel := startGuestForward(t, guest, guestPort, forwardTarget)
 	defer stopGuestForward(t, tunnel)
 	waitForGuestPort(t, guest, guestPort, 30*time.Second)
 	t.Logf("staged agent=%s", result.OutputFile)
@@ -328,7 +342,7 @@ func mustRunGuest(t *testing.T, cmd *exec.Cmd) {
 // buildWindowsCAgent uses the operator builder with the cfgs the guest agent
 // will actually use: Windows PE, plain HTTP over WinSock, and vendored mbedTLS.
 // It also proves the result is an amd64 PE before uploading it.
-func buildWindowsCAgent(t *testing.T, tmpDir, guestPort string) *builder.BuildAgentResult {
+func buildWindowsCAgent(t *testing.T, tmpDir, guestPort, transportName string) *builder.BuildAgentResult {
 	t.Helper()
 	coreDir, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
@@ -337,6 +351,11 @@ func buildWindowsCAgent(t *testing.T, tmpDir, guestPort string) *builder.BuildAg
 	live.EmpDataDir = coreDir
 	live.EmpWorkSpace = tmpDir
 	ccAddr := "127.0.0.1"
+	if transportName == "winhttp" {
+		// A full URL keeps the HTTPS scheme; the explicit port must be in the
+		// URL because build_url treats a full URL as authoritative.
+		ccAddr = "https://127.0.0.1:" + guestPort
+	}
 	interval, jitter := 5, 20
 	res, err := builder.GenerateCAgentWorkflow(
 		builder.AgentConfig{
@@ -347,8 +366,8 @@ func buildWindowsCAgent(t *testing.T, tmpDir, guestPort string) *builder.BuildAg
 		},
 		builder.CAgentProviders{
 			Platform: "windows", Format: "exe", Arch: "amd64",
-			Transport: "http_raw", Crypto: "mbedtls", Gzip: "miniz",
-			Bof: "1", Rvvm: "0",
+			Transport: transportName, Crypto: "mbedtls", Gzip: "miniz",
+			Bof: "1", Rvvm: "0", Spoof: os.Getenv("EMP3R0R_CAGENT_SPOOF"),
 		},
 		func(u string) (string, error) { return signUUID(u, transport.CaKeyFile) },
 	)

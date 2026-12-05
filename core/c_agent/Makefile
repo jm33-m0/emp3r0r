@@ -155,6 +155,41 @@ PLATFORM_LDFLAGS =
 WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
                   -STACK:1048576 -TIMESTAMP:0 -NOIMPLIB
 
+# Pluggable call-stack spoofing. The provider is selected at build time and
+# only wraps native calls narrow enough for its synthetic frame; the syscall
+# backend falls back to the plain indirect path for everything else.
+STACKSPOOF_SRC =
+STACKSPOOF_ASM =
+STACKSPOOF_CFLAGS =
+ifeq ($(PLATFORM),windows)
+ifeq ($(ARCH),amd64)
+SPOOF ?= smw
+ifeq ($(SPOOF),smw)
+STACKSPOOF_SRC = src/platform/windows/spoof_smw.c \
+                 ../modules/common/smw/SilentMoonwalk.c
+STACKSPOOF_ASM = ../modules/common/smw/DesyncSpoofer.asm
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=1 -DSMW_USE_NDLL \
+                    -I../modules/common -I../modules/common/smw \
+                    -Isrc/platform/windows
+ifeq ($(shell command -v nasm 2>/dev/null),)
+$(error SPOOF=smw requires nasm; install nasm or build with SPOOF=none)
+endif
+else ifeq ($(SPOOF),none)
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=0
+else ifneq ($(wildcard src/platform/windows/spoof_$(SPOOF).c),)
+STACKSPOOF_SRC = src/platform/windows/spoof_$(SPOOF).c
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=1
+else
+$(error unsupported SPOOF=$(SPOOF) for PLATFORM=windows ARCH=amd64; use smw, none, or a src/platform/windows/spoof_$(SPOOF).c provider)
+endif
+else
+SPOOF ?= none
+ifneq ($(SPOOF),none)
+$(error SPOOF=$(SPOOF) is supported only for PLATFORM=windows ARCH=amd64)
+endif
+endif
+endif
+
 else
 $(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
 endif
@@ -410,7 +445,7 @@ ifneq ($(strip $(CONFIG_SRC)),)
 endif
 AGENT_SRC = $(AGENT_COMMON_SRC) \
             $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
-            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) src/core/agent.c \
+            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) $(STACKSPOOF_SRC) src/core/agent.c \
             $(AGENT_CONFIG_SRC)
 
 # Release flags: shrink for size, one section per function/data so
@@ -421,7 +456,7 @@ AGENT_CFLAGS = -Os -DNDEBUG -DC2_AGENT_ENABLE_BOF=$(BOF) \
                -DC2_AGENT_ENABLE_RVVM=$(RVVM) \
                -ffunction-sections -fdata-sections -fno-ident \
                -fno-asynchronous-unwind-tables -fno-unwind-tables \
-               -fno-stack-protector -fvisibility=hidden
+               -fno-stack-protector -fvisibility=hidden $(STACKSPOOF_CFLAGS)
 ifdef DEBUG
 AGENT_CFLAGS += -DC2_AGENT_TRACE
 endif
@@ -440,11 +475,14 @@ WINDOWS_AGENT_OBJ = $(BUILD)/windows-agent
 $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
-	  o=$(WINDOWS_AGENT_OBJ)/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
 	  $(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
 	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
 	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(WINDOWS_AGENT_OBJ)/syscall_amd64.o; \
+	fi
+	@if [ -n "$(STACKSPOOF_ASM)" ]; then \
+	  nasm -f win64 $(STACKSPOOF_ASM) -o $(WINDOWS_AGENT_OBJ)/stackspoof.o; \
 	fi
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -SUBSYSTEM:CONSOLE -ENTRY:main \
 	  -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o $(EXTRA_LIBS) $(PLATFORM_LIBS)
@@ -479,12 +517,15 @@ dll: $(BUILD)/agent.dll
 $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
-	  o=$(WINDOWS_AGENT_OBJ)/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
 	  $(CC) $(WARN) $(AGENT_CFLAGS) -DC2_AGENT_DLL_EXPORTS=1 $(INCLUDES) \
 	    $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
 	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
 	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(WINDOWS_AGENT_OBJ)/syscall_amd64.o; \
+	fi
+	@if [ -n "$(STACKSPOOF_ASM)" ]; then \
+	  nasm -f win64 $(STACKSPOOF_ASM) -o $(WINDOWS_AGENT_OBJ)/stackspoof.o; \
 	fi
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -DLL -SUBSYSTEM:WINDOWS \
 	  -ENTRY:DllMainCRTStartup -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o \
@@ -1048,6 +1089,25 @@ WINDOWS_SSH ?= ssh -F $(HOME)/.ssh/config -o BatchMode=yes
 WINDOWS_SCP ?= scp -F $(HOME)/.ssh/config -o BatchMode=yes
 WIN_BUILD = $(BUILD)/windows
 
+# The guest harness exercises the same indirect-syscall path as the agent, so
+# it builds with the default stack-spoofing provider. Override E2E_SPOOF=none
+# to compare the plain syscall path.
+E2E_SPOOF ?= smw
+E2E_SPOOF_SRC =
+E2E_SPOOF_OBJ =
+E2E_STACKSPOOF_CFLAGS =
+ifeq ($(E2E_SPOOF),smw)
+E2E_SPOOF_SRC = src/platform/windows/spoof_smw.c \
+                ../modules/common/smw/SilentMoonwalk.c
+E2E_SPOOF_OBJ = $(WIN_BUILD)/stackspoof.o
+E2E_STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=1 -DSMW_USE_NDLL \
+                        -I../modules/common -I../modules/common/smw \
+                        -Isrc/platform/windows
+$(WIN_BUILD)/stackspoof.o: ../modules/common/smw/DesyncSpoofer.asm | $(BUILD)
+	@mkdir -p $(WIN_BUILD)
+	nasm -f win64 $< -o $@
+endif
+
 $(WIN_BUILD)/win_bof.o: tests/windows/win_bof.c | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
 	$(CC) -target x86_64-windows-gnu -c -O2 -fno-stack-protector \
@@ -1069,7 +1129,8 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
                                 src/platform/windows/syscall.c \
                                 src/platform/windows/token.c \
                                 src/platform/windows/syscall_amd64.S \
-                                src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c | $(BUILD)
+                                src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
+                                $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
 	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include \
 	  tests/windows/win_bof_e2e.c src/platform/windows/image.c \
@@ -1081,6 +1142,7 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
 	  src/platform/windows/syscall.c src/platform/windows/token.c \
 	  src/platform/windows/syscall_amd64.S \
 	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
+	  $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) $(E2E_STACKSPOOF_CFLAGS) \
 	  -o $@
 
 e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
