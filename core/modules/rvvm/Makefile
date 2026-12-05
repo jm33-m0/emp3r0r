@@ -1,6 +1,6 @@
 # Build the RV32IMA interpreter as the shared object shipped with this module.
 #
-# The C agent maps it in memory (core/c_agent/src/util/elfload.c) and the Go
+# The C agent maps it in memory (core/c_agent/src/platform/linux/elfload.c) and the Go
 # agent through memmod; both call the exported `Run`. Keep this the single
 # source of the interpreter.
 #

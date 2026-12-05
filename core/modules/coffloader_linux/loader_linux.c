@@ -12,6 +12,8 @@
 
 #include "beacon_compat.h"
 
+static size_t last_output_len;
+
 static int set_err(char **err_out, const char *msg) {
   if (!err_out || *err_out) {
     return -1;
@@ -539,6 +541,7 @@ static int bof_run_impl(const uint8_t *obj_buf, size_t object_size,
   }
 
   if (status == 0 && out_buf != NULL) {
+    last_output_len = beacon_output_length();
     char *captured = beacon_output_take();
     if (captured != NULL) {
       *out_buf = captured;
@@ -573,6 +576,10 @@ fail:
  * success and NULL on failure; LastError() then describes the error. Free the
  * returned buffer with Free(). */
 static char bof_err_buf[512];
+
+__attribute__((visibility("default"))) size_t OutputLength(void) {
+  return last_output_len;
+}
 
 __attribute__((visibility("default"))) char *
 Run(const uint8_t *obj_buf, size_t object_size, const char *func_name,

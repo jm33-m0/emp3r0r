@@ -179,7 +179,6 @@
 #define RV_SYS_XFER_UPLOAD 0x40000004u
 #define RV_SYS_XFER_SHA256 0x40000005u
 #define RV_SYS_XFER_RELAY 0x40000006u
-#define RV_SYS_XFER_EXEC 0x40000007u
 
 /* Bounds for the poll array and sockaddr a guest may hand the gate. */
 #define RV_POLL_MAX_FDS 64
@@ -197,8 +196,6 @@ typedef int (*rv_host_sha256_fn)(void *ctx, const unsigned char *data,
                                  unsigned long hex_cap, char *err, int err_cap);
 typedef int (*rv_host_relay_fn)(void *ctx, const char *token, int fd,
                                 int idle_seconds, char *err, int err_cap);
-typedef int (*rv_host_exec_fn)(void *ctx, const char *cmd, int shell, char *out,
-                               unsigned long out_cap, char *err, int err_cap);
 
 static void *rv_host_ctx;
 static rv_host_read_fn rv_host_read;
@@ -206,7 +203,6 @@ static rv_host_write_fn rv_host_write;
 static rv_host_upload_fn rv_host_upload;
 static rv_host_sha256_fn rv_host_sha256;
 static rv_host_relay_fn rv_host_relay;
-static rv_host_exec_fn rv_host_exec;
 
 static void rv_mmio_store(uint32_t addr, uint32_t val);
 static uint32_t rv_mmio_load(uint32_t addr);
@@ -759,34 +755,6 @@ static int64_t rv_host_relay_from_guest(uint32_t token_addr, int fd,
 
 /* Run a command and place its output in guest memory. The host writes through
  * a host buffer because the guest pointer is only valid inside guest RAM. */
-static int64_t rv_host_exec_to_guest(uint32_t cmd_addr, int32_t shell,
-                                     uint32_t out_addr, uint32_t cap) {
-  char cmd[1024];
-  if (rv_guest_path(cmd_addr, cmd, sizeof(cmd)) != 0)
-    return -EINVAL;
-  if (rv_host_exec == NULL)
-    return -ENOSYS;
-  if (cap == 0)
-    return -EINVAL;
-  if (cap > (64u << 10))
-    cap = 64u << 10;
-  char *buf = (char *)malloc(cap);
-  if (buf == NULL)
-    return -ENOMEM;
-  char err[160] = {0};
-  int rc = rv_host_exec(rv_host_ctx, cmd, shell, buf, (unsigned long)cap, err,
-                        (int)sizeof(err));
-  if (rc > 0) {
-    void *dst = rv_gptr(out_addr, (uint32_t)rc);
-    if (dst == NULL) {
-      free(buf);
-      return -EFAULT;
-    }
-    rv_memcpy(dst, buf, (size_t)rc);
-  }
-  free(buf);
-  return rc;
-}
 
 /* ppoll, for both guest timespec layouts: the 32-bit syscall passes two words,
  * ppoll_time64 a 64-bit timespec. A signal mask cannot cross the gate, and host
@@ -1368,8 +1336,6 @@ static int64_t rv_guest_syscall(uint32_t nr, uint32_t a0, uint32_t a1,
       return -EBADF;
     return rv_host_relay_from_guest(a0, host_fd, a2);
   }
-  case RV_SYS_XFER_EXEC:
-    return rv_host_exec_to_guest(a0, (int32_t)a1, a2, a3);
   default:
     return -ENOSYS;
   }
@@ -1478,8 +1444,6 @@ static const char *rv_syscall_name(uint32_t nr) {
     return "Sha256Hex";
   case RV_SYS_XFER_RELAY:
     return "RelaySocket";
-  case RV_SYS_XFER_EXEC:
-    return "ExecCmd";
   default:
     return NULL;
   }
@@ -1917,15 +1881,13 @@ RV_EXPORT void SetTrace(FILE *out) {
 
 RV_EXPORT void SetHostBridge(void *ctx, rv_host_read_fn read,
                              rv_host_write_fn write, rv_host_upload_fn upload,
-                             rv_host_sha256_fn sha256, rv_host_relay_fn relay,
-                             rv_host_exec_fn exec) {
+                             rv_host_sha256_fn sha256, rv_host_relay_fn relay) {
   rv_host_ctx = ctx;
   rv_host_read = read;
   rv_host_write = write;
   rv_host_upload = upload;
   rv_host_sha256 = sha256;
   rv_host_relay = relay;
-  rv_host_exec = exec;
 }
 
 RV_EXPORT void Free(char *out) {
