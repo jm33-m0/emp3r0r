@@ -25,9 +25,9 @@ func CmdPwd(_ *cobra.Command, _ []string) {
 
 func CmdCd(_ *cobra.Command, args []string) {
 	dst := args[0]
-	if agent := agents.MustGetActiveAgent(); agent != nil {
-		agent.CWD = dst
-	}
+	// The prompt reads the published active-agent snapshot, not this command's
+	// local copy, so publish the new CWD for the next prompt cycle.
+	agents.SetActiveAgentCWD(dst)
 	runFs("cd", controllers.BuildCdCommand(dst), map[string]string{"dst": dst})
 }
 

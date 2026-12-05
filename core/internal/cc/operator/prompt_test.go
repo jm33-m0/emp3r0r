@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/agents"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
@@ -164,5 +165,33 @@ func TestSetDynamicPromptIncludesTargetIdentity(t *testing.T) {
 	}
 	if strings.ContainsRune(rendered, '\x1b') {
 		t.Fatalf("prompt retained an agent-supplied escape: %q", rendered)
+	}
+}
+
+func TestSetActiveAgentCWDRefreshesPrompt(t *testing.T) {
+	previous := live.GetActiveAgent()
+	t.Cleanup(func() {
+		live.SetActiveAgent(previous)
+		live.ForgetAgent("cd-refresh-uuid")
+	})
+
+	agent := &def.Emp3r0rAgent{
+		UUID:     "cd-refresh-uuid",
+		Tag:      "deadbeef",
+		User:     "alice",
+		Hostname: "workstation",
+		CWD:      "/old/path",
+	}
+	live.PublishAgent(&live.AgentRecord{Agent: agent})
+	live.SetActiveAgent(agent)
+
+	if !agents.SetActiveAgentCWD("/new/path") {
+		t.Fatal("SetActiveAgentCWD returned false for an active agent")
+	}
+	if got := agents.MustGetActiveAgent(); got == nil || got.CWD != "/new/path" {
+		t.Fatalf("registry CWD = %+v, want /new/path", got)
+	}
+	if rendered := sanitize.SanitizeText(SetDynamicPrompt()); !strings.Contains(rendered, ":/new/path") {
+		t.Fatalf("prompt = %q, want it to contain the new CWD", rendered)
 	}
 }
