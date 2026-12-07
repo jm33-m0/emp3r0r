@@ -98,8 +98,58 @@ static void test_stat(void) {
   unlink(tmpl);
 }
 
+/* Regression: Go's FileMode.String() can emit twelve type characters before
+ * the nine permission characters. A setuid+setgid+sticky directory exercises
+ * the widest prefix, which used to overflow a 12-byte buffer. */
+static void test_perm_prefix(void) {
+  char tmpl[] = "/tmp/c2_fs_perm_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  CHECK(dir != NULL);
+  if (dir == NULL)
+    return;
+  /* ModeDir | ModeSetuid | ModeSetgid | ModeSticky | 0755: the widest type
+   * prefix Go can print, which is what overflows a 12-byte buffer. chmod on a
+   * path, so the owner may be non-root. */
+  CHECK_EQ_LONG(chmod(dir, 07755), 0);
+
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  CHECK_EQ_LONG(c2_fs_stat_cbor(dir, &buf, &len), C2_OK);
+  CHECK(buf != NULL && len > 0);
+  if (buf != NULL) {
+    CborParser parser;
+    CborValue root, map;
+    CHECK_EQ_LONG(cbor_parser_init(buf, len, 0, &parser, &root), CborNoError);
+    CHECK_EQ_LONG(cbor_value_enter_container(&root, &map), CborNoError);
+
+    c2_str perm = c2_str_of(NULL, 0);
+    while (!cbor_value_at_end(&map)) {
+      int64_t key = 0;
+      CHECK_EQ_LONG(cbor_value_get_int64(&map, &key), CborNoError);
+      CHECK_EQ_LONG(cbor_value_advance(&map), CborNoError);
+      if (key == 2) {
+        CHECK(cbor_value_is_text_string(&map));
+        CborValue cur = map;
+        CHECK_EQ_LONG(cbor_value_dup_text_string(&cur, (char **)&perm.ptr,
+                                                 &perm.len, NULL),
+                      CborNoError);
+      }
+      CHECK_EQ_LONG(cbor_value_advance(&map), CborNoError);
+    }
+    CHECK(cbor_value_leave_container(&root, &map) == CborNoError);
+    /* Nine permission characters always follow the type prefix. */
+    CHECK(perm.len >= 9);
+    CHECK(perm.ptr != NULL && perm.ptr[perm.len - 9] == 'r');
+    check_no_trailing(buf, len);
+    free((void *)perm.ptr);
+    free(buf);
+  }
+  rmdir(dir);
+}
+
 int main(void) {
   test_ls_dir();
   test_stat();
+  test_perm_prefix();
   TEST_DONE();
 }

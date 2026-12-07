@@ -166,6 +166,46 @@ int main(void) {
     }
   }
 
+  /* Regression: a PT_LOAD whose p_flags are PF_X only was mapped execute-only,
+   * so the loader's own symbol-table walk faulted after the final mprotect.
+   * Strip PF_R from every PT_LOAD and require the image to stay usable. */
+  {
+    uint8_t *execonly = (uint8_t *)malloc(len);
+    CHECK(execonly != NULL);
+    if (execonly != NULL) {
+      memcpy(execonly, image, len);
+      uint64_t phoff = 0;
+      uint16_t phentsize = 0, phnum = 0;
+      memcpy(&phoff, execonly + 32, sizeof(phoff));
+      memcpy(&phentsize, execonly + 54, sizeof(phentsize));
+      memcpy(&phnum, execonly + 56, sizeof(phnum));
+      int stripped = 0;
+      for (uint16_t i = 0;
+           i < phnum && phoff + (uint64_t)phentsize * (i + 1) <= len; i++) {
+        uint8_t *p = execonly + phoff + (size_t)i * phentsize;
+        uint32_t type = 0;
+        memcpy(&type, p, sizeof(type));
+        if (type != 1 /* PT_LOAD */)
+          continue;
+        uint32_t flags = 0;
+        memcpy(&flags, p + 4, sizeof(flags));
+        if ((flags & 1 /* PF_X */) == 0)
+          continue;
+        flags &= ~(uint32_t)4; /* clear PF_R */
+        memcpy(p + 4, &flags, sizeof(flags));
+        stripped = 1;
+      }
+      CHECK(stripped);
+      elfload_module *x = elfload_map(execonly, len, err, sizeof(err));
+      CHECK(x != NULL);
+      if (x != NULL) {
+        CHECK(elfload_sym(x, "Run") != NULL);
+        elfload_free(x);
+      }
+      free(execonly);
+    }
+  }
+
   elfload_module *m = elfload_map(image, len, err, sizeof(err));
   CHECK(m != NULL);
   if (m != NULL) {
