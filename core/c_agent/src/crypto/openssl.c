@@ -18,7 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* OpenSSL ABI constants (from <openssl/ec.h>, <openssl/evp.h>). */
+/* OpenSSL ABI constants (from <openssl/crypto.h>, <openssl/ec.h>,
+ * <openssl/evp.h>). */
+#define C2_OPENSSL_INIT_NO_ATEXIT 0x00080000ULL
 #define C2_NID_X9_62_PRIME256V1 415
 #define C2_POINT_CONVERSION_UNCOMPRESSED 4
 #define C2_EVP_CTRL_GCM_SET_IVLEN 0x9
@@ -41,6 +43,8 @@ typedef struct ecdsa_sig_st ECDSA_SIG;
 typedef struct {
   c2_lib lib;
 
+  int (*OPENSSL_init_crypto)(uint64_t, const void *);
+  void (*OPENSSL_cleanup)(void);
   int (*RAND_bytes)(unsigned char *, int);
   unsigned char *(*SHA256)(const unsigned char *, size_t, unsigned char *);
   unsigned char *(*MD5)(const unsigned char *, size_t, unsigned char *);
@@ -140,6 +144,8 @@ static void *sym(openssl_ctx *c, const char *name) {
   } while (0)
 
 static int load_symbols(openssl_ctx *c) {
+  LOAD_OPT(OPENSSL_init_crypto, "OPENSSL_init_crypto");
+  LOAD_OPT(OPENSSL_cleanup, "OPENSSL_cleanup");
   LOAD(RAND_bytes, "RAND_bytes");
   LOAD(SHA256, "SHA256");
   LOAD(MD5, "MD5");
@@ -734,6 +740,10 @@ c2_crypto_backend *c2_crypto_open(void) {
     free(c);
     return NULL;
   }
+  /* Keep libcrypto from registering an atexit(OPENSSL_cleanup) callback
+   * pointing into the privately mapped image that c2_crypto_close unmaps. */
+  if (c->OPENSSL_init_crypto != NULL)
+    (void)c->OPENSSL_init_crypto(C2_OPENSSL_INIT_NO_ATEXIT, NULL);
   be->ctx = c;
   be->random = os_random;
   be->aes256_gcm_seal = os_seal;
@@ -758,6 +768,8 @@ void c2_crypto_close(c2_crypto_backend *be) {
     return;
   openssl_ctx *c = (openssl_ctx *)be->ctx;
   if (c != NULL) {
+    if (c->OPENSSL_cleanup != NULL)
+      c->OPENSSL_cleanup();
     c2_lib_close(&c->lib);
     c2_secure_zero(c, sizeof(*c));
     free(c);
