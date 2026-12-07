@@ -339,27 +339,18 @@
 #define SYS_pkey_free 331
 #define SYS_statx 332
 
-/* -----------------------------------------------------------------------
- * Indirect Syscalls via vDSO Gadget Resolution
+/* ------------------------------------------------------------------------
+ * Indirect syscalls through a vDSO gadget
  *
- * Instead of executing a 'syscall' instruction from within our shellcode
- * (which resides in anonymous, unbacked memory), we dynamically resolve
- * the address of a 'syscall; ret' instruction sequence within the vDSO —
- * a kernel-mapped, file-backed page present in every Linux process.
+ * A `syscall` executed from anonymous memory shows RIP outside any mapped
+ * file, which eBPF syscall-origin checks (Tetragon, Falco) flag. Instead the
+ * gadget is a `syscall; ret` inside the vDSO, a file-backed page in every
+ * Linux process, so the kernel sees RIP in [vdso].
  *
- * When we 'call' into that address, the kernel sees RIP pointing to
- * [vdso], which is completely normal and expected. This defeats eBPF-based
- * syscall origin checks (Tetragon, Falco, etc.) that flag syscalls from
- * anonymous memory regions.
- *
- * Resolution strategy:
- *   1. Use embedded fallback gadget to bootstrap open/read of /proc/self/auxv
- *   2. Parse auxv to find AT_SYSINFO_EHDR (vDSO base address)
- *   3. Parse vDSO ELF headers to find executable segments
- *   4. Scan those segments for the byte pattern 0F 05 C3 (syscall; ret)
- *   5. Cache the resolved gadget for all subsequent syscalls
- *   6. Fall back to embedded gadget if any step fails
- * ----------------------------------------------------------------------- */
+ * Resolution: bootstrap /proc/self/auxv through the embedded gadget, read
+ * AT_SYSINFO_EHDR, scan the vDSO's executable segments for 0F 05 C3, and cache
+ * the result. Any failure keeps the embedded gadget.
+ * --------------------------------------------------------------------- */
 
 /* AT_SYSINFO_EHDR auxv type — points to the vDSO ELF header */
 #define AT_SYSINFO_EHDR 33

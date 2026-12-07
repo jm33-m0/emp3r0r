@@ -173,7 +173,10 @@ void *c2_pe_export_lookup(const uint8_t *base, size_t size, uint32_t hash,
     if (dot == NULL)
       return NULL;
     size_t module_len = (size_t)(dot - text);
-    if (module_len == 0 || module_len >= 128)
+    /* An embedded NUL would make the module name shorter than the bytes before
+     * the dot, so a hostile string could forward to "" or a truncated name. */
+    if (module_len == 0 || module_len >= 128 ||
+        memchr(text, '\0', module_len) != NULL)
       return NULL;
     char module[128];
     memcpy(module, text, module_len);
