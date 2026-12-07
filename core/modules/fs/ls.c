@@ -42,7 +42,7 @@ static int ls_cmp_entry(const void *a, const void *b) {
 
 #ifndef _WIN32
 static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
-                     const char *name, const struct stat *st) {
+                     const char *name, const fs_stat_t *st) {
   if (*count == *cap) {
     size_t next = *cap == 0 ? 32 : *cap * 2;
     ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
@@ -68,8 +68,8 @@ static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
 static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   *entries = NULL;
   *count = 0;
-  struct stat st;
-  if (stat(dir, &st) != 0)
+  fs_stat_t st;
+  if (fs_stat_path(dir, &st) != 0)
     return -1;
   if (!S_ISDIR(st.st_mode)) {
     size_t cap = 0;
@@ -91,8 +91,8 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
       rc = -1;
       continue;
     }
-    struct stat es;
-    if (lstat(full, &es) != 0) {
+    fs_stat_t es;
+    if (fs_lstat_path(full, &es) != 0) {
       rc = -1;
       continue;
     }

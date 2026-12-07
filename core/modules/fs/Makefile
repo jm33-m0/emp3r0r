@@ -15,7 +15,8 @@ LINUX_386 ?= x86-linux-gnu.2.17
 WINDOWS_AMD64 ?= x86_64-windows-gnu
 WINDOWS_386 ?= x86-windows-gnu
 
-LINUX_CFLAGS = -O2 -c -fno-stack-protector -fno-sanitize=all -fvisibility=hidden
+LINUX_CFLAGS = -O2 -c -fno-stack-protector -fno-sanitize=all -fvisibility=hidden \
+               -D_LARGEFILE64_SOURCE=1
 WINDOWS_CFLAGS = -O2 -c -fno-stack-protector -fno-sanitize=all \
                  -mno-stack-arg-probe -fno-stack-check \
                  -fno-asynchronous-unwind-tables -fno-unwind-tables \

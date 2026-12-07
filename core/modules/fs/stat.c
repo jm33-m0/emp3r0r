@@ -45,13 +45,14 @@ void go(char *args, int len) {
   int64_t size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
   w.err = fs_cbor_filestat(&w.root, fs_base_name(name), perm, "N/A", size);
 #else
-  struct stat st;
-  if (stat(name, &st) != 0) {
+  fs_stat_t st;
+  if (fs_stat_path(name, &st) != 0) {
     fs_error("stat failed\n");
     return;
   }
   fs_mode_string(fs_go_mode_from_stat(&st), perm);
-  w.err = fs_cbor_filestat(&w.root, fs_base_name(name), perm, "N/A", (int64_t)st.st_size);
+  w.err = fs_cbor_filestat(&w.root, fs_base_name(name), perm, "N/A",
+                           (int64_t)st.st_size);
 #endif
 
   if (w.err != CborNoError)
