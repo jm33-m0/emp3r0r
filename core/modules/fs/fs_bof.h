@@ -12,6 +12,12 @@
 #ifndef FS_BOF_H
 #define FS_BOF_H
 
+/* glibc declares stat64 on 32-bit targets only with this feature macro. The
+ * Linux stat helpers below need it to name the kernel's fstatat64 layout. */
+#if !defined(_WIN32) && !defined(_LARGEFILE64_SOURCE)
+#define _LARGEFILE64_SOURCE 1
+#endif
+
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,9 +38,42 @@ __declspec(dllimport) void BeaconOutput(int type, const char *data, int len);
 #else
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+/* glibc moved the stat family from __xstat/__lxstat to real stat/lstat
+ * symbols in 2.33. A BOF built for x86_64-linux-gnu.2.17 must run on both, so
+ * enter the kernel directly with the arch's native stat layout instead of
+ * binding either libc symbol. */
+#if defined(__x86_64__)
+typedef struct stat fs_stat_t;
+#define FS_STAT_SYSCALL SYS_newfstatat
+#elif defined(__i386__)
+typedef struct stat64 fs_stat_t;
+#define FS_STAT_SYSCALL SYS_fstatat64
+#endif
+
+#ifdef FS_STAT_SYSCALL
+static inline int fs_stat_path(const char *path, fs_stat_t *st) {
+  return (int)syscall(FS_STAT_SYSCALL, AT_FDCWD, path, st, 0);
+}
+static inline int fs_lstat_path(const char *path, fs_stat_t *st) {
+  return (int)syscall(FS_STAT_SYSCALL, AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
+}
+#else
+/* Non-glibc targets (the RV32 musl guest) keep the libc wrapper. */
+typedef struct stat fs_stat_t;
+static inline int fs_stat_path(const char *path, fs_stat_t *st) {
+  return stat(path, st);
+}
+static inline int fs_lstat_path(const char *path, fs_stat_t *st) {
+  return lstat(path, st);
+}
+#endif
+
 extern void BeaconOutput(int type, const char *data, int len);
 /* Host primitives from the agent's BOF bridge; present on Linux only. */
 extern int ReadFile(const char *path, unsigned char **out, unsigned long *len,
@@ -219,7 +258,7 @@ static inline void fs_mode_string(uint32_t mode, char out[12]) {
 #define FS_GO_MODE_STICKY (1u << 20)
 
 #ifndef _WIN32
-static inline uint32_t fs_go_mode_from_stat(const struct stat *st) {
+static inline uint32_t fs_go_mode_from_stat(const fs_stat_t *st) {
   uint32_t mode = (uint32_t)(st->st_mode & 0777);
   if (S_ISDIR(st->st_mode))
     mode |= FS_GO_MODE_DIR;
@@ -379,8 +418,8 @@ static inline int fs_mkdir_one(const char *path) {
     return 0;
   if (errno != EEXIST)
     return -1;
-  struct stat st;
-  return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+  fs_stat_t st;
+  return (fs_stat_path(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
 #endif
 }
 
@@ -412,8 +451,8 @@ static inline int fs_mkdir_p(const char *path) {
 
 #ifndef _WIN32
 static inline int fs_rm_rf(const char *path) {
-  struct stat st;
-  if (lstat(path, &st) != 0)
+  fs_stat_t st;
+  if (fs_lstat_path(path, &st) != 0)
     return errno == ENOENT ? 0 : -1;
   if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
     return unlink(path) == 0 ? 0 : -1;
@@ -464,13 +503,13 @@ static inline int fs_copy_file(const char *src, const char *dst) {
 }
 
 static inline int fs_copy_path(const char *src, const char *dst) {
-  struct stat st;
-  if (stat(src, &st) != 0)
+  fs_stat_t st;
+  if (fs_stat_path(src, &st) != 0)
     return -1;
   if (!S_ISDIR(st.st_mode)) {
     char target[FS_PATH_MAX];
-    struct stat dstat;
-    if (stat(dst, &dstat) == 0 && S_ISDIR(dstat.st_mode)) {
+    fs_stat_t dstat;
+    if (fs_stat_path(dst, &dstat) == 0 && S_ISDIR(dstat.st_mode)) {
       if (snprintf(target, sizeof(target), "%s/%s", dst, fs_base_name(src)) >=
           (int)sizeof(target))
         return -1;
