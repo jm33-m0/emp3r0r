@@ -76,5 +76,13 @@ int main(void) {
   wr32(img + 0x200 + 20, 2);
   wr32(img + 0x200 + 32, 0x7fffffff);
   CHECK(c2_pe_export_lookup(img, sizeof(img), hash, 0, forward, NULL) == NULL);
+
+  /* A forwarder string whose module part starts with NUL must not be handed to
+   * the callback as an empty module name. */
+  build(img, sizeof(img));
+  memcpy(img + 0x200 + 40, "\0bad.Sleep", 10);
+  forwards = 0;
+  CHECK(c2_pe_export_lookup(img, sizeof(img), 0, 2, forward, NULL) == NULL);
+  CHECK(forwards == 0);
   TEST_DONE();
 }

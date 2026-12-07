@@ -50,6 +50,7 @@
   X(VirtualAlloc, virtual_alloc, C2_HASH_VIRTUALALLOC)                         \
   X(VirtualFree, virtual_free, C2_HASH_VIRTUALFREE)                            \
   X(VirtualProtect, virtual_protect, C2_HASH_VIRTUALPROTECT)                   \
+  X(VirtualQuery, virtual_query, C2_HASH_VIRTUALQUERY)                         \
   X(WaitForSingleObject, wait_for_single_object, C2_HASH_WAITFORSINGLEOBJECT)  \
   X(WriteFile, write_file, C2_HASH_WRITEFILE)
 
