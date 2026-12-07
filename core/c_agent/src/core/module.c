@@ -1,17 +1,14 @@
 /*
  * module.c — decode a def.ResolvedInvocation into COFF loader tokens.
  *
- * The C2 sends `!custom_module ... --invocation <base64 CBOR(def.ResolvedInvocation)>`
- * for a BOF module. The COFF part is
+ * The C2 sends `!custom_module ... --invocation <base64 CBOR(ResolvedInvocation)>`:
  *
- *   ResolvedInvocation.Coff (key 4) = {
- *     Export (key 1): text,
- *     Args   (key 2): [ { WireType (key 1): text, Value (key 2): any }, ... ]
- *   }
+ *   Coff (key 4) = { Export (key 1): text,
+ *                    Args   (key 2): [ { WireType (key 1): text,
+ *                                        Value    (key 2): any } ] }
  *
- * WireType is the loader token prefix (z/Z/i/s/b). Value is the resolved value:
- * text for strings and binary (base64), a number for ints/shorts. Each is
- * turned into the token string c2_bof_pack_args consumes.
+ * WireType is the loader token prefix (z/Z/i/s/b); Value is text, base64 text
+ * or a number. Each pair becomes one token for c2_bof_pack_args.
  */
 
 #include "module.h"

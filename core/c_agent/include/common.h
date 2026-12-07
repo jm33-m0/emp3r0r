@@ -4,14 +4,11 @@
 /*
  * common.h — root constants and helpers for the emp3r0r C2 wire protocol.
  *
- * This header is deliberately freestanding: it only needs <stddef.h> and
- * <stdint.h> so it compiles in a -nostdlib PIC stager as well as in a hosted
- * agent. It carries no state and pulls in no crypto, CBOR or network code.
+ * Freestanding: only <stddef.h> and <stdint.h>, no state, no crypto, CBOR or
+ * network code, so it compiles in a -nostdlib PIC stager and a hosted agent.
  *
- * The normative description of the protocol is in PROTOCOL.md. Every constant
- * here is a transcription of a Go constant or default so a C agent can be
- * written without re-reading the Go source. If a value changes
- * on the Go side it MUST change here in the same commit.
+ * PROTOCOL.md is normative. Every constant here transcribes a Go constant or
+ * default and MUST change with it.
  */
 
 #include <stddef.h>

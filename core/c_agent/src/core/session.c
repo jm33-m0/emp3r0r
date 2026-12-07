@@ -1,16 +1,12 @@
 /*
  * session.c — the agent half of the C2 flow.
  *
- * Implements the sequence documented in README.md under Design/Lifecycle:
- * check-in, msg-tunnel hello + ECDH handshake, job read/reply, and the
- * one-shot www/ftp file streams. It is transport-agnostic: everything goes
- * through c2_transport (c2_http_poll.c, a duplex stream, or the in-memory
- * transport used by tests), and every crypto operation goes through the
- * c2_crypto_backend vtable.
+ * Check-in, msg-tunnel hello and ECDH handshake, job read/reply, and the
+ * one-shot www/ftp streams. Everything goes through c2_transport and every
+ * crypto operation through the c2_crypto_backend vtable.
  *
- * The tunnel is driven synchronously: the caller loops
- * c2_session_hello -> c2_session_read and handles jobs. That matches a
- * single-threaded C agent and keeps the state machine explicit.
+ * The tunnel is synchronous: the caller loops c2_session_hello ->
+ * c2_session_read and handles jobs.
  */
 
 /* _POSIX_C_SOURCE exposes clock_gettime/gmtime_r under -std=c99. */

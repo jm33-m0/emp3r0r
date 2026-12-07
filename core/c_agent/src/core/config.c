@@ -1,18 +1,14 @@
 /*
  * config.c — decrypt and decode the embedded build config.
  *
- * The agent binary carries def.AgentConfig, which is not plain CBOR: it is
- * encrypted exactly like Go's crypto.AES_GCM_Decrypt format:
+ * def.AgentConfig travels encrypted in Go's crypto.AES_GCM_Decrypt format:
  *
  *   salt[16] || nonce[12] || AES-256-GCM(ciphertext || tag)
  *   key = PBKDF2-HMAC-SHA256(password = per-build config key, salt, 100000, 32)
  *
- * The password is c2_config_key, not the batch-wide MagicString: a captured
- * artifact's config key does not double as the build-batch handshake secret.
- *
- * c2_config_decrypt reverses that into a CBOR buffer; c2_agent_config_decode
- * then reads only the keys the agent needs to talk to the C2. Unknown keys are
- * skipped, so a config written by a newer builder still decodes.
+ * The password is c2_config_key, not the batch MagicString. c2_config_decrypt
+ * produces CBOR and c2_agent_config_decode reads the keys the agent needs,
+ * skipping unknown ones.
  */
 
 #include "transport.h"

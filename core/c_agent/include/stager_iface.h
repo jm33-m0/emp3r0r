@@ -2,21 +2,19 @@
 #define C2_STAGER_IFACE_H
 
 /*
- * stager_iface.h — same-process cooperation ABI between the stager and agent.
+ * stager_iface.h — same-process stager/agent cooperation ABI.
  *
- * The stager publishes its mask entry point, a ready callback and a mask
- * report in the state block it installs as the x86_64 GS base (see stager
- * state.h). The agent binds once, reports readiness so the stager can drop its
- * loader blobs, and writes its stack pointer into the report before each
- * sleep.
+ * The stager publishes its mask entry point, a ready callback and a mask report
+ * in the state block installed as the x86_64 GS base. The agent binds once,
+ * reports readiness so the stager can drop its loader blobs, and writes its
+ * stack pointer into the report before each sleep.
  *
  * The mask function makes the agent ELF writable, XORs it in place with a fresh
- * random key, sleeps, and restores it before returning. The agent MUST have
- * joined or stopped every other thread first: the mask runs on this thread and
- * nothing may execute agent code while the image is masked.
+ * key, sleeps and restores it. Callers must first join or stop every other
+ * thread: nothing may execute agent code while the image is masked.
  *
- * This ABI is Linux-specific. The Windows backend reports "not installed" and
- * the agent falls back to a plain idle sleep.
+ * Linux-only. The Windows backend reports "not installed" and the agent falls
+ * back to a plain idle sleep.
  */
 
 #include <stddef.h>
