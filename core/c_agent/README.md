@@ -164,9 +164,11 @@ agent. See [`docs/file_transfer_bof.md`](../../docs/file_transfer_bof.md).
 `main`, and `shellcode` is the shared object passed through malasada into raw
 PIC. The shared object keeps a `PT_NOTE` for malasada's stage0 segment.
 
-On Windows, `agent` is a console PE and `dll` is a PE DLL exporting `Run`.
-`Run` blocks for the life of the agent, so a loader must invoke it on its own
-thread; there is no loader-lock work in `DllMain`.
+On Windows, `agent` is a console PE and `dll` is a PE DLL exporting `Run` and
+`main`. `Run` is the in-memory and LoadLibrary entry; `main` is the c-shared
+convention used by producers such as crystal_pack that run `DllMain` and then
+call the exported entry. Both block for the life of the agent, so a loader must
+invoke one of them on its own thread; there is no loader-lock work in `DllMain`.
 
 ### Hardening
 
