@@ -67,7 +67,8 @@ started prints the host's reason, for example `exec: cannot fork`,
 A Linux x86-64 C agent runs the native object through `coffloader_linux`, so its
 libc calls resolve to the host libc. The BOF owns `fork`/`exec`; the beacon has
 no process-creation host call. RV32 guests have no `fork`, so process execution
-is not available through `rvvm_linux`.
+is not available through `rvvm_linux`; the C2 refuses to dispatch `exec` to a
+non-x86-64 C agent and says why instead of shipping a guest that cannot run.
 
 ## Prerequisites
 
