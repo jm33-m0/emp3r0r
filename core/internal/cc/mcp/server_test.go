@@ -323,13 +323,17 @@ func TestCancellationStopsInflightTool(t *testing.T) {
 }
 
 type recordingExecutor struct {
-	builtins  []string
-	uploads   []string
-	downloads []string
-	forgot    []string
+	builtins    []string
+	modules     []string
+	moduleFlags []map[string]string
+	uploads     []string
+	downloads   []string
+	forgot      []string
 }
 
-func (r *recordingExecutor) RunModule(context.Context, *def.Emp3r0rAgent, string, map[string]string) (string, error) {
+func (r *recordingExecutor) RunModule(_ context.Context, _ *def.Emp3r0rAgent, module string, flags map[string]string) (string, error) {
+	r.modules = append(r.modules, module)
+	r.moduleFlags = append(r.moduleFlags, flags)
 	return "job-module", nil
 }
 
