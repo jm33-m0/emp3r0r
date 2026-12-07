@@ -510,8 +510,8 @@ ifeq ($(PLATFORM),windows)
 so:
 	$(error `so` is a Linux shared-object target; use PLATFORM=linux)
 
-# A Windows DLL exporting Run. The entry point blocks for the life of the
-# agent, so the loader must call it on its own thread.
+# A Windows DLL exporting Run and main. Both entry points block for the life
+# of the agent, so the loader must call one on its own thread.
 dll: $(BUILD)/agent.dll
 
 $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)

@@ -1161,10 +1161,16 @@ static int agent_run(void) {
 /*
  * Linux: exported so a shared-object build (and malasada's raw PIC) can resolve
  * the entry from .dynsym; the agent is built with -fvisibility=hidden.
- * Windows: the DLL exports Run for in-memory or LoadLibrary callers. Run blocks
- * for the life of the agent, so a loader must call it on its own thread.
+ * Windows: the DLL exports Run for in-memory or LoadLibrary callers, and main
+ * for c-shared-style producers such as crystal_pack that run DllMain and then
+ * call the exported main. Both entries block for the life of the agent, so a
+ * loader must call one of them on its own thread.
  */
+#if defined(_WIN32) && defined(C2_AGENT_DLL_EXPORTS)
+__declspec(dllexport) int __cdecl main(void) {
+#else
 __attribute__((visibility("default"))) int main(void) {
+#endif
   return agent_run();
 }
 
