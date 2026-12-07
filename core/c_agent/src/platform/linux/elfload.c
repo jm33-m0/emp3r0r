@@ -607,9 +607,14 @@ static int apply_rela(elfload_module *m, uint64_t rela_off, uint64_t rela_sz,
 
 /* ---- segment protection -------------------------------------------------- */
 
+/* Executable segments are mapped readable as well: after the final mprotect
+ * the loader still resolves symbols out of the same image, and the symbol and
+ * string tables may live in an executable segment. An execute-only mapping
+ * faults on those reads. A segment with no access flags at all still maps to
+ * PROT_NONE, so the caller's "no access permissions" rejection is unaffected. */
 static int prot_from_flags(uint32_t flags) {
   int prot = 0;
-  if (flags & PF_R)
+  if (flags & (PF_R | PF_X))
     prot |= PROT_READ;
   if (flags & PF_W)
     prot |= PROT_WRITE;
