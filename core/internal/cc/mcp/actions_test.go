@@ -230,6 +230,33 @@ func TestBuiltinCAgentUsesFsModule(t *testing.T) {
 	}
 }
 
+func TestPsRoutesWindowsCAgentToTasklist(t *testing.T) {
+	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "windows", AgentImpl: "c"}
+	exec := &recordingExecutor{}
+	actions := &Actions{
+		Target:   func() *def.Emp3r0rAgent { return target },
+		Policy:   opsec.DefaultPolicy(),
+		Executor: exec,
+	}
+	out, err := actions.ps(context.Background(), json.RawMessage(`{"name":"wuaudit.exe"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := out.(map[string]any)
+	if result["executed"] != true || result["module"] != "tasklist" {
+		t.Fatalf("windows C agent ps was not routed to tasklist: %v", result)
+	}
+	if len(exec.modules) != 1 || exec.modules[0] != "tasklist" {
+		t.Fatalf("modules = %v", exec.modules)
+	}
+	if got := exec.moduleFlags[0]["resource"]; got != `\\.\root\cimv2` {
+		t.Fatalf("tasklist resource = %q", got)
+	}
+	if len(exec.builtins) != 0 {
+		t.Fatalf("windows C agent reached a builtin handler: %v", exec.builtins)
+	}
+}
+
 func TestForgetAgentRequiresIrreversiblePolicy(t *testing.T) {
 	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "linux", AgentImpl: "go"}
 	exec := &recordingExecutor{}
