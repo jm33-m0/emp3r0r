@@ -1012,16 +1012,27 @@ func runAgentEndToEndLifecycle(t *testing.T, mode string, opts stagerOpts) {
 	// 11. Verify command execution.
 	// -----------------------------------------------------------------------
 	logging.Infof("Verifying command execution...")
-	job := jobs.CreateJob("__ls", "command", agent.Tag)
+	// `ls` on the Go agent takes --dst. List a known directory and require the
+	// probe file in the output, so an error string cannot pass as a listing.
+	probeDir := filepath.Join(tmpDir, "ls-probe")
+	if err := os.MkdirAll(probeDir, 0o755); err != nil {
+		t.Fatalf("create ls probe dir: %v", err)
+	}
+	probeName := "emp3r0r-e2e-probe"
+	if err := os.WriteFile(filepath.Join(probeDir, probeName), []byte("probe\n"), 0o644); err != nil {
+		t.Fatalf("write ls probe file: %v", err)
+	}
+	lsCmd := fmt.Sprintf("ls --dst %s", strconv.Quote(probeDir))
+	job := jobs.CreateJob(lsCmd, "command", agent.Tag)
 	cmdID := job.ID
 	live.CmdTime.Store(cmdID, time.Now())
-	if err = agents.SendCmd("__ls", cmdID, agent); err != nil {
+	if err = agents.SendCmd(lsCmd, cmdID, agent); err != nil {
 		t.Fatalf("Failed to send command to agent: %v", err)
 	}
-	logging.Infof("Sent '__ls' command to agent %s", agent.Tag)
+	logging.Infof("Sent %q command to agent %s", lsCmd, agent.Tag)
 
 	outputReceived := false
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		if rec, ok := live.LookupAgent(agent.UUID); ok {
 			if rec.Control == nil || rec.Control.Conn == nil {
 				t.Fatalf("Agent disconnected while waiting for command output!")
@@ -1029,16 +1040,16 @@ func runAgentEndToEndLifecycle(t *testing.T, mode string, opts stagerOpts) {
 		}
 		if res, ok := live.CmdResults.Load(cmdID); ok {
 			output := res.(string)
-			logging.Successf("Command output received: %s", output)
-			if len(output) > 0 {
+			if strings.Contains(output, probeName) {
 				outputReceived = true
+				logging.Successf("Command output received: %s", output)
 				break
 			}
 		}
 		time.Sleep(1 * time.Second)
 	}
 	if !outputReceived {
-		t.Fatalf("Failed to receive command output")
+		t.Fatalf("ls %s did not list %s in the agent output", probeDir, probeName)
 	}
 	logging.Println("Command output verification passed.")
 
