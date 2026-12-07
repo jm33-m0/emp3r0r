@@ -23,8 +23,11 @@
 #define C2_FS_STAT_CBOR_CAP 1024u
 
 /* Go's FileMode.String(): type/special prefix, then rwx triples. The Go agent
- * reports this string in util.Dentry.Permission. */
-static void go_mode_string(uint32_t mode, char out[12]) {
+ * reports this string in util.Dentry.Permission. Up to 12 type characters can
+ * precede the nine permission characters, so the buffer needs 22 bytes. */
+#define C2_FS_PERM_MAX 22
+
+static void go_mode_string(uint32_t mode, char out[C2_FS_PERM_MAX]) {
   static const char specials[12] = {'d', 'a', 'l', 'T', 'L', 'D',
                                     'p', 'S', 'u', 'g', 'c', 't'};
   static const char rwx[9] = {'r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'};
@@ -113,7 +116,7 @@ static int emit_dentry(void *vctx, const char *name, const c2_fs_stat *st) {
   if (ctx->err != CborNoError)
     return 1;
 
-  char sizebuf[48], date[80], perm[12];
+  char sizebuf[48], date[80], perm[C2_FS_PERM_MAX];
   snprintf(sizebuf, sizeof(sizebuf), "%llu bytes",
            (unsigned long long)st->size);
   go_date_string(st->mtime, date, sizeof(date));
@@ -205,7 +208,7 @@ c2_status c2_fs_stat_cbor(const char *path, uint8_t **out, size_t *out_len) {
   if (buf == NULL)
     return C2_ERR_NOMEM;
 
-  char perm[12];
+  char perm[C2_FS_PERM_MAX];
   go_mode_string(go_mode_from_stat(&st), perm);
 
   CborEncoder root, map;

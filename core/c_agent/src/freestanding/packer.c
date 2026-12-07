@@ -6,9 +6,9 @@ void decode_config_string(char *dest, const unsigned char *encoded,
   if (!dest || !encoded || max_len == 0)
     return;
   size_t i = 0;
-  while (i < max_len - 1) {
-    if (encoded[i] == 0x00)
-      break;
+  /* Stop at the encoded terminator or at the last writable byte, so a value
+   * that was not terminated at build time still yields a valid C string. */
+  while (i + 1 < max_len && encoded[i] != 0x00) {
     dest[i] = encoded[i] ^ CONFIG_XOR_KEY;
     i++;
   }
