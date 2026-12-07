@@ -43,26 +43,25 @@ func DispatchExec(target *def.Emp3r0rAgent, command string, shell bool) (string,
 	if command == "" {
 		return "", fmt.Errorf("command is empty")
 	}
-	if _, ok := def.GetModule(ModExec); !ok {
-		return "", fmt.Errorf("module %s is not installed", ModExec)
-	}
-
 	arch := target.GOArch
 	if arch == "" {
 		arch = target.Arch
+	}
+	// The exec BOF owns process creation, and the RV32 gate has no fork/clone,
+	// so only the native x86-64 object can run a command. A guest build would
+	// fail at fork() and report a bare "exec: failed" to the operator.
+	if normalizeAgentArch(arch) != "amd64" {
+		return "", fmt.Errorf("agent %s (%s) cannot run commands: exec needs a native x86-64 BOF, the RV32 interpreter has no fork",
+			util.AgentRef(target.UUID), normalizeAgentArch(arch))
+	}
+	if _, ok := def.GetModule(ModExec); !ok {
+		return "", fmt.Errorf("module %s is not installed", ModExec)
 	}
 	mode := "exec"
 	if shell {
 		mode = "shell"
 	}
 	flags := map[string]string{"cmd": command, "mode": mode}
-	if normalizeAgentArch(arch) != "amd64" {
-		// A non-x86-64 agent runs the module as an RV32 guest. The C2 builds
-		// the guest on first use and reuses it on later dispatches instead of
-		// recompiling per command.
-		flags["riscv"] = "1"
-		flags["skip_rv_build"] = "1"
-	}
 
 	dispatchMu.Lock()
 	defer dispatchMu.Unlock()

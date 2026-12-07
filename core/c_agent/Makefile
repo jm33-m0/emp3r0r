@@ -601,7 +601,8 @@ RVVM_BOF_CFLAGS = -target riscv32-linux-musl -mcpu=generic_rv32 -O2 -g0 \
 RVVM_BOF_GUESTS = $(BUILD)/rv_bof_exec $(BUILD)/rv_bof_spam_exec \
                   $(BUILD)/rv_bof_time_exec $(BUILD)/rv_bof_net_exec \
                   $(BUILD)/rv_bof_lock_exec $(BUILD)/rv_bof_iov_exec \
-                  $(BUILD)/rv_bof_bounds_exec $(BUILD)/rv_bof_random_exec
+                  $(BUILD)/rv_bof_bounds_exec $(BUILD)/rv_bof_random_exec \
+                  $(BUILD)/rv_bof_fs_exec
 RVVM_GUEST_DIR = ../internal/cc/modules/rvguest
 ifneq ($(wildcard $(RVVM_MODULE_DIR)/rvvm.c),)
   RVVM_TEST = $(BUILD)/test_rvvm
@@ -829,6 +830,7 @@ $(BUILD)/test_rvvm: tests/test_rvvm.c $(BUILD)/rvvm_linux.so \
 	  -DRVVM_BOF_IOV_EXEC_PATH='"$(BUILD)/rv_bof_iov_exec"' \
 	  -DRVVM_BOF_BOUNDS_EXEC_PATH='"$(BUILD)/rv_bof_bounds_exec"' \
 	  -DRVVM_BOF_RANDOM_EXEC_PATH='"$(BUILD)/rv_bof_random_exec"' \
+	  -DRVVM_BOF_FS_EXEC_PATH='"$(BUILD)/rv_bof_fs_exec"' \
 	  tests/test_rvvm.c src/platform/linux/elfload.c \
 	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
