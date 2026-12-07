@@ -13,6 +13,47 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.13.0](https://github.com/jm33-m0/emp3r0r/compare/v5.12.3...v5.13.0) (2026-12-07)
+
+
+### Features
+
+* **builder:** support platform-split C agent ([ffd30f3](https://github.com/jm33-m0/emp3r0r/commit/ffd30f37bd9da63a0ba3fc5ba871df10563c15cc))
+* **c_agent:** add modular Windows stack-spoofing providers ([dace8cb](https://github.com/jm33-m0/emp3r0r/commit/dace8cb7e972fc13f8f3bd76ae0b70c37b11e7c6))
+* **c_agent:** add Windows DLL format ([52688b1](https://github.com/jm33-m0/emp3r0r/commit/52688b1b02838eb528b28f99a19af8bda88305af))
+* **c_agent:** add Windows hosted backend ([89c2f08](https://github.com/jm33-m0/emp3r0r/commit/89c2f081a310c7d158ba33d4102ace77295443af))
+* **c_agent:** cache module payloads in memfs ([2c6dedb](https://github.com/jm33-m0/emp3r0r/commit/2c6dedb27fa75b0d479f2ed37e5187e1273c6dde))
+* **c_agent:** complete native Windows backend and coverage ([dfc7c4a](https://github.com/jm33-m0/emp3r0r/commit/dfc7c4afca747b21b22834b2afe3318cbb0335ab))
+* **c_agent:** export main for c-shared producers ([cd74cec](https://github.com/jm33-m0/emp3r0r/commit/cd74cecc251003c6f8a7797b6a9a3ae18e7d5b91))
+* **c_agent:** use native WinHTTP on Windows ([8598c9d](https://github.com/jm33-m0/emp3r0r/commit/8598c9d4094223c6bba5b35520097b4818becc1d))
+* **cc:** route filesystem commands to Go or C BOFs ([a1c3870](https://github.com/jm33-m0/emp3r0r/commit/a1c387008515fa06cd0f08bccb8c55076a9b8b90))
+* **exec:** move command execution into exec BOF ([503e4d6](https://github.com/jm33-m0/emp3r0r/commit/503e4d6aa15a628811ce2e5c691f2135f8705b37))
+* **modules:** add filesystem BOF collection ([cc100d0](https://github.com/jm33-m0/emp3r0r/commit/cc100d0aa7be5091cba11171207bf741354e3fea))
+* **operator:** make agent list columns dynamic ([c50e242](https://github.com/jm33-m0/emp3r0r/commit/c50e2420fd529439759ca37f9efa4bfe719d5ace))
+
+
+### Bug Fixes
+
+* `exec` is not supported by rvvm, reject ([70211bc](https://github.com/jm33-m0/emp3r0r/commit/70211bcdcd9f0722e31d01cb6f31894aa00bb167))
+* **c_agent:** add missing syscalls for rvvm ([f90eb8f](https://github.com/jm33-m0/emp3r0r/commit/f90eb8f29e1aacf2604d54d8f4557c84f5e1af45))
+* **c_agent:** bound formatted output and use the Windows CRT formatter ([7a41ae9](https://github.com/jm33-m0/emp3r0r/commit/7a41ae9321c81e176799c94795185463db6b4ab4))
+* **c_agent:** bound module workers and harden identity contexts ([18ecc70](https://github.com/jm33-m0/emp3r0r/commit/18ecc7043cf90b2889d1b7812b0b2e7758c68e8e))
+* **c_agent:** bound permission and config buffers, map RX segments readable ([0bb0044](https://github.com/jm33-m0/emp3r0r/commit/0bb00442ac07cc4e344e76ef2ae364b92926824c))
+* **c_agent:** enter Nt stubs at their syscall instruction ([9b903be](https://github.com/jm33-m0/emp3r0r/commit/9b903beb4dc79af453454926815512b4e93486b5))
+* **c_agent:** openssl agent crashes on exit ([a364ab8](https://github.com/jm33-m0/emp3r0r/commit/a364ab8963c4c7bf5d9c277c6fc09aa918074fd1))
+* **c_agent:** resolve WinHTTP at runtime ([02dda5e](https://github.com/jm33-m0/emp3r0r/commit/02dda5eb1360adce7468dcaae392aa9501fe0103))
+* **c_agent:** stream operator file downloads ([8fabe0b](https://github.com/jm33-m0/emp3r0r/commit/8fabe0bfebbd776c202285df5d20ea3690e4d151))
+* **coffloader:** preserve binary BOF output ([891c30b](https://github.com/jm33-m0/emp3r0r/commit/891c30bc22da3ad1fb75884dd3d5ccef7d463c5d))
+* **fs:** dispatch Linux fs BOFs as RV32 guests ([0b3c437](https://github.com/jm33-m0/emp3r0r/commit/0b3c437d29357efab1722f0f875d014b741712ab))
+* **fs:** keep internal commands native and repair COFF loading ([40721d8](https://github.com/jm33-m0/emp3r0r/commit/40721d829f3e120f9cae576a041a5aafd61cbff3))
+* **fs:** use raw stat syscalls in Linux BOFs ([c1ed9f1](https://github.com/jm33-m0/emp3r0r/commit/c1ed9f114b33d181791ccf66a621dc6e84dec399))
+* **generate_c:** fix Windows agent generation ([2580437](https://github.com/jm33-m0/emp3r0r/commit/2580437a80f001f65c57958299ac6d6fc204698b))
+* **go agent:** smw build error ([94b5e0a](https://github.com/jm33-m0/emp3r0r/commit/94b5e0aface65afa8444c10e721290bafc6418fc))
+* **mcp:** route Windows ps to the SA tasklist BOF ([3a9ea5d](https://github.com/jm33-m0/emp3r0r/commit/3a9ea5d1341b4947c3a4e73874c7a1b4c00702b7))
+* **operator:** refresh prompt after cd ([0265a66](https://github.com/jm33-m0/emp3r0r/commit/0265a666cbeef8cdec3cf8a260e8c4a1708538bc))
+* **stager_linux:** hide the /proc/self/maps literal ([79509c1](https://github.com/jm33-m0/emp3r0r/commit/79509c18cb6ad513611c8612e334056c72dad890))
+* **sysinfo:** stop writing os-release on legacy hosts ([154b12f](https://github.com/jm33-m0/emp3r0r/commit/154b12ff4cd578232bc137b792bc01b3953ee4c8))
+
 ## [5.12.3](https://github.com/jm33-m0/emp3r0r/compare/v5.12.2...v5.12.3) (2026-11-24)
 
 
