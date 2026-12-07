@@ -99,12 +99,14 @@ the RV32 Linux ABI for the calls used by musl and common BOFs:
 - process and identity: `exit`, `exit_group`, `getpid`, `getppid`, `getuid`,
   `geteuid`, `getgid`, `getegid`, `getgroups`, `uname`, `sched_getaffinity`
 - files and directories: `openat`, `close`, `read`, `readv`, `write`,
-  `writev`, `lseek`, `getdents64`, `readlinkat`, `fchmodat`, `statx`
+  `writev`, `lseek`, `getdents64`, `readlinkat`, `fchmodat`, `statx`,
+  `mkdirat`, `unlinkat`, `chdir`, `fchdir`
 - memory and runtime: `brk`, `mmap`, `munmap`, `mprotect`, `set_tid_address`,
   `set_robust_list`, `rseq`, `prlimit64`, `getrandom`, `clock_gettime64`
 - network: `socket`, `bind`, `connect`, `getsockopt`, `sendto`, `recvfrom`,
   `setsockopt`, `recvmsg`
-- waiting: `ppoll`, `ppoll_time64` (a signal mask is not supported)
+- waiting: `ppoll`, `ppoll_time64` (a signal mask is not supported),
+  `clock_nanosleep_time64` (clamped to one second)
 - startup: `getcwd`, `fcntl`
 
 Unsupported calls return `-ENOSYS`. Adding a capability normally means adding

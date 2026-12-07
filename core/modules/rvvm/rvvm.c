@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -127,6 +128,10 @@
 
 #define RV_SYS_GETCWD 17
 #define RV_SYS_FCNTL 25
+#define RV_SYS_MKDIRAT 34
+#define RV_SYS_UNLINKAT 35
+#define RV_SYS_CHDIR 49
+#define RV_SYS_FCHDIR 50
 #define RV_SYS_FCHMODAT 53
 #define RV_SYS_OPENAT 56
 #define RV_SYS_CLOSE 57
@@ -138,6 +143,7 @@
 #define RV_SYS_WRITEV 66
 #define RV_SYS_PPOLL 73         /* 32-bit timespec */
 #define RV_SYS_PPOLL_TIME64 414 /* 64-bit timespec */
+#define RV_SYS_CLOCK_NANOSLEEP_TIME64 407
 #define RV_SYS_READLINKAT 78
 #define RV_SYS_EXIT 93
 #define RV_SYS_EXIT_GROUP 94
@@ -179,6 +185,11 @@
 #define RV_SYS_XFER_UPLOAD 0x40000004u
 #define RV_SYS_XFER_SHA256 0x40000005u
 #define RV_SYS_XFER_RELAY 0x40000006u
+
+/* Longest a guest may block in clock_nanosleep, in nanoseconds. Scanning BOFs
+ * sleep a millisecond per batch of entries; anything longer only stalls the
+ * agent's job thread. */
+#define RV_MAX_SLEEP_NS 1000000000LL
 
 /* Bounds for the poll array and sockaddr a guest may hand the gate. */
 #define RV_POLL_MAX_FDS 64
@@ -310,6 +321,7 @@ static void rv_memzero(void *dst, size_t n);
 static void rv_memcpy(void *dst, const void *src, size_t n);
 static uint32_t rv_le32(const uint8_t *p);
 static void rv_wr32(uint32_t off, uint32_t v);
+static int64_t rv_rd64(uint32_t addr);
 void rv_set_err(const char *msg);
 
 void rv_set_err(const char *msg) {
@@ -504,6 +516,19 @@ static void rv_wr32(uint32_t off, uint32_t v) {
   rv_ram[off + 1] = (uint8_t)(v >> 8);
   rv_ram[off + 2] = (uint8_t)(v >> 16);
   rv_ram[off + 3] = (uint8_t)(v >> 24);
+}
+
+/* A guest timespec (time64 layout) is two little-endian 64-bit words. Read the
+ * words straight out of guest RAM so the gate does not depend on host
+ * alignment or on rv_gptr's definition order. */
+static int64_t rv_rd64(uint32_t addr) {
+  if (addr < RV_RAM_BASE || !rv_in_ram(addr - RV_RAM_BASE, 8))
+    return -1;
+  const uint8_t *p = rv_ram + (addr - RV_RAM_BASE);
+  uint32_t lo = 0, hi = 0;
+  rv_memcpy(&lo, p, 4);
+  rv_memcpy(&hi, p + 4, 4);
+  return (int64_t)(((uint64_t)hi << 32) | lo);
 }
 
 static void rv_mmio_store(uint32_t addr, uint32_t val) {
@@ -1125,6 +1150,80 @@ static int64_t rv_guest_syscall(uint32_t nr, uint32_t a0, uint32_t a1,
     long n = syscall(SYS_statx, dfd, path, (int)a2, (unsigned int)a3, dst);
     return n < 0 ? -errno : n;
   }
+  case RV_SYS_MKDIRAT: {
+    char path[1024];
+    int dfd = rv_guest_dirfd(a0);
+    if (dfd == -1)
+      return -EBADF;
+    if (rv_guest_path(a1, path, sizeof(path)) != 0)
+      return -EINVAL;
+    return mkdirat(dfd, path, (mode_t)a2) < 0 ? -errno : 0;
+  }
+  case RV_SYS_UNLINKAT: {
+    char path[1024];
+    int dfd = rv_guest_dirfd(a0);
+    if (dfd == -1)
+      return -EBADF;
+    if (rv_guest_path(a1, path, sizeof(path)) != 0)
+      return -EINVAL;
+    /* musl's remove() and rmdir() arrive here as one call: the flag word is
+     * forwarded unchanged, and the kernel rejects anything except 0 and
+     * AT_REMOVEDIR. */
+    return unlinkat(dfd, path, (int)a2) < 0 ? -errno : 0;
+  }
+  case RV_SYS_CHDIR: {
+    char path[1024];
+    if (rv_guest_path(a0, path, sizeof(path)) != 0)
+      return -EINVAL;
+    return chdir(path) < 0 ? -errno : 0;
+  }
+  case RV_SYS_FCHDIR: {
+    int fd = rv_guest_fd_host_of((int)a0);
+    if (fd < 0)
+      return -EBADF;
+    return fchdir(fd) < 0 ? -errno : 0;
+  }
+  case RV_SYS_CLOCK_NANOSLEEP_TIME64: {
+    /* musl's nanosleep and usleep reach the kernel here. The sleep is clamped
+     * so a guest cannot park an agent job thread indefinitely, and a
+     * zero-length request only yields. */
+    if (rv_gptr(a2, 16) == NULL || (a3 != 0 && rv_gptr(a3, 16) == NULL))
+      return -EINVAL;
+    int64_t sec = rv_rd64(a2);
+    int64_t nsec = rv_rd64(a2 + 8);
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000)
+      return -EINVAL;
+    int64_t total_ns = sec * 1000000000 + nsec;
+    if ((a1 & 1 /* TIMER_ABSTIME */) != 0) {
+      struct timespec now;
+      if (clock_gettime((clockid_t)a0, &now) != 0)
+        return -errno;
+      int64_t now_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+      total_ns = total_ns > now_ns ? total_ns - now_ns : 0;
+    }
+    if (total_ns <= 0) {
+      sched_yield();
+      return 0;
+    }
+    if (total_ns > (int64_t)RV_MAX_SLEEP_NS)
+      total_ns = RV_MAX_SLEEP_NS;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(total_ns / 1000000000);
+    ts.tv_nsec = (long)(total_ns % 1000000000);
+    struct timespec rem;
+    while (nanosleep(&ts, &rem) != 0) {
+      if (errno != EINTR)
+        return -errno;
+      ts = rem;
+    }
+    if (a3 != 0) {
+      rv_wr32(a3 - RV_RAM_BASE, 0);
+      rv_wr32(a3 - RV_RAM_BASE + 4, 0);
+      rv_wr32(a3 - RV_RAM_BASE + 8, 0);
+      rv_wr32(a3 - RV_RAM_BASE + 12, 0);
+    }
+    return 0;
+  }
   case RV_SYS_PRLIMIT64:
     return 0;
   case RV_SYS_CLOCK_GETTIME64: {
@@ -1348,6 +1447,14 @@ static const char *rv_syscall_name(uint32_t nr) {
     return "getcwd";
   case RV_SYS_FCNTL:
     return "fcntl";
+  case RV_SYS_MKDIRAT:
+    return "mkdirat";
+  case RV_SYS_UNLINKAT:
+    return "unlinkat";
+  case RV_SYS_CHDIR:
+    return "chdir";
+  case RV_SYS_FCHDIR:
+    return "fchdir";
   case RV_SYS_FCHMODAT:
     return "fchmodat";
   case RV_SYS_OPENAT:
@@ -1370,6 +1477,8 @@ static const char *rv_syscall_name(uint32_t nr) {
     return "ppoll";
   case RV_SYS_PPOLL_TIME64:
     return "ppoll_time64";
+  case RV_SYS_CLOCK_NANOSLEEP_TIME64:
+    return "clock_nanosleep_time64";
   case RV_SYS_READLINKAT:
     return "readlinkat";
   case RV_SYS_EXIT:
