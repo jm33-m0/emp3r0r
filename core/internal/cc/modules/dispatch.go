@@ -156,8 +156,8 @@ func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, fla
 		for name, value := range flags {
 			dispatchFlags[name] = value
 		}
-		// A non-x86-64 Linux agent runs the module as an RV32 guest. The C2
-		// builds and links the guest on first use and reuses it afterwards.
+		// The caller opted into the RV32 guest path. The C2 builds and links
+		// the guest on first use and reuses it afterwards.
 		dispatchFlags["riscv"] = "1"
 		dispatchFlags["skip_rv_build"] = "1"
 	}
