@@ -298,7 +298,10 @@ static size_t find_ranges(struct mask_scratch *sc, uintptr_t keep_start,
   struct c2_map *maps = sc->maps;
   struct c2_map *ranges = sc->ranges;
   size_t cap = MASK_MAX_RANGES;
-  int fd = open("/proc/self/maps", O_RDONLY, 0);
+  char path[16];
+  if (c2_proc_maps_path(path, sizeof(path)) == 0)
+    return 0;
+  int fd = open(path, O_RDONLY, 0);
   if (fd < 0)
     return 0;
   int nread = read_full(fd, text, MASK_MAP_BUF - 1);

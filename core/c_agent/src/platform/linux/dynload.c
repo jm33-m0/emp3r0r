@@ -281,9 +281,15 @@ typedef struct {
 } MapsReader;
 
 static int maps_open(MapsReader *r) {
-  r->fd = open("/proc/self/maps", O_RDONLY, 0);
+  char path[16];
+
+  r->fd = -1;
   r->len = 0;
   r->pos = 0;
+  if (c2_proc_maps_path(path, sizeof(path)) == 0) {
+    return 0;
+  }
+  r->fd = open(path, O_RDONLY, 0);
   return r->fd >= 0;
 }
 
