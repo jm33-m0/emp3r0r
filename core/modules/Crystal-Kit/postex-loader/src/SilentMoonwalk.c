@@ -17,7 +17,8 @@
 DECLSPEC_IMPORT HMODULE WINAPI KERNEL32$GetModuleHandleA(LPCSTR);
 DECLSPEC_IMPORT FARPROC WINAPI KERNEL32$GetProcAddress(HMODULE, LPCSTR);
 
-extern PVOID silentmoonwalk_spoof_call(PSPOOFER config) __asm__("smw_desync_entry");
+extern PVOID
+silentmoonwalk_spoof_call(PSPOOFER config) __asm__("smw_desync_entry");
 /*
  * Crystal Palace's `linkfunc` links the raw DesyncSpoofer blob as
  * silentmoonwalk_spoof_call and requires that symbol to already exist as an
@@ -288,8 +289,8 @@ DWORD FindFrameSizeByAddress(HMODULE moduleBase, PRUNTIME_FUNCTION rt,
       PUNWIND_INFO unwindInfo =
           (PUNWIND_INFO)((UINT64)moduleBase + (DWORD)rt[i].UnwindData);
       DWORD stackSize = 0;
-      return GetStackFrameSizeIgnoringUwopSetFpreg(moduleBase, (PVOID)unwindInfo,
-                                                   &stackSize);
+      return GetStackFrameSizeIgnoringUwopSetFpreg(
+          moduleBase, (PVOID)unwindInfo, &stackSize);
     }
   }
 
@@ -529,7 +530,7 @@ void FindGadget(HMODULE moduleBase, PRUNTIME_FUNCTION pRuntimeFunctionTable,
       BOOL hit = FALSE;
 
       if (gadgetType == 0) {
-        if (*(WORD *)j == JMP_RBX) {
+        if (*(WORD *)j == PIVOT_CALL_RBX) {
           hit = TRUE;
         }
       } else {

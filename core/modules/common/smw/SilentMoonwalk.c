@@ -284,8 +284,8 @@ DWORD FindFrameSizeByAddress(HMODULE moduleBase, PRUNTIME_FUNCTION rt,
       PUNWIND_INFO unwindInfo =
           (PUNWIND_INFO)((UINT64)moduleBase + (DWORD)rt[i].UnwindData);
       DWORD stackSize = 0;
-      return GetStackFrameSizeIgnoringUwopSetFpreg(moduleBase, (PVOID)unwindInfo,
-                                                   &stackSize);
+      return GetStackFrameSizeIgnoringUwopSetFpreg(
+          moduleBase, (PVOID)unwindInfo, &stackSize);
     }
   }
 
@@ -525,7 +525,7 @@ void FindGadget(HMODULE moduleBase, PRUNTIME_FUNCTION pRuntimeFunctionTable,
       BOOL hit = FALSE;
 
       if (gadgetType == 0) {
-        if (*(WORD *)j == JMP_RBX) {
+        if (*(WORD *)j == PIVOT_CALL_RBX) {
           hit = TRUE;
         }
       } else {
@@ -661,8 +661,9 @@ static int smw_build_template(PSPOOFER config) {
   FindGadget(kernelBase, rt, rtLastIndex, &stackSize, &rtSaveIndex, &skipAddRsp,
              1, config);
 
-  if (!config->FirstFrameFunctionPointer || !config->SecondFrameFunctionPointer ||
-      !config->JmpRbxGadget || !config->AddRspXGadget || !config->FirstFrameSize ||
+  if (!config->FirstFrameFunctionPointer ||
+      !config->SecondFrameFunctionPointer || !config->JmpRbxGadget ||
+      !config->AddRspXGadget || !config->FirstFrameSize ||
       !config->SecondFrameSize || !config->JmpRbxGadgetFrameSize ||
       !config->AddRspXGadgetFrameSize) {
     return 0;
