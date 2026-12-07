@@ -78,9 +78,10 @@ func DispatchFs(target *def.Emp3r0rAgent, command string, flags map[string]strin
 	if windows && !isX86Arch(arch) {
 		return "", fmt.Errorf("no fs BOF for Windows %s", arch)
 	}
-	// The native objects ship for x86-64 and i386; every other Linux
-	// architecture runs the same source as an RV32 guest.
-	riscv := !windows && !isX86Arch(arch)
+	// Every Linux agent runs the fs collection as an RV32 guest. The guest is
+	// linked with musl, so no fs BOF depends on the host libc ABI. Windows
+	// keeps its native COFF objects.
+	riscv := !windows
 	return dispatchModuleJob(target, module, command, flags, riscv)
 }
 
