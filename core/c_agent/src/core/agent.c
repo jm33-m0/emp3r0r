@@ -1,20 +1,16 @@
 /*
  * agent.c — reference hosted C agent.
  *
- * Ties the protocol layers together into a runnable agent:
- *   embedded config -> crypto backend -> selected transport -> session flow.
- * It checks in with the same host profile the Go agent reports
- * (agentutils.GatherSystemDetails, see sysinfo.c), brings up the message
- * tunnel, runs the in-memory file commands and module dispatch, and returns
- * output like the Go agent's NotifyC2. Filesystem and identity commands are
- * BOFs, not beacon commands. It reconnects with fresh check-ins when the C2 drops the
- * tunnel and masks the idle periods between poll windows. This is the binary
- * the e2e test drives against the real C2.
+ * embedded config -> crypto backend -> selected transport -> session flow.
+ * It checks in with the host profile sysinfo.c builds, brings up the message
+ * tunnel, runs the in-memory file commands and module dispatch, and reconnects
+ * with a fresh check-in when the C2 drops the tunnel while masking the idle
+ * intervals between poll windows. Filesystem and identity commands are BOFs,
+ * not beacon commands.
  *
- * The encrypted CBOR config, its per-build key, and the build-wide magic
- * string are rendered at build time by the Go C2 (lib/cagent, compiled via
- * the Makefile's CONFIG_SRC) and linked as ordinary data;
- * embedded_config.h declares the symbols.
+ * The encrypted CBOR config, its per-build key and the build-wide magic string
+ * are rendered at build time by the Go C2 (lib/cagent, via the Makefile's
+ * CONFIG_SRC) and linked as data; embedded_config.h declares the symbols.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -54,9 +50,16 @@
 
 #include "platform.h"
 
+#if C2_PLATFORM_WINDOWS
+/* The Windows CRT provider keeps its formatter beside it, so the path is
+ * relative to this file rather than on the include path. */
+#include "../platform/windows/crt_format.h"
+#endif
+
 #include "cbor.h"
 
 #include <limits.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -128,6 +131,30 @@ static void obuf_append(obuf *b, const char *s, size_t n) {
   memcpy(b->p + b->len, s, n);
   b->len += n;
   b->p[b->len] = '\0';
+}
+
+/* Append a bounded format result. snprintf returns the length it wanted, so
+ * passing that value straight to obuf_append reads past the buffer when the
+ * value did not fit; clamp it to what was written.
+ *
+ * The Windows build links its own CRT, where stdio's vsnprintf resolves to the
+ * mingw __mingw_vsnprintf that nothing provides; use the agent's formatter
+ * there so the keyed output helper keeps working without an ANSI stdio. */
+static void obuf_printf(obuf *b, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+
+static void obuf_printf(obuf *b, const char *fmt, ...) {
+  char msg[320];
+  va_list ap;
+  va_start(ap, fmt);
+#if C2_PLATFORM_WINDOWS
+  int n = c2_crt_vsnprintf(msg, sizeof(msg), fmt, ap);
+#else
+  int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+#endif
+  va_end(ap);
+  if (n > 0)
+    obuf_append(b, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
 }
 
 /*
@@ -250,12 +277,8 @@ static void run_download(c2_agent_session *s, c2_memfile *mem,
   c2_status st = c2_deliver_file(s, mem, c2_str_of(file, strlen(file)), dest,
                                  checksum, got, sizeof(got), err, sizeof(err));
   if (st != C2_OK) {
-    char msg[288];
-    int n = snprintf(msg, sizeof(msg), "%s failed: %s: %s\n",
-                     memfs_dest ? "download" : "upload", dest,
-                     err[0] != '\0' ? err : c2_status_str(st));
-    if (n > 0)
-      obuf_append(out, msg, (size_t)n);
+    obuf_printf(out, "%s failed: %s: %s\n", memfs_dest ? "download" : "upload",
+                dest, err[0] != '\0' ? err : c2_status_str(st));
     return;
   }
 
@@ -263,10 +286,7 @@ static void run_download(c2_agent_session *s, c2_memfile *mem,
     obuf_append(out, "downloaded\n", 11);
     return;
   }
-  char msg[320];
-  int n = snprintf(msg, sizeof(msg), "%s uploaded, sha256sum: %s\n", dest, got);
-  if (n > 0)
-    obuf_append(out, msg, (size_t)n);
+  obuf_printf(out, "%s uploaded, sha256sum: %s\n", dest, got);
 }
 
 #ifdef _WIN32
@@ -548,10 +568,7 @@ static void execute_bof(c2_agent_session *s, c2_memfile *mem,
     obuf_append(out, "\n", 1);
     free(result);
   } else if (st != C2_OK) {
-    char msg[96];
-    int n = snprintf(msg, sizeof(msg), "bof: run failed st=%d\n", (int)st);
-    if (n > 0)
-      obuf_append(out, msg, (size_t)n);
+    obuf_printf(out, "bof: run failed st=%d\n", (int)st);
   }
   free(packed);
   free(loader);
@@ -742,11 +759,8 @@ static int module_token_begin(const c2_module_context *ctx, obuf *out) {
   char err[192] = {0};
   if (c2_win_token_context_begin(ctx->token, ctx->session_user, ctx->ticket,
                                  err, sizeof(err)) != 0) {
-    char msg[256];
-    int n = snprintf(msg, sizeof(msg), "token impersonation failed: %s\n",
-                     err[0] != '\0' ? err : "unknown error");
-    if (n > 0)
-      obuf_append(out, msg, (size_t)n);
+    obuf_printf(out, "token impersonation failed: %s\n",
+                err[0] != '\0' ? err : "unknown error");
     return -1;
   }
   return 0;
@@ -809,11 +823,8 @@ static void run_custom_module(c2_agent_session *s, c2_memfile *mem,
                             &obj_len, fetch_err, sizeof(fetch_err));
   if (st != C2_OK) {
     TRACE("[agent] custom_module: fetch %s failed: %d\n", file, st);
-    char msg[192];
-    int n = snprintf(msg, sizeof(msg), "custom_module: %s\n",
-                     fetch_err[0] != '\0' ? fetch_err : "download failed");
-    if (n > 0)
-      obuf_append(out, msg, (size_t)n);
+    obuf_printf(out, "custom_module: %s\n",
+                fetch_err[0] != '\0' ? fetch_err : "download failed");
     free(invocation);
     return;
   }
