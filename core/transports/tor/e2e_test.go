@@ -114,9 +114,8 @@ func TestTorCustomC2EndToEndC(t *testing.T) {
 		PollWindow:           &window,
 		Jitter:               &jitter,
 	}, builder.CAgentProviders{
-		Transport:            "tor",
-		Dynload:              "auto",
-		AllowCustomTransport: true,
+		Transport: "tor",
+		Dynload:   "auto",
 	}, func(agentUUID string) (string, error) {
 		return signUUID(agentUUID, env.caKeyFile)
 	})
