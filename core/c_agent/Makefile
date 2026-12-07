@@ -152,8 +152,10 @@ PLATFORM_LDFLAGS =
 # Link with the lld bundled in zig, not the cc driver: the driver always adds
 # /Brepro, which emits a .buildid section and a REPRO debug entry that no
 # release PE should carry. Timestamp 0 keeps the image reproducible.
+# -RELEASE also writes a valid header checksum; lld otherwise leaves the field
+# zero, which every static analyzer reports as an invalid checksum.
 WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
-                  -STACK:1048576 -TIMESTAMP:0 -NOIMPLIB
+                  -STACK:1048576 -TIMESTAMP:0 -RELEASE -NOIMPLIB
 
 # Pluggable call-stack spoofing. The provider is selected at build time and
 # only wraps native calls narrow enough for its synthetic frame; the syscall
@@ -449,13 +451,24 @@ AGENT_SRC = $(AGENT_COMMON_SRC) \
             $(AGENT_CONFIG_SRC)
 
 # Release flags: shrink for size, one section per function/data so
-# --gc-sections can drop what the agent never calls, no unwind tables, stripped
-# symbols, no build-id. -DNDEBUG drops assert machinery (and its __FILE__ and
-# message strings); the fuzzers keep asserts so an invariant violation is loud.
+# --gc-sections can drop what the agent never calls, stripped symbols, no
+# build-id. -DNDEBUG drops assert machinery (and its __FILE__ and message
+# strings); the fuzzers keep asserts so an invariant violation is loud.
+#
+# Windows x64 unwinding is .pdata-based. Without it a stack walker cannot leave
+# an agent frame and falls back to scanning raw stack slots, which reports heap
+# pointers as return addresses: pe-sieve calls the region implanted shellcode
+# and Hunt-Sleeping-Beacons reports private memory in the callstack. Linux has
+# no .pdata; nothing in the agent unwinds through .eh_frame, so it stays off.
+ifeq ($(PLATFORM),windows)
+AGENT_UNWIND_CFLAGS =
+else
+AGENT_UNWIND_CFLAGS = -fno-asynchronous-unwind-tables -fno-unwind-tables
+endif
 AGENT_CFLAGS = -Os -DNDEBUG -DC2_AGENT_ENABLE_BOF=$(BOF) \
                -DC2_AGENT_ENABLE_RVVM=$(RVVM) \
                -ffunction-sections -fdata-sections -fno-ident \
-               -fno-asynchronous-unwind-tables -fno-unwind-tables \
+               $(AGENT_UNWIND_CFLAGS) \
                -fno-stack-protector -fvisibility=hidden $(STACKSPOOF_CFLAGS)
 ifdef DEBUG
 AGENT_CFLAGS += -DC2_AGENT_TRACE
@@ -718,6 +731,15 @@ $(BUILD)/test_sysinfo: tests/test_sysinfo.c tests/test.h src/core/sysinfo.c \
 $(BUILD)/test_secureconn: tests/test_secureconn.c src/core/secureconn.c src/core/common.c $(STUB_SRC) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/core/secureconn.c src/core/common.c $(STUB_SRC) -o $@
 
+$(BUILD)/test_identity: tests/test_identity.c src/platform/linux/agent_identity.c \
+                          $(STUB_SRC) tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -Itests $< src/platform/linux/agent_identity.c \
+		$(STUB_SRC) -o $@
+
+$(BUILD)/test_stager_iface: tests/test_stager_iface.c src/platform/linux/stager_iface.c \
+                              tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/stager_iface.c -o $@
+
 $(BUILD)/platform_fixture.so: tests/platform_fixture.c | $(BUILD)
 	$(HOSTCC) -shared -fPIC -O2 -nostdlib -o $@ $<
 
@@ -759,12 +781,56 @@ $(BUILD)/test_gzip: tests/test_gzip.c $(GZIP_SRC) $(EXTRA_SRC) \
                        src/core/common.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< $(GZIP_SRC) $(EXTRA_SRC) src/core/common.c -o $@
 
+$(BUILD)/test_memfile: tests/test_memfile.c src/core/memfile.c $(GZIP_SRC) \
+                         $(EXTRA_SRC) src/core/crypto.c src/core/common.c \
+                         src/crypto/openssl.c src/platform/linux/os.c \
+                         src/platform/linux/libload.c src/platform/linux/elfload.c \
+                         src/platform/linux/dynload.c \
+                         src/platform/linux/dynload_hosted.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/core/memfile.c $(GZIP_SRC) $(EXTRA_SRC) \
+		src/core/crypto.c src/core/common.c src/crypto/openssl.c \
+		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/elfload.c src/platform/linux/dynload.c \
+		src/platform/linux/dynload_hosted.c -o $@
+
 $(BUILD)/coffloader_linux.so: $(BOF_MODULE_DIR)/loader_linux.c \
                                    $(BOF_MODULE_DIR)/beacon_compat.c \
                                    $(BOF_MODULE_DIR)/Makefile | $(BUILD)
 	$(MAKE) -C $(BOF_MODULE_DIR) >/dev/null
 	cp $(BOF_MODULE_DIR)/coffloader_linux.so $@
 	$(MAKE) -C $(BOF_MODULE_DIR) clean >/dev/null
+
+$(BUILD)/rvvm_linux.so: $(RVVM_MODULE_DIR)/rvvm.c $(RVVM_MODULE_DIR)/Makefile | $(BUILD)
+	$(MAKE) -C $(RVVM_MODULE_DIR) >/dev/null
+	cp $(RVVM_MODULE_DIR)/rvvm_linux.so $@
+	$(MAKE) -C $(RVVM_MODULE_DIR) clean >/dev/null
+
+# Guest fixtures: RV32 objects compiled from the same sources and linked with
+# the guest entry shim into static musl executables.
+$(BUILD)/rv_%.o: $(RVVM_MODULE_DIR)/tests/guests/%.c | $(BUILD)
+	$(ZIG) cc $(RVVM_BOF_CFLAGS) -c -o $@ $<
+
+$(BUILD)/rv_%_exec: $(BUILD)/rv_%.o $(RVVM_GUEST_DIR)/main.c \
+                    $(RVVM_GUEST_DIR)/guest.ld | $(BUILD)
+	$(ZIG) build-exe -target riscv32-linux-musl -mcpu=generic_rv32+a \
+	  -static -O ReleaseSmall -fno-entry -fstrip -lc \
+	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
+	  $< -femit-bin=$@
+
+$(BUILD)/test_rvvm: tests/test_rvvm.c $(BUILD)/rvvm_linux.so \
+                      $(RVVM_BOF_GUESTS) tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) \
+	  -DRVVM_MODULE_PATH='"$(BUILD)/rvvm_linux.so"' \
+	  -DRVVM_BOF_EXEC_PATH='"$(BUILD)/rv_bof_exec"' \
+	  -DRVVM_BOF_SPAM_EXEC_PATH='"$(BUILD)/rv_bof_spam_exec"' \
+	  -DRVVM_BOF_TIME_EXEC_PATH='"$(BUILD)/rv_bof_time_exec"' \
+	  -DRVVM_BOF_NET_EXEC_PATH='"$(BUILD)/rv_bof_net_exec"' \
+	  -DRVVM_BOF_LOCK_EXEC_PATH='"$(BUILD)/rv_bof_lock_exec"' \
+	  -DRVVM_BOF_IOV_EXEC_PATH='"$(BUILD)/rv_bof_iov_exec"' \
+	  -DRVVM_BOF_BOUNDS_EXEC_PATH='"$(BUILD)/rv_bof_bounds_exec"' \
+	  -DRVVM_BOF_RANDOM_EXEC_PATH='"$(BUILD)/rv_bof_random_exec"' \
+	  tests/test_rvvm.c src/platform/linux/elfload.c \
+	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 # A freestanding BOF fixture whose libc calls must reach the real symbols; see
 # tests/ifunc_bof.c. Built with the module BOF flags so it matches what the C2
@@ -787,6 +853,20 @@ $(BUILD)/test_bof: tests/test_bof.c src/platform/linux/bof.c src/core/bof_args.c
 	  -DBOF_IFUNC_PATH='"$(BUILD)/ifunc_bof.o"' \
 	  tests/test_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/dynload.c \
 	  src/platform/linux/elfload.c -o $@
+
+$(BUILD)/faulty_ctor.so: tests/faulty_ctor.c | $(BUILD)
+	$(HOSTCC) -shared -fPIC -O2 -nostdlib -o $@ $<
+
+$(BUILD)/test_elfload: tests/test_elfload.c src/platform/linux/elfload.c \
+                         src/platform/linux/dynload.c \
+                         src/platform/linux/dynload_hosted.c \
+                         $(BUILD)/coffloader_linux.so $(BUILD)/faulty_ctor.so \
+                         tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) \
+	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
+	  -DFAULTY_CTOR_PATH='"$(BUILD)/faulty_ctor.so"' \
+	  tests/test_elfload.c src/platform/linux/elfload.c \
+	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/get_file.o: $(XFER_BOF_DIR)/file_transfer_bof.c | $(BUILD)
 	$(MAKE) -C $(XFER_BOF_DIR) get_file.o >/dev/null
@@ -910,7 +990,7 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
       $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
       $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
-      $(BUILD)/fuzz_pe_export
+      $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -1066,6 +1146,13 @@ $(BUILD)/fuzz_pe_export: fuzz/fuzz_pe_export.c $(FUZZ_DRIVER) \
 
 # The image is untrusted, so the fuzz build records (rather than runs)
 # image-supplied constructors and IFUNC/IRELATIVE resolvers.
+# The fs encoders see arbitrary stat results in fuzz builds, so the target
+# replaces c2_fs_stat_path/c2_fs_list_dir with input-driven versions.
+$(BUILD)/fuzz_fs_cmds: fuzz/fuzz_fs_cmds.c $(FUZZ_DRIVER) src/core/fs_cmds.c \
+                       src/core/common.c $(TINYCBOR_SRC) fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/core/fs_cmds.c \
+		src/core/common.c $(TINYCBOR_SRC) -o $@
+
 $(BUILD)/fuzz_elfload: fuzz/fuzz_elfload.c $(FUZZ_DRIVER) src/platform/linux/elfload.c \
                        src/platform/linux/dynload.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -DELFLOAD_NO_EXEC $< $(FUZZ_DRIVER) \
