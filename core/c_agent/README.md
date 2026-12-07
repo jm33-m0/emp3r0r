@@ -158,6 +158,11 @@ digest the C2 supplied and only then commits the file. Every download is
 operator-registered: the C2 refuses a name no operator registered for this
 agent. See [`docs/file_transfer_bof.md`](../../docs/file_transfer_bof.md).
 
+Operator downloads (`get`) are handled in the agent core too: a regular file is
+streamed back over the FTP route from the requested offset, and a directory is
+walked so its files are printed as newline-separated paths for the operator to
+fetch one by one. The same code serves every platform backend.
+
 ### Output formats
 
 `agent` is a hosted executable, `so` is a PIC `ET_DYN` shared object exporting
