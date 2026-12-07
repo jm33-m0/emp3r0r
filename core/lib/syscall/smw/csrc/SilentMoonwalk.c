@@ -28,11 +28,12 @@ extern PVOID silentmoonwalk_spoof_call(PSPOOFER config);
 #define SMW_HASH_KERNELBASE 0x3d59908au
 #define SMW_HASH_BASETHREADINITTHUNK 0x1b7735b5u
 #define SMW_HASH_RTLUSERTHREADSTART 0x52a2729bu
-#define SMW_MODULE(hash) c2_win_module_find_hash(hash)
-#define SMW_SYMBOL(base, hash) c2_win_module_symbol_hash((base), (hash), 0)
+#define SMW_MODULE(name, hash) c2_win_module_find_hash(hash)
+#define SMW_SYMBOL(base, name, hash)                                           \
+  c2_win_module_symbol_hash((base), (hash), 0)
 #else
-#define SMW_MODULE(name) GetModuleHandleA(name)
-#define SMW_SYMBOL(base, name) GetProcAddress((base), (name))
+#define SMW_MODULE(name, hash) GetModuleHandleA(name)
+#define SMW_SYMBOL(base, name, hash) GetProcAddress((base), (name))
 #endif
 
 static int rand_value(unsigned long int *next) {
@@ -595,7 +596,7 @@ static int smw_build_template(PSPOOFER config) {
 
   custom_memset(config, 0, sizeof(SPOOFER));
 
-  kernelBase = (HMODULE)SMW_MODULE(SMW_HASH_KERNELBASE);
+  kernelBase = (HMODULE)SMW_MODULE("KernelBase.dll", SMW_HASH_KERNELBASE);
   if (!kernelBase) {
     return 0;
   }
@@ -606,16 +607,16 @@ static int smw_build_template(PSPOOFER config) {
    * ntdll!RtlUserThreadStart + 0x21. Resolve the exports and their unwind
    * frame sizes once so the assembly can synthesise the thread-root frames
    * above the patched return address. */
-  kernel32 = (HMODULE)SMW_MODULE(C2_HASH_MOD_KERNEL32);
+  kernel32 = (HMODULE)SMW_MODULE("kernel32.dll", C2_HASH_MOD_KERNEL32);
   if (kernel32) {
-    config->BaseThreadInitThunkAddress =
-        (PVOID)SMW_SYMBOL(kernel32, SMW_HASH_BASETHREADINITTHUNK);
+    config->BaseThreadInitThunkAddress = (PVOID)SMW_SYMBOL(
+        kernel32, "BaseThreadInitThunk", SMW_HASH_BASETHREADINITTHUNK);
   }
 
-  ntdll = (HMODULE)SMW_MODULE(C2_HASH_MOD_NTDLL);
+  ntdll = (HMODULE)SMW_MODULE("ntdll.dll", C2_HASH_MOD_NTDLL);
   if (ntdll) {
-    config->RtlUserThreadStartAddress =
-        (PVOID)SMW_SYMBOL(ntdll, SMW_HASH_RTLUSERTHREADSTART);
+    config->RtlUserThreadStartAddress = (PVOID)SMW_SYMBOL(
+        ntdll, "RtlUserThreadStart", SMW_HASH_RTLUSERTHREADSTART);
   }
 
   if (kernel32 && config->BaseThreadInitThunkAddress) {
