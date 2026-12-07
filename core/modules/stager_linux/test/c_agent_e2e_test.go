@@ -465,8 +465,10 @@ func cAgentConnected(agent *def.Emp3r0rAgent) bool {
 	return ok && rec.Control != nil && rec.Control.Conn != nil
 }
 
-// runFsBOF dispatches one filesystem command through the module that owns it
-// and waits for the job result.
+// runFsBOF runs one filesystem command the way the operator console does: BOF
+// modules for the user-facing commands, the native agent handler for the
+// internal `!stat` plumbing, and the SA BOF for whoami. It waits for the job
+// result.
 func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agentOut *bytes.Buffer, command, path string) string {
 	t.Helper()
 	if command == "ls" && path == "" {
@@ -487,13 +489,17 @@ func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agen
 		}
 		return res
 	}
+	if command == "stat" {
+		// !stat is operator plumbing, not a BOF: the agent encodes util.FileStat
+		// natively, exactly as ftp.StatFile asks for it.
+		return runC2Command(t, agent, doneChan, agentOut,
+			fmt.Sprintf("%s --path %s", def.C2CmdStat, strconv.Quote(path)))
+	}
 
 	flags := map[string]string{}
 	switch command {
 	case "cd", "ls", "cat":
 		flags["dst"] = path
-	case "stat":
-		flags["path"] = path
 	}
 	jobID, err := modules.DispatchFs(agent, command, flags)
 	if err != nil {

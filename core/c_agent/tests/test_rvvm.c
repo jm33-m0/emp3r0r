@@ -43,6 +43,9 @@
 #ifndef RVVM_BOF_RANDOM_EXEC_PATH
 #define RVVM_BOF_RANDOM_EXEC_PATH ""
 #endif
+#ifndef RVVM_BOF_FS_EXEC_PATH
+#define RVVM_BOF_FS_EXEC_PATH ""
+#endif
 
 typedef char *(*rv_run_fn)(const uint8_t *image, size_t image_len,
                            const struct rv_bof_args *args);
@@ -334,6 +337,22 @@ int main(void) {
       CHECK_EQ_LONG(g_code(), 0);
       g_release(out);
       free(bounds_img);
+    }
+  }
+
+  /* Directory mutation and cwd: the fs BOF collection's mkdir, cd and rm run
+   * through these calls, so a missing gate case surfaces as a failed command
+   * on the agent instead of a trace. */
+  {
+    size_t fs_len = 0;
+    uint8_t *fs_img = slurp(RVVM_BOF_FS_EXEC_PATH, &fs_len);
+    CHECK(fs_img != NULL);
+    if (fs_img != NULL) {
+      out = bof_run(fs_img, fs_len, NULL, 0);
+      CHECK(out != NULL);
+      CHECK_EQ_LONG(g_code(), 0);
+      g_release(out);
+      free(fs_img);
     }
   }
 
