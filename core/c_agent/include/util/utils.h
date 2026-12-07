@@ -4,17 +4,12 @@
 /*
  * utils.h — freestanding platform helpers shared by the stager and the agent.
  *
- * Two families live here:
- *   - compile-time mmap/mprotect constants and page helpers, usable anywhere;
- *   - raw-syscall-backed replacements for a handful of libc entry points
- *     (write/close/exit/open/read/mmap/...), implemented in src/freestanding/system.c.
+ * Holds mmap/mprotect constants and page helpers, usable anywhere, plus
+ * raw-syscall replacements for a handful of libc entry points
+ * (src/freestanding/system.c). Those replacements are for -nostdlib payloads
+ * only; a hosted agent links libc and must not link that source.
  *
- * The libc replacements are for -nostdlib payloads only. A hosted agent links
- * libc and must not link src/freestanding/system.c; include this header freely for the
- * constants, but link the matching source only in freestanding builds.
- *
- * This header intentionally does not re-export util/strings.h or util/debug.h: include
- * them directly where their symbols are used.
+ * util/strings.h and util/debug.h are not re-exported: include them directly.
  */
 
 #include <stddef.h>

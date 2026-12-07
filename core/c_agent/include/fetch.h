@@ -5,10 +5,10 @@
  * fetch.h — the one way a C2-hosted file reaches the agent.
  *
  * Module payloads, dependency images, the console `download` command and the
- * operator `put` upload are all the same transfer: the C2 registers a name on
- * the www route, the agent fetches it, verifies the digest the C2 supplied and
- * only then commits the bytes. Payloads are hosted gzipped and are unwrapped
- * here, so the loader and the memfs cache always see the plain image.
+ * operator `put` upload are one transfer: the C2 registers a name on the www
+ * route, the agent fetches it, verifies the supplied digest and only then
+ * commits the bytes. Hosted payloads are gzipped and unwrapped here, so the
+ * loader and the memfs cache see the plain image.
  */
 
 #include "common.h"

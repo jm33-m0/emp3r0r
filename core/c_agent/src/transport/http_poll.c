@@ -1,15 +1,12 @@
 /*
  * http_poll.c — shared malleable HTTP-poll state machine.
  *
- * One virtual bidirectional stream is simulated over request/response HTTP:
- * init POST -> GET long-polls (reads) -> POSTs (writes) -> close POST. Routing
- * is still carried in MsgAuth, never in the URL, so the channel is just a byte
- * pipe and SecureConn does the framing.
+ * A virtual bidirectional stream over request/response HTTP: init POST, GET
+ * long-polls for reads, POSTs for writes, close POST. Routing stays in MsgAuth,
+ * so the channel is a byte pipe and SecureConn does the framing.
  *
- * The selected transport (transport_<name>.c) supplies exactly one operation,
- * hp_http_perform(); this file owns the HTTP-poll protocol on top of it. That
- * lets a transport be a raw TCP client, a dynamically loaded libcurl, or any
- * other implementation without duplicating the state machine.
+ * The selected transport supplies one operation, hp_http_perform(); the state
+ * machine above it is shared by every backend.
  */
 
 #include "transport.h"

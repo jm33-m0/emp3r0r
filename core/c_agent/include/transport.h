@@ -9,9 +9,9 @@
  *   c2_agent_config  ->  c2_transport  ->  c2_secureconn  ->  c2_messages
  *   (bootstrap data)     (http_poll)     (framing+crypto)    (CBOR)
  *
- * The channel is abstracted behind c2_stream (see secureconn.h). A transport
- * owns its full wire implementation: raw TCP/UDP, self-contained HTTP/TLS, or
- * an HTTP stack loaded from the host (libcurl/libssl) through the platform dependency resolver.
+ * The channel is a c2_stream (see secureconn.h). A transport owns its full
+ * wire implementation: raw TCP/UDP, self-contained HTTP/TLS, or a host HTTP
+ * stack loaded through the platform dependency resolver.
  */
 
 #include "common.h"
@@ -196,21 +196,14 @@ typedef struct {
 
 /*
  * Transport provider contract. Exactly one provider is compiled in, selected
- * with `TRANSPORT=<name>`: src/transport/transport_<name>.c. The provider owns
- * its context and its complete wire implementation. The session passes the
- * HTTP profile and a target string to c2_transport_ops.open for every stream;
- * a custom provider may ignore both and use its ctx instead.
+ * with `TRANSPORT=<name>`: src/transport/transport_<name>.c. It owns its
+ * context and the full wire implementation; open() receives the HTTP profile
+ * and target string for each stream and may ignore both.
  *
- * Built-ins: libcurl (HTTP/HTTPS via dynload), http_raw (plain HTTP over libc
- * sockets), libssl (plain HTTP plus HTTPS via libssl/libcrypto), tor (a Tor
- * SOCKS5 stream to a hidden service), and winhttp (native Windows HTTP/TLS,
- * resolved at runtime so WINHTTP.dll is not a static import).
- * The built-in HTTP providers supply
- * hp_http_perform() to the shared state machine.
- *
- * Add a provider by dropping src/transport/transport_<name>.c into the tree
- * and building with TRANSPORT=<name>. A provider may read cfg->transport_options
- * (CBOR key 83) for its own settings.
+ * Built-ins: libcurl, http_raw (plain HTTP over libc sockets), libssl (HTTP
+ * plus HTTPS), tor (SOCKS5 to a hidden service) and winhttp (resolved at
+ * runtime, so WINHTTP.dll is not a static import). A provider may read
+ * cfg->transport_options (CBOR key 83) for its own settings.
  */
 c2_transport c2_transport_create(const c2_agent_config *cfg);
 const char *c2_transport_name(void);

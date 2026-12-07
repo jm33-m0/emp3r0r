@@ -1,14 +1,10 @@
 /*
  * secureconn.c — SecureConn framing and encryption.
  *
- * The frame layout is documented in secureconn.h. The codec is stateless
- * apart from the key and the reassembly buffer; every frame is encoded into a
- * temporary buffer and written in one piece.
- *
- * Allocation: the hosted agent links malloc/realloc/free. Frame buffers are
- * transient; the reassembly buffer is only allocated when a read destination is
- * smaller than a single frame's payload, and is freed by
- * c2_secureconn_close when the codec owns it.
+ * Frame layout is in secureconn.h. The codec holds only the key and a
+ * reassembly buffer; each frame is encoded into a temporary buffer and written
+ * in one piece. The reassembly buffer exists only while a read destination is
+ * smaller than one frame's payload and is freed by c2_secureconn_close.
  */
 
 #include "secureconn.h"

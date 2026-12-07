@@ -4,15 +4,12 @@
 /*
  * rvvm.h — run an RV32IMA guest through the rvvm_linux dependency.
  *
- * The interpreter is not linked into the agent: it is the `rvvm_linux`
- * dependency module (rvvm_linux.so), the RISC-V counterpart of
- * coffloader_linux. c2_rv_run maps the interpreter from memory (anonymous
- * mmap + dynamic relocations), calls its `Run` export with the guest image
- * and argument block, and unmaps it again.
+ * The interpreter is the `rvvm_linux` dependency (rvvm_linux.so), the RISC-V
+ * counterpart of coffloader_linux: c2_rv_run maps it from memory, calls its
+ * `Run` export with the guest image and argument block, and unmaps it.
  *
- * The guest is a static RV32 musl executable: the interpreter starts at musl's
- * _start and the only host boundary is the syscall gate. rv modules therefore
- * run on Linux agents only.
+ * The guest is a static RV32 musl executable starting at musl's _start, whose
+ * only host boundary is the syscall gate. Linux agents only.
  */
 
 #include "bof.h"

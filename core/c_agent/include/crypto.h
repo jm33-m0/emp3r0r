@@ -4,11 +4,9 @@
 /*
  * crypto.h — crypto contract for a C2 agent.
  *
- * The agent needs AES-256-GCM, SHA-256, HMAC/HKDF-SHA256, MD5, P-256 ECDH and
- * P-256 ECDSA/DER. Rather than hard-code one library, the protocol layer takes
- * a small backend vtable. A hosted agent can plug in OpenSSL/libcrypto (loaded
- * through the platform dependency resolver), mbedTLS, or a freestanding implementation;
- * the framing and message code never call the library directly.
+ * AES-256-GCM, SHA-256, HMAC/HKDF-SHA256, MD5, P-256 ECDH and P-256
+ * ECDSA/DER behind a backend vtable, so the framing and message code never
+ * call a library directly.
  *
  * Every method returns 0 (C2_OK) on success and a negative c2_status otherwise.
  * Buffer-capacity violations must be reported, never written past.

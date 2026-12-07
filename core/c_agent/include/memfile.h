@@ -2,7 +2,7 @@
 #define C2_MEMFILE_H
 
 /*
- * memfile.h — in-memory file store with transparent compression + encryption.
+ * memfile.h — in-memory file store with transparent compression and encryption.
  *
  * Mirrors the Go agent's memfs: a flat key/value namespace in which every entry
  * is stored gzip-compressed and AES-GCM-encrypted (keyed by the agent's file

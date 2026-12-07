@@ -4,14 +4,10 @@
 /*
  * bof.h — Beacon Object File execution.
  *
- * The loader is not linked into the agent. It is the platform's loader
- * dependency: a Linux ELF shared object (`coffloader_linux`) mapped by
- * platform/linux/bof.c, or the Windows COFFLoader DLL mapped by
- * platform/windows/bof.c. The protocol layer supplies the object and the packed
- * arguments; the backend owns the invocation ABI.
- *
- * Argument packing is shared core code (src/core/bof_args.c), so both
- * platforms receive the same wire format.
+ * The loader is a platform dependency, not a link: coffloader_linux on Linux,
+ * the COFFLoader DLL on Windows. The protocol layer supplies the object and
+ * packed arguments (src/core/bof_args.c, shared) and the backend owns the
+ * invocation ABI.
  */
 
 #include "common.h"

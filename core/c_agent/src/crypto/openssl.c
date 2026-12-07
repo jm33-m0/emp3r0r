@@ -1,15 +1,12 @@
 /*
  * openssl.c — c2_crypto_backend over the system libcrypto.
  *
- * Every symbol is resolved at runtime through the platform dependency resolver, so the agent neither
- * links against libcrypto nor needs its headers at build time. Only the stable,
- * public OpenSSL ABI is used (EVP for AES-GCM/HMAC/PBKDF2, the EC/ECDSA
- * primitives for P-256). libcrypto.so.3 (OpenSSL 3.x), libcrypto.so.1.1 and
- * libcrypto.so.10 (OpenSSL 1.0.2, as shipped by RHEL/CentOS 7) are tried in
- * turn; the 1.1-only BN_bn2binpad is emulated on 1.0.2 with BN_bn2bin.
+ * Symbols are resolved at runtime, so the agent neither links libcrypto nor
+ * needs its headers. Only the public ABI is used: EVP for AES-GCM, HMAC and
+ * PBKDF2, EC/ECDSA for P-256. libcrypto.so.3, .so.1.1 and .so.10 are tried in
+ * turn; BN_bn2binpad is emulated with BN_bn2bin on 1.0.2.
  *
- * The backend is deliberately not thread-safe: the protocol layer is used from
- * one tunnel goroutine, matching the Go agent's single message-tunnel loop.
+ * Not thread-safe: the protocol layer calls it from one tunnel.
  */
 
 #include "crypto.h"

@@ -4,18 +4,12 @@
 /*
  * gzip.h — gzip container support.
  *
- * Two wire paths need gzip:
- *   - FTP upload: the agent must send a gzip stream (the operator gunzips it);
- *     an uncompressed stream is rejected.
- *   - module download: `!custom_module` hosts a .gz payload that the agent must
- *     decompress before dispatching.
+ * Two wire paths need gzip: FTP upload, where an uncompressed stream is
+ * rejected, and module download, where `!custom_module` arrives as a .gz.
  *
- * Both directions use a compression provider selected at build time with
- * `GZIP=<name>` (see the Makefile): src/gzip/c2_gzip_<name>.c. The default is
- * the vendored miniz (DEFLATE/INFLATE), so gzip is self-contained; `none`
- * stubs it out for builds that do not need it, and a provider can be added by
- * dropping src/gzip/c2_gzip_<name>.c into the tree. All providers are pure
- * in-memory byte transforms.
+ * The provider is selected at build time with `GZIP=<name>`:
+ * src/gzip/c2_gzip_<name>.c. The default is the vendored miniz; `none` stubs
+ * it out. All providers are pure in-memory byte transforms.
  */
 
 #include "common.h"

@@ -1,15 +1,8 @@
 /*
- * agent_info.c — Emp3r0rAgent (check-in body), AgentToken and
- * PeerList codecs.
+ * agent_info.c — Emp3r0rAgent (check-in body), AgentToken and PeerList codecs.
  *
- * These are split from messages.c because the check-in body is a wide
- * struct (43 keys) that a minimal agent fills in from host facts, while the
- * two tunnels envelopes are used on every single message.
- *
- * Decoding stays zero-copy (see cbor_util.h): nested lists need caller
- * storage and a list that does not fit fails with C2_ERR_NOMEM instead of
- * truncating. The agent normally only *encodes* the check-in body; decode is
- * exercised by the round-trip tests and by a C2-side consumer.
+ * Decoding is zero-copy (see cbor_util.h): nested lists borrow caller storage,
+ * and one that does not fit fails with C2_ERR_NOMEM rather than truncating.
  */
 
 #include "messages.h"

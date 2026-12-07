@@ -4,19 +4,16 @@
 /*
  * agent_identity.h — carry the ephemeral TOFU key across supervisor restarts.
  *
- * The stager's supervisory parent owns the agent's P-256 identity key and hands
- * it to each sacrificial child through fixed descriptors:
+ * The stager's parent owns the agent's P-256 identity key and hands it to each
+ * child through fixed descriptors:
  *
  *   FD 100 (in):  parent -> child, cached 32-byte P-256 scalar (or EOF)
  *   FD 101 (out): child  -> parent, scalar in use
  *
  * The C2 pins the public key on first check-in and rejects a changed key, so a
- * recycled child must restore the exact scalar rather than generate a new one.
- * These helpers are only called when the build config says the agent runs under
- * a stager; on a standalone agent the descriptors do not exist.
- *
- * The descriptor contract is Linux-specific. The Windows backend always
- * reports "no supervisor" and always generates a fresh identity.
+ * recycled child must reuse the exact scalar. Only used under a stager.
+ * Linux-only; the Windows backend reports "no supervisor" and generates a new
+ * identity.
  */
 
 #include "crypto.h"
