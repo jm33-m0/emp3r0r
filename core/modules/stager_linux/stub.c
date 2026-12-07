@@ -95,7 +95,10 @@ static int read_all_local(int fd, char *buf, size_t cap) {
 
 /* Current protection of the mapping containing `addr`; 0 when unknown. */
 static int mapping_prot(uintptr_t addr) {
-  int fd = open("/proc/self/maps", O_RDONLY, 0);
+  char path[16];
+  if (c2_proc_maps_path(path, sizeof(path)) == 0)
+    return 0;
+  int fd = open(path, O_RDONLY, 0);
   if (fd < 0)
     return 0;
   char text[16384];
