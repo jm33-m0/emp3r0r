@@ -56,7 +56,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     memcpy(a, data, n);
   a[n] = '\0';
 
-  size_t m = (size - n) < sizeof(b) - 1 ? (size - n) : sizeof(b) - 1;
+  size_t m = (size > n) ? (size - n) : 0;
+  if (m > sizeof(b) - 1)
+    m = sizeof(b) - 1;
   if (m)
     memcpy(b, data + n, m);
   b[m] = '\0';
