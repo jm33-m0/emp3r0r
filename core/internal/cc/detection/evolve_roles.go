@@ -43,6 +43,7 @@ type plannerPlan struct {
 	Action      string         `json:"action"`
 	Reason      string         `json:"reason,omitempty"`
 	Mechanism   string         `json:"mechanism,omitempty"`
+	Technique   string         `json:"technique,omitempty"`
 	Prediction  string         `json:"prediction,omitempty"`
 	EditorBrief string         `json:"editor_brief,omitempty"`
 	DebugFocus  string         `json:"debug_focus,omitempty"`
@@ -94,6 +95,7 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 		e.inspectFeedbackTool(),
 		e.payloadsTool(),
 		e.comparePayloadsTool(),
+		e.pipelineTool(),
 	}
 	// Methodology entries are built in, so search/read must be callable even
 	// when no external knowledge database is configured.
@@ -111,9 +113,9 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 		}
 	case roleEditor:
 		tools = append(tools, e.editSourceTool(), e.sourceWriteTool(), e.sourceMultiEditTool(), e.sourceDeleteTool(), e.sourceMoveTool(),
-			e.buildOptionsTool(), e.buildShellcodeTool(), e.revertPayloadTool(), e.detectionCycleTool())
+			e.buildOptionsTool(), e.buildShellcodeTool(), e.buildLoaderTool(), e.revertPayloadTool(), e.detectionCycleTool())
 		if e.cfg.BuildAgent != nil {
-			tools = append(tools, e.generateAgentTool())
+			tools = append(tools, e.buildBeaconTool())
 		}
 	case roleDebugger:
 		if e.verifyEnabled() {
@@ -178,7 +180,7 @@ const (
 
 func readOnlyToolName(name string) bool {
 	switch name {
-	case "SourceTree", "SourceList", "SourceRead", "SourceSearch", "TelemetryQuery",
+	case "SourceTree", "SourceList", "SourceRead", "SourceSearch", "TelemetryQuery", "Pipeline",
 		"InspectFeedback", "Payloads", "ComparePayloads", "GitHistory",
 		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList",
 		"AgentStatus":
@@ -192,8 +194,8 @@ func readOnlyToolName(name string) bool {
 func mutatingToolName(name string) bool {
 	switch name {
 	case "EditSource", "SourceWrite", "SourceMultiEdit", "SourceDelete", "SourceMove",
-		"BuildOptions", "BuildShellcode", "RevertToPayload", "DetectionCycle",
-		"GenerateAgent", "RunModule", "CleanupAgent":
+		"BuildOptions", "BuildShellcode", "BuildLoader", "RevertToPayload", "DetectionCycle",
+		"BuildBeacon", "RunModule", "CleanupAgent":
 		return true
 	}
 	return false
@@ -376,6 +378,9 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 	if value, ok := obj["mechanism"].(string); ok {
 		plan.Mechanism = value
 	}
+	if value, ok := obj["technique"].(string); ok {
+		plan.Technique = normalizeTechnique(value)
+	}
 	if value, ok := obj["prediction"].(string); ok {
 		plan.Prediction = value
 	}
@@ -410,12 +415,17 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 	return plan, nil
 }
 
-var evolveMechanisms = map[string]bool{
-	"baseline": true, "self-load": true, "remote-apc": true,
-	"remote-thread": true, "section-map": true, "module-stomp": true,
-	"pe-image": true, "producer": true, "producer-swap": true,
-	"static-hygiene": true, "other": true,
-}
+// evolveMechanisms is the planner's mechanism vocabulary: the catalog plus the
+// baseline cycle the host runs before any plan. It is derived once from the
+// catalog so a new mechanism needs no second list.
+var evolveMechanisms = func() map[string]bool {
+	out := make(map[string]bool, len(mechanismSpecs)+1)
+	for name := range mechanismSpecs {
+		out[name] = true
+	}
+	out["baseline"] = true
+	return out
+}()
 
 func parseDebugDiagnosis(text string) (debugDiagnosis, error) {
 	obj, err := jsonObject(text)

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 func TestCoverageGapDoesNotReplaceComparableBaseline(t *testing.T) {
@@ -38,17 +40,82 @@ func TestCoverageGapDoesNotReplaceComparableBaseline(t *testing.T) {
 	}
 }
 
-func TestCoverageGapCountsAsNoMechanismProgress(t *testing.T) {
-	summary := func(mechanism string, missing ...string) string {
-		encoded, _ := json.Marshal(cycleSummary{Mechanism: mechanism, CoverageMissing: missing})
+func TestCoverageGapIsNotComparableProgress(t *testing.T) {
+	summary := func(execution string, high int, missing ...string) string {
+		encoded, _ := json.Marshal(cycleSummary{
+			Mechanism: "build-flags", Execution: execution, HighFindings: high,
+			CoverageMissing: missing,
+		})
 		return string(encoded)
 	}
-	c := &coordinator{e: &evolver{cycles: []Cycle{
-		{LoopID: "loop", Iteration: 1, Summary: summary("build-flags", "dynamic/yara: failed")},
-		{LoopID: "loop", Iteration: 2, Summary: summary("build-flags", "dynamic/yara: failed")},
-	}}}
-	if !c.repeatedNonImprovingMechanism("build-flags") {
-		t.Fatal("a coverage-gapped mechanism sequence was treated as progress")
+	e := &evolver{cycles: []Cycle{
+		{LoopID: "loop", Iteration: 1, Execution: executionVerified, Summary: summary(executionVerified, 1, "dynamic/yara: failed")},
+		{LoopID: "loop", Iteration: 2, Execution: executionVerified, Summary: summary(executionVerified, 1, "dynamic/yara: failed")},
+	}}
+	e.cfg.MechanismAttempts = 2
+	// A coverage-gapped cycle cannot prove progress, so a run whose only
+	// comparable result is "nothing improved" stays spent.
+	if _, blocked := e.progressGate("build-flags", ""); !blocked {
+		t.Fatal("a coverage-gapped mechanism run was treated as progress")
+	}
+	e.cycles = append(e.cycles, Cycle{
+		LoopID: "loop", Iteration: 3, Execution: executionVerified, Summary: summary(executionVerified, 0),
+	})
+	if _, blocked := e.progressGate("build-flags", ""); blocked {
+		t.Fatal("a complete verified cycle that removed a high finding did not count as progress")
+	}
+}
+
+func TestProgressGateUnverifiedCycleDoesNotSpendBudget(t *testing.T) {
+	verified := func(high int) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "section-map", Execution: executionVerified, HighFindings: high,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	offline := Cycle{
+		Findings:  10,
+		Execution: executionOffline,
+		Summary:   `{"mechanism":"section-map","execution":"offline","high_findings":1}`,
+	}
+	e := &evolver{cycles: []Cycle{verified(1), offline, verified(1)}, logf: func(logging.Class, string, ...any) {}}
+	e.cfg.MechanismAttempts = 2
+	// Two verified cycles without progress spend the per-technique budget...
+	if _, blocked := e.progressGate("section-map", ""); !blocked {
+		t.Fatal("two non-improving verified cycles were accepted")
+	}
+	// ...but the offline cycle between them neither added an attempt nor reset
+	// the streak.
+	gate, blocked := e.progressGate("section-map", "")
+	if !blocked || gate.Attempts != 2 {
+		t.Fatalf("gate = %+v blocked=%v, want two verified attempts", gate, blocked)
+	}
+}
+
+func TestProgressGateCoverageClosureCountsAsProgress(t *testing.T) {
+	gap := func() Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "build-flags", Execution: executionVerified, HighFindings: 1,
+			CoverageMissing: []string{"dynamic/yara: failed"},
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	complete := func() Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "build-flags", Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{cycles: []Cycle{gap(), complete(), complete()}, logf: func(logging.Class, string, ...any) {}}
+	e.cfg.MechanismAttempts = 3
+	// Closing the gap is progress, so only the two complete cycles after it
+	// count against the budget of three.
+	if _, blocked := e.progressGate("build-flags", ""); blocked {
+		t.Fatal("closing a coverage gap did not reset the attempt count")
+	}
+	e.cycles = append(e.cycles, complete())
+	if _, blocked := e.progressGate("build-flags", ""); !blocked {
+		t.Fatal("three verifiable cycles after the gap did not spend the budget")
 	}
 }
 

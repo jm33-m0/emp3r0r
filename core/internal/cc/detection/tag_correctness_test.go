@@ -67,7 +67,7 @@ func TestTagOnlyChangePassesCyclePreconditions(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.last = &Cycle{Iteration: 1, Summary: string(body)}
-	if err := e.cyclePreconditions("other"); err != nil {
+	if err := e.cyclePreconditions("other", ""); err != nil {
 		t.Fatalf("tag-only change was rejected: %v", err)
 	}
 }

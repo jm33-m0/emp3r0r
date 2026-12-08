@@ -30,7 +30,24 @@ import (
 const (
 	defaultEvolveIterations = 3
 	defaultEvolveTurns      = 60
-	maxEvolveBuildLog       = 8 << 20
+	// defaultMechanismAttempts is how many verified cycles one
+	// mechanism/technique may run after its last improvement before the host
+	// requires a different hypothesis. Complex edits need more than a single
+	// retry to show an effect.
+	defaultMechanismAttempts = 4
+	// defaultPredictionAttempts is the separate prediction budget: how many
+	// cycles under one technique may miss their prediction before the host
+	// requires a different prediction or technique.
+	defaultPredictionAttempts = 3
+	// maxProgressWindow bounds how many recent cycles the progress and
+	// prediction gates inspect. Unverified cycles do not consume an attempt,
+	// so the window must be wider than the attempt budget.
+	maxProgressWindow = 32
+	// mechanismTechniqueFactor widens the per-mechanism budget over the
+	// per-technique budget. A mechanism such as producer hosts several
+	// independent techniques, but the total stays finite.
+	mechanismTechniqueFactor = 2
+	maxEvolveBuildLog        = 8 << 20
 	// defaultCycleTimeout bounds one build/detonate/verify cycle.
 	defaultCycleTimeout = 60 * time.Minute
 	// defaultSessionTimeout bounds one model session even when it keeps
@@ -132,6 +149,16 @@ type EvolveConfig struct {
 	// under test from unrelated agents already connected to the C2.
 	ExpectedAgentUUID string
 	Iterations        int
+	// MechanismAttempts is how many verified cycles one mechanism/technique may
+	// run without measurable progress before the host forces another one.
+	// Zero uses defaultMechanismAttempts; negative disables the cap.
+	MechanismAttempts int
+	// PredictionAttempts is how many consecutive cycles under one
+	// mechanism/technique may miss their prediction before the host demands a
+	// different prediction or technique. It is a separate budget from
+	// MechanismAttempts. Zero uses defaultPredictionAttempts; negative
+	// disables the cap.
+	PredictionAttempts int
 	// Turns is the per-session turn cap used when the role-specific value is
 	// zero.
 	Turns int
@@ -215,19 +242,21 @@ type EvolveConfig struct {
 	// Goal is the operator's high-level objective shown at the top of the
 	// model prompt. Empty uses the default evasion-and-execution goal.
 	Goal string
-	// AgentType and AgentArch are the generator defaults shown to the model
-	// and used by GenerateAgent when the model omits an override. The C2
-	// address always comes from the operator configuration.
-	AgentType string
-	AgentArch string
-	AgentCC   string
+	// AgentType, AgentRuntime, AgentKind, and AgentArch are the resolved
+	// beacon stage used by BuildBeacon and automatic rotation. The C2 address
+	// always comes from the operator configuration.
+	AgentType    string
+	AgentRuntime string
+	AgentKind    string
+	AgentArch    string
+	AgentCC      string
 	// AgentGlibc, AgentDynload, and AgentLibc are the Linux C agent provider
-	// choices used by GenerateAgent and automatic rotation. Empty values keep
+	// choices used by BuildBeacon and automatic rotation. Empty values keep
 	// glibc, 2.17, and auto.
 	AgentGlibc   string
 	AgentDynload string
 	AgentLibc    string
-	// AgentTags is the exact Go agent build-tag set used by GenerateAgent and
+	// AgentTags is the exact Go agent build-tag set used by BuildBeacon and
 	// automatic rotation. Nil derives it from the operator runtime config; a
 	// non-nil empty slice builds the slim agent.
 	AgentTags []string
@@ -280,9 +309,12 @@ func (e *evolver) platform() string {
 // EXE or DLL and wrap it with a producer; a Linux loop builds the C agent PIC
 // that stager_linux embeds.
 type AgentBuildOptions struct {
-	Type      string
-	Arch      string
-	Platform  string
+	Type     string
+	Runtime  string // go|c; never inferred from the platform
+	Kind     string // exe|dll|so
+	Arch     string
+	Platform string
+	// SourceDir is the beacon source tree the runtime expects.
 	SourceDir string
 	// BuildTags is an exact Go agent build-tag set. Nil derives it from the
 	// operator runtime config; a non-nil empty slice builds the slim agent.
@@ -302,6 +334,8 @@ type AgentBuildResult struct {
 	ArtifactPath  string
 	ShellcodePath string
 	Type          string
+	Runtime       string
+	Kind          string
 	Arch          string
 	Platform      string
 	AgentUUID     string
@@ -359,10 +393,11 @@ type evolver struct {
 	shellSeq     int
 	knowledge    *KnowledgeDB
 	lastAnswer   map[string]any
-	// plannedMechanism is the planner's mechanism for the active editor plan.
-	// DetectionCycle refuses a different label so the progress gate compares
-	// like with like.
+	// plannedMechanism and plannedTechnique are the planner's hypothesis for
+	// the active editor plan. DetectionCycle refuses a different label so the
+	// progress gate compares like with like.
 	plannedMechanism string
+	plannedTechnique string
 	// producerReads and producerQueries record the module-reading done before
 	// a PICO-contract edit. The map keys are "module|path" and "module".
 	producerReads   sync.Map
@@ -427,10 +462,10 @@ type evolver struct {
 	// relaunch cannot make a later failed payload look verified.
 	payloadSeenOnline atomic.Bool
 	// agentSourceDirty is set by a successful edit to the agent source root
-	// and cleared by GenerateAgent or rotation. A cycle must not reuse an
+	// and cleared by BuildBeacon or rotation. A cycle must not reuse an
 	// agent artifact built before the edit.
 	agentSourceDirty atomic.Bool
-	// agentNeedsWrap is set when GenerateAgent builds a new artifact that is
+	// agentNeedsWrap is set when BuildBeacon builds a new artifact that is
 	// not yet wrapped into the active shellcode. A cycle must not reuse the
 	// previous shellcode while this is set.
 	agentNeedsWrap atomic.Bool
@@ -491,7 +526,7 @@ func (e *evolver) activeShellcode() string {
 }
 
 // payloadDir is the directory whose agent artifact and shellcode the producer
-// may read. GenerateAgent updates the artifact before a producer runs.
+// may read. BuildBeacon updates the artifact before a producer runs.
 func (e *evolver) payloadDir() string {
 	if strings.TrimSpace(e.agentArtifact) != "" {
 		return filepath.Dir(e.agentArtifact)
@@ -622,7 +657,7 @@ func (e *evolver) agentSourceBrief() string {
 				continue
 			}
 			if sameSourceDir(root.Dir, expected) {
-				return fmt.Sprintf("Agent source root: %s=%s (edit). Edit this root for agent behavior, then call GenerateAgent to rebuild it.", name, root.Dir)
+				return fmt.Sprintf("Agent source root: %s=%s (edit). Edit this root for agent behavior, then call BuildBeacon to rebuild it.", name, root.Dir)
 			}
 		}
 	}
@@ -870,7 +905,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	// model can inspect the build log and telemetry, fix the cause, and then
 	// call DetectionCycle.
 	var baseline Cycle
-	baseline, err = e.runCycle(ctx, "baseline", "baseline", "")
+	baseline, err = e.runCycle(ctx, hypothesis{Mechanism: "baseline", Note: "baseline"})
 	switch {
 	case err == nil:
 		e.last = &baseline
@@ -1083,41 +1118,33 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 		}
 		cfg.AgentTags = tags
 	}
+	plan, err := ResolveBeacon(platform, cfg.AgentRuntime,
+		BeaconKindFromType(cfg.AgentType), cfg.AgentSourceDir, cfg.ModuleDir)
+	if err != nil {
+		return err
+	}
+	if cfg.AgentArch != "" && !strings.EqualFold(cfg.AgentArch, "amd64") {
+		return fmt.Errorf("this payload is built for amd64; use arch amd64")
+	}
+	if platform == platformLinux && plan.Kind != builder.BeaconKindSO {
+		return fmt.Errorf("stager_linux embeds a linux_so beacon; use agent type linux_so")
+	}
+	cfg.AgentRuntime = plan.Runtime
+	cfg.AgentKind = plan.Kind
+	cfg.AgentSourceDir = plan.SourceDir
+	cfg.AgentType = plan.AgentType()
+	cfg.AgentArch = plan.Arch
+
+	producers, err := ResolveProducerDirs(platform, cfg.ModuleDir, cfg.ProducerDirs)
+	if err != nil {
+		return err
+	}
+	cfg.ProducerDirs = producers
 	if platform == platformLinux {
-		cfg.AgentSourceDir = strings.TrimSpace(cfg.AgentSourceDir)
-		if cfg.AgentSourceDir == "" {
-			cfg.AgentSourceDir = DefaultAgentSourceDir(cfg.ModuleDir)
-		}
-		if info, err := os.Stat(cfg.AgentSourceDir); err != nil || !info.IsDir() {
-			return fmt.Errorf("c agent source directory %q is not readable", cfg.AgentSourceDir)
-		}
-		cfg.AgentType = "linux_so"
-		cfg.AgentArch = "amd64"
 		cfg.Format = "executable"
 		cfg.SMW = ""
 		cfg.Process = ""
 		cfg.Inject = ""
-		malasadaDir := LinuxProducerDir(cfg.ModuleDir)
-		for name, dir := range cfg.ProducerDirs {
-			name = strings.ToLower(strings.TrimSpace(name))
-			if name != "malasada" {
-				return fmt.Errorf("producer %q is not supported for stager_linux; use the shipped malasada module", name)
-			}
-			if malasadaDir == "" {
-				return fmt.Errorf("stager_linux requires the shipped malasada producer")
-			}
-			if !strings.EqualFold(filepath.Clean(strings.TrimSpace(dir)), filepath.Clean(malasadaDir)) {
-				return fmt.Errorf("malasada is shipped with emp3r0r; remove the custom producer path")
-			}
-		}
-		if cfg.BuildAgent != nil && malasadaDir == "" {
-			return fmt.Errorf("stager_linux requires the shipped malasada producer; install the operator kit")
-		}
-		if malasadaDir == "" {
-			cfg.ProducerDirs = nil
-		} else {
-			cfg.ProducerDirs = map[string]string{"malasada": malasadaDir}
-		}
 	} else {
 		if cfg.Format == "" {
 			cfg.Format = "exe"
@@ -1128,32 +1155,6 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 		if cfg.SMW == "" {
 			cfg.SMW = "on"
 		}
-		producers := make(map[string]string, len(cfg.ProducerDirs))
-		for name, dir := range cfg.ProducerDirs {
-			name = strings.ToLower(strings.TrimSpace(name))
-			switch name {
-			case "donut", "crystal_pack":
-			default:
-				return fmt.Errorf("producer %q is not supported; use donut or crystal_pack", name)
-			}
-			dir = strings.TrimSpace(dir)
-			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-				return fmt.Errorf("producer %s directory %q is not readable", name, dir)
-			}
-			producers[name] = dir
-		}
-		cfg.AgentType = strings.ToLower(strings.TrimSpace(cfg.AgentType))
-		if cfg.AgentType == "" || cfg.AgentType == "auto" {
-			cfg.AgentType = "windows_executable"
-		}
-		if cfg.AgentType != "windows_executable" && cfg.AgentType != "windows_dll" {
-			return fmt.Errorf("agent type must be windows_executable or windows_dll")
-		}
-		cfg.AgentArch = strings.ToLower(strings.TrimSpace(cfg.AgentArch))
-		if cfg.AgentArch == "" {
-			cfg.AgentArch = "amd64"
-		}
-		cfg.ProducerDirs = producers
 	}
 	if cfg.LoopID == "" {
 		cfg.LoopID = "loop-" + time.Now().UTC().Format("20060102-150405")
@@ -1183,6 +1184,12 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	_ = static
 	if cfg.Iterations <= 0 {
 		cfg.Iterations = defaultEvolveIterations
+	}
+	if cfg.MechanismAttempts == 0 {
+		cfg.MechanismAttempts = defaultMechanismAttempts
+	}
+	if cfg.PredictionAttempts == 0 {
+		cfg.PredictionAttempts = defaultPredictionAttempts
 	}
 	if cfg.PlannerTimeout <= 0 {
 		cfg.PlannerTimeout = defaultPlannerTimeout
@@ -1293,23 +1300,27 @@ type cycleSummary struct {
 	// BuildOptions and ProducerOptions are the effective build state for the
 	// cycle. They are restored with the last executing payload, so a build
 	// option that regressed cannot leak into a later cycle.
-	BuildOptions     map[string]string `json:"build_options"`
-	ProducerOptions  map[string]string `json:"producer_options"`
-	Mechanism        string            `json:"mechanism,omitempty"`
-	Prediction       string            `json:"prediction,omitempty"`
-	PredictionResult string            `json:"prediction_result,omitempty"`
-	Observed         string            `json:"observed,omitempty"`
-	Stages           []string          `json:"stages,omitempty"`
-	Note             string            `json:"note,omitempty"`
-	Executed         bool              `json:"executed"`
-	Execution        string            `json:"execution,omitempty"`
-	AgentOnline      *bool             `json:"agent_online,omitempty"`
-	NetworkEvents    int               `json:"network_events,omitempty"`
-	SourceTreeHash   string            `json:"source_tree_hash,omitempty"`
-	DesignKey        string            `json:"design_key,omitempty"`
-	CoverageMissing  []string          `json:"coverage_missing,omitempty"`
-	Knowledge        []KnowledgeHit    `json:"knowledge,omitempty"`
-	KBRefs           []string          `json:"kb_refs,omitempty"`
+	BuildOptions    map[string]string `json:"build_options"`
+	ProducerOptions map[string]string `json:"producer_options"`
+	Mechanism       string            `json:"mechanism,omitempty"`
+	// Technique narrows Mechanism to the concrete technique under test. A
+	// broad mechanism such as producer covers several independent
+	// techniques, so the progress budget counts one technique at a time.
+	Technique        string         `json:"technique,omitempty"`
+	Prediction       string         `json:"prediction,omitempty"`
+	PredictionResult string         `json:"prediction_result,omitempty"`
+	Observed         string         `json:"observed,omitempty"`
+	Stages           []string       `json:"stages,omitempty"`
+	Note             string         `json:"note,omitempty"`
+	Executed         bool           `json:"executed"`
+	Execution        string         `json:"execution,omitempty"`
+	AgentOnline      *bool          `json:"agent_online,omitempty"`
+	NetworkEvents    int            `json:"network_events,omitempty"`
+	SourceTreeHash   string         `json:"source_tree_hash,omitempty"`
+	DesignKey        string         `json:"design_key,omitempty"`
+	CoverageMissing  []string       `json:"coverage_missing,omitempty"`
+	Knowledge        []KnowledgeHit `json:"knowledge,omitempty"`
+	KBRefs           []string       `json:"kb_refs,omitempty"`
 	// RecoveredBy, DebuggerCause, and GuestActions record a debugger-assisted
 	// execution recovery without changing the cycle's detection data.
 	RecoveredBy   string            `json:"recovered_by,omitempty"`
@@ -1370,7 +1381,20 @@ func runDiagnostics(run Run) string {
 	return clipUTF8(sanitizeLine(strings.Join(parts, "; ")), 4000)
 }
 
-func (e *evolver) runCycle(ctx context.Context, note, mechanism, prediction string) (Cycle, error) {
+// hypothesis is the planner's testable claim for one cycle: the mechanism
+// under test, the concrete technique inside it, the note stored in loop
+// memory, and the falsifiable prediction. Technique is part of the identity
+// because a broad mechanism such as producer covers several independent
+// techniques with their own progress budgets.
+type hypothesis struct {
+	Mechanism  string
+	Technique  string
+	Note       string
+	Prediction string
+}
+
+func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
+	mechanism := h.Mechanism
 	if e.usedCycles() >= e.cfg.Iterations {
 		return Cycle{}, fmt.Errorf("%w: %d of %d cycles used", ErrCycleBudgetExhausted, e.usedCycles(), e.cfg.Iterations)
 	}
@@ -1384,7 +1408,7 @@ func (e *evolver) runCycle(ctx context.Context, note, mechanism, prediction stri
 	if mechanism == "producer-swap" {
 		previous := e.lastProducer()
 		if previous != "" && strings.EqualFold(previous, e.activeProducer) {
-			return Cycle{}, fmt.Errorf("producer-swap did not change the shellcode producer (still %s); call GenerateAgent and BuildShellcode with a different producer before DetectionCycle",
+			return Cycle{}, fmt.Errorf("producer-swap did not change the shellcode producer (still %s); call BuildBeacon and BuildShellcode with a different producer before DetectionCycle",
 				headerOrNone(e.activeProducer))
 		}
 	}
@@ -1519,7 +1543,7 @@ func (e *evolver) runCycle(ctx context.Context, note, mechanism, prediction stri
 		e.logClass(logging.ClassError, "link edits: %v", err)
 	}
 	e.iter = iteration
-	summary := summarizeCycle(e.cfg.LoopID, iteration, run, feedback, buildLog, note, mechanism, shellcode, e.activeProducer, execution, online, networkEvents, e.shellcodeGenerated)
+	summary := summarizeCycle(e.cfg.LoopID, iteration, run, feedback, buildLog, h, shellcode, e.activeProducer, execution, online, networkEvents, e.shellcodeGenerated)
 	summary.BuildOptions = buildOptions
 	summary.ProducerOptions = e.activeProducerOptions()
 	summary.AgentType = e.cfg.AgentType
@@ -1527,10 +1551,10 @@ func (e *evolver) runCycle(ctx context.Context, note, mechanism, prediction stri
 	summary.AgentTags = &agentTags
 	summary.Attempt = e.attempt
 	summary.GlobalIteration = e.globalUsed + iteration
-	summary.Prediction = clip(prediction, 500)
+	summary.Prediction = clip(h.Prediction, 500)
 	summary.Stages = stageNames(e.cfg.Stages)
 	summary.Observed = observedFindings(feedback)
-	summary.PredictionResult = evaluatePredictionWithExecution(prediction, feedback, execution, online)
+	summary.PredictionResult = evaluatePredictionWithExecution(h.Prediction, feedback, execution, online)
 	summary.DynamicRegions = dynamicRegionSummary(feedback, shellcode)
 	summary.GitCommits = gitCommits
 	summary.FailureLayer = failureLayer(&summary)
@@ -1955,13 +1979,13 @@ func verdictFindings(platform string, findings []Finding, limit int) []string {
 	return out
 }
 
-func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, buildLog, note, mechanism, shellcode, producer, execution string, online *bool, networkEvents int, shellcodeGenerated bool) cycleSummary {
+func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, buildLog string, h hypothesis, shellcode, producer, execution string, online *bool, networkEvents int, shellcodeGenerated bool) cycleSummary {
 	summary := cycleSummary{
 		LoopID: loopID, Iteration: iteration, RunID: run.ID,
-		Mechanism: mechanism,
-		SHA256:    run.Plan.Artifact.SHA256, Score: feedback.Score, Level: sanitizeLine(feedback.Level),
+		Mechanism: h.Mechanism, Technique: h.Technique,
+		SHA256: run.Plan.Artifact.SHA256, Score: feedback.Score, Level: sanitizeLine(feedback.Level),
 		Findings: len(feedback.Findings), SourceEdits: len(feedback.SourceEdits),
-		Shellcode: shellcode, Producer: producer, ShellcodeGenerated: shellcodeGenerated, Note: note,
+		Shellcode: shellcode, Producer: producer, ShellcodeGenerated: shellcodeGenerated, Note: h.Note,
 		Executed: execution == executionVerified, Execution: execution,
 		AgentOnline: online, NetworkEvents: networkEvents,
 	}
@@ -2669,6 +2693,7 @@ func (e *evolver) restoreAgentSelection(summary *cycleSummary) {
 	}
 	if summary.AgentType != "" {
 		e.cfg.AgentType = summary.AgentType
+		e.cfg.AgentKind = BeaconKindFromType(summary.AgentType)
 	}
 	if summary.AgentTags != nil {
 		e.cfg.AgentTags = cloneAgentTags(*summary.AgentTags)
@@ -2744,21 +2769,31 @@ func (e *evolver) executionHint() string {
 }
 
 // directionHint calls out a repeated mechanism so a resumed session does not
-// continue polishing the same loading path for another cycle.
+// continue polishing the same loading path past its attempt budget.
 func (e *evolver) directionHint() string {
-	cycles := e.recentCycles(2)
-	if len(cycles) < 2 {
+	cycles := e.recentCycles(1)
+	if len(cycles) == 0 {
 		return ""
 	}
-	var previous, last cycleSummary
-	if json.Unmarshal([]byte(cycles[len(cycles)-2].Summary), &previous) != nil ||
-		json.Unmarshal([]byte(cycles[len(cycles)-1].Summary), &last) != nil {
+	mechanism, technique := cycleHypothesis(cycles[0])
+	if mechanism == "" {
 		return ""
 	}
-	if previous.Mechanism == "" || previous.Mechanism != last.Mechanism {
+	limit := e.mechanismAttempts()
+	if limit == 0 {
 		return ""
 	}
-	return fmt.Sprintf("The last two cycles both used mechanism %q. Do not spend another cycle on the same mechanism unless you are changing a different component of it; test a different mechanism or record the concrete constraint that rules the alternatives out.", last.Mechanism)
+	gate, blocked := e.progressGate(mechanism, technique)
+	if !blocked {
+		attempts := attemptsSinceProgress(e.verifiedRun(mechanism, technique))
+		if attempts < 2 || attempts+1 < limit {
+			return ""
+		}
+		return fmt.Sprintf("%s has %d verified cycles without a removed verdict or reduced high/static finding. The host allows %d before it requires a different hypothesis; name the next technique or mechanism now.",
+			progressKey(mechanism, technique), attempts, limit)
+	}
+	return fmt.Sprintf("%s is exhausted: %d verified cycles without measurable progress (budget %d). Choose a different technique under the same mechanism, a different mechanism, or stop.",
+		progressKey(mechanism, technique), gate.Attempts, gate.Budget)
 }
 
 // dossier is the compact state carried into a fresh agent session. It spans
@@ -2832,8 +2867,8 @@ func (e *evolver) dossier() string {
 		if global < 1 {
 			global = e.globalUsed + cycle.Iteration
 		}
-		fmt.Fprintf(&b, "- attempt %d cycle %d (global %d): mechanism=%s findings=%d high=%d medium=%d static=%d verdicts=%d execution=%s network=%d shellcode=%s files=%s\n",
-			attempt, cycle.Iteration, global, headerOrNone(summary.Mechanism),
+		fmt.Fprintf(&b, "- attempt %d cycle %d (global %d): mechanism=%s technique=%s findings=%d high=%d medium=%d static=%d verdicts=%d execution=%s network=%d shellcode=%s files=%s\n",
+			attempt, cycle.Iteration, global, headerOrNone(summary.Mechanism), headerOrNone(summary.Technique),
 			cycle.Findings, summary.HighFindings, summary.MediumFindings, summary.StaticFindings, cycle.Verdicts,
 			headerOrNone(summary.Execution), summary.NetworkEvents,
 			headerOrNone(filepath.Base(summary.Shellcode)), joinOrNone(files))
@@ -3050,7 +3085,7 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 		"The full feedback, build log, and telemetry are stored in SQLite; this returns a bounded summary. " +
 		"The host checks the generated agent with AgentStatus and reports execution=verified, offline, or unverified. " +
 		"Call it after a source or design change with one falsifiable prediction; a cycle with no source, build-option, producer, or agent change " +
-		"is rejected. The mechanism must match the planner's mechanism. The note is stored in loop memory as the technique recipe, so make it " +
+		"is rejected. The mechanism and technique must match the planner's plan. The note is stored in loop memory as the technique recipe, so make it " +
 		"actionable: the rule it targets and the implementation detail a later cycle needs."
 	mechanisms := []string{
 		"baseline", "self-load", "remote-apc", "remote-thread",
@@ -3060,7 +3095,7 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 		description = "Rebuild stager_linux and detonate its ELF in PenguinBox. " +
 			"The C agent PIC and Tracee/Falco telemetry are stored in SQLite; this returns a bounded summary. " +
 			"The host checks the generated agent with AgentStatus and reports execution=verified, offline, or unverified. " +
-			"Call it after an edit to stager_linux or c_agent, a GenerateAgent rebuild, or a BuildOptions change, with one falsifiable prediction."
+			"Call it after an edit to stager_linux or c_agent, a BuildBeacon rebuild, or a BuildOptions change, with the planner's technique and one falsifiable prediction."
 		mechanisms = []string{"baseline", "stager", "agent", "producer", "build-flags", "static-hygiene", "other"}
 	}
 	return tool.Build(tool.Spec{
@@ -3076,7 +3111,12 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 					"description": "Execution mechanism or producer under test. " +
 						"Use a different value when you change the loading path; reuse it only when refining the same mechanism. " +
 						"producer edits the current producer source; producer-swap changes the wrapper and requires a different active producer. " +
-						"Name the concrete mechanism, not an incidental file or import change.",
+						"Name the concrete mechanism, not an incidental file or import change. Broad mechanisms host several techniques; name the technique you test in its own field.",
+				},
+				"technique": map[string]any{
+					"type": "string",
+					"description": "The concrete technique under the mechanism, as a short slug (for example producer: 'pico-link-optimize'; loader: 'section-map-fileview'). " +
+						"The attempt and prediction budgets are counted per mechanism/technique, so name the technique you are actually testing. Omit only when the mechanism itself is the hypothesis.",
 				},
 				"note":       map[string]any{"type": "string", "description": "What this cycle is testing and the actionable recipe for the technique; the host stores it in loop memory."},
 				"prediction": map[string]any{"type": "string", "description": "One falsifiable prediction for this cycle: the expected analyzer, event, verdict, or absence of one. The host records it with the observed result."},
@@ -3092,6 +3132,7 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 			}
 			var args struct {
 				Mechanism  string `json:"mechanism"`
+				Technique  string `json:"technique"`
 				Note       string `json:"note"`
 				Prediction string `json:"prediction"`
 			}
@@ -3103,10 +3144,23 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			if err := e.cyclePreconditions(mechanism); err != nil {
+			technique, err := e.bindCycleTechnique(args.Technique)
+			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			cycle, err := e.runCycle(ctx, clip(args.Note, 500), mechanism, clip(args.Prediction, 500))
+			if err := e.cyclePreconditions(mechanism, technique); err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			// The coordinator routes a spent plan, but the editor chooses the
+			// technique when the plan names none. Reject it here so a spent
+			// hypothesis cannot be re-tested through a forced plan.
+			if gate, blocked := e.progressGate(mechanism, technique); blocked {
+				return tool.Errorf(gate.instruction), nil
+			}
+			cycle, err := e.runCycle(ctx, hypothesis{
+				Mechanism: mechanism, Technique: technique,
+				Note: clip(args.Note, 500), Prediction: clip(args.Prediction, 500),
+			})
 			if err != nil {
 				e.setCycleError(err)
 				if errors.Is(err, ErrSandboxUnreachable) {

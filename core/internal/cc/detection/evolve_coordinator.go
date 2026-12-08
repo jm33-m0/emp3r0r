@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,10 @@ const (
 	// maxRejectedPlans bounds consecutive plans that ask for an action the
 	// host cannot run (for example a debugger with no sessions left).
 	maxRejectedPlans = 2
+	// maxForcedSwitches bounds how many times a plan that repeats an exhausted
+	// hypothesis is sent back to the planner before the host synthesizes a
+	// plan itself. The budget routes the loop; it never stops it.
+	maxForcedSwitches = 2
 )
 
 // coordinator owns the role sequencing and the structural decisions. The
@@ -58,8 +63,17 @@ type coordinator struct {
 	plans            int
 	currentPlan      plannerPlan
 	pendingPlan      *plannerPlan
-	forcedFixes      int
-	finalDebugDone   bool
+	// forcedSwitches counts consecutive plans that repeated an exhausted
+	// hypothesis. A budget never stops the loop; after the count passes the
+	// planner is bypassed with a synthesized plan.
+	forcedSwitches int
+	// currentGate is the exhausted hypothesis the editor must not repeat.
+	currentGate *progressGate
+	// stopReason ends the loop when every hypothesis is spent and no
+	// alternative exists; the budget itself never stops the loop.
+	stopReason     string
+	forcedFixes    int
+	finalDebugDone bool
 }
 
 func newCoordinator(e *evolver, provider llm.Provider, model string, baselineJSON json.RawMessage, knowledgeState string) *coordinator {
@@ -193,14 +207,14 @@ func (c *coordinator) run(ctx context.Context) (map[string]any, error) {
 				}
 				continue
 			}
-			if c.repeatedNonImprovingMechanism(plan.Mechanism) {
-				c.rejectedPlans++
-				c.plannerNote = fmt.Sprintf("The last two cycles used mechanism %q without a high-finding, static-signature, or verdict improvement. Choose a different mechanism or producer-swap, or action=stop.", plan.Mechanism)
-				c.e.logClass(logging.ClassWarning, "planner repeated mechanism %q without progress", plan.Mechanism)
-				if c.rejectedPlans >= maxRejectedPlans {
-					final := c.coordinatorStopFinal("the planner repeated a non-improving mechanism twice: " + plan.Mechanism)
-					c.finalDiagnosis(ctx, final)
-					return final, nil
+			switch next, stop, handled := c.routeSpentBudget(plan); {
+			case stop != "":
+				final := c.coordinatorStopFinal(stop)
+				c.finalDiagnosis(ctx, final)
+				return final, nil
+			case handled:
+				if next != nil {
+					c.pendingPlan = next
 				}
 				continue
 			}
@@ -256,6 +270,7 @@ func (c *coordinator) run(ctx context.Context) (map[string]any, error) {
 			c.editorNote = ""
 			c.infraFailures = 0
 			c.rejectedPlans = 0
+			c.forcedSwitches = 0
 			if err := c.afterCycle(ctx, c.e.last); err != nil {
 				return nil, err
 			}
@@ -308,9 +323,105 @@ func (c *coordinator) failureFinal(summary string, err error) map[string]any {
 	return final
 }
 
-// forceExecutionFix turns a debugger-identified source-level execution fault
-// into one editor cycle. A planner stop must not leave the payload unable to
-// check in; the fix is bounded so a broken diagnosis cannot loop forever.
+// routeSpentBudget handles a plan for a hypothesis whose attempt budget is
+// spent. A budget is a routing decision, not a stop condition: the planner is
+// sent back with the reason, and when it repeats the same hypothesis the host
+// synthesizes the switch itself.
+//
+// handled reports that the current plan must not be edited; replacement, when
+// non-nil, is the plan to run instead. stopReason, when non-empty, ends the
+// loop because no hypothesis the host has not already spent remains.
+func (c *coordinator) routeSpentBudget(plan plannerPlan) (replacement *plannerPlan, stopReason string, handled bool) {
+	gate, blocked := c.e.progressGate(plan.Mechanism, plan.Technique)
+	if !blocked {
+		c.currentGate = nil
+		return nil, "", false
+	}
+	c.e.logClass(logging.ClassWarning, "%s", gate.reason)
+	c.currentGate = &gate
+	if c.forcedSwitches < maxForcedSwitches {
+		c.forcedSwitches++
+		c.plannerNote = gate.instruction
+		return nil, "", true
+	}
+	forced, ok := c.forceSwitch(gate)
+	if !ok {
+		// No hypothesis the loop has not already spent is left on this
+		// platform. Continuing would only repeat a rejected cycle.
+		c.forcedSwitches = 0
+		reason := fmt.Sprintf("every mechanism is spent: %s, and no untried alternative remains", progressKey(gate.Mechanism, gate.Technique))
+		c.e.logClass(logging.ClassWarning, "%s", reason)
+		return nil, reason, false
+	}
+	c.forcedSwitches = 0
+	return &forced, "", true
+}
+
+// forceSwitch synthesizes a plan for a hypothesis the host has not exhausted.
+// It is the last resort when the planner repeats a spent hypothesis: a budget
+// routes the loop to different work, it does not end the run. The editor still
+// designs the change; the plan only names the direction.
+func (c *coordinator) forceSwitch(gate progressGate) (plannerPlan, bool) {
+	// A technique-scope gate leaves the mechanism's wider budget intact, so
+	// the forced plan stays under it and asks for a fresh technique.
+	if gate.Scope == "technique" && gate.Mechanism != "" {
+		if _, blocked := c.e.progressGate(gate.Mechanism, ""); !blocked {
+			return plannerPlan{
+				Action:     "test",
+				Mechanism:  gate.Mechanism,
+				Technique:  "",
+				Prediction: "the new technique removes or reduces the finding the exhausted technique targeted",
+				EditorBrief: fmt.Sprintf("The host exhausted technique %q under mechanism %s after %d verified cycles without progress. Pick a technique under the same mechanism that is not %q, describe it in the DetectionCycle technique field, and make one concrete source or design change.",
+					gate.Technique, gate.Mechanism, gate.Attempts, gate.Technique),
+				Reason: "the host is forcing a different technique because the previous one spent its attempt budget",
+			}, true
+		}
+	}
+	for _, candidate := range c.alternativeMechanisms(gate) {
+		name := candidate
+		if name == "producer" && c.producerSwapTarget() != "" {
+			name = "producer-swap"
+		}
+		return plannerPlan{
+			Action:     "test",
+			Mechanism:  name,
+			Technique:  "",
+			Prediction: "the change removes or reduces the finding the exhausted hypothesis targeted",
+			EditorBrief: fmt.Sprintf("The host exhausted %s after %d verified cycles without progress. Design a change under mechanism %s that is not a repeat of the exhausted work: inspect the dossier and the remaining findings, make one concrete source or design change, and call DetectionCycle once.",
+				progressKey(gate.Mechanism, gate.Technique), gate.Attempts, name),
+			Reason: "the host is forcing a different mechanism because the previous hypothesis spent its attempt budget",
+		}, true
+	}
+	return plannerPlan{}, false
+}
+
+// alternativeMechanisms lists mechanisms the host has not exhausted, most
+// specific first. The forced plan must be legal: producer-swap is only offered
+// when a configured producer other than the active one exists.
+func (c *coordinator) alternativeMechanisms(gate progressGate) []string {
+	var out []string
+	for _, name := range mechanismNames() {
+		if name == "other" || name == "baseline" || name == gate.Mechanism {
+			continue
+		}
+		if c.e.platform() == platformLinux && !linuxMechanism(name) {
+			continue
+		}
+		if c.e.platform() == platformWindows && linuxOnlyMechanism(name) {
+			continue
+		}
+		if name == "producer-swap" && c.producerSwapTarget() == "" {
+			continue
+		}
+		if _, blocked := c.e.progressGate(name, ""); blocked {
+			continue
+		}
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (c *coordinator) forceExecutionFix() (plannerPlan, bool) {
 	if c.forcedFixes >= 2 || c.e.usedCycles() >= c.e.cfg.Iterations {
 		return plannerPlan{}, false
@@ -398,39 +509,59 @@ func (c *coordinator) producerSwapUnavailable(mechanism string) bool {
 	return strings.EqualFold(strings.TrimSpace(mechanism), "producer-swap") && c.producerSwapTarget() == ""
 }
 
-// repeatedNonImprovingMechanism enforces the planner rule that two cycles of
-// the same mechanism without a finding or verdict improvement must be followed
-// by a different mechanism. A non-executing cycle has no comparable result, so
-// it also counts as no improvement.
-func (c *coordinator) repeatedNonImprovingMechanism(candidate string) bool {
-	cycles := c.e.recentCycles(2)
-	if len(cycles) < 2 || strings.TrimSpace(candidate) == "" {
-		return false
+// progressGate is a hypothesis whose attempt budget is spent. It is a routing
+// decision: the planner must pick another hypothesis, and the host forces one
+// when it does not.
+type progressGate struct {
+	Mechanism   string
+	Technique   string
+	Scope       string // technique or mechanism
+	Attempts    int
+	Budget      int
+	reason      string
+	instruction string
+}
+
+// progressGate reports whether one hypothesis has spent its verified-attempt
+// budget without measurable progress.
+//
+// Progress is measured over verified cycles only: an offline or coverage-gapped
+// cycle has no comparable result, so it neither consumes an attempt nor
+// demonstrates progress (fixing execution is its own progress). The budget is
+// counted per mechanism/technique, with a wider cap per mechanism so relabelling
+// a failure as a new technique cannot extend it without bound. A budget never
+// ends the loop; it only requires a different hypothesis.
+func (e *evolver) progressGate(mechanism, technique string) (progressGate, bool) {
+	perTechnique := e.mechanismAttempts()
+	perMechanism := e.mechanismWideAttempts()
+	gate := progressGate{Mechanism: mechanism, Technique: technique, Budget: perTechnique}
+	if progressKey(mechanism, technique) == "" {
+		return gate, false
 	}
-	previous, last := cycles[0], cycles[1]
-	var previousSummary, lastSummary cycleSummary
-	if json.Unmarshal([]byte(previous.Summary), &previousSummary) != nil ||
-		json.Unmarshal([]byte(last.Summary), &lastSummary) != nil {
-		return false
+	if perTechnique > 0 {
+		if attempts := attemptsSinceProgress(e.verifiedRun(mechanism, technique)); attempts >= perTechnique {
+			gate.Scope = "technique"
+			gate.Attempts = attempts
+			gate.reason = fmt.Sprintf("mechanism %q technique %q ran %d verified cycles without removing a verdict or reducing a high/static finding",
+				mechanism, headerOrNone(technique), attempts)
+			gate.instruction = fmt.Sprintf("The host's attempt budget for %s is spent: %d verified cycles without a verdict, high-finding, or static-finding improvement. Choose a different technique under this mechanism, a different mechanism, or action=stop; repeating this hypothesis is rejected.",
+				progressKey(mechanism, technique), attempts)
+			return gate, true
+		}
 	}
-	if previousSummary.Mechanism == "" ||
-		previousSummary.Mechanism != lastSummary.Mechanism ||
-		lastSummary.Mechanism != candidate {
-		return false
+	if perMechanism > 0 {
+		if attempts := attemptsSinceProgress(e.verifiedMechanismRun(mechanism)); attempts >= perMechanism {
+			gate.Scope = "mechanism"
+			gate.Attempts = attempts
+			gate.Budget = perMechanism
+			gate.reason = fmt.Sprintf("mechanism %q ran %d verified cycles across techniques without removing a verdict or reducing a high/static finding",
+				mechanism, attempts)
+			gate.instruction = fmt.Sprintf("Mechanism %q has spent its total attempt budget: %d verified cycles without a verdict, high-finding, or static-finding improvement. Choose a different mechanism or action=stop; another technique under it is rejected.",
+				mechanism, attempts)
+			return gate, true
+		}
 	}
-	// A cycle with a coverage gap cannot demonstrate progress. Do not let it
-	// reset the mechanism-repetition guard.
-	if !coverageComplete(previousSummary) || !coverageComplete(lastSummary) {
-		return true
-	}
-	if last.Verdicts < previous.Verdicts {
-		return false
-	}
-	if previous.Execution == executionVerified && last.Execution == executionVerified &&
-		findingsImproved(cycleFindingCounts(&previous), cycleFindingCounts(&last)) {
-		return false
-	}
-	return true
+	return gate, false
 }
 
 // finalDiagnosis spends the deferred debugger pass on the last cycle when the
@@ -668,7 +799,7 @@ func (c *coordinator) plan(ctx context.Context) (plannerPlan, error) {
 		}
 		plan, parseErr := parsePlannerPlan(result.text)
 		if parseErr == nil {
-			c.e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s", plan.Action, headerOrNone(plan.Mechanism))
+			c.e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Technique))
 			return plan, nil
 		}
 		c.e.logClass(logging.ClassWarning, "planner answer was not a valid plan: %v", parseErr)
@@ -701,7 +832,12 @@ func (c *coordinator) edit(ctx context.Context, plan plannerPlan) error {
 	c.currentPlan = plan
 	c.refreshKnowledge(ctx, plan.Mechanism)
 	c.e.plannedMechanism = plan.Mechanism
-	defer func() { c.e.plannedMechanism = "" }()
+	c.e.plannedTechnique = plan.Technique
+	defer func() {
+		c.e.plannedMechanism = ""
+		c.e.plannedTechnique = ""
+		c.currentGate = nil
+	}()
 	c.e.sessionCycles.Store(0)
 	c.e.clearCycleError()
 	prompt := c.editorBrief(plan)
@@ -1067,6 +1203,7 @@ func (c *coordinator) plannerBrief() string {
 		b.WriteString(memory + "\n")
 	}
 	b.WriteString("\n" + c.e.mechanismCatalogBrief())
+	b.WriteString(c.budgetBrief())
 	if c.knowledgeBrief != "" {
 		fmt.Fprintf(&b, "\nRetrieved knowledge (host-side; read a summary before searching):\n%s", c.knowledgeBrief)
 	}
@@ -1132,12 +1269,45 @@ func (c *coordinator) plannerBrief() string {
 	return b.String()
 }
 
+// budgetBrief is the planner's own attempt ledger. Without it the planner
+// cannot tell a hypothesis with one cycle left from one already spent, and the
+// host's routing decision looks arbitrary.
+func (c *coordinator) budgetBrief() string {
+	seen := make(map[string]bool)
+	var lines []string
+	for _, cycle := range c.e.recentCycles(maxProgressWindow) {
+		if cycle.Execution != executionVerified {
+			continue
+		}
+		mechanism, technique := cycleHypothesis(cycle)
+		if mechanism == "" {
+			continue
+		}
+		key := progressKey(mechanism, technique)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if gate, blocked := c.e.progressGate(mechanism, technique); blocked {
+			lines = append(lines, fmt.Sprintf("%s spent (%d/%d, %s)", key, gate.Attempts, gate.Budget, gate.Scope))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%s %d/%d", key, attemptsSinceProgress(c.e.verifiedRun(mechanism, technique)), c.e.mechanismAttempts()))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	slices.Sort(lines)
+	return "\nAttempt budget (verified cycles since the last improvement): " + strings.Join(lines, ", ") + "\n"
+}
+
 func (c *coordinator) editorBrief(plan plannerPlan) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Execute this plan as the editor worker.\nLoop ID: %s (attempt %d)\n", c.e.cfg.LoopID, c.e.attempt)
 	if plan.Action != "" {
-		fmt.Fprintf(&b, "Plan: action=%s mechanism=%s\nPrediction: %s\nReason: %s\n",
-			plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Prediction), headerOrNone(plan.Reason))
+		fmt.Fprintf(&b, "Plan: action=%s mechanism=%s technique=%s\nPrediction: %s\nReason: %s\n",
+			plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Technique),
+			headerOrNone(plan.Prediction), headerOrNone(plan.Reason))
 		if plan.EditorBrief != "" {
 			fmt.Fprintf(&b, "Editor brief: %s\n", plan.EditorBrief)
 		}
@@ -1179,6 +1349,10 @@ func (c *coordinator) editorBrief(plan plannerPlan) string {
 	if memory := c.e.loopMemoryBrief(); memory != "" {
 		b.WriteString(memory + "\n")
 	}
+	if c.currentGate != nil {
+		fmt.Fprintf(&b, "\nExhausted hypothesis: %s (%d verified cycles, budget %d). Do not repeat its change; the plan above is the host's routing decision. If the plan cannot be executed under that constraint, say so instead of repeating the exhausted work.\n",
+			progressKey(c.currentGate.Mechanism, c.currentGate.Technique), c.currentGate.Attempts, c.currentGate.Budget)
+	}
 	if plan.Mechanism != "" {
 		b.WriteString("\n" + c.e.mechanismBrief(plan.Mechanism))
 	}
@@ -1199,7 +1373,7 @@ func (c *coordinator) editorBrief(plan plannerPlan) string {
 		fmt.Fprintf(&b, "\n%s\n", direction)
 	}
 	if c.e.cfg.BuildAgent == nil {
-		b.WriteString("\nGenerateAgent is disabled for this run; reuse the supplied shellcode or edit and rebuild an existing producer.\n")
+		b.WriteString("\nBuildBeacon is disabled for this run; reuse the supplied shellcode or edit and rebuild an existing producer.\n")
 	}
 	if !c.e.verifyEnabled() {
 		b.WriteString("\nC2 verification is disabled; execution is unverified.\n")

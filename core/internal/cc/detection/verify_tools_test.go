@@ -109,14 +109,14 @@ func TestVerificationToolsGatedWhenUnconfigured(t *testing.T) {
 	for _, tl := range e.tools() {
 		registered[tl.Name()] = true
 	}
-	for _, forbidden := range []string{"AgentStatus", "RunModule", "CleanupAgent", "GenerateAgent"} {
+	for _, forbidden := range []string{"AgentStatus", "RunModule", "CleanupAgent", "BuildBeacon"} {
 		if registered[forbidden] {
 			t.Fatalf("tool %s registered even though unconfigured", forbidden)
 		}
 	}
 
 	hooks := e.hooks()
-	for _, blocked := range []string{"AgentStatus", "RunModule", "CleanupAgent", "GenerateAgent"} {
+	for _, blocked := range []string{"AgentStatus", "RunModule", "CleanupAgent", "BuildBeacon"} {
 		if res := e.allowToolHook(blocked); res.Decision != "block" {
 			t.Fatalf("allowToolHook allowed unconfigured tool %s: %+v", blocked, res)
 		}
@@ -162,7 +162,7 @@ func TestVerificationToolsDelegateWhenConfigured(t *testing.T) {
 	for _, tl := range e.tools() {
 		registered[tl.Name()] = true
 	}
-	for _, expected := range []string{"AgentStatus", "RunModule", "CleanupAgent", "GenerateAgent"} {
+	for _, expected := range []string{"AgentStatus", "RunModule", "CleanupAgent", "BuildBeacon"} {
 		if !registered[expected] {
 			t.Fatalf("expected configured tool %s to be registered", expected)
 		}

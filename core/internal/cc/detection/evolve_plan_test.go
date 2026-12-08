@@ -30,7 +30,7 @@ func TestCyclePreconditionsRejectsNoOp(t *testing.T) {
 	e.sourceTreeHash = e.computeSourceTreeHash()
 	summary, _ := json.Marshal(cycleSummary{SourceTreeHash: e.sourceTreeHash, Shellcode: e.shellcode})
 	e.last = &Cycle{Iteration: 1, Summary: string(summary)}
-	err := e.cyclePreconditions("self-load")
+	err := e.cyclePreconditions("self-load", "")
 	if err == nil || !strings.Contains(err.Error(), "no source or design change") {
 		t.Fatalf("error = %v, want no-op rejection", err)
 	}
@@ -45,7 +45,7 @@ func TestCyclePreconditionsRejectsShellcodeOnlyChange(t *testing.T) {
 	e.sourceTreeHash = e.computeSourceTreeHash()
 	summary, _ := json.Marshal(cycleSummary{SourceTreeHash: e.sourceTreeHash, Shellcode: "old-agent.bin"})
 	e.last = &Cycle{Iteration: 1, Summary: string(summary)}
-	err := e.cyclePreconditions("self-load")
+	err := e.cyclePreconditions("self-load", "")
 	if err == nil || !strings.Contains(err.Error(), "no source or design change") {
 		t.Fatalf("error = %v, want shellcode-only rotation rejected", err)
 	}
@@ -71,6 +71,26 @@ func TestBindCycleMechanismUsesPlan(t *testing.T) {
 	}
 }
 
+func TestBindCycleTechniqueUsesPlan(t *testing.T) {
+	e := &evolver{plannedMechanism: "producer", plannedTechnique: "pico-link-optimize"}
+	if _, err := e.bindCycleTechnique("pico-shatter"); err == nil {
+		t.Fatal("the editor relabelled the planned technique")
+	}
+	got, err := e.bindCycleTechnique("Pico Link Optimize")
+	if err != nil || got != "pico-link-optimize" {
+		t.Fatalf("bound technique = %q, err = %v", got, err)
+	}
+	got, err = e.bindCycleTechnique("")
+	if err != nil || got != "pico-link-optimize" {
+		t.Fatalf("empty technique = %q, err = %v", got, err)
+	}
+	e.plannedTechnique = ""
+	got, err = e.bindCycleTechnique("pico-shatter")
+	if err != nil || got != "pico-shatter" {
+		t.Fatalf("unplanned technique = %q, err = %v", got, err)
+	}
+}
+
 func TestCyclePreconditionsAcceptsBuildOptionChange(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "loader.c"), []byte("int main(void){return 0;}\n"), 0o600); err != nil {
@@ -85,11 +105,11 @@ func TestCyclePreconditionsAcceptsBuildOptionChange(t *testing.T) {
 	})
 	e.last = &Cycle{Iteration: 1, Summary: string(summary)}
 	e.buildOpts.Store("format", "service")
-	if err := e.cyclePreconditions("build-flags"); err != nil {
+	if err := e.cyclePreconditions("build-flags", ""); err != nil {
 		t.Fatalf("build option change rejected: %v", err)
 	}
 	e.replaceBuildOptions(map[string]string{"format": "exe"})
-	if err := e.cyclePreconditions("build-flags"); err == nil {
+	if err := e.cyclePreconditions("build-flags", ""); err == nil {
 		t.Fatal("identical build options were accepted as a change")
 	}
 }
@@ -97,22 +117,75 @@ func TestCyclePreconditionsAcceptsBuildOptionChange(t *testing.T) {
 func TestCyclePreconditionsBlocksRepeatedMissedPrediction(t *testing.T) {
 	summary := func(mechanism string) string {
 		encoded, _ := json.Marshal(cycleSummary{
-			Mechanism: mechanism, PredictionResult: predictionNotObserved,
+			Mechanism: mechanism, Execution: executionVerified,
+			PredictionResult: predictionNotObserved,
 		})
 		return string(encoded)
 	}
 	e := &evolver{}
+	e.cfg.PredictionAttempts = 2
 	e.cycles = []Cycle{
-		{LoopID: "loop", Iteration: 1, Summary: summary("self-load")},
-		{LoopID: "loop", Iteration: 2, Summary: summary("self-load")},
+		{LoopID: "loop", Iteration: 1, Execution: executionVerified, Summary: summary("self-load")},
+		{LoopID: "loop", Iteration: 2, Execution: executionVerified, Summary: summary("self-load")},
 	}
 	e.last = &e.cycles[1]
-	err := e.cyclePreconditions("self-load")
-	if err == nil || !strings.Contains(err.Error(), "last two predictions") {
+	err := e.cyclePreconditions("self-load", "")
+	if err == nil || !strings.Contains(err.Error(), "last 2 predictions") {
 		t.Fatalf("error = %v, want repeated-miss rejection", err)
 	}
-	if err := e.cyclePreconditions("module-stomp"); err != nil {
+	if err := e.cyclePreconditions("module-stomp", ""); err != nil {
 		t.Fatalf("different mechanism rejected: %v", err)
+	}
+}
+
+func TestCyclePreconditionsUsesItsOwnPredictionBudget(t *testing.T) {
+	summary := func(mechanism, technique, result string) string {
+		encoded, _ := json.Marshal(cycleSummary{
+			Mechanism: mechanism, Technique: technique, Execution: executionVerified,
+			PredictionResult: result,
+		})
+		return string(encoded)
+	}
+	e := &evolver{}
+	// One spent progress budget must not spend the prediction budget: the two
+	// gates are separate.
+	e.cfg.MechanismAttempts = 1
+	for i := 1; i <= 2; i++ {
+		e.cycles = append(e.cycles, Cycle{
+			LoopID: "loop", Iteration: i, Execution: executionVerified,
+			Summary: summary("self-load", "hook-nsc", predictionNotObserved),
+		})
+	}
+	e.last = &e.cycles[len(e.cycles)-1]
+	if err := e.cyclePreconditions("self-load", "hook-nsc"); err != nil {
+		t.Fatalf("two missed predictions were rejected before the default budget: %v", err)
+	}
+	e.cycles = append(e.cycles, Cycle{
+		LoopID: "loop", Iteration: 3, Execution: executionVerified,
+		Summary: summary("self-load", "hook-nsc", predictionNotObserved),
+	})
+	e.last = &e.cycles[len(e.cycles)-1]
+	err := e.cyclePreconditions("self-load", "hook-nsc")
+	if err == nil || !strings.Contains(err.Error(), "last 3 predictions") {
+		t.Fatalf("error = %v, want the default prediction budget spent", err)
+	}
+	// A verified match resets the streak, and an unverified cycle cannot
+	// grade a prediction at all.
+	e.cycles = append(e.cycles, Cycle{
+		LoopID: "loop", Iteration: 5, Execution: executionVerified,
+		Summary: summary("self-load", "hook-nsc", predictionMatched),
+	})
+	e.last = &e.cycles[len(e.cycles)-1]
+	if err := e.cyclePreconditions("self-load", "hook-nsc"); err != nil {
+		t.Fatalf("a matched prediction did not reset the streak: %v", err)
+	}
+	e.cycles = []Cycle{{
+		LoopID: "loop", Iteration: 1, Execution: executionOffline,
+		Summary: summary("self-load", "hook-nsc", predictionNotObserved),
+	}}
+	e.last = &e.cycles[0]
+	if err := e.cyclePreconditions("self-load", "hook-nsc"); err != nil {
+		t.Fatalf("an unverified cycle spent the prediction budget: %v", err)
 	}
 }
 

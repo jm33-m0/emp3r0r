@@ -158,7 +158,7 @@ var methodologyEntries = []methodologyEntry{
 		Scenario: "A producer wraps an agent artifact; the agent type must match the producer's declared input.",
 		Steps: []string{
 			"Read the producer's config.json and find its input parameter.",
-			"If the input is a DLL, GenerateAgent must use agent_type=windows_dll.",
+			"If the input is a DLL, BuildBeacon must use kind=dll.",
 			"If the input is a PE, choose the compatible agent type and keep it for the BuildShellcode call.",
 			"Build the producer artifact, inspect its type and size, then run the cycle.",
 		},
@@ -230,11 +230,11 @@ var methodologyEntries = []methodologyEntry{
 		Tags:     []string{"linux", "glibc", "dynload", "libc", "abi", "dlopen", "compatibility", "build-options", "c_agent", "stager_linux"},
 		Scenario: "A Linux payload may run on an unknown distribution. Linking for glibc 2.34 and resolving only public dlopen can fail before the agent checks in on an older host.",
 		Steps: []string{
-			"Read the current compatibility values before changing anything: BuildOptions for stager_linux lists dynload-mode; GenerateAgent exposes glibc_version, dynload, and libc for the C agent.",
+			"Read the current compatibility values before changing anything: BuildOptions for stager_linux lists dynload-mode; BuildBeacon exposes glibc_version, dynload, and libc for the C agent.",
 			"Prefer auto plus glibc 2.17 for glibc payloads. auto links against the 2.17 ABI, tries the internal libc_dl symbols first, then falls back to public dlopen/dlsym/dlclose at runtime. One artifact then works on old and current glibc.",
 			"Choose libc_dl only when the target is known to be older than glibc 2.34; choose public only when the target is known to be 2.34 or newer. public forces the 2.34 target and is not portable to older hosts.",
 			"For stager_linux, set BuildOptions dynload-mode=auto before rebuilding. The stager Makefile derives GLIBC_VERSION from that value; do not hand-edit the generated Makefile.",
-			"For the C agent, call GenerateAgent with glibc_version=2.17, dynload=auto, and libc=glibc. Rebuild the PIC and embed it through malasada. musl exposes only public dl* names, and riscv64 must use musl.",
+			"For the C agent, call BuildBeacon with glibc_version=2.17, dynload=auto, and libc=glibc. Rebuild the PIC and embed it through malasada. musl exposes only public dl* names, and riscv64 must use musl.",
 			"If a payload fails only on an older glibc, inspect its dynamic dependencies and the selected loader before changing source. A compatibility failure is not a detection result.",
 		},
 		Constraints: []string{

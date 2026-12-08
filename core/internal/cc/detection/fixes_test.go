@@ -409,6 +409,7 @@ func TestBuildShellcodeRunsProducerAndSwapsShellcode(t *testing.T) {
 	}
 	moduleDir := t.TempDir()
 	e := &evolver{
+		agentArtifact: seedExe,
 		cfg: EvolveConfig{
 			LoopID: "loop-test", Module: "loader_windows", ModuleDir: moduleDir,
 			Shellcode: shellcode, StoreRoot: t.TempDir(),
@@ -738,7 +739,7 @@ func TestDossierCarriesMechanismAndEditReasons(t *testing.T) {
 
 func TestSummarizeCycleRecordsMechanism(t *testing.T) {
 	online := true
-	summary := summarizeCycle("loop-test", 2, Run{ID: "run-2"}, Feedback{}, "", "switch paths", "module-stomp", "agent.bin", "donut", executionVerified, &online, 3, false)
+	summary := summarizeCycle("loop-test", 2, Run{ID: "run-2"}, Feedback{}, "", hypothesis{Mechanism: "module-stomp", Note: "switch paths"}, "agent.bin", "donut", executionVerified, &online, 3, false)
 	if summary.Mechanism != "module-stomp" || summary.Note != "switch paths" {
 		t.Fatalf("mechanism or note lost: %+v", summary)
 	}
@@ -749,15 +750,22 @@ func TestSummarizeCycleRecordsMechanism(t *testing.T) {
 
 func TestDirectionHintCallsOutRepeatedMechanism(t *testing.T) {
 	e := &evolver{cycles: []Cycle{
-		{Summary: `{"mechanism":"self-load"}`},
-		{Summary: `{"mechanism":"self-load"}`},
+		{Execution: executionVerified, Summary: `{"mechanism":"self-load","execution":"verified"}`},
+		{Execution: executionVerified, Summary: `{"mechanism":"self-load","execution":"verified"}`},
 	}}
-	if hint := e.directionHint(); !strings.Contains(hint, `"self-load"`) {
+	e.cfg.MechanismAttempts = 3
+	if hint := e.directionHint(); !strings.Contains(hint, "self-load") {
 		t.Fatalf("repeated mechanism not reported: %q", hint)
 	}
-	e.cycles[1].Summary = `{"mechanism":"module-stomp"}`
+	e.cycles[1].Summary = `{"mechanism":"module-stomp","execution":"verified"}`
 	if hint := e.directionHint(); hint != "" {
 		t.Fatalf("different mechanisms should not produce a hint: %q", hint)
+	}
+	// An offline cycle is an execution repair; it does not consume the budget.
+	e.cycles[1].Summary = `{"mechanism":"self-load","execution":"offline"}`
+	e.cycles[1].Execution = executionOffline
+	if hint := e.directionHint(); hint != "" {
+		t.Fatalf("an unverified cycle produced a progress hint: %q", hint)
 	}
 }
 
@@ -787,7 +795,7 @@ func TestRenderLoopSummaryIsCompact(t *testing.T) {
 	}
 }
 
-func TestGenerateAgentBuildsArtifactWithoutShellcode(t *testing.T) {
+func TestBuildBeaconBuildsArtifactWithoutShellcode(t *testing.T) {
 	dir := t.TempDir()
 	shellcode := filepath.Join(dir, "agent.exe.bin")
 	if err := os.WriteFile(shellcode, []byte(strings.Repeat("S", 40000)), 0o600); err != nil {
@@ -817,8 +825,8 @@ func TestGenerateAgentBuildsArtifactWithoutShellcode(t *testing.T) {
 	e.roots = e.sourceRoots()
 	e.agentSourceDirty.Store(true)
 
-	result, err := e.generateAgentTool().Call(context.Background(),
-		json.RawMessage(`{"agent_type":"windows_dll","tags":["with_mesh","with_kcp"],"note":"crystal input"}`), nil)
+	result, err := e.buildBeaconTool().Call(context.Background(),
+		json.RawMessage(`{"kind":"dll","tags":["with_mesh","with_kcp"],"note":"crystal input"}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,16 +834,16 @@ func TestGenerateAgentBuildsArtifactWithoutShellcode(t *testing.T) {
 		t.Fatalf("tool error: %+v", result)
 	}
 	if e.agentSourceDirty.Load() {
-		t.Fatal("GenerateAgent did not clear the dirty agent source flag")
+		t.Fatal("BuildBeacon did not clear the dirty agent source flag")
 	}
 	if !e.agentNeedsWrap.Load() {
-		t.Fatal("GenerateAgent did not mark the agent as needing a shellcode wrap")
+		t.Fatal("BuildBeacon did not mark the agent as needing a shellcode wrap")
 	}
 	if e.agentArtifact != artifact {
 		t.Fatalf("agent artifact = %q, want %q", e.agentArtifact, artifact)
 	}
 	if e.shellcode != shellcode {
-		t.Fatalf("GenerateAgent must not swap shellcode; got %q", e.shellcode)
+		t.Fatalf("BuildBeacon must not swap shellcode; got %q", e.shellcode)
 	}
 	if !strings.Contains(result.Flatten(), artifact) {
 		t.Fatalf("result does not expose artifact_path: %+v", result)
@@ -1133,8 +1141,8 @@ func TestProducerBuildFailureIsMarked(t *testing.T) {
 		logf:      func(logging.Class, string, ...any) {},
 		shellcode: filepath.Join(payloadDir, "agent.exe"),
 	}
-	if _, _, _, err := e.buildShellcodeWithProducer(context.Background(), "donut",
-		map[string]string{"input": filepath.Join(payloadDir, "agent.exe")}, "test"); !errors.Is(err, errBuildFailed) {
+	e.agentArtifact = filepath.Join(payloadDir, "agent.exe")
+	if _, _, _, err := e.buildShellcodeWithProducer(context.Background(), "donut", nil, "test"); !errors.Is(err, errBuildFailed) {
 		t.Fatalf("error = %v, want errBuildFailed", err)
 	}
 }

@@ -38,6 +38,14 @@ func TestWorkerToolPartition(t *testing.T) {
 		return out
 	}
 	planner := names(rolePlanner)
+	// Pipeline is a read-only stage report, so every role can call it; the
+	// stage builders stay with the editor.
+	if !planner["Pipeline"] {
+		t.Fatal("planner is missing Pipeline")
+	}
+	if planner["BuildLoader"] || planner["BuildBeacon"] {
+		t.Fatal("planner has a stage builder")
+	}
 	for _, want := range []string{"SourceRead", "TelemetryQuery", "AgentStatus", "KnowledgeSearch", "KnowledgeRead"} {
 		if !planner[want] {
 			t.Fatalf("planner is missing %s", want)
@@ -50,7 +58,7 @@ func TestWorkerToolPartition(t *testing.T) {
 	}
 
 	editor := names(roleEditor)
-	for _, want := range []string{"EditSource", "DetectionCycle", "BuildShellcode", "RevertToPayload", "SourceRead"} {
+	for _, want := range []string{"EditSource", "DetectionCycle", "BuildShellcode", "BuildLoader", "RevertToPayload", "SourceRead"} {
 		if !editor[want] {
 			t.Fatalf("editor is missing %s", want)
 		}
@@ -261,9 +269,12 @@ func TestDebuggerFailureRestoresNonExecutingCycle(t *testing.T) {
 }
 
 func TestParsePlannerPlan(t *testing.T) {
-	plan, err := parsePlannerPlan(`{"action":"test","mechanism":"bogus","prediction":"x","editor_brief":"y"}`)
+	plan, err := parsePlannerPlan(`{"action":"test","mechanism":"bogus","technique":"Pico Link Optimize","prediction":"x","editor_brief":"y"}`)
 	if err != nil || plan.Action != "test" || plan.Mechanism != "other" {
 		t.Fatalf("test plan = %+v err=%v", plan, err)
+	}
+	if plan.Technique != "pico-link-optimize" {
+		t.Fatalf("technique = %q, want a stable slug", plan.Technique)
 	}
 	plan, err = parsePlannerPlan(`{"summary":"done","residual":[]}`)
 	if err != nil || plan.Action != "stop" || plan.Final["summary"] != "done" {
@@ -500,30 +511,299 @@ func TestFinalDebuggerPolicyRunsOnePassAtStop(t *testing.T) {
 	}
 }
 
-func TestRepeatedNonImprovingMechanism(t *testing.T) {
-	mk := func(mechanism string, high, static, total int, execution string, verdicts int) Cycle {
-		summary, _ := json.Marshal(cycleSummary{Mechanism: mechanism, Execution: execution, HighFindings: high, StaticFindings: static})
-		return Cycle{Findings: total, Execution: execution, Verdicts: verdicts, Summary: string(summary)}
+func TestProgressGateAlternatingHypothesesDoNotReset(t *testing.T) {
+	mk := func(mechanism, technique string) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: mechanism, Technique: technique,
+			Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{cycles: []Cycle{
+		mk("producer", "pico-a"), mk("producer", "pico-b"),
+		mk("producer", "pico-a"), mk("producer", "pico-b"),
+		mk("producer", "pico-a"),
+	}, logf: func(logging.Class, string, ...any) {}}
+	e.cfg.MechanismAttempts = 3
+	// Alternating between two techniques must not hide either budget.
+	gate, blocked := e.progressGate("producer", "pico-a")
+	if !blocked || gate.Attempts != 3 {
+		t.Fatalf("gate = %+v blocked=%v, want three verified attempts for pico-a", gate, blocked)
+	}
+	// The mechanism-wide cap still has room, so a fresh technique may run.
+	if _, blocked := e.progressGate("producer", "pico-c"); blocked {
+		t.Fatal("a fresh technique was rejected while the mechanism budget had room")
+	}
+	// Six verified cycles across techniques reach the mechanism-wide cap.
+	e.cycles = append(e.cycles, mk("producer", "pico-c"))
+	wide, blocked := e.progressGate("producer", "pico-d")
+	if !blocked || wide.Scope != "mechanism" {
+		t.Fatalf("gate = %+v blocked=%v, want the mechanism-wide cap", wide, blocked)
+	}
+}
+
+func TestProgressGateResetsAfterProgress(t *testing.T) {
+	mk := func(high int) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "section-map", Execution: executionVerified, HighFindings: high,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{cycles: []Cycle{
+		mk(2), mk(2), mk(1), mk(1),
+	}, logf: func(logging.Class, string, ...any) {}}
+	e.cfg.MechanismAttempts = 3
+	// The third cycle removed a high finding; only the two cycles after that
+	// improvement count against the next budget.
+	if gate, blocked := e.progressGate("section-map", ""); blocked {
+		t.Fatalf("gate = %+v, want the count reset after progress", gate)
+	}
+	e.cycles = append(e.cycles, mk(1))
+	gate, blocked := e.progressGate("section-map", "")
+	if !blocked || gate.Attempts != 3 {
+		t.Fatalf("gate = %+v blocked=%v, want three cycles since progress", gate, blocked)
+	}
+}
+
+func TestProgressGateUsesVerifiedCycles(t *testing.T) {
+	mk := func(mechanism, technique string, high, static int, execution string, verdicts int) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: mechanism, Technique: technique, Execution: execution,
+			HighFindings: high, StaticFindings: static,
+		})
+		return Cycle{Findings: 10, Execution: execution, Verdicts: verdicts, Summary: string(summary)}
 	}
 	cases := []struct {
 		name      string
 		cycles    []Cycle
-		candidate string
+		mechanism string
+		technique string
 		want      bool
 	}{
-		{"different mechanisms", []Cycle{mk("module-stomp", 1, 0, 10, executionVerified, 0), mk("section-map", 1, 0, 10, executionVerified, 0)}, "section-map", false},
-		{"same mechanism, equal findings", []Cycle{mk("producer", 1, 0, 10, executionVerified, 0), mk("producer", 1, 0, 10, executionVerified, 0)}, "producer", true},
-		{"same mechanism, fewer high", []Cycle{mk("producer", 1, 0, 10, executionVerified, 0), mk("producer", 0, 0, 10, executionVerified, 0)}, "producer", false},
-		{"same mechanism, fewer static", []Cycle{mk("producer", 1, 1, 10, executionVerified, 0), mk("producer", 1, 0, 10, executionVerified, 0)}, "producer", false},
-		{"same mechanism, fewer verdicts", []Cycle{mk("producer", 1, 0, 10, executionVerified, 2), mk("producer", 1, 0, 10, executionVerified, 1)}, "producer", false},
-		{"same mechanism, offline", []Cycle{mk("producer", 1, 0, 10, executionOffline, 0), mk("producer", 1, 0, 10, executionOffline, 0)}, "producer", true},
+		{"different mechanisms", []Cycle{
+			mk("module-stomp", "", 1, 0, executionVerified, 0),
+			mk("section-map", "", 1, 0, executionVerified, 0),
+		}, "section-map", "", false},
+		{"same hypothesis, equal findings", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+		}, "producer", "pico-link-optimize", true},
+		{"same hypothesis, fewer high", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+			mk("producer", "pico-link-optimize", 0, 0, executionVerified, 0),
+		}, "producer", "pico-link-optimize", false},
+		{"same hypothesis, fewer static", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 1, executionVerified, 0),
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+		}, "producer", "pico-link-optimize", false},
+		{"same hypothesis, fewer verdicts", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 2),
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 1),
+		}, "producer", "pico-link-optimize", false},
+		{"same hypothesis, offline cycles do not count", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 0, executionOffline, 0),
+			mk("producer", "pico-link-optimize", 1, 0, executionOffline, 0),
+		}, "producer", "pico-link-optimize", false},
+		{"new technique gets its own budget", []Cycle{
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+			mk("producer", "pico-link-optimize", 1, 0, executionVerified, 0),
+			mk("producer", "pico-link-mutate", 1, 0, executionVerified, 0),
+		}, "producer", "pico-link-mutate", false},
 	}
 	for _, tc := range cases {
 		e := &evolver{cycles: tc.cycles, logf: func(logging.Class, string, ...any) {}}
-		c := newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
-		if got := c.repeatedNonImprovingMechanism(tc.candidate); got != tc.want {
-			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		e.cfg.MechanismAttempts = 2
+		if got, blocked := e.progressGate(tc.mechanism, tc.technique); blocked != tc.want {
+			t.Fatalf("%s: blocked=%v (gate %+v), want %v", tc.name, blocked, got, tc.want)
 		}
+	}
+}
+
+func TestProgressGateMechanismWideCap(t *testing.T) {
+	mk := func(technique string) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "producer", Technique: technique,
+			Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{cycles: []Cycle{
+		mk("pico-link-optimize"), mk("pico-link-optimize"),
+		mk("pico-link-mutate"), mk("pico-link-mutate"),
+	}, logf: func(logging.Class, string, ...any) {}}
+	e.cfg.MechanismAttempts = 2
+	// Each technique is fresh, but the mechanism-wide cap is exhausted.
+	gate, blocked := e.progressGate("producer", "pico-shatter")
+	if !blocked || gate.Scope != "mechanism" {
+		t.Fatalf("gate = %+v blocked=%v, want the mechanism-wide cap", gate, blocked)
+	}
+	e.cfg.MechanismAttempts = -1
+	if _, blocked := e.progressGate("producer", "pico-shatter"); blocked {
+		t.Fatal("a disabled cap still rejected the mechanism")
+	}
+}
+
+func TestMechanismAttemptBudgetDefaultsToFour(t *testing.T) {
+	mk := func(high int) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "producer", Execution: executionVerified, HighFindings: high,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	cycles := []Cycle{mk(1), mk(1), mk(1)}
+	e := &evolver{cycles: cycles, logf: func(logging.Class, string, ...any) {}}
+	if _, blocked := e.progressGate("producer", ""); blocked {
+		t.Fatal("three attempts were rejected before the default budget of four")
+	}
+	e.cycles = append(e.cycles, mk(1))
+	if _, blocked := e.progressGate("producer", ""); !blocked {
+		t.Fatal("the fourth non-improving attempt was accepted")
+	}
+	e.cycles = []Cycle{mk(1), mk(1), mk(1), mk(0)}
+	if _, blocked := e.progressGate("producer", ""); blocked {
+		t.Fatal("a four-cycle run with net progress was rejected")
+	}
+}
+
+func TestRouteSpentBudgetForcesASwitch(t *testing.T) {
+	mk := func(technique string) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "producer", Technique: technique,
+			Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			Module: "loader_windows", Iterations: 10, MechanismAttempts: 2,
+			ProducerDirs: map[string]string{"donut": writeProducerModuleConfig(t, "donut", "input")},
+		},
+		cycles: []Cycle{mk("pico-link-optimize"), mk("pico-link-optimize")},
+		logf:   func(logging.Class, string, ...any) {},
+	}
+	c := newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
+	plan := plannerPlan{Action: "test", Mechanism: "producer", Technique: "pico-link-optimize"}
+
+	// The first repeat is sent back to the planner with the budget reason.
+	replacement, _, handled := c.routeSpentBudget(plan)
+	if !handled || replacement != nil {
+		t.Fatalf("first repeat: replacement=%+v handled=%v, want a planner retry", replacement, handled)
+	}
+	if !strings.Contains(c.plannerNote, "attempt budget") {
+		t.Fatalf("planner note = %q", c.plannerNote)
+	}
+	if c.currentGate == nil || c.currentGate.Scope != "technique" {
+		t.Fatalf("current gate = %+v", c.currentGate)
+	}
+
+	// The second repeat is sent back again; the third is forced, because the
+	// planner has ignored the routing instruction twice.
+	if replacement, _, handled = c.routeSpentBudget(plan); !handled || replacement != nil {
+		t.Fatalf("second repeat: replacement=%+v handled=%v, want a planner retry", replacement, handled)
+	}
+	replacement, _, handled = c.routeSpentBudget(plan)
+	if !handled || replacement == nil {
+		t.Fatalf("third repeat: replacement=%+v handled=%v, want a forced plan", replacement, handled)
+	}
+	if replacement.Mechanism != "producer" || replacement.Technique != "" {
+		t.Fatalf("forced plan = %+v, want a fresh technique under producer", replacement)
+	}
+	if replacement.Action != "test" || replacement.EditorBrief == "" {
+		t.Fatalf("forced plan is not runnable: %+v", replacement)
+	}
+
+	// A plan on a fresh hypothesis passes straight through.
+	e.cycles = []Cycle{mk("pico-link-optimize"), mk("pico-link-optimize")}
+	if _, _, handled := c.routeSpentBudget(plannerPlan{Action: "test", Mechanism: "producer", Technique: "pico-shatter"}); handled {
+		t.Fatal("a fresh technique was routed away")
+	}
+}
+
+func TestRouteSpentBudgetStopsOnlyWhenNothingUntriedRemains(t *testing.T) {
+	mk := func(mechanism string) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: mechanism, Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	var cycles []Cycle
+	for _, name := range []string{"self-load", "section-map", "module-stomp", "pe-image", "remote-apc", "remote-thread", "producer", "build-flags", "static-hygiene"} {
+		cycles = append(cycles, mk(name), mk(name))
+	}
+	e := &evolver{
+		cfg:    EvolveConfig{Module: "loader_windows", Iterations: 50, MechanismAttempts: 2},
+		cycles: cycles,
+		logf:   func(logging.Class, string, ...any) {},
+	}
+	c := newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
+	plan := plannerPlan{Action: "test", Mechanism: "self-load"}
+	c.forcedSwitches = maxForcedSwitches
+	replacement, stop, handled := c.routeSpentBudget(plan)
+	if handled || replacement != nil || stop == "" {
+		t.Fatalf("replacement=%+v stop=%q handled=%v, want a stop", replacement, stop, handled)
+	}
+	if !strings.Contains(stop, "self-load") {
+		t.Fatalf("stop reason does not name the spent hypothesis: %q", stop)
+	}
+	// While any mechanism is untried the loop routes the planner instead.
+	e.cycles = []Cycle{mk("self-load"), mk("self-load")}
+	c = newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
+	if replacement, stop, handled := c.routeSpentBudget(plan); !handled || replacement != nil || stop != "" {
+		t.Fatalf("replacement=%+v stop=%q handled=%v, want a planner retry while alternatives remain", replacement, stop, handled)
+	}
+}
+
+func TestBudgetBriefListsSpentAndRemaining(t *testing.T) {
+	mk := func(mechanism, technique string) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: mechanism, Technique: technique,
+			Execution: executionVerified, HighFindings: 1,
+		})
+		return Cycle{Findings: 10, Execution: executionVerified, Summary: string(summary)}
+	}
+	e := &evolver{
+		cfg: EvolveConfig{Module: "loader_windows", ModuleDir: t.TempDir()},
+		cycles: []Cycle{
+			mk("producer", "pico-a"), mk("producer", "pico-a"),
+			mk("section-map", "file-view"),
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.cfg.MechanismAttempts = 2
+	c := newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
+	brief := c.budgetBrief()
+	if !strings.Contains(brief, "producer/pico-a spent (2/2, technique)") {
+		t.Fatalf("brief does not mark the spent technique:\n%s", brief)
+	}
+	if !strings.Contains(brief, "section-map/file-view 1/2") {
+		t.Fatalf("brief does not show the remaining budget:\n%s", brief)
+	}
+}
+
+func TestForceSwitchPicksUntriedMechanism(t *testing.T) {
+	e := &evolver{
+		cfg: EvolveConfig{
+			Module: "loader_windows", Iterations: 10,
+			ProducerDirs: map[string]string{
+				"donut": writeProducerModuleConfig(t, "donut", "input"),
+			},
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	c := newCoordinator(e, &roleScriptProvider{}, "scripted", nil, "")
+	gate := progressGate{Mechanism: "section-map", Technique: "file-view", Attempts: 4, Budget: 4}
+	plan, ok := c.forceSwitch(gate)
+	if !ok {
+		t.Fatal("no alternative mechanism was synthesized")
+	}
+	if plan.Action != "test" || plan.Mechanism == "" || plan.Mechanism == gate.Mechanism {
+		t.Fatalf("forced plan = %+v", plan)
+	}
+	if plan.Mechanism == "producer-swap" {
+		t.Fatal("producer-swap was forced without an alternative producer")
+	}
+	if plan.EditorBrief == "" {
+		t.Fatal("the forced plan has no editor brief")
 	}
 }
 
@@ -562,8 +842,8 @@ func TestRotationAgentTypeFollowsProducer(t *testing.T) {
 		t.Fatalf("donut rotation type = %q, want windows_executable", got)
 	}
 	e.cfg.AgentType = "auto"
-	if got := e.rotationAgentType(); got != "windows_executable" {
-		t.Fatalf("auto rotation type = %q, want windows_executable", got)
+	if got := e.rotationAgentType(); got != "windows_dll" {
+		t.Fatalf("auto rotation type = %q, want windows_dll", got)
 	}
 	e.cfg.AgentType = "windows_dll"
 	if got := e.rotationAgentType(); got != "windows_dll" {
