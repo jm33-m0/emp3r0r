@@ -1189,3 +1189,34 @@ func TestTelemetryUnattributedETWTIIsEvidence(t *testing.T) {
 		t.Fatalf("feedback dropped unattributed evidence: %+v", feedback.Findings)
 	}
 }
+
+// TestDefenderCacheMissIsNotAVerdict pins the cycle 20 defender finding: the
+// antimalware engine's cache lookup reported MISS, the summary set is_threat,
+// and the loop counted a scan that found nothing as a real detection.
+func TestDefenderCacheMissIsNotAVerdict(t *testing.T) {
+	miss := map[string]any{
+		"event":       "Cache CacheLookup",
+		"verdict":     "MISS",
+		"provider":    "antimalware_engine",
+		"scan_target": `C:\LitterBox\Uploads\agent.exe`,
+	}
+	if defenderSummaryIsThreat(miss) {
+		t.Fatal("a Defender cache MISS was lifted as a threat verdict")
+	}
+	hit := map[string]any{
+		"event":    "Cache CacheLookup",
+		"verdict":  "HIT",
+		"provider": "antimalware_engine",
+	}
+	if !defenderSummaryIsThreat(hit) {
+		t.Fatal("a Defender cache HIT stopped being a verdict")
+	}
+	named := map[string]any{
+		"event":    "Malware Detection",
+		"verdict":  "Behavior:Win32/MalExcl.C",
+		"provider": "antimalware_engine",
+	}
+	if !defenderSummaryIsThreat(named) {
+		t.Fatal("a named Defender verdict stopped being a threat")
+	}
+}

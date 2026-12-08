@@ -1260,33 +1260,39 @@ type hygieneFinding struct {
 }
 
 type cycleSummary struct {
-	LoopID              string          `json:"loop_id"`
-	Iteration           int             `json:"iteration"`
-	Attempt             int             `json:"attempt,omitempty"`
-	GlobalIteration     int             `json:"global_iteration,omitempty"`
-	PayloadKey          string          `json:"payload_key"`
-	PayloadTable        string          `json:"payload_table"`
-	RunID               string          `json:"run_id"`
-	SHA256              string          `json:"sha256"`
-	Score               float64         `json:"score"`
-	Level               string          `json:"level,omitempty"`
-	Findings            int             `json:"findings"`
-	HighFindings        int             `json:"high_findings,omitempty"`
-	MediumFindings      int             `json:"medium_findings,omitempty"`
-	StaticFindings      int             `json:"static_findings,omitempty"`
-	DetectionClassified bool            `json:"detection_classified,omitempty"`
-	DetectionHigh       int             `json:"detection_high,omitempty"`
-	DetectionMedium     int             `json:"detection_medium,omitempty"`
-	HygieneHigh         int             `json:"hygiene_high,omitempty"`
-	HygieneMedium       int             `json:"hygiene_medium,omitempty"`
-	HygieneStatic       int             `json:"hygiene_static,omitempty"`
-	StableTotal         int             `json:"stable_total,omitempty"`
-	Verdicts            []string        `json:"verdicts,omitempty"`
-	TraceID             int64           `json:"trace_id,omitempty"`
-	Events              int             `json:"telemetry_events"`
-	Telemetry           *TelemetryStats `json:"telemetry,omitempty"`
-	SourceEdits         int             `json:"source_edits"`
-	TopFindings         []string        `json:"top_findings,omitempty"`
+	LoopID              string  `json:"loop_id"`
+	Iteration           int     `json:"iteration"`
+	Attempt             int     `json:"attempt,omitempty"`
+	GlobalIteration     int     `json:"global_iteration,omitempty"`
+	PayloadKey          string  `json:"payload_key"`
+	PayloadTable        string  `json:"payload_table"`
+	RunID               string  `json:"run_id"`
+	SHA256              string  `json:"sha256"`
+	Score               float64 `json:"score"`
+	Level               string  `json:"level,omitempty"`
+	Findings            int     `json:"findings"`
+	HighFindings        int     `json:"high_findings,omitempty"`
+	MediumFindings      int     `json:"medium_findings,omitempty"`
+	StaticFindings      int     `json:"static_findings,omitempty"`
+	DetectionClassified bool    `json:"detection_classified,omitempty"`
+	DetectionHigh       int     `json:"detection_high,omitempty"`
+	DetectionMedium     int     `json:"detection_medium,omitempty"`
+	HygieneHigh         int     `json:"hygiene_high,omitempty"`
+	HygieneMedium       int     `json:"hygiene_medium,omitempty"`
+	HygieneStatic       int     `json:"hygiene_static,omitempty"`
+	StableTotal         int     `json:"stable_total,omitempty"`
+
+	// RegionKeys is the identity set of the attributed memory regions the
+	// detection findings named, sorted. The gate diffs it so a relabelled or
+	// resized region is not a regression rather than a count change; a
+	// summary written before identities were persisted carries none.
+	RegionKeys  []string        `json:"region_keys,omitempty"`
+	Verdicts    []string        `json:"verdicts,omitempty"`
+	TraceID     int64           `json:"trace_id,omitempty"`
+	Events      int             `json:"telemetry_events"`
+	Telemetry   *TelemetryStats `json:"telemetry,omitempty"`
+	SourceEdits int             `json:"source_edits"`
+	TopFindings []string        `json:"top_findings,omitempty"`
 	// ResidualFindings names the findings with no source location, so the
 	// planner does not plan a cycle for a behavior no edit can remove.
 	ResidualFindings []string `json:"residual_findings,omitempty"`
@@ -2240,6 +2246,7 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
 	summary.DetectionHigh, summary.DetectionMedium = counts.DetectionHigh, counts.DetectionMedium
 	summary.HygieneHigh, summary.HygieneMedium = counts.HygieneHigh, counts.HygieneMedium
 	summary.HygieneStatic, summary.StableTotal = counts.HygieneStatic, counts.StableTotal
+	summary.RegionKeys = renderedRegionKeys(counts.Keys)
 	if run.Telemetry != nil {
 		summary.PayloadKey = run.Telemetry.PayloadKey
 		summary.PayloadTable = run.Telemetry.PayloadTable
@@ -2512,6 +2519,12 @@ type findingCounts struct {
 	HygieneMedium   int
 	HygieneStatic   int
 	StableTotal     int
+	// Keys is the identity set (findingKey) of the attributed memory regions
+	// the detection findings name. Two runs of one artifact report the same
+	// region under a different rule, so the gate needs the identity to tell a
+	// relabelled region from a new one. A summary written before identities
+	// were persisted carries none and the gate falls back to the counts.
+	Keys map[string]struct{}
 }
 
 // countFindings classifies one feedback set. Detection and hygiene are the
@@ -2549,6 +2562,12 @@ func countFindings(findings []Finding) findingCounts {
 		if class != findingContext {
 			counts.StableTotal++
 		}
+		if class == findingDetection && finding.Owner != "" && finding.RegionSize > 0 {
+			if counts.Keys == nil {
+				counts.Keys = make(map[string]struct{})
+			}
+			counts.Keys[findingKey(finding)] = struct{}{}
+		}
 	}
 	return counts
 }
@@ -2573,7 +2592,9 @@ const findingNoiseBand = 10.0
 // the verdict count is unchanged does the weighted finding score decide, and
 // only outside findingNoiseBand, so a material static or hygiene win can
 // outweigh a medium increase while run-to-run drift cannot decide anything.
-// Build-random context never decides a regression.
+// Inside the band, a cycle that adds an attributed region identity the
+// baseline never had is still a regression. Build-random context never decides
+// a regression.
 func findingRegression(previous, current findingCounts) bool {
 	if current.HygieneHigh > previous.HygieneHigh || current.DetectionHigh > previous.DetectionHigh {
 		return true
@@ -2591,7 +2612,62 @@ func findingRegression(previous, current findingCounts) bool {
 	// The sampled score decides only outside the band. A stable-total
 	// tiebreak would defeat it: the total is mostly sampled mediums, so it
 	// moves with them and cannot separate drift from an effect.
-	return sampledFindingScore(previous, current) < -findingNoiseBand
+	if sampledFindingScore(previous, current) < -findingNoiseBand {
+		return true
+	}
+	// Inside the band the region identities decide what the counts cannot: a
+	// cycle that adds a region the baseline did not have is a regression even
+	// when the analyzer above it relabelled or resized others, and one that
+	// only relabels or drops regions while adding none is drift or progress.
+	// A swap (one region replaced by another) is left to the counts above, and
+	// a cycle with no identities on either side falls back to them too.
+	if len(previous.Keys) > 0 && len(current.Keys) > 0 {
+		if added, removed := regionKeyDelta(previous.Keys, current.Keys); added > 0 && removed == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// keySet turns a persisted identity list back into the gate's set form.
+func keySet(keys []string) map[string]struct{} {
+	if len(keys) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		set[key] = struct{}{}
+	}
+	return set
+}
+
+// renderedRegionKeys renders an identity set for the cycle summary.
+func renderedRegionKeys(keys map[string]struct{}) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(keys))
+	for key := range keys {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// regionKeyDelta counts the identities current has that previous lacked and
+// the identities previous had that current lost.
+func regionKeyDelta(previous, current map[string]struct{}) (added, removed int) {
+	for key := range current {
+		if _, ok := previous[key]; !ok {
+			added++
+		}
+	}
+	for key := range previous {
+		if _, ok := current[key]; !ok {
+			removed++
+		}
+	}
+	return added, removed
 }
 
 // deterministicFindingScore weights the counts a rebuild decides: a static
@@ -2791,6 +2867,7 @@ func countsFromSummary(summary cycleSummary, total int) findingCounts {
 		counts.HygieneMedium = summary.HygieneMedium
 		counts.HygieneStatic = summary.HygieneStatic
 		counts.StableTotal = summary.StableTotal
+		counts.Keys = keySet(summary.RegionKeys)
 		return counts
 	}
 	// Older summaries have no class split. Treat their high/medium/static

@@ -552,3 +552,135 @@ func TestRegionSizeClassRoundsToPages(t *testing.T) {
 		t.Fatalf("zero size = 0x%x", got)
 	}
 }
+
+// TestGateKeepsRelabelledRegion pins the cycle 26/27 shape: the same producer
+// region was reported by one analyzer as modified code and the medium count
+// moved by one inside the band. A relabelled region is not a regression.
+func TestGateKeepsRelabelledRegion(t *testing.T) {
+	previous := findingCounts{
+		High: 1, Medium: 7, Static: 2, Total: 16,
+		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
+		StableTotal: 16,
+		Keys:        keySet([]string{"moneta/modified-code|producer inner PICO|0x66000"}),
+	}
+	current := findingCounts{
+		High: 1, Medium: 8, Static: 2, Total: 17,
+		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
+		StableTotal: 17,
+		Keys:        keySet([]string{"moneta/modified-code|loader outer PICO|0x65000"}),
+	}
+	if findingRegression(previous, current) {
+		t.Fatal("a relabelled and resized region was judged on the count drift it caused")
+	}
+}
+
+// TestGateTreatsNewRegionAsRegression keeps the identity check from making the
+// gate blind: a region the baseline never had is a regression even when the
+// weighted score moved by less than the noise band.
+func TestGateTreatsNewRegionAsRegression(t *testing.T) {
+	previous := findingCounts{
+		High: 1, Medium: 7, Static: 2, Total: 16,
+		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
+		StableTotal: 16,
+		Keys:        keySet([]string{"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000"}),
+	}
+	current := findingCounts{
+		High: 1, Medium: 8, Static: 2, Total: 17,
+		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
+		StableTotal: 17,
+		Keys: keySet([]string{
+			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
+			"moneta/modified-code|producer inner PICO|0x66000",
+		}),
+	}
+	if !findingRegression(previous, current) {
+		t.Fatal("a new attributed region was accepted as drift")
+	}
+}
+
+// TestGateSwappedRegionFallsBackToCounts keeps a swap from being decided by
+// identity alone: replacing two regions with one is left to the weighted score.
+func TestGateSwappedRegionFallsBackToCounts(t *testing.T) {
+	previous := findingCounts{
+		DetectionMedium: 7, HygieneMedium: 3, StableTotal: 12,
+		Keys: keySet([]string{
+			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
+			"patriot/private-executable-memory|loader outer PICO|0x64000",
+		}),
+	}
+	current := findingCounts{
+		DetectionMedium: 13, HygieneMedium: 3, StableTotal: 16,
+		Keys: keySet([]string{
+			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x65000",
+		}),
+	}
+	if !findingRegression(previous, current) {
+		t.Fatal("a swap with six more mediums exceeded the band and must regress")
+	}
+	// The same swap with two fewer mediums is progress, not a regression.
+	better := current
+	better.DetectionMedium = 5
+	if findingRegression(previous, better) {
+		t.Fatal("a swap with fewer mediums was a regression")
+	}
+}
+
+// TestSummaryCarriesRegionKeys checks the identity set survives the summary,
+// which is the only path the gate reads a past cycle through.
+func TestSummaryCarriesRegionKeys(t *testing.T) {
+	findings := []Finding{
+		{
+			Stage: StageDynamic, Severity: "medium", Rule: "moneta/modified-code",
+			Indicator: "0x1c100000:0x66000", RegionBase: "1c100000", RegionSize: 0x66000, Owner: "producer inner PICO",
+		},
+		{
+			Stage: StageDynamic, Severity: "medium", Rule: "patriot/private-exec",
+			Indicator: "0x1c900000:0x65000", RegionBase: "1c900000", RegionSize: 0x65000, Owner: "loader outer PICO",
+		},
+		// Unattributed evidence has no stable identity and must not enter the
+		// set, or its base address would churn the gate on every run.
+		{Stage: StageDynamic, Severity: "medium", Rule: "hsb/callstack", Indicator: "thread 1234"},
+	}
+	summary := cycleSummary{}
+	counts := countFindings(findings)
+	summary.RegionKeys = renderedRegionKeys(counts.Keys)
+	want := []string{
+		"moneta/modified-code|producer inner PICO|0x66000",
+		"patriot/private-exec|loader outer PICO|0x65000",
+	}
+	if len(summary.RegionKeys) != len(want) {
+		t.Fatalf("region keys = %v, want %v", summary.RegionKeys, want)
+	}
+	for i, key := range want {
+		if summary.RegionKeys[i] != key {
+			t.Fatalf("region keys[%d] = %q, want %q", i, summary.RegionKeys[i], key)
+		}
+	}
+	if !summary.DetectionClassified {
+		summary.DetectionClassified = true
+	}
+	restored := countsFromSummary(summary, len(findings))
+	if len(restored.Keys) != len(want) {
+		t.Fatalf("restored keys = %v", restored.Keys)
+	}
+	if !findingRegression(
+		findingCounts{DetectionMedium: 6, Keys: keySet([]string{want[0]})},
+		restored,
+	) {
+		t.Fatal("a summary-carried region added on top of the baseline was not a regression")
+	}
+}
+
+// TestGateWithoutIdentitiesKeepsCountBehaviour keeps a resumed loop from an
+// older summary working: no persisted identities means the counts decide.
+func TestGateWithoutIdentitiesKeepsCountBehaviour(t *testing.T) {
+	previous := findingCounts{DetectionMedium: 7, StableTotal: 10}
+	current := findingCounts{DetectionMedium: 8, StableTotal: 11}
+	if findingRegression(previous, current) {
+		t.Fatal("a one-medium drift without identities was a regression")
+	}
+	current.DetectionMedium = 13
+	if !findingRegression(previous, current) {
+		t.Fatal("a six-medium drift without identities was not a regression")
+	}
+}

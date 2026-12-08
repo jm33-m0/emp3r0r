@@ -2142,9 +2142,13 @@ func defenderSummaryIsThreat(event map[string]any) bool {
 	return !ignoredDefenderVerdict(jsonString(event["verdict"]))
 }
 
+// ignoredDefenderVerdict reports whether a RedEdr summary verdict names no
+// detection. Antimalware's cache lookup reports "HIT" when it matched a cached
+// threat and "MISS" when it matched nothing, so a MISS is a scan outcome, not a
+// verdict: lifting it would count an unscanned artifact as a detection.
 func ignoredDefenderVerdict(verdict string) bool {
 	switch strings.ToLower(strings.TrimSpace(verdict)) {
-	case "", "null", "none", "n/a", "unsupported", "false", "0":
+	case "", "null", "none", "n/a", "unsupported", "false", "0", "miss":
 		return true
 	}
 	return false
