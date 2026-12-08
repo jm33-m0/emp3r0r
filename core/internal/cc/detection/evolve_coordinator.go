@@ -1164,9 +1164,12 @@ func (c *coordinator) plannerBrief() string {
 	if agentSource := c.e.agentSourceBrief(); agentSource != "" {
 		b.WriteString(agentSource + "\n")
 	}
-	fmt.Fprintf(&b, "Build options: %s\nProducer options (%s): %s\n",
+	fmt.Fprintf(&b, "Build options requested: %s\nProducer options (%s): %s\n",
 		formatBuildOptions(c.e.buildOptionsSnapshot()), headerOrNone(c.e.activeProducer),
 		formatBuildOptions(c.e.activeProducerOptions()))
+	if effective := c.e.effectiveBuildBrief(); effective != "" {
+		fmt.Fprintf(&b, "Build options effective in the last build: %s\n", effective)
+	}
 	if choices := c.e.buildOptionChoiceBrief(); choices != "" {
 		fmt.Fprintf(&b, "Build option choices: %s\n", choices)
 	}
@@ -1185,6 +1188,7 @@ func (c *coordinator) plannerBrief() string {
 	}
 	fmt.Fprintf(&b, "Cycle budget: %d total; %d used; %d remain\nStages: %s\n",
 		c.e.cfg.Iterations, c.e.usedCycles(), max(0, c.e.cfg.Iterations-c.e.usedCycles()), strings.Join(stageNames(c.e.cfg.Stages), ", "))
+	b.WriteString(priorityBrief() + "\n")
 	fmt.Fprintf(&b, "Baseline: %s\nBaseline failure: %s\n", string(c.baselineJSON), headerOrNone(c.e.baselineFailure))
 	fmt.Fprintf(&b, "Execution gate: %s\nKnowledge cache: %s\n", c.e.executionHint(), c.knowledgeState)
 	if hint := c.e.highRegressionHint(); hint != "" {
@@ -1319,9 +1323,12 @@ func (c *coordinator) editorBrief(plan plannerPlan) string {
 	if agentSource := c.e.agentSourceBrief(); agentSource != "" {
 		b.WriteString(agentSource + "\n")
 	}
-	fmt.Fprintf(&b, "Build options: %s\nProducer options (%s): %s\n",
+	fmt.Fprintf(&b, "Build options requested: %s\nProducer options (%s): %s\n",
 		formatBuildOptions(c.e.buildOptionsSnapshot()), headerOrNone(c.e.activeProducer),
 		formatBuildOptions(c.e.activeProducerOptions()))
+	if effective := c.e.effectiveBuildBrief(); effective != "" {
+		fmt.Fprintf(&b, "Build options effective in the last build: %s\n", effective)
+	}
 	if backlog := c.e.hygieneLines(); len(backlog) > 0 {
 		b.WriteString("Static hygiene backlog (fix with EditSource; pe/checksum and pe/sections are build/source fixes, not BuildOptions):\n")
 		for _, item := range backlog {

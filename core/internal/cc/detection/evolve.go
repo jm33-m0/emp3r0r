@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1259,39 +1260,54 @@ type hygieneFinding struct {
 }
 
 type cycleSummary struct {
-	LoopID              string           `json:"loop_id"`
-	Iteration           int              `json:"iteration"`
-	Attempt             int              `json:"attempt,omitempty"`
-	GlobalIteration     int              `json:"global_iteration,omitempty"`
-	PayloadKey          string           `json:"payload_key"`
-	PayloadTable        string           `json:"payload_table"`
-	RunID               string           `json:"run_id"`
-	SHA256              string           `json:"sha256"`
-	Score               float64          `json:"score"`
-	Level               string           `json:"level,omitempty"`
-	Findings            int              `json:"findings"`
-	HighFindings        int              `json:"high_findings,omitempty"`
-	MediumFindings      int              `json:"medium_findings,omitempty"`
-	StaticFindings      int              `json:"static_findings,omitempty"`
-	DetectionClassified bool             `json:"detection_classified,omitempty"`
-	DetectionHigh       int              `json:"detection_high,omitempty"`
-	DetectionMedium     int              `json:"detection_medium,omitempty"`
-	HygieneHigh         int              `json:"hygiene_high,omitempty"`
-	HygieneMedium       int              `json:"hygiene_medium,omitempty"`
-	HygieneStatic       int              `json:"hygiene_static,omitempty"`
-	StableTotal         int              `json:"stable_total,omitempty"`
-	Verdicts            []string         `json:"verdicts,omitempty"`
-	TraceID             int64            `json:"trace_id,omitempty"`
-	Events              int              `json:"telemetry_events"`
-	Telemetry           *TelemetryStats  `json:"telemetry,omitempty"`
-	SourceEdits         int              `json:"source_edits"`
-	TopFindings         []string         `json:"top_findings,omitempty"`
-	Hygiene             []hygieneFinding `json:"hygiene,omitempty"`
-	BuildTail           []string         `json:"build_tail,omitempty"`
-	Edits               []EditRecord     `json:"edits,omitempty"`
-	Shellcode           string           `json:"shellcode,omitempty"`
-	Producer            string           `json:"producer,omitempty"`
-	ShellcodeGenerated  bool             `json:"shellcode_generated,omitempty"`
+	LoopID              string          `json:"loop_id"`
+	Iteration           int             `json:"iteration"`
+	Attempt             int             `json:"attempt,omitempty"`
+	GlobalIteration     int             `json:"global_iteration,omitempty"`
+	PayloadKey          string          `json:"payload_key"`
+	PayloadTable        string          `json:"payload_table"`
+	RunID               string          `json:"run_id"`
+	SHA256              string          `json:"sha256"`
+	Score               float64         `json:"score"`
+	Level               string          `json:"level,omitempty"`
+	Findings            int             `json:"findings"`
+	HighFindings        int             `json:"high_findings,omitempty"`
+	MediumFindings      int             `json:"medium_findings,omitempty"`
+	StaticFindings      int             `json:"static_findings,omitempty"`
+	DetectionClassified bool            `json:"detection_classified,omitempty"`
+	DetectionHigh       int             `json:"detection_high,omitempty"`
+	DetectionMedium     int             `json:"detection_medium,omitempty"`
+	HygieneHigh         int             `json:"hygiene_high,omitempty"`
+	HygieneMedium       int             `json:"hygiene_medium,omitempty"`
+	HygieneStatic       int             `json:"hygiene_static,omitempty"`
+	StableTotal         int             `json:"stable_total,omitempty"`
+	Verdicts            []string        `json:"verdicts,omitempty"`
+	TraceID             int64           `json:"trace_id,omitempty"`
+	Events              int             `json:"telemetry_events"`
+	Telemetry           *TelemetryStats `json:"telemetry,omitempty"`
+	SourceEdits         int             `json:"source_edits"`
+	TopFindings         []string        `json:"top_findings,omitempty"`
+	// ResidualFindings names the findings with no source location, so the
+	// planner does not plan a cycle for a behavior no edit can remove.
+	ResidualFindings []string `json:"residual_findings,omitempty"`
+	// Evidence is the per-finding view the planner plans from: the analyzer
+	// that reported it, its own rule, the owner the host attributed, and the
+	// concrete region or API the analyzer named.
+	Evidence []string `json:"evidence,omitempty"`
+	// Regions groups the memory-analyzer findings by address range. Two
+	// analyzers that flag the same range are one region to fix, not two
+	// findings; the grouping keeps every analyzer's own rule as evidence.
+	Regions []string `json:"regions,omitempty"`
+	// EffectiveBuild is the loader's own report of what it built, read from
+	// the build log. A requested option can be inert on the loading path, so
+	// the planner must see the effective value, not the requested one.
+	EffectiveBuild     map[string]string `json:"effective_build,omitempty"`
+	Hygiene            []hygieneFinding  `json:"hygiene,omitempty"`
+	BuildTail          []string          `json:"build_tail,omitempty"`
+	Edits              []EditRecord      `json:"edits,omitempty"`
+	Shellcode          string            `json:"shellcode,omitempty"`
+	Producer           string            `json:"producer,omitempty"`
+	ShellcodeGenerated bool              `json:"shellcode_generated,omitempty"`
 	// AgentType and AgentTags record the agent selection that produced the
 	// shellcode. They are restored with the last executing payload so a bad
 	// tag change does not survive an execution-gate rollback.
@@ -1531,6 +1547,8 @@ func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
 		}
 	}
 	feedback := BuildFeedback(run)
+	attributeFindingOwners(feedback.Findings, shellcode)
+	sortFindings(feedback.Findings)
 	if (dynamic || edr) && !run.Executed {
 		return Cycle{}, fmt.Errorf("dynamic or EDR stages were selected but the sandbox did not execute the artifact: %s", runDiagnostics(run))
 	}
@@ -1895,13 +1913,8 @@ func (e *evolver) highRegressionHint() string {
 	return "Static regression: the last cycle added high finding(s) " + strings.Join(summary.NewHighFindings, ", ") + ". Revert that change; a new high is worse than the baseline."
 }
 
-var dynamicRegionPattern = regexp.MustCompile(`(?i)Base:\s*(0x[0-9a-f]+).*?Size:\s*(0x[0-9a-f]+)`)
+var dynamicRegionPattern = regexp.MustCompile(`(?i)Base:\s*(?:0x)?([0-9a-f]{4,16}).*?Size:\s*(?:0x)?([0-9a-f]{1,16})`)
 
-// dynamicRegionSummary attributes medium analyzer regions to the loader's
-// outer PICO or to the producer's inner PICO. Region size is the only stable
-// signal: the outer PICO is the active shellcode, while the masked DLL inside
-// Crystal Palace has a different size. This is host evidence for the planner;
-// it does not claim which source line created the region.
 // earlyTermination reports that the sandbox stopped the payload before the
 // dynamic analyzers could attach. Missing providers in such a trace are a
 // consequence of the early exit, not evidence that the guest instrumentation
@@ -1920,42 +1933,274 @@ func earlyTermination(stats *TelemetryStats) bool {
 	return strings.Contains(status, "early termination") || strings.Contains(status, "not started")
 }
 
-func dynamicRegionSummary(feedback Feedback, shellcode string) []string {
-	shellcodeSize := int64(0)
-	if info, err := os.Stat(strings.TrimSpace(shellcode)); err == nil {
-		shellcodeSize = info.Size()
+// attributeFindingOwners labels memory-analyzer regions with the payload
+// component that owns them. Ownership is decided by the analyzer's own region
+// size against the active shellcode: a page-rounded match is the loader's
+// outer PICO; any other executable region is inside the producer's PICO. The
+// label is host attribution of analyzer evidence, not a new finding.
+func attributeFindingOwners(findings []Finding, shellcode string) {
+	size := activeShellcodeSize(shellcode)
+	for i := range findings {
+		finding := &findings[i]
+		if finding.RegionSize <= 0 || finding.Owner != "" {
+			continue
+		}
+		rule := strings.ToLower(finding.Rule)
+		if !strings.HasPrefix(rule, "moneta/") && !strings.HasPrefix(rule, "patriot/") && !strings.HasPrefix(rule, "pe_sieve/") {
+			continue
+		}
+		owner := "producer inner PICO"
+		if size > 0 && finding.RegionSize >= size && finding.RegionSize <= size+0x2000 {
+			owner = "loader outer PICO"
+		}
+		finding.Owner = owner
+		finding.Detail = strings.TrimSpace(fmt.Sprintf(
+			"%s; host attribution: %s (region 0x%x, active shellcode %d B)",
+			finding.Detail, owner, finding.RegionSize, size))
 	}
+	// A PE-sieve dump names the region base but not its size. Attribute the
+	// dump to the owner the memory analyzers already assigned to that base in
+	// this trace, so one analyzed region is not counted twice with two owners.
+	// index the analyzer regions as ranges, so a dump inside a region another
+	// analyzer called private is attributed even when that exact base was not
+	// itself reported as an abnormal page.
+	type ownedRange struct {
+		base, size uint64
+		owner      string
+	}
+	var owned []ownedRange
+	for i := range findings {
+		finding := findings[i]
+		if finding.RegionBase == "" || finding.Owner == "" || finding.RegionSize <= 0 {
+			continue
+		}
+		value, err := strconv.ParseUint(finding.RegionBase, 16, 64)
+		if err != nil {
+			continue
+		}
+		owned = append(owned, ownedRange{base: value, size: uint64(finding.RegionSize), owner: finding.Owner})
+	}
+	ownerOfAddress := func(address uint64) string {
+		for _, r := range owned {
+			if address >= r.base && address < r.base+r.size {
+				return r.owner
+			}
+		}
+		return ""
+	}
+	detailBase := regexp.MustCompile(`0x([0-9a-fA-F]{6,16})`)
+	for i := range findings {
+		finding := &findings[i]
+		if finding.Owner != "" || !strings.HasPrefix(strings.ToLower(finding.Rule), "pe_sieve/") {
+			continue
+		}
+		for _, match := range detailBase.FindAllStringSubmatch(finding.Detail, -1) {
+			value, err := strconv.ParseUint(match[1], 16, 64)
+			if err != nil {
+				continue
+			}
+			owner := ownerOfAddress(value)
+			if owner == "" {
+				continue
+			}
+			finding.Owner = owner
+			finding.Detail = strings.TrimSpace(fmt.Sprintf(
+				"%s; host attribution: %s (dump base 0x%x falls in another analyzer's attributed region)",
+				finding.Detail, owner, value))
+			break
+		}
+	}
+}
+
+func activeShellcodeSize(path string) int64 {
+	info, err := os.Stat(strings.TrimSpace(path))
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// dynamicRegionSummary attributes medium analyzer regions to the loader's
+// outer PICO or to the producer's inner PICO. Region size is the only stable
+// signal: the outer PICO is the active shellcode, while the masked DLL inside
+// Crystal Palace has a different size. This is host evidence for the planner;
+// it does not claim which source line created the region.
+func dynamicRegionSummary(feedback Feedback, shellcode string) []string {
+	shellcodeSize := activeShellcodeSize(shellcode)
 	seen := map[string]bool{}
 	var out []string
 	for _, finding := range feedback.Findings {
 		if !strings.EqualFold(strings.TrimSpace(finding.Severity), "medium") {
 			continue
 		}
-		match := dynamicRegionPattern.FindStringSubmatch(finding.Indicator + " " + finding.Detail)
-		if match == nil {
+		base, size := finding.RegionBase, finding.RegionSize
+		if size == 0 {
+			match := dynamicRegionPattern.FindStringSubmatch(finding.Indicator + " " + finding.Detail)
+			if match == nil {
+				continue
+			}
+			base = strings.TrimPrefix(strings.ToLower(match[1]), "0x")
+			size = parseHexRegion(match[2])
+		}
+		if size <= 0 {
 			continue
 		}
-		base, hexSize := match[1], match[2]
-		size, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(hexSize), "0x"), 16, 64)
-		if err != nil || size == 0 {
-			continue
+		owner := finding.Owner
+		if owner == "" {
+			if shellcodeSize > 0 && size >= shellcodeSize && size <= shellcodeSize+0x2000 {
+				owner = "loader outer PICO"
+			} else {
+				owner = "producer inner PICO"
+			}
 		}
-		owner := "producer PICO (size does not match the active shellcode)"
-		if shellcodeSize > 0 && size >= uint64(shellcodeSize) && size <= uint64(shellcodeSize)+0x2000 {
-			owner = "loader outer PICO (size matches the active shellcode)"
-		}
-		key := base + ":" + hexSize
+		key := finding.Rule + "|" + base + "|" + fmt.Sprintf("%x", size)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, fmt.Sprintf("%s size=%s (%d B) tool=%s: %s",
-			sanitizeLine(base), sanitizeLine(hexSize), size, sanitizeLine(finding.Tool), owner))
+		rule := finding.Rule
+		if rule == "" {
+			rule = "unclassified analyzer finding"
+		}
+		out = append(out, fmt.Sprintf("0x%s size=0x%x (%d B) tool=%s rule=%s owner=%s",
+			sanitizeLine(base), size, size, sanitizeLine(finding.Tool), sanitizeLine(rule), owner))
 		if len(out) == 8 {
 			break
 		}
 	}
 	return out
+}
+
+// effectiveBuildOptions reads the loader's own build summary from its build
+// log. The values are the ones the build actually used: a requested option can
+// be inert on the selected loading path, and telling the planner the requested
+// value instead of the effective one sends it to fix an option that never
+// applied.
+func effectiveBuildOptions(buildLog string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(buildLog, "\n") {
+		trimmed := strings.TrimSpace(line)
+		key, value, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		switch key {
+		case "format", "process", "inject", "stage", "smw", "verify":
+		default:
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		out[key] = clipUTF8(sanitizeLine(value), 120)
+	}
+	return out
+}
+
+// effectiveBuildBrief reports what the last build actually used. A requested
+// option that the selected loading path ignores must be visible before the
+// editor plans a change around it.
+func (e *evolver) effectiveBuildBrief() string {
+	if e == nil || e.last == nil {
+		return ""
+	}
+	var summary cycleSummary
+	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil || len(summary.EffectiveBuild) == 0 {
+		return ""
+	}
+	return formatBuildOptions(summary.EffectiveBuild)
+}
+
+// regionSummary collapses the memory analyzers' findings into address ranges.
+// Moneta, Patriot, pe-sieve, and HSB can all describe the same page, and one
+// source change affects that whole page: the planner needs one plan item per
+// range, with every analyzer's own rule attached as evidence.
+func regionSummary(findings []Finding) []string {
+	type region struct {
+		base, size uint64
+		owner      string
+		rules      []string
+		tools      []string
+	}
+	var regions []*region
+	find := func(base uint64) *region {
+		for _, existing := range regions {
+			if base >= existing.base && (existing.size == 0 || base < existing.base+existing.size) {
+				return existing
+			}
+		}
+		return nil
+	}
+	for _, finding := range findings {
+		if finding.RegionBase == "" {
+			continue
+		}
+		base, err := strconv.ParseUint(finding.RegionBase, 16, 64)
+		if err != nil {
+			continue
+		}
+		target := find(base)
+		if target == nil {
+			target = &region{base: base, size: uint64(finding.RegionSize), owner: finding.Owner}
+			regions = append(regions, target)
+		}
+		if target.size == 0 && finding.RegionSize > 0 {
+			target.size = uint64(finding.RegionSize)
+		}
+		if target.owner == "" && finding.Owner != "" {
+			target.owner = finding.Owner
+		}
+		target.rules = appendUnique(target.rules, finding.Rule)
+		target.tools = appendUnique(target.tools, finding.Tool)
+	}
+	sort.SliceStable(regions, func(i, j int) bool { return regions[i].base < regions[j].base })
+	var out []string
+	for _, r := range regions {
+		if len(out) >= 6 {
+			break
+		}
+		owner := r.owner
+		if owner == "" {
+			owner = "unattributed"
+		}
+		out = append(out, fmt.Sprintf("0x%x+0x%x owner=%s analyzers=%s rules=%s",
+			r.base, r.size, owner, strings.Join(r.tools, ","), strings.Join(r.rules, ",")))
+	}
+	return out
+}
+
+// evidenceLine is one finding rendered for the planner: severity, the
+// analyzer and its own rule, the owner the host attributed, the indicator,
+// and the top source file when the finding maps to module source. It never
+// invents a path or a rule the analyzer did not report.
+func evidenceLine(finding Finding) string {
+	rule := sanitizeLine(firstNonEmpty(finding.Rule, "unclassified"))
+	tool := sanitizeLine(firstNonEmpty(finding.Tool, "unknown"))
+	if !strings.HasPrefix(rule, tool+"/") {
+		rule = tool + "/" + rule
+	}
+	parts := []string{sanitizeLine(finding.Severity), rule}
+	if finding.Owner != "" {
+		parts = append(parts, "owner="+finding.Owner)
+	}
+	if finding.RegionBase != "" {
+		if finding.RegionSize > 0 {
+			parts = append(parts, fmt.Sprintf("region=0x%s+0x%x", finding.RegionBase, finding.RegionSize))
+		} else {
+			parts = append(parts, "region=0x"+finding.RegionBase)
+		}
+	}
+	parts = append(parts, "\""+sanitizeLine(clipUTF8(finding.Indicator, 160))+"\"")
+	if len(finding.Sources) > 0 {
+		source := finding.Sources[0]
+		parts = append(parts, fmt.Sprintf("source=%s:%d", source.File, source.Line))
+	}
+	if finding.Detail != "" {
+		parts = append(parts, "detail="+sanitizeLine(clipUTF8(finding.Detail, 240)))
+	}
+	return strings.Join(parts, " ")
 }
 
 // verdictFindings returns the sandbox's named verdicts. Windows uses Defender
@@ -2030,7 +2275,25 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
 			break
 		}
 	}
+	for _, finding := range feedback.Findings {
+		if len(summary.Evidence) >= 10 {
+			break
+		}
+		summary.Evidence = append(summary.Evidence, evidenceLine(finding))
+	}
+	for _, finding := range feedback.Findings {
+		if len(summary.ResidualFindings) >= 6 {
+			break
+		}
+		if actionableFinding(finding) || classifyFinding(finding) == findingContext {
+			continue
+		}
+		summary.ResidualFindings = append(summary.ResidualFindings,
+			clipUTF8(fmt.Sprintf("%s %s", sanitizeLine(finding.Rule), sanitizeLine(finding.Indicator)), 240))
+	}
+	summary.Regions = regionSummary(feedback.Findings)
 	summary.Hygiene = hygieneSummary(feedback.Findings)
+	summary.EffectiveBuild = effectiveBuildOptions(buildLog)
 	lines := strings.Split(strings.TrimSpace(buildLog), "\n")
 	if len(lines) > 15 {
 		lines = lines[len(lines)-15:]
@@ -2898,6 +3161,19 @@ func (e *evolver) dossier() string {
 		if len(summary.TopFindings) > 0 {
 			fmt.Fprintf(&b, "  top: %s\n", strings.Join(limitStrings(summary.TopFindings, 4), " | "))
 		}
+		if len(summary.EffectiveBuild) > 0 {
+			fmt.Fprintf(&b, "  built: %s\n", formatBuildOptions(summary.EffectiveBuild))
+		}
+		if len(summary.Regions) > 0 {
+			fmt.Fprintf(&b, "  regions: %s\n", strings.Join(summary.Regions, "; "))
+		}
+		if len(summary.Evidence) > 0 {
+			fmt.Fprintf(&b, "  evidence: %s\n", strings.Join(limitStrings(summary.Evidence, 6), "; "))
+		}
+		if len(summary.ResidualFindings) > 0 {
+			fmt.Fprintf(&b, "  residual (no source location; not fixable by an edit): %s\n",
+				strings.Join(limitStrings(summary.ResidualFindings, 4), " | "))
+		}
 		if len(summary.KBRefs) > 0 {
 			fmt.Fprintf(&b, "  kb: %s\n", strings.Join(limitStrings(summary.KBRefs, 4), ", "))
 		}
@@ -3018,6 +3294,15 @@ func actionableFinding(finding Finding) bool {
 	}
 	if finding.Rule == "defender/verdict" {
 		return true
+	}
+	// An analyzer region attributed to the loader or the producer is
+	// plannable even without a literal source line: the owner decides the
+	// edit. The attribution is analyzer evidence, not a new detection.
+	if finding.Owner != "" {
+		switch finding.Severity {
+		case "critical", "high", "medium":
+			return true
+		}
 	}
 	if finding.Stage == StageTelemetry && actionableTelemetryRule(finding.Rule) {
 		switch finding.Severity {
@@ -3867,8 +4152,15 @@ func feedbackSummary(feedback Feedback, runID, payloadKey string, edits []EditRe
 		}
 		row := map[string]any{
 			"severity":  sanitizeLine(finding.Severity),
+			"tool":      sanitizeLine(finding.Tool),
 			"rule":      sanitizeLine(finding.Rule),
 			"indicator": sanitizeLine(finding.Indicator),
+		}
+		if finding.Owner != "" {
+			row["owner"] = finding.Owner
+		}
+		if finding.RegionSize > 0 {
+			row["region"] = fmt.Sprintf("0x%s+0x%x", finding.RegionBase, finding.RegionSize)
 		}
 		if finding.Detail != "" {
 			row["detail"] = clipUTF8(sanitizeLine(finding.Detail), 300)

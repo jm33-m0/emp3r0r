@@ -273,7 +273,7 @@ func TestDynamicRegionSummaryAttributesOuterAndProducer(t *testing.T) {
 	if !strings.Contains(regions[0], "loader outer PICO") {
 		t.Fatalf("outer region not attributed: %v", regions)
 	}
-	if !strings.Contains(regions[1], "producer PICO") {
+	if !strings.Contains(regions[1], "producer inner PICO") {
 		t.Fatalf("producer region not attributed: %v", regions)
 	}
 }

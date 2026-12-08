@@ -10,7 +10,7 @@ import (
 // addLinuxFindings derives the Linux-specific actionable findings from Tracee
 // events and Falco alerts. The Windows rules below it stay in place: a trace
 // has one platform and the queries are disjoint.
-func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add func(severity, rule, indicator, detail string)) {
+func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add func(severity, rule, indicator, detail string) *Finding) {
 	// Falco is the stable, named rule surface. A rule hit is actionable even
 	// if the underlying Tracee event is also present.
 	falco, err := t.rows(ctx, `SELECT event, severity, pid, path, image, command, attrs FROM events

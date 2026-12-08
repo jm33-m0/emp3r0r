@@ -265,6 +265,26 @@ var methodologyEntries = []methodologyEntry{
 		Verification: "the rebuilt PICO is active, the loader reaches it, and the expected agent checks in",
 	},
 	{
+		ID:       "memory-scanner-evasion",
+		Title:    "Placing execution so memory scanners stop calling it unbacked",
+		Tags:     []string{"moneta", "patriot", "pe-sieve", "pe_sieve", "hsb", "hollows_hunter", "unbacked", "private", "rx", "callstack", "section", "smw", "spoof"},
+		Scenario: "A memory scanner reports the payload's execution as a private, unbacked, or abnormal executable region, or as a callstack that runs through private or non-executable pages.",
+		Steps: []string{
+			"Read the analyzer's own rule and region: moneta names the state (Mapped/Private) and the annotation, patriot names base/protection/size, pe-sieve counts implanted regions and dumps their bases, and hsb names the thread whose callstack was abnormal.",
+			"Use the host owner attribution: a region matching the active shellcode is the loader's outer PICO, so the loader's execution strategy owns it; an unmatched executable region is inside the producer PICO, so the producer owns it.",
+			"For an outer-PICO region, change the loader's execution path, not the producer: file- or section-backed mapping replaces a private allocate, and executing from an already-mapped image page removes a fresh private RX region.",
+			"For a producer region, change the producer: a section view for the nested image, or the producer's own evasive surface such as Crystal Palace link_options, changes the layout the scanner classified.",
+			"Callstack findings are about where the thread's frames live, not the API it called: address-space or call-stack spoofing must be active at the point the flagged thread runs, and an option that is inert on the current loading path will not change the callstack.",
+			"Verify with the same analyzer: the region or callstack finding must be absent in the next trace while execution stays verified.",
+		},
+		Constraints: []string{
+			"Trade a classified region only for a better class: a private RX moved into a pagefile section is still mapped executable memory, so predict the scanner's actual label, not the absence of any finding.",
+			"One edit cannot remove a loader region and a producer region; plan per owner.",
+			"Scanner text is evidence, not a source location; use the owner and the mechanism catalog to choose the edit.",
+		},
+		Verification: "the analyzer's region or callstack finding is gone in a verified trace, or the residual states the analyzer's own label for the remaining region",
+	},
+	{
 		ID:       "no-comparable-baseline",
 		Title:    "No comparable verified baseline",
 		Tags:     []string{"baseline", "verified", "restore", "comparison"},

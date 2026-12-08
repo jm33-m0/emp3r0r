@@ -120,6 +120,208 @@ func TestTelemetryImportsRedEdrAndFinds(t *testing.T) {
 	}
 }
 
+func TestFindingsResolveLoadedDllInventoryThroughSystemPaths(t *testing.T) {
+	db := openTestTelemetry(t)
+	fixture := `[
+ {"type":"meta","func":"init","trace_id":7,"version":"1.0","event_time":134382680038271379},
+ {"type":"process_query","func":"peb","pid":500,"parent_pid":4,
+  "image_path":"C:\\LitterBox\\Uploads\\sample.exe","event_time":134382680109164370},
+ {"type":"process_query","func":"loaded_dll","pid":500,"dlls":[
+   {"addr":140700746121216,"name":"C:\\LitterBox\\Uploads\\sample.exe","size":573440},
+   {"addr":140728571265024,"name":"NSI.dll","size":32768},
+   {"addr":140728528011264,"name":"helper.dll","size":4096}],"event_time":134382680120000000},
+ {"type":"kernel","func":"image_load","pid":500,
+  "name":"\\Device\\HarddiskVolume3\\Windows\\System32\\nsi.dll","event_time":134382680130000000}
+]`
+	trace, err := db.Import(context.Background(), []byte(fixture), ImportOptions{RunID: "loop-fix", Module: "loader_windows"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := db.Findings(context.Background(), trace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helper *Finding
+	for i := range findings {
+		finding := &findings[i]
+		if finding.Rule != "telemetry/user-module" {
+			continue
+		}
+		switch {
+		case strings.EqualFold(finding.Indicator, "nsi.dll"):
+			t.Fatalf("System32 module reported as a user-writable load: %+v", *finding)
+		case strings.EqualFold(finding.Indicator, "helper.dll"):
+			helper = finding
+		}
+	}
+	if helper == nil {
+		t.Fatalf("unresolved bare module was not reported: %+v", findings)
+	}
+	if !strings.Contains(helper.Detail, "bare name") {
+		t.Fatalf("detail does not state the evidence: %q", helper.Detail)
+	}
+}
+
+func TestDynamicStagesKeepAnalyzerOwnRulesAndEvidence(t *testing.T) {
+	peSieve := `{"findings":{"implanted_shc":4,"total_scanned":40,"raw_output":
+"PID: 5868\n[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_5868\\22d3c870000.shc as VIRTUAL\n[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_5868\\7ff4adb61000.shc as VIRTUAL\n---\nSUMMARY: \n\nTotal scanned:      40\nImplanted:          4\n---\n"}}`
+	moneta := `{"findings":{"raw_output":
+"sample.exe : 5868 : x64 : C:\\LitterBox\\Uploads\\sample.exe\n  0x0000022D3C870000:0x00063000   | Mapped   | Page File\n    0x0000022D3C870000:0x00063000 | RX       | 0x00000000 | Abnormal mapped executable memory\n  0x00007FF4ADB60000:0x00063000   | Private\n    0x00007FF4ADB61000:0x00046000 | RX       | 0x00000000 | Abnormal private executable memory\n"}}`
+	patriot := `{"findings":{"findings":[{"details":"Elevated unbacked execute at Base: 0000022d3c870000, Protection: 00000020, Size: 0x00063000","level":"suspect","type":"elevatedUnbackedExecute","pid":5868,"parsed_details":{"base":"0000022d3c870000","protection":"00000020","size":"00063000","size_decimal":405504,"protection_flags":["PAGE_EXECUTE_READ"]}}]}}`
+	hsb := `{"findings":{"detections":[{"findings":[{"description":"Callstack contains private memory regions","severity":"MID","type":"Abnormal Page in Callstack","pid":5868,"thread_id":5144,"raw_message":"Thread 5144 | Abnormal Page in Callstack"}]}]}}`
+	raw := json.RawMessage(`{"analysis_metadata":{"early_termination":false},"hsb":` + hsb + `,"moneta":` + moneta + `,"patriot":` + patriot + `,"pe_sieve":` + peSieve + `,"process_output":{"had_output":false}}`)
+	findings := parseDynamicResults(raw)
+	byRule := map[string]Finding{}
+	for _, finding := range findings {
+		byRule[finding.Rule] = finding
+	}
+	for _, want := range []string{"hsb/abnormal-page-in-callstack", "patriot/elevated-unbacked-execute", "pe_sieve/implanted-shc", "moneta/abnormal-mapped-executable-memory", "moneta/abnormal-private-executable-memory"} {
+		if _, ok := byRule[want]; !ok {
+			t.Fatalf("missing analyzer rule %q in %v", want, byRule)
+		}
+	}
+	if got := byRule["patriot/elevated-unbacked-execute"]; got.RegionSize != 405504 || got.RegionBase != "0000022d3c870000" {
+		t.Fatalf("patriot region evidence = %+v", got)
+	}
+	// One finding per dumped region: each dump is a separate address the
+	// planner must be able to attribute.
+	if len(byRule) < 5 || byRule["pe_sieve/implanted-shc"].RegionBase == "" {
+		t.Fatalf("pe-sieve dumps not reported per region: %+v", byRule)
+	}
+	if got := byRule["hsb/abnormal-page-in-callstack"]; got.Tool != "hsb" || !strings.Contains(got.Detail, "thread=5144") {
+		t.Fatalf("hsb evidence = %+v", got)
+	}
+}
+
+func TestAnalyzerSummaryIsContextNotADetection(t *testing.T) {
+	findings := []Finding{
+		{Stage: StageTelemetry, Severity: "medium", Rule: "analyzer/dynamic/moneta", Indicator: "dynamic/moneta"},
+		{Stage: StageTelemetry, Severity: "medium", Rule: "moneta/abnormal-private-executable-memory", Indicator: "0x1000:0x1000 Abnormal private executable memory"},
+	}
+	counts := countFindings(findings)
+	if counts.DetectionMedium != 1 {
+		t.Fatalf("detection medium = %d, want only the analyzer's own finding: %+v", counts.DetectionMedium, counts)
+	}
+	if classifyFinding(findings[0]) != findingContext {
+		t.Fatal("an analyzer aggregate row was counted as a detection")
+	}
+}
+
+func TestOwnerAttributionMakesRegionPlannable(t *testing.T) {
+	dir := t.TempDir()
+	shellcode := filepath.Join(dir, "pico.bin")
+	if err := os.WriteFile(shellcode, make([]byte, 0x62000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	findings := []Finding{
+		{Stage: StageDynamic, Tool: "moneta", Rule: "moneta/abnormal-mapped-executable-memory", Severity: "medium", Indicator: "outer", RegionBase: "22d3c870000", RegionSize: 0x63000},
+		{Stage: StageDynamic, Tool: "moneta", Rule: "moneta/abnormal-private-executable-memory", Severity: "medium", Indicator: "inner", RegionBase: "7ff4adb61000", RegionSize: 0x46000},
+	}
+	attributeFindingOwners(findings, shellcode)
+	if findings[0].Owner != "loader outer PICO" || findings[1].Owner != "producer inner PICO" {
+		t.Fatalf("owners = %q / %q", findings[0].Owner, findings[1].Owner)
+	}
+	if !actionableFinding(findings[0]) || !actionableFinding(findings[1]) {
+		t.Fatal("an owner-attributed region is not plannable")
+	}
+	line := evidenceLine(findings[0])
+	if !strings.Contains(line, "owner=loader outer PICO") || !strings.Contains(line, "moneta/abnormal-mapped-executable-memory") {
+		t.Fatalf("evidence line = %q", line)
+	}
+}
+
+func TestEffectiveBuildOptionsReadsLoaderSummary(t *testing.T) {
+	log := `[+] staged_loader build:
+    shellcode: /tmp/pico.bin (401345 bytes)
+    arch:      x64
+    format:    exe
+    process:   dllhost.exe
+    inject:    self
+    stage:     none (plain in-process runner)
+    smw:       n/a (minimal)
+    verify:    5000 ms
+`
+	got := effectiveBuildOptions(log)
+	want := map[string]string{
+		"format": "exe", "process": "dllhost.exe", "inject": "self",
+		"stage": "none (plain in-process runner)", "smw": "n/a (minimal)", "verify": "5000 ms",
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("%s = %q, want %q (all: %v)", key, got[key], value, got)
+		}
+	}
+	if _, ok := got["shellcode"]; ok {
+		t.Fatalf("host-set path leaked into effective options: %v", got)
+	}
+}
+
+func TestEvidenceLineCarriesAnalyzerProvenance(t *testing.T) {
+	finding := Finding{
+		Stage: StageDynamic, Tool: "patriot", Rule: "patriot/elevated-unbacked-execute",
+		Severity: "medium", Indicator: "Elevated unbacked execute at Base: 0000022d3c870000",
+		Owner: "loader outer PICO", RegionBase: "22d3c870000", RegionSize: 0x63000,
+		Sources: []SourceLocation{{File: "selfload.c", Line: 412}},
+	}
+	line := evidenceLine(finding)
+	for _, want := range []string{"patriot/elevated-unbacked-execute", "owner=loader outer PICO", "region=0x22d3c870000+0x63000", "selfload.c:412"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("evidence line missing %q: %q", want, line)
+		}
+	}
+}
+
+func TestFindingsKeepCaptureProvenanceAndPriority(t *testing.T) {
+	dir := t.TempDir()
+	shellcode := filepath.Join(dir, "pico.bin")
+	if err := os.WriteFile(shellcode, make([]byte, 0x62000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := Run{
+		ID: "loader_windows-prov", Plan: Plan{ModuleDir: dir},
+		Telemetry: &TelemetryRun{TraceID: 127, Findings: []Finding{
+			{Stage: StageTelemetry, Severity: "medium", Rule: "analyzer/dynamic/moneta", Indicator: "dynamic/moneta"},
+			{Stage: StageTelemetry, Severity: "medium", Rule: "telemetry/user-module", Indicator: "helper.dll"},
+		}},
+		Stages: []StageResult{{Kind: StageDynamic, Tool: "moneta", Status: "completed", Raw: json.RawMessage(`{"moneta":{"findings":{"raw_output":
+"  0x00007FF4ADB60000:0x00063000   | Private\n    0x00007FF4ADB61000:0x00046000 | RX       | 0x00000000 | Abnormal private executable memory\n"}}}`)}},
+	}
+	fb := BuildFeedback(run)
+	attributeFindingOwners(fb.Findings, shellcode)
+	sortFindings(fb.Findings)
+	var analyzer, rededr, region *Finding
+	for i := range fb.Findings {
+		switch fb.Findings[i].Rule {
+		case "analyzer/dynamic/moneta":
+			analyzer = &fb.Findings[i]
+		case "telemetry/user-module":
+			rededr = &fb.Findings[i]
+		case "moneta/abnormal-private-executable-memory":
+			region = &fb.Findings[i]
+		}
+	}
+	if analyzer == nil || analyzer.Source != "litterbox" {
+		t.Fatalf("analyzer source = %+v", analyzer)
+	}
+	if analyzer.Provenance == "" || !strings.Contains(analyzer.Provenance, "trace=127") {
+		t.Fatalf("analyzer provenance = %q", analyzer.Provenance)
+	}
+	if rededr == nil || rededr.Source != "rededr" {
+		t.Fatalf("RedEdr source = %+v", rededr)
+	}
+	if region == nil || region.Owner != "producer inner PICO" || region.Source != "litterbox" {
+		t.Fatalf("region finding = %+v", region)
+	}
+	// The evidenced region outranks an unattributed analyzer aggregate, and
+	// the aggregate is context rather than a detection.
+	if fb.Findings[0].Rule != "moneta/abnormal-private-executable-memory" {
+		t.Fatalf("finding order = %v", fb.Findings)
+	}
+	if findingPriority(*analyzer) >= findingPriority(*region) {
+		t.Fatalf("aggregate priority %d is not below region priority %d", findingPriority(*analyzer), findingPriority(*region))
+	}
+}
+
 func TestTelemetryRejectsWriteQueries(t *testing.T) {
 	db := openTestTelemetry(t)
 	for _, statement := range []string{
