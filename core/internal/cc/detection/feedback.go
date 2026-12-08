@@ -46,6 +46,26 @@ type Finding struct {
 	Detail    string           `json:"detail,omitempty"`
 	Executes  bool             `json:"executes"`
 	Sources   []SourceLocation `json:"sources,omitempty"`
+	// RegionBase and RegionSize carry a memory analyzer's own region evidence.
+	// They are set only from the analyzer result, never inferred from text a
+	// later stage rewrote.
+	RegionBase string `json:"region_base,omitempty"`
+	RegionSize int64  `json:"region_size,omitempty"`
+	// Owner names the payload component responsible for an attributed region:
+	// the loader's outer PICO or the producer's inner PICO. It is host
+	// attribution of analyzer evidence, not a new finding.
+	Owner string `json:"owner,omitempty"`
+	// Source is the capture that reported the finding: "rededr" for an event,
+	// "litterbox" for an analyzer result. Every finding has one; the harness
+	// does not create findings of its own.
+	Source string `json:"source,omitempty"`
+	// SeveritySource records who chose the severity: "analyzer" when the
+	// analyzer stated a level, "host" when it reported a detection without
+	// one. A host default is not the analyzer's judgement.
+	SeveritySource string `json:"severity_source,omitempty"`
+	// Provenance names the exact result the finding came from, so a reviewer
+	// can reproduce it: capture, analyzer, and trace or run id.
+	Provenance string `json:"provenance,omitempty"`
 	// SourceHint is an internal search string for build-level findings whose
 	// indicator does not appear verbatim in the module source, such as a PE
 	// checksum. It is never serialized.
@@ -81,13 +101,14 @@ func classifyFinding(finding Finding) findingClass {
 			rule == "telemetry/coverage",
 			rule == "telemetry/attribution":
 			return findingContext
-		case strings.HasPrefix(rule, "analyzer/static/"), rule == "analyzer/info":
-			return findingHygiene
-		case strings.HasPrefix(rule, "analyzer/dynamic/"), strings.HasPrefix(rule, "telemetry/"):
-			return findingDetection
-		default:
-			return findingDetection
+		case strings.HasPrefix(rule, "analyzer/"):
+			// The analyzer summary only says the analyzer ran and what
+			// severity it reported. The analyzer's own findings, parsed from
+			// its result block, carry the rule and evidence; counting the
+			// summary as a detection made a permanent, unremovable finding.
+			return findingContext
 		}
+		return findingDetection
 	}
 	return findingDetection
 }
@@ -158,8 +179,13 @@ func BuildFeedback(run Run) Feedback {
 			if finding.Signal == "noise" || finding.Signal == "baseline" {
 				continue
 			}
-			finding.Stage = StageTelemetry
-			finding.Tool = "telemetry"
+			if finding.Stage == "" {
+				finding.Stage = StageTelemetry
+			}
+			if finding.Tool == "" {
+				finding.Tool = "telemetry"
+			}
+			finding.Provenance = provenanceOf(finding, run)
 			finding.Executes = true
 			addFinding(&fb, finding, locator.locate)
 		}
@@ -183,7 +209,14 @@ func BuildFeedback(run Run) Feedback {
 				finding.Executes = stage.Executes
 				addFinding(&fb, finding, locator.locate)
 			}
-		case StageDynamic, StageEDR:
+		case StageDynamic:
+			for _, finding := range parseDynamicResults(stage.Raw) {
+				finding.Stage = StageDynamic
+				finding.Executes = true
+				finding.Provenance = provenanceOf(finding, run)
+				addFinding(&fb, finding, locator.locate)
+			}
+		case StageEDR:
 			for _, finding := range parseGeneric(stage.Raw, stage.Kind) {
 				finding.Tool = stage.Tool
 				finding.Executes = true
@@ -209,16 +242,111 @@ func BuildFeedback(run Run) Feedback {
 		fb.Notes = append(fb.Notes, "feedback is partial; pending stages are listed")
 	}
 	fb.Findings = dedupeFindings(fb.Findings)
-	fb.SourceEdits = dedupeEdits(fb.SourceEdits)
-	sort.SliceStable(fb.Findings, func(i, j int) bool {
-		ri := severityRank(fb.Findings[i].Severity)
-		rj := severityRank(fb.Findings[j].Severity)
-		if ri != rj {
-			return ri < rj
+	for i := range fb.Findings {
+		finding := &fb.Findings[i]
+		if finding.Source == "" {
+			finding.Source = captureSource(*finding)
 		}
-		return fb.Findings[i].Indicator < fb.Findings[j].Indicator
-	})
+		if finding.Provenance == "" {
+			finding.Provenance = provenanceOf(*finding, run)
+		}
+	}
+	fb.SourceEdits = dedupeEdits(fb.SourceEdits)
+	sortFindings(fb.Findings)
 	return fb
+}
+
+// captureSource names the capture that reported a finding. Analyzer rows come
+// from the LitterBox result bundle; RedEdr behavior comes from its event
+// stream. The harness never invents a capture.
+func captureSource(finding Finding) string {
+	if strings.HasPrefix(strings.ToLower(finding.Rule), "analyzer/") {
+		return "litterbox"
+	}
+	if finding.Stage == StageTelemetry {
+		return "rededr"
+	}
+	return "litterbox"
+}
+
+// provenanceOf records the capture and the exact result a finding came from.
+// A finding is never authored here: the string names the source capture and
+// the analyzer or event rule that reported it, plus the run and trace ids, so
+// the same finding can be traced back in SQLite.
+func provenanceOf(finding Finding, run Run) string {
+	source := finding.Source
+	if source == "" {
+		source = "litterbox"
+	}
+	parts := []string{"source=" + source, "run=" + clip(sanitizeLine(run.ID), 80)}
+	if run.Telemetry != nil && run.Telemetry.TraceID != 0 {
+		parts = append(parts, fmt.Sprintf("trace=%d", run.Telemetry.TraceID))
+	}
+	if finding.Tool != "" {
+		parts = append(parts, "analyzer="+finding.Tool)
+	}
+	if finding.Rule != "" {
+		parts = append(parts, "rule="+finding.Rule)
+	}
+	return strings.Join(parts, " ")
+}
+
+// sortFindings puts the findings a cycle can act on first: severity, then
+// whether the host can attribute the finding to an owner or source, then the
+// stable rule and indicator. An unattributed analyzer summary never displaces
+// an evidenced finding.
+func sortFindings(findings []Finding) {
+	sort.SliceStable(findings, func(i, j int) bool {
+		a, b := findings[i], findings[j]
+		if pa, pb := findingPriority(a), findingPriority(b); pa != pb {
+			return pa > pb
+		}
+		if wa, wb := severityRank(a.Severity), severityRank(b.Severity); wa != wb {
+			return wa < wb
+		}
+		if aa, ab := actionableFinding(a), actionableFinding(b); aa != ab {
+			return aa
+		}
+		if a.Tool != b.Tool {
+			return a.Tool < b.Tool
+		}
+		if a.Rule != b.Rule {
+			return a.Rule < b.Rule
+		}
+		return a.Indicator < b.Indicator
+	})
+}
+
+// findingPriority is the host's ranking of what to work on first. It is fixed
+// policy, not the model's choice: a real verdict outranks an attributed
+// behavior, which outranks a source-mapped static finding, which outranks an
+// unattributed analyzer summary. `priorityBrief` names the order for the
+// planner so it can see the ranking the list is sorted by.
+func findingPriority(finding Finding) int {
+	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	switch {
+	case rule == "defender/verdict" || finding.Signal == "verdict":
+		return 5
+	case finding.Severity == "critical" || finding.Severity == "high":
+		return 4
+	case finding.Owner != "":
+		return 3
+	case finding.Stage == StageTelemetry && actionableTelemetryRule(rule):
+		return 3
+	case len(finding.Sources) > 0:
+		return 2
+	case strings.HasPrefix(rule, "analyzer/"):
+		return 0
+	}
+	return 1
+}
+
+// priorityBrief is the fixed ranking the finding list is sorted by.
+func priorityBrief() string {
+	return "Finding priority (fixed, highest first): 1) a real Defender verdict; " +
+		"2) a high or critical detection; 3) a medium finding the host can act on (attributed region owner, " +
+		"actionable telemetry rule, or source mapping); 4) any other medium with a source location; " +
+		"5) unattributed analyzer text; 0) analyzer result summaries, which only report that an analyzer ran."
 }
 
 // telemetrySourceHint points a RedEdr behavioral finding at the loader API

@@ -482,12 +482,13 @@ The deterministic findings cover every category, including cross-process
 ETW-TI writes/protects/suspends, self-modifying memory, kernel and ntdll hooks,
 audit API calls, child processes, user-writable images and modules, file
 writes, network flows, Defender verdicts, and sandbox analyzers that report
-high or medium findings (`rule = analyzer/<analyzer>`). The findings are materialized in
+high or medium findings. Every finding comes from the sandbox result or the RedEdr event stream; the harness creates no findings of its own, and each row carries `source` (`rededr` or `litterbox`), `severity_source` (`analyzer` or `host`), and `provenance` (run, trace, capture, analyzer, rule) so it can be traced back in SQLite. Moneta, Patriot, pe-sieve, and HSB are parsed per analyzer: the rule is the analyzer's own type or annotation (for example `moneta/abnormal-private-executable-memory`, `patriot/elevated-unbacked-execute`, `pe_sieve/implanted-shc`, `hsb/abnormal-page-in-callstack`), and the indicator and detail keep the region base, size, protection, pid, thread, and the analyzer's raw line. The aggregate row `analyzer/<analyzer>` is only a result summary; it is classified as context and never counted as a detection. Findings are ordered by a fixed priority: a real verdict, then high/critical, then an actionable medium (attributed region owner, actionable telemetry rule, or source mapping), then other sourced mediums, then unattributed analyzer text. Memory-analyzer regions are attributed to `loader outer PICO` or `producer inner PICO` by comparing the analyzer's region size with the active shellcode, and the worker brief lists those regions grouped by address range so two analyzers flagging the same pages are one plan item, not two. The findings are materialized in
 the `findings` table. The loop treats a behavioral RedEdr finding (cross-process write/protect, thread suspend, remote thread, child process, or audited handle access) as actionable even when no literal source line matches; analyzer summaries still require a source match or a real verdict, and unmatched analyzer findings remain residuals. Analyzer status and errors are
 recorded in `traces.coverage.analyzers` and surface as `coverage.missing`
 entries, so a failed scan is never reported as a clean cycle. A zero verdict
 count is not treated as safe; actionable high/medium findings remain until the
 cycle budget is exhausted, with inherent items recorded as residuals.
+RedEdr's loaded-DLL query reports module names without a directory. A bare name is resolved through the same trace's image events, so a System32 module is not reported as a user-writable load; an unresolved bare name states that evidence in its detail instead of claiming a path. The worker brief lists findings with no source location as residuals, so a cycle is not spent on behavior no edit can remove.
 
 Schema:
 

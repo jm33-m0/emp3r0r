@@ -257,6 +257,25 @@ func TestSummarizeCycleTopFindingsExcludeContext(t *testing.T) {
 	}
 }
 
+func TestSummarizeCycleSeparatesResidualFindings(t *testing.T) {
+	summary := summarizeCycle("loop", 1, Run{ID: "run"}, Feedback{Findings: []Finding{
+		{Stage: StageTelemetry, Tool: "telemetry", Severity: "medium", Rule: "telemetry/user-module", Indicator: "helper.dll"},
+		{Stage: StageTelemetry, Tool: "telemetry", Severity: "medium", Rule: "telemetry/map-view", Indicator: "MapViewOfFile"},
+		{Stage: StageTelemetry, Tool: "telemetry", Severity: "medium", Rule: "analyzer/dynamic/hsb", Indicator: "dynamic/hsb"},
+	}}, "", hypothesis{Mechanism: "agent"}, "agent.bin", "crystal_pack", executionVerified, nil, 0, false)
+	// The analyzer aggregate row is context, and the telemetry rule with a
+	// known source hint is actionable; only the unattributable module load is
+	// a residual.
+	if len(summary.ResidualFindings) != 1 || !strings.Contains(summary.ResidualFindings[0], "user-module") {
+		t.Fatalf("residual findings = %+v, want only the unattributable module load", summary.ResidualFindings)
+	}
+	for _, residual := range summary.ResidualFindings {
+		if strings.Contains(residual, "map-view") || strings.Contains(residual, "analyzer/dynamic/hsb") {
+			t.Fatalf("an actionable or context finding was marked residual: %+v", summary.ResidualFindings)
+		}
+	}
+}
+
 func TestReportDoesNotClaimNoStaticWhenStaticExists(t *testing.T) {
 	summary, err := json.Marshal(cycleSummary{
 		Execution:      executionVerified,

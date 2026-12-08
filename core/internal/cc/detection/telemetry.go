@@ -893,6 +893,16 @@ func sandboxAnalysisEvents(results SandboxResults, source string) []telemetryEve
 	return events
 }
 
+// parsedAnalyzer reports whether this package reads the analyzer's own
+// findings from its result block, so the aggregate row is only context.
+func parsedAnalyzer(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "hsb", "moneta", "patriot", "pe_sieve", "pe-sieve":
+		return true
+	}
+	return false
+}
+
 // analyzerMetadataKeys are result-block keys that carry run status rather than
 // analyzer output.
 var analyzerMetadataKeys = map[string]bool{
@@ -1041,12 +1051,18 @@ func analyzerDetectionKey(key string) bool {
 // analyzerSignal reports whether one value under a finding container or a
 // detection-named key is an actual detection. Negative text such as "none" or
 // "clean" is not a detection, and an array of matches counts while an empty
-// one does not.
+// one does not. A string only counts under a detection-named key: analyzer
+// blocks are full of descriptive strings (file paths, process names, scan
+// notes), and counting those made every analyzer report a finding on every
+// run, including a clean scan.
 func analyzerSignal(node any, key string) bool {
 	switch typed := node.(type) {
 	case bool:
 		return typed
 	case string:
+		if !analyzerDetectionKey(key) {
+			return false
+		}
 		return analyzerMeaningfulString(typed)
 	case json.Number:
 		if !analyzerDetectionKey(key) {
@@ -1303,13 +1319,13 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 	payloadImage := metaString(meta, "payload_image")
 	var findings []Finding
 	seenFindings := map[string]struct{}{}
-	addSignal := func(severity, rule, indicator, detail, signal string) {
+	addSignal := func(severity, rule, indicator, detail, signal string) *Finding {
 		if len(findings) >= maxTelemetryFindings {
-			return
+			return nil
 		}
 		key := strings.ToLower(strings.TrimSpace(rule)) + "|" + strings.ToLower(strings.TrimSpace(indicator))
 		if _, ok := seenFindings[key]; ok {
-			return
+			return nil
 		}
 		seenFindings[key] = struct{}{}
 		findings = append(findings, Finding{
@@ -1322,9 +1338,10 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 			Detail:    clipUTF8(sanitizeMultiline(detail), 500),
 			Executes:  true,
 		})
+		return &findings[len(findings)-1]
 	}
-	add := func(severity, rule, indicator, detail string) {
-		addSignal(severity, rule, indicator, detail, "signal")
+	add := func(severity, rule, indicator, detail string) *Finding {
+		return addSignal(severity, rule, indicator, detail, "signal")
 	}
 
 	platform := metaString(meta, "platform")
@@ -1377,8 +1394,14 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 			continue
 		}
 		seenAnalyzer[key] = true
-		add(severity, "analyzer/"+name, name,
-			"LitterBox analyzer "+name+" reported "+severity+" findings")
+		detail := "LitterBox analyzer " + name + " reported " + severity + " findings; this row is the analyzer result summary, not a per-finding rule"
+		if parsedAnalyzer(name) {
+			detail += "; the analyzer's own findings are imported separately with its rule and region evidence"
+		}
+		if finding := addSignal(severity, "analyzer/"+name, name, detail, "info"); finding != nil {
+			finding.Source = "litterbox"
+			finding.SeveritySource = "analyzer"
+		}
 	}
 
 	// ETW-TI memory operations that the capture could not attribute to the
@@ -1528,6 +1551,14 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 	if err != nil {
 		return nil, err
 	}
+	// RedEdr's loaded_dll inventory reports bare module names while kernel
+	// image events carry the resolved path. Resolve an inventory name through
+	// this trace's system paths first: a System32 DLL must not read as a
+	// user-writable load just because its inventory entry has no directory.
+	systemModules, err := t.systemModuleBasenames(ctx, traceID)
+	if err != nil {
+		return nil, err
+	}
 	seenImages := map[string]struct{}{}
 	signalImages := 0
 	for _, row := range images {
@@ -1535,11 +1566,16 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 		if sameWindowsPath(image, payloadImage) || isSystemImage(image) {
 			continue
 		}
+		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
+		if !strings.ContainsAny(image, `\/`) {
+			if _, ok := systemModules[moduleBaseName(image)]; ok {
+				continue
+			}
+		}
 		if _, ok := seenImages[strings.ToLower(image)]; ok {
 			continue
 		}
 		seenImages[strings.ToLower(image)] = struct{}{}
-		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
 		rule := "telemetry/user-image"
 		if row.string("category") == "module" {
 			rule = "telemetry/user-module"
@@ -1547,6 +1583,10 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 		severity := "medium"
 		signal := "signal"
 		detail := "payload loaded an image from a user-writable path: " + image
+		if !strings.ContainsAny(image, `\/`) {
+			detail = fmt.Sprintf("payload loaded module %s by bare name (%s); no system-path image was recorded for it",
+				base, firstNonEmpty(row.string("event"), "module inventory"))
+		}
 		if isAmbientImage(image, row.string("payload_role"), row.string("stack")) {
 			severity = "info"
 			signal = "noise"
@@ -1875,6 +1915,31 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 		return nil, err
 	}
 	return findings, nil
+}
+
+// systemModuleBasenames returns the module names this trace proved were loaded
+// from a system path. It backs the bare-name resolution for RedEdr's
+// loaded_dll inventory, whose entries have no directory.
+func (t *TelemetryDB) systemModuleBasenames(ctx context.Context, traceID int64) (map[string]struct{}, error) {
+	rows, err := t.rows(ctx, `SELECT DISTINCT image FROM events
+		WHERE trace_pk = ? AND category IN ('image', 'module') AND image <> ''`, traceID)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		image := row.string("image")
+		if isSystemImage(image) {
+			names[moduleBaseName(image)] = struct{}{}
+		}
+	}
+	return names, nil
+}
+
+// moduleBaseName is the lowercase file name of a Windows or Linux image path.
+func moduleBaseName(image string) string {
+	base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
+	return strings.ToLower(base)
 }
 
 type telemetryRow map[string]any

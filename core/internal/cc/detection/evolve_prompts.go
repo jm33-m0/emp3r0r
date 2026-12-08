@@ -21,7 +21,12 @@ const dataPolicyPrompt = `Data policy:
 - The sandbox result bundle contains file info, static YARA/CheckPlz/Stringnalyzer,
   dynamic RedEdr/Moneta/pe-sieve/HollowsHunter/HSB/Patriot/Blender/YARA/CheckPlz,
   HolyGrail, and every EDR profile. Analyzer output is a type='analysis' event
-  with the analyzer JSON in attrs; its finding rule is analyzer/<analyzer>.
+  with the analyzer JSON in attrs; the aggregate row named analyzer/<analyzer>
+  only reports that the analyzer ran and at what severity. The analyzer's own
+  findings are imported with the analyzer's rule and evidence, for example
+  hsb/abnormal-page-in-callstack, moneta/abnormal-mapped-executable-memory,
+  patriot/elevatedunbackedexecute, and pe_sieve/implanted-shc. Plan from those,
+  not from the aggregate row.
 - Attribution columns matter: actor_pid performed the operation, pid is the
   subject, target_pid is the target or child, payload_role says whether the
   event belongs to the payload, a child, the payload as a target, a Defender
@@ -36,20 +41,25 @@ const dataPolicyPrompt = `Data policy:
   actions. Unattributed ETW-TI memory operations are also emitted as
   low-severity telemetry/unattributed-etwti findings; inspect their protection,
   size, and pid sequence before dismissing them.
-- An actionable finding is one with a source location (finding.Sources is not
-  empty) or a real defender verdict. A finding with no source location cannot
-  be fixed by editing this module; report it as a residual with evidence.
+- An actionable finding is one the host can attribute: it has a source
+  location (finding.Sources), a host-attributed owner (owner=loader outer PICO
+  or owner=producer inner PICO), or is a real defender verdict. A finding with
+  neither cannot be fixed by editing this module; report it as a residual with
+  the analyzer evidence that produced it. Never invent a finding, a rule, or a
+  path: use the analyzer's own rule and the region, API, or event it named.
   High static findings (.rdata entropy, checksum) and analyzer matches on the
   embedded shellcode are actionable when the producer can change the container
   or encoding. Prefer a container change (overlay, resource, or section move)
   over padding. Base64/hex or compression is allowed when the loader decodes it
   and the cycle still checks in; record the size increase and any new finding.
   Do not add random padding or zero-fill only to dilute entropy.
-- A dynamic analyzer finding with no source location is not actionable until
-  attributed. Use the brief's Dynamic regions: a region matching the active
-  shellcode is the loader's outer PICO; an unmatched executable region is
-  inside the producer PICO. If both are present, one edit cannot remove both;
-  plan per owner or a producer-swap that covers both.
+- Memory-analyzer findings carry the analyzer's region evidence and the host's
+  owner attribution. A region matching the active shellcode is the loader's
+  outer PICO; an unmatched executable region is inside the producer PICO. If
+  both are present, one edit cannot remove both; plan per owner or a
+  producer-swap that covers both. Changing the producer's link_options or the
+  loader's smw/inject affects exactly the regions that owner created, so match
+  the option to the owner instead of restarting the same mechanism.
 - If coverage.missing is not empty, or an analyzer reports a scan error or early
   termination, name the gap and do not treat the cycle as clean.`
 
@@ -59,8 +69,8 @@ const knowledgePrompt = `Knowledge base:
 - Methodology entries are the harness playbooks: offline-after-baseline,
   instrumentation-changed, agent-not-checking-in, packed-payload-entropy,
   static-high-regression, pe-checksum, producer-agent-compatibility, build-failure,
-  build-option-tuning, crystal-palace-link-options, no-comparable-baseline, and
-  mechanism-<name> contracts. Read the entry that matches the current scenario
+  build-option-tuning, crystal-palace-link-options, memory-scanner-evasion,
+  no-comparable-baseline, and mechanism-<name> contracts. Read the entry that matches the current scenario
   before choosing a mechanism or editing source.
 - External notebooks (maldev, edrdev, redteam, amsi, staticanalysis,
   vulndrivers, crystalstardust, com, lsass, defender, mynotebook) hold technique
