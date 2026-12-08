@@ -3,6 +3,7 @@ package detection
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -391,7 +392,7 @@ func parseHexRegion(value string) int64 {
 		return 0
 	}
 	parsed, err := strconv.ParseUint(value, 16, 64)
-	if err != nil {
+	if err != nil || parsed > math.MaxInt64 {
 		return 0
 	}
 	return int64(parsed)
