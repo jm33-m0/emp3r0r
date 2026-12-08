@@ -258,8 +258,27 @@ func (l *Loop) Compare(runID string) (*Comparison, error) {
 	return comparison, nil
 }
 
+// findingKey is a finding's identity across runs. A memory-analyzer region is
+// keyed by the rule, the component that owns it, and its page-rounded size,
+// never by its base address: the loader and the producer are reloaded at a
+// fresh address on every run, so an address key reports the same region as one
+// resolved finding and one new finding in the same comparison.
 func findingKey(finding Finding) string {
+	if finding.Owner != "" && finding.RegionSize > 0 {
+		return fmt.Sprintf("%s|%s|0x%x", finding.Rule, finding.Owner, regionSizeClass(finding.RegionSize))
+	}
 	return finding.Rule + "|" + finding.Indicator
+}
+
+// regionSizeClass rounds a region size to whole pages. The analyzers report
+// the committed size, which is already page-aligned; rounding keeps a stray
+// unaligned size from splitting one region into two identities.
+func regionSizeClass(size int64) int64 {
+	const page = 0x1000
+	if size <= 0 {
+		return 0
+	}
+	return (size + page - 1) &^ (page - 1)
 }
 
 func findingKeys(findings []Finding) map[string]struct{} {
