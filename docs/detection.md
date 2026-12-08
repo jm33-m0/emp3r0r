@@ -101,11 +101,12 @@ indicators. Keep the module contract described in
 `loader_windows` (default) or `stager_linux`. The platform is derived from the
 module; `--module-dir` defaults to the installed module path.
 
-For `loader_windows` the loop builds a real Go Windows agent artifact and, when
+For `loader_windows` the loop builds a real Windows agent artifact and, when
 `--shellcode` is omitted, wraps it with one of the installed producer modules.
-`auto` builds a `windows_executable` agent and wraps it with `donut`;
-`--agent-type windows_dll` builds a DLL agent, wrapped with `crystal_pack`
+`auto` builds a `windows_dll` agent and wraps it with `crystal_pack`
 (Crystal Palace PICO) when that module can link on this host, otherwise with
+`donut` (which also accepts a DLL). Pass `--agent-type windows_executable` to
+build an EXE; `crystal_pack` accepts only a DLL, so an EXE is wrapped with
 `donut`. Agent generation and single-UUID verification use the console's
 existing C2 connection.
 
@@ -152,7 +153,7 @@ The loop then runs:
    rotation. The host enforces the rotation: before a cycle would reuse the
    active shellcode or UUID, it builds a new agent, wraps it with the active
    producer, forgets the previous UUID, and deletes the superseded agent
-   executable and shellcode. The model may still call `GenerateAgent` and then
+   executable and shellcode. The model may still call `BuildBeacon` and then
    `BuildShellcode` to choose the agent type, wrapper, or options explicitly.
    Producer build options, including Crystal Palace `link_options`, persist for the active producer and are reused when the host rotates the agent.
    `CleanupAgent` is the explicit cleanup tool. Loop logs, reports, the
@@ -199,11 +200,11 @@ The loop runs three independent Norma sessions, each with its own system prompt,
 
 | Worker | Responsibility | Tools it cannot use |
 | --- | --- | --- |
-| planner | Chooses one mechanism, one prediction, and the next worker. Returns one of `test`, `debug`, or `stop`. | `EditSource`, `SourceWrite`, `SourceMultiEdit`, `SourceDelete`, `SourceMove`, `BuildOptions`, `DetectionCycle`, `BuildShellcode`, `GuestSSH` |
+| planner | Chooses one mechanism, its technique, one prediction, and the next worker. Returns one of `test`, `debug`, or `stop`. | `EditSource`, `SourceWrite`, `SourceMultiEdit`, `SourceDelete`, `SourceMove`, `BuildOptions`, `DetectionCycle`, `BuildShellcode`, `GuestSSH` |
 | editor | Applies every source/producer edit a change needs, rebuilds the agent or shellcode, then runs exactly one `DetectionCycle`. | `GuestSSH`, `AgentStatus`, `RunModule` |
 | debugger | Inspects the guest over SSH when a payload did not execute or its agent did not check in. Files a source-level brief when the cause is in the module. | `EditSource`, `SourceWrite`, `SourceMultiEdit`, `SourceDelete`, `SourceMove`, `BuildOptions`, `DetectionCycle`, `BuildShellcode`, `RevertToPayload` |
 
-The editor may make as many source edits as the change needs. `SourceTree` maps a directory with bounded depth and hides `vendor`, `node_modules`, VCS, and build directories; `include_vendor` reveals the vendor tree. `EditSource` replaces one exact string (`replace_all` for repeated text) or creates a file whose parent directory already exists. `SourceMultiEdit` applies several replacements to one file atomically. `SourceWrite` creates or replaces a whole file and creates missing parent directories. `SourceMove` renames or moves a file, recording the create and delete atomically. `SourceDelete` removes a file and records its content for restoration. `SourceRead` on a directory returns its entries, and `SourceSearch` with a directory `path` searches only that subtree. The host rejects any edit that introduces `memfd_create`: a memfd is a named kernel object and an explicit detection signal. The limit is one detonation per plan, and the host ends the editor session as soon as `DetectionCycle` returns. The planner re-plans after every completed cycle, so each hypothesis has its own mechanism and prediction. With `--debugger-policy cycle`, an offline cycle goes to the guest debugger before the editor does further analysis; with `final` (the default), the host restores the last clean verified baseline and reserves the debugger for the stop decision. Worker prompts and outputs are stored in `loop_workers`; full feedback, builds, and telemetry stay in the existing tables.
+The editor may make as many source edits as the change needs. `SourceTree` maps a directory with bounded depth and hides `vendor`, `node_modules`, VCS, and build directories; `include_vendor` reveals the vendor tree. `EditSource` replaces one exact string (`replace_all` for repeated text) or creates a file whose parent directory already exists. `SourceMultiEdit` applies several replacements to one file atomically. `SourceWrite` creates or replaces a whole file and creates missing parent directories. `SourceMove` renames or moves a file, recording the create and delete atomically. `SourceDelete` removes a file and records its content for restoration. `SourceRead` on a directory returns its entries, and `SourceSearch` with a directory `path` searches only that subtree. The host rejects any edit that introduces `memfd_create`: a memfd is a named kernel object and an explicit detection signal. The limit is one detonation per plan, and the host ends the editor session as soon as `DetectionCycle` returns. The planner re-plans after every completed cycle, so each hypothesis has its own mechanism, technique, and prediction. With `--debugger-policy cycle`, an offline cycle goes to the guest debugger before the editor does further analysis; with `final` (the default), the host restores the last clean verified baseline and reserves the debugger for the stop decision. Worker prompts and outputs are stored in `loop_workers`; full feedback, builds, and telemetry stay in the existing tables.
 
 Each worker step keeps one Norma session across deadline retries, empty answers, and provider failures, so a forced answer continues from the evidence already read instead of re-reading the dossier. The host enforces the worker contract: a planner that stops without a JSON plan is sent back in the same session, an editor that stops without `DetectionCycle` is sent back with the remaining edit, and a debugger that stops without its JSON object is sent back with the required schema. After 12 planner or 24 editor read-only calls the worker loses its read tools until it acts; `--planner-read-budget` and `--editor-read-budget` override that, and a negative value disables it. The debugger has no total tool cap by default; `--debugger-tool-budget` sets one. Mutation, build, and detonation tools are never blocked by the read budget. The host also forces the required output at the decision window and at `MaxTurns`.
 
@@ -215,9 +216,9 @@ Old read-only detection tool results (`SourceTree`, `SourceRead`, `SourceSearch`
 
 ### Build options
 
-For `stager_linux`, `BuildOptions` changes the stager's declared transport, unpacker, sleep mask, dynload mode, hash style, ECH, and supervision options. The host fills `agent-pic` and fixes `format=executable`, because PenguinBox executes the ELF directly. Agent behavior is changed in the writable C agent root (`--agent-source-dir`, default the sibling `c_agent`); call `GenerateAgent` after those edits to build a fresh `linux_so`, then `BuildShellcode producer=malasada input=<artifact_path>` to produce the PIC with a new UUID. For `loader_windows`, the same flag selects the editable Go agent root; the default is the sibling `go_agent`, and `GenerateAgent` compiles it on demand. The malasada module is editable like donut, so the loop can change its ELF patching or compression when telemetry points at the wrapper.
+For `stager_linux`, `BuildOptions` changes the stager's declared transport, unpacker, sleep mask, dynload mode, hash style, ECH, and supervision options. The host fills `agent-pic` and fixes `format=executable`, because PenguinBox executes the ELF directly. Agent behavior is changed in the writable C agent root (`--agent-source-dir`, default the sibling `c_agent`); call `BuildBeacon` after those edits to build a fresh `linux_so`, then `BuildShellcode producer=malasada` to produce the PIC with a new UUID. For `loader_windows`, the same flag selects the editable Go agent root; the default is the sibling `go_agent`, and `BuildBeacon` compiles it on demand. The malasada module is editable like donut, so the loop can change its ELF patching or compression when telemetry points at the wrapper.
 
-A Linux cycle uses the mechanisms `stager`, `agent`, `producer`, `build-flags`, `static-hygiene`, or `other`. The producer mechanism edits the editable malasada source; `BuildShellcode producer=malasada input=<artifact_path>` rebuilds it. The debugger has `AgentStatus`, `CleanupAgent`, and `GuestSSH` for the PenguinBox guest over bash; `RunModule` and the Windows BOF path are absent.
+A Linux cycle uses the mechanisms `stager`, `agent`, `producer`, `build-flags`, `static-hygiene`, or `other`. The producer mechanism edits the editable malasada source; `BuildShellcode producer=malasada` rebuilds it. The debugger has `AgentStatus`, `CleanupAgent`, and `GuestSSH` for the PenguinBox guest over bash; `RunModule` and the Windows BOF path are absent.
 
 `BuildOptions` lists the payload module's declared build options, sets them, or resets them to the module default. The editor can change `format`, `inject`, `process`, `process-args`, `smw`, `verify-ms`, and `key` for `loader_windows`; the host fills `shellcode`, `output`, and `arch`. A build-option change is a complete change for `DetectionCycle`, so it does not need a source edit, and the effective values are recorded in every cycle summary. The execution gate and `RevertToPayload` restore the last executing build options with the source and shellcode. For a producer, `BuildShellcode` options persist for the active producer and are reused on agent rotation; `BuildOptions module=crystal_pack` persists them without rebuilding. `crystal_pack` also accepts `link_options`, which applies Crystal Palace BTF transforms to both PICOs.
 
@@ -300,35 +301,24 @@ otherwise. `BuildShellcode`:
 
 - validates options against the module's `config.json` (unknown, internal, and
   out-of-choice values are rejected);
-- fills the input from the agent executable next to `--shellcode` unless the
-  model passes one, and requires input and decoy files to live in the operator
-  payload directory;
+- fills the input from the active beacon artifact, so the model cannot point the
+  producer at an arbitrary file, and requires every other path option to live in
+  the operator payload directory;
 - writes the artifact under `<store>/shellcode/<loop>/`;
 - rejects non-regular or oversized output and hashes the result;
 - makes the artifact the shellcode for every later cycle;
 - persists the producer's non-path options for the active producer, so an automatic agent rotation rebuilds the same wrapper instead of the module defaults.
 
+`Pipeline` reports the resolved stages — beacon runtime/kind/source, the active producer and the input kind it accepts, the loader, the carrier, which stages are editable, and the next legal call — so the model does not guess a default or an argument the host can fill. `BuildLoader` rebuilds the loader with the active shellcode and returns the carrier without detonating it, which catches a loader-side build failure before the cycle spends a budget.
+
 `crystal_pack` declares `link_options`, a space-separated list of Crystal Palace BTF transforms (`+optimize`, `+disco`, `+gofirst`, `+mutate`, `+shatter`, `+blockparty`, `+regdance`, `+relax`, `+unwind`). `build.sh` copies both specs into a temporary tree and inserts the selected options before each export, so the inner PICO and the outer loader both receive the linker's transforms without editing `loader.spec` or `pico.spec`. The Makefile and `common.mk` compile flags are correctness fixes and are not an evasion surface.
 
-`GenerateAgent` rebuilds the Go agent itself without wrapping it. It accepts
-`agent_type=windows_executable` or `windows_dll`, `arch=amd64`, and an optional
-`tags` array with the exact Go feature set (for example
-`["with_mesh","with_kcp"]`); omit `tags` to derive them from the operator
-transport and pass `[]` for the slim agent. An explicit set must include the
-tags the configured transport requires; the builder rejects a set that would
-compile without the dialer. The C2 address always comes from
-the operator configuration. The result is the agent EXE/DLL as `artifact_path`
-and the effective `build_tags`. Call
-`BuildShellcode` with `producer=donut input=<artifact_path>`, or with
-`producer=crystal_pack dll=<artifact_path>` for Crystal Palace PICO shellcode;
-the producer output becomes active. `detect_loop --agent-tags` sets the initial
-agent's exact tag set and the set reused by automatic rotation; omit it to
-derive the tags from the operator transport.
+`BuildBeacon` rebuilds the beacon without wrapping it. `runtime` selects `go` or `c`, and `kind` selects `dll`, `exe`, or `so` for the platform; the two axes are independent, and the source tree decides which runtime can build. On Windows the default is `kind=dll`; on Linux it is `kind=so`. `arch=amd64`. For a Go beacon, an optional `tags` array carries the exact feature set (for example `["with_mesh","with_kcp"]`); omit it to derive the tags from the operator transport and pass `[]` for the slim agent. An explicit set must include the tags the configured transport requires. The C2 address, UUID, signature, and output path always come from the operator configuration. The result is the beacon artifact as `artifact_path` plus `runtime`, `kind`, `agent_uuid`, and the effective `build_tags`. Call `BuildShellcode` with only `producer` and its options; the host fills the input from the active beacon artifact. `detect_loop --agent-tags` sets the initial agent's exact tag set and the set reused by automatic rotation.
 
 A producer edit and a producer swap are different mechanisms. `producer` edits
 the current producer's source. `producer-swap` changes the wrapper itself and
-requires `GenerateAgent agent_type=windows_dll` followed by `BuildShellcode
-producer=crystal_pack dll=<artifact_path>`; the host rejects a `producer-swap`
+requires `BuildBeacon kind=dll` followed by `BuildShellcode
+producer=crystal_pack`; the host rejects a `producer-swap`
 cycle when the active producer did not change. `crystal_pack` output is
 exercised by the Crystal-Kit module tests, including a deliberately invalid
 PICO that the DLL loader's crash gate contains; a failed PICO build or load is
@@ -349,10 +339,10 @@ read-only, so the model can trace linked code without being able to edit it.
 The Windows loop also exposes the editable Go agent tree as `go_agent`, next to
 `c_agent`. Use `SourceTree module=go_agent` to map it, then `EditSource`,
 `SourceWrite`, `SourceMultiEdit`, or `SourceDelete module=go_agent` for agent
-transport, syscall, string, anti-debug, or memory behavior; `GenerateAgent`
+transport, syscall, string, anti-debug, or memory behavior; `BuildBeacon`
 rebuilds from that source with the selected feature tags.
 
-If a cycle regresses, `RevertToPayload` replays the inverse of every recorded edit made after the chosen payload and restores the module and producer source, producer options, build options, agent type, and agent tags. `DetectionCycle` records a mechanism label, one falsifiable prediction, the observed result, and the stage set with each cycle. It rejects a cycle when the design key (source, build options, producer options, producer, agent type, and agent tags) is unchanged; fresh shellcode from TOFU rotation alone is not a change. A verified cycle with a missing analyzer is not comparable: it does not replace the finding baseline, and the report marks its coverage incomplete. Detection findings and static hygiene are counted separately: the regression gate treats a new detection or hygiene high as a hard regression, then compares real verdicts, then weighs medium findings and static hygiene so a material static win can outweigh a medium increase, and excludes build-random stringnalyzer and coverage/attribution context from top findings and comparison. The host refuses a third cycle on a mechanism whose last two cycles made no high-finding, static-finding, or verdict progress. `producer-swap` is a distinct mechanism: the host rejects it unless the active shellcode producer changed. The resume dossier carries the recent mechanism, prediction result, tested note, and edit reasons so a fresh agent session does not lose the direction it already tried. The cycle budget spans all attempts of one logical loop; it and the active shellcode are shown in the prompt and in every `DetectionCycle` result. `--iterations` and `--turns` default to 3 and 60; an explicit value is used as-is. `--stages` accepts `static`, `dynamic`, and `edr`; the loop requires at least one executing stage. `EditSource` has no separate per-cycle edit cap; a redesign may use as many edits as the turn budget allows.
+If a cycle regresses, `RevertToPayload` replays the inverse of every recorded edit made after the chosen payload and restores the module and producer source, producer options, build options, agent type, and agent tags. `DetectionCycle` records a mechanism, the concrete technique under it, one falsifiable prediction, the observed result, and the stage set with each cycle. It rejects a cycle when the design key (source, build options, producer options, producer, agent type, and agent tags) is unchanged; fresh shellcode from TOFU rotation alone is not a change. A verified cycle with a missing analyzer is not comparable: it does not replace the finding baseline, and the report marks its coverage incomplete. Detection findings and static hygiene are counted separately: the regression gate treats a new detection or hygiene high as a hard regression, then compares real verdicts, then weighs medium findings and static hygiene so a material static win can outweigh a medium increase, and excludes build-random stringnalyzer and coverage/attribution context from top findings and comparison. A broad mechanism such as `producer` hosts several independent techniques, so the attempt and prediction budgets are counted per mechanism/technique, with a wider total per mechanism, and a cycle must name the technique it tests. `--mechanism-attempts` (default 4; negative disables the cap) counts verified cycles only: an offline or coverage-gapped cycle is an execution repair, and it neither spends the budget nor proves progress. The count resets after a cycle that removes a verdict, reduces the comparable finding set, or closes an analyzer coverage gap, so the budget bounds a stalled streak rather than a mechanism's lifetime. The planner brief carries the attempt ledger (`<mechanism>/<technique> <used>/<budget>`, or `spent`), so the routing decision is visible instead of guessed. When a hypothesis spends its budget the host asks for a different technique or mechanism and, if the planner repeats the spent hypothesis twice, synthesizes the switch itself; the loop stops only when no hypothesis with budget remains. `--prediction-attempts` (default 3; negative disables the cap) is a separate gate over the same verified cycles: a hypothesis whose last graded predictions were all not observed is rejected even when its finding counts moved. `producer-swap` is a distinct mechanism: the host rejects it unless the active shellcode producer changed. The resume dossier carries the recent mechanism, prediction result, tested note, and edit reasons so a fresh agent session does not lose the direction it already tried. The cycle budget spans all attempts of one logical loop; it and the active shellcode are shown in the prompt and in every `DetectionCycle` result. `--iterations` and `--turns` default to 3 and 60; an explicit value is used as-is. `--stages` accepts `static`, `dynamic`, and `edr`; the loop requires at least one executing stage. `EditSource` has no separate per-cycle edit cap; a redesign may use as many edits as the turn budget allows.
 
 ### Reference cache
 
@@ -381,7 +371,7 @@ console it runs as a child process and streams its output to the output pane,
 so the prompt stays responsive; the direct CLI form still waits for the refresh
 to finish.
 
-`--inject` and `--process` seed the initial build options. The editor can change any declared loader build option at runtime with `BuildOptions`, and an empty value leaves the module's own default in control. `--iterations` defaults to 3; the role turn flags default to 24 for the planner and debugger and 60 for the editor. An explicit value is used as-is, and the cycle budget is shown in every worker brief and in every `DetectionCycle` result.
+`--inject` and `--process` seed the initial build options. The editor can change any declared loader build option at runtime with `BuildOptions`, and an empty value leaves the module's own default in control. `--iterations` defaults to 3, `--mechanism-attempts` to 4, and `--prediction-attempts` to 3; the role turn flags default to 24 for the planner and debugger and 60 for the editor. An explicit value is used as-is, and the cycle budget is shown in every worker brief and in every `DetectionCycle` result.
 
 The loop writes one log file under `<workspace>/detection/` and opens a
 separate tmux window tailing it; `emp3r0r.log` is untouched. When verification
