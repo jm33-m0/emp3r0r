@@ -152,7 +152,8 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_src":            StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
 						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux."),
 						"agent_uuid":           StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
-						"agent_type":           StringProp("Agent payload type used for rotation: windows_executable (default), windows_dll, or linux_so."),
+						"agent_type":           StringProp("Beacon artefact kind for rotation: windows_dll (default), windows_executable, or linux_so."),
+						"agent_runtime":        StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
 						"arch":                 StringProp("Agent architecture for rotation. Default amd64."),
 						"agent_glibc":          StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
 						"agent_dynload":        StringProp("Linux C agent dynload mode for rotation: auto (default), libc_dl, or public."),
@@ -170,6 +171,8 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"cache_read_price":     map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_write_price":    map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
 						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
+						"mechanism_attempts":   IntegerProp("Verified cycles allowed on one mechanism/technique without measurable progress before the host requires a different hypothesis. Default 4; negative disables the cap."),
+						"prediction_attempts":  IntegerProp("Consecutive verified cycles allowed on one mechanism/technique whose prediction was not observed. Default 3; negative disables the cap."),
 						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic"}}, "description": "Stages; dynamic is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
 						"format":               StringProp("Windows loader host format: exe, service, or dll. stager_linux always builds an executable."),
@@ -249,6 +252,7 @@ type detectionArgs struct {
 	Shellcode          string    `json:"shellcode"`
 	AgentUUID          string    `json:"agent_uuid"`
 	AgentType          string    `json:"agent_type"`
+	AgentRuntime       string    `json:"agent_runtime"`
 	Arch               string    `json:"arch"`
 	AgentGlibc         string    `json:"agent_glibc"`
 	AgentDynload       string    `json:"agent_dynload"`
@@ -269,6 +273,8 @@ type detectionArgs struct {
 	CacheReadPrice     float64   `json:"cache_read_price"`
 	CacheWritePrice    float64   `json:"cache_write_price"`
 	Iterations         int       `json:"iterations"`
+	MechanismAttempts  int       `json:"mechanism_attempts"`
+	PredictionAttempts int       `json:"prediction_attempts"`
 	Process            string    `json:"process"`
 	Format             string    `json:"format"`
 	Inject             string    `json:"inject"`
@@ -321,30 +327,26 @@ func sameSourcePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(ra), filepath.Clean(rb))
 }
 
-// resolveDetectionAgentSourceDir selects the editable C agent tree. The loop
-// owns the default; an explicit path must be that default.
+// resolveDetectionAgentSourceDir selects the editable beacon source tree. The
+// runtime comes from the source tree (or an explicit operator setting); the
+// platform no longer picks it.
 func resolveDetectionAgentSourceDir(args detectionArgs, moduleDir, platform string) (string, error) {
 	requested := strings.TrimSpace(args.AgentSrc)
-	dir := detection.DefaultAgentSourceDir(moduleDir)
-	if platform == "windows" {
-		dir = detection.DefaultGoAgentSourceDir(moduleDir)
+	plan, err := detection.ResolveBeacon(platform, args.AgentRuntime,
+		detection.BeaconKindFromType(args.AgentType), "", moduleDir)
+	if err != nil {
+		return "", err
 	}
 	if requested != "" {
 		if len(requested) > maxDetectionArtifactPath {
 			return "", fmt.Errorf("agent_src is too long")
 		}
 		requested = detection.ExpandHomePath(requested)
-		if !sameSourcePath(requested, dir) {
-			return "", fmt.Errorf("agent_src must be the default %s agent source", platform)
+		if !sameSourcePath(requested, plan.SourceDir) {
+			return "", fmt.Errorf("agent_src must be the default %s beacon source", platform)
 		}
 	}
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-		if platform == "windows" && requested == "" {
-			return "", nil
-		}
-		return "", fmt.Errorf("%s agent source directory %q is not readable", platform, dir)
-	}
-	return dir, nil
+	return plan.SourceDir, nil
 }
 
 func (a *Actions) detectionPlan(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1066,7 +1068,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		if platform == "linux" {
 			agentType = "linux_so"
 		} else {
-			agentType = "windows_executable"
+			agentType = "windows_dll"
 		}
 	}
 	arch := strings.TrimSpace(args.Arch)
@@ -1092,8 +1094,11 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		Process: args.Process, Format: args.Format, Inject: args.Inject, SMW: args.SMW,
 		ProducerDirs: producers, ReadRoots: readRoots,
 		Stages: args.Stages, Iterations: args.Iterations, Turns: args.Turns, Git: true,
+		MechanismAttempts: args.MechanismAttempts, PredictionAttempts: args.PredictionAttempts,
 		ExpectedAgentUUID: strings.TrimSpace(args.AgentUUID),
-		AgentType:         agentType, AgentArch: arch, AgentCC: strings.TrimSpace(a.DefaultCC),
+		AgentType:         agentType, AgentRuntime: strings.TrimSpace(args.AgentRuntime),
+		AgentKind: detection.BeaconKindFromType(agentType),
+		AgentArch: arch, AgentCC: strings.TrimSpace(a.DefaultCC),
 		AgentGlibc: args.AgentGlibc, AgentDynload: args.AgentDynload, AgentLibc: args.AgentLibc,
 		AgentTags: agentTags,
 		Guest:     guest, Verify: verify, DebuggerPolicy: args.DebuggerPolicy,
@@ -1280,76 +1285,14 @@ func mcpFinalVerify(ctx context.Context, uuid, module string) (string, error) {
 	}
 }
 
-// buildDetectionAgent is the loop's rotation builder. It produces a fresh Go
-// agent and leaves the wrapper to the loop's configured producer.
+// buildDetectionAgent is the loop's rotation builder. The beacon stage
+// decides the runtime and kind; the platform does not.
 func (a *Actions) buildDetectionAgent(opts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
 	a.generateMu.Lock()
 	defer a.generateMu.Unlock()
-	agentCfg := builder.AgentConfig{}
-	if cc := strings.TrimSpace(a.DefaultCC); cc != "" {
-		agentCfg.CCAddress = &cc
-	}
-	agentCfg.BuildTags = opts.BuildTags
-	if opts.Platform == "linux" {
-		libc := strings.TrimSpace(opts.Libc)
-		if libc == "" {
-			libc = "glibc"
-		}
-		glibc := strings.TrimSpace(opts.Glibc)
-		if glibc == "" {
-			glibc = "2.17"
-		}
-		dynload := strings.TrimSpace(opts.Dynload)
-		if dynload == "" {
-			dynload = "auto"
-		}
-		dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
-		providers := builder.CAgentProviders{
-			Format: "so", Arch: opts.Arch, Libc: libc,
-			Glibc: glibc, Dynload: dynload,
-		}
-		agentCfg.IsStager = true
-		res, err := builder.GenerateCAgentWorkflowAt(opts.SourceDir, agentCfg, providers, client.SignAgent)
-		if err != nil {
-			logging.Warningf("detection_loop: signed C agent generation failed (%v); building without a C2 signature", err)
-			res, err = builder.GenerateCAgentWorkflowAt(opts.SourceDir, agentCfg, providers, nil)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if res == nil || strings.TrimSpace(res.OutputFile) == "" {
-			return nil, fmt.Errorf("c agent build produced no artifact")
-		}
-		artifact, err := detection.InspectArtifact(res.OutputFile)
-		if err != nil {
-			return nil, err
-		}
-		built := &detection.AgentBuildResult{
-			ArtifactPath: res.OutputFile,
-			Type:         "linux_so", Arch: opts.Arch, Platform: "linux",
-			AgentUUID: res.AgentUUID, SHA256: artifact.SHA256, Size: artifact.Size,
-		}
-		a.rememberLoopAgent(built.AgentUUID)
-		return built, nil
-	}
-	res, err := builder.GenerateAgentArtifactFromSource(agentCfg, opts.Type, opts.Arch, opts.SourceDir, client.SignAgent)
-	if err != nil {
-		logging.Warningf("detection_loop: signed agent generation failed (%v); building without a C2 signature", err)
-		res, err = builder.GenerateAgentArtifactFromSource(agentCfg, opts.Type, opts.Arch, opts.SourceDir, nil)
-	}
+	built, err := detection.BuildBeaconArtifact(a.DefaultCC, opts, client.SignAgent)
 	if err != nil {
 		return nil, err
-	}
-	if res == nil || strings.TrimSpace(res.OutputFile) == "" {
-		return nil, fmt.Errorf("agent build produced no artifact")
-	}
-	artifact, err := detection.InspectArtifact(res.OutputFile)
-	if err != nil {
-		return nil, err
-	}
-	built := &detection.AgentBuildResult{
-		ArtifactPath: res.OutputFile, Type: opts.Type, Arch: opts.Arch,
-		AgentUUID: res.AgentUUID, SHA256: artifact.SHA256, Size: artifact.Size,
 	}
 	a.rememberLoopAgent(built.AgentUUID)
 	return built, nil

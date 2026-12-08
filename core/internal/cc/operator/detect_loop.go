@@ -58,7 +58,8 @@ loop. For loader_windows it builds a Go Windows agent and wraps it with a
 shellcode producer; for stager_linux it builds the C agent PIC from the editable
 c_agent tree and embeds it in an executable stager. The loop builds the module
 from --module-dir, detonates it in LitterBox (Windows) or PenguinBox (Linux), and
-runs three Norma workers: a planner that chooses one mechanism and prediction,
+runs three Norma workers: a planner that chooses one mechanism, its technique, and
+one prediction,
 an editor that applies every source or producer edit the change needs and
 detonates one cycle, and a debugger that inspects the sandbox when the payload
 did not execute. Agent generation and C2 verification use the console's
@@ -78,10 +79,12 @@ not use the Windows guest-SSH debugger.
 
 --shellcode accepts any x64 position-independent shellcode for loader_windows,
 or the C agent PIC for stager_linux. Without it, the loop generates the matching
-agent. For a Windows EXE it wraps with donut. Pass --agent-type windows_dll to
-build a DLL agent instead; it is wrapped with crystal_pack when the Crystal
-Palace distribution, Java, and its build toolchain are installed, and with donut
-otherwise. A Linux loop always uses --agent-type linux_so. Norma can
+agent. Windows builds a windows_dll agent by default and wraps it with
+crystal_pack when the Crystal Palace distribution, Java, and its build toolchain
+are installed, and with donut otherwise. Donut also wraps a DLL. Pass
+--agent-type windows_executable to build an EXE instead; crystal_pack accepts
+only a DLL, so an EXE uses donut. A Linux loop always uses --agent-type
+linux_so. Norma can
 change the loader, wrapper, injection path, Windows shellcode producer, stager,
 or C agent when telemetry points at that design.
 
@@ -107,6 +110,15 @@ the older behaviour of one pass after every non-executing cycle; off disables
 the debugger. A payload relaunched manually by the debugger does not become a
 verified baseline: the cycle stays offline and is not used for score
 comparisons or source restore.
+
+Each plan names a mechanism and, for a broad mechanism such as producer or
+agent, the concrete technique under it. --mechanism-attempts (default 4) bounds
+the verified cycles one hypothesis may run without a real verdict, high-finding,
+or static-finding improvement; an offline or coverage-gapped cycle is an
+execution repair and does not spend it. A spent budget routes the loop: the
+planner is asked for another hypothesis and, if it repeats the spent one, the
+host synthesizes the switch. --prediction-attempts (default 3) is a separate
+gate over the same verified cycles; negative disables either cap.
 
 The loop records source history in a shadow go-git repository under the
 detection store; no git binary is required. Pass --git=false to disable it.
@@ -155,7 +167,8 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("module-dir", "", "Module source directory (default: the installed module path)")
 	cmd.Flags().String("agent-source-dir", "", "Editable agent source: c_agent for stager_linux, go_agent for loader_windows (default: the platform sibling)")
 	cmd.Flags().String("shellcode", "", "Windows x64 PIC shellcode or the Linux C agent PIC; generated when omitted")
-	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto, windows_executable, windows_dll, or linux_so")
+	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto (windows_dll), windows_dll, windows_executable, or linux_so")
+	cmd.Flags().String("agent-runtime", "auto", "Beacon runtime: auto, go, or c; auto reads the source tree")
 	cmd.Flags().String("arch", "amd64", "Agent architecture")
 	cmd.Flags().String("agent-glibc", "2.17", "Linux C agent oldest glibc ABI: 2.17 or 2.34")
 	cmd.Flags().String("agent-dynload", "auto", "Linux C agent dynload mode: auto, libc_dl, or public")
@@ -164,6 +177,8 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("cc", "", "C2 address for the generated agent; defaults to the configured address and is used verbatim")
 	cmd.Flags().String("sandbox", "", "LitterBox-compatible lab URL; defaults to the platform entry in labs.json")
 	cmd.Flags().Int("iterations", 3, "Maximum detection cycles across attempts, including each baseline")
+	cmd.Flags().Int("mechanism-attempts", 4, "Verified cycles allowed on one mechanism/technique without measurable progress before the host requires a different hypothesis; negative disables the cap")
+	cmd.Flags().Int("prediction-attempts", 3, "Consecutive verified cycles allowed on one mechanism/technique whose prediction was not observed; negative disables the cap")
 	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr")
 	cmd.Flags().String("process", "", "Override the sacrificial process; empty uses the module default")
 	cmd.Flags().String("format", "exe", "Windows loader host format: exe, service, or dll; stager_linux always builds an executable")
@@ -206,6 +221,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("inject", completeFlagValues("apc", "ct", "self"))
 	_ = cmd.RegisterFlagCompletionFunc("format", completeFlagValues("exe", "service", "dll"))
 	_ = cmd.RegisterFlagCompletionFunc("agent-type", completeFlagValues("auto", builder.PayloadTypeWindowsExecutable, builder.PayloadTypeWindowsDLL, "linux_so"))
+	_ = cmd.RegisterFlagCompletionFunc("agent-runtime", completeFlagValues("auto", "go", "c"))
 	_ = cmd.RegisterFlagCompletionFunc("agent-tags", completeFlagValues(builder.AllAgentTags()...))
 	_ = cmd.RegisterFlagCompletionFunc("arch", completeFlagValues("amd64"))
 	_ = cmd.RegisterFlagCompletionFunc("smw", completeFlagValues("on", "off"))
@@ -324,17 +340,16 @@ func detectLoopResumeCmd() *cobra.Command {
 			}
 			opts.Module = strings.ToLower(strings.TrimSpace(opts.Module))
 			opts.Platform = detection.PlatformForModule(opts.Module)
-			if opts.Platform == "linux" {
-				if opts.AgentSourceDir == "" {
-					opts.AgentSourceDir = detection.DefaultAgentSourceDir(opts.ModuleDir)
-				}
-				if abs, absErr := filepath.Abs(opts.AgentSourceDir); absErr == nil {
-					opts.AgentSourceDir = abs
-				}
-				opts.AgentType = "linux_so"
-			} else if opts.AgentType == "" || opts.AgentType == "auto" {
-				opts.AgentType = "windows_executable"
+			plan, planErr := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
+				detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
+			if planErr != nil {
+				logging.Errorf("detect_loop resume: %v", planErr)
+				return
 			}
+			opts.AgentRuntime = plan.Runtime
+			opts.AgentSourceDir = plan.SourceDir
+			opts.AgentType = plan.AgentType()
+			opts.AgentKind = plan.Kind
 			if err := applyDetectLoopLabs(&opts); err != nil {
 				logging.Errorf("detect_loop resume: load labs: %v", err)
 				return
@@ -539,6 +554,8 @@ type detectLoopOptions struct {
 	// uses it to prove that this payload checked in and can run a module.
 	AgentUUID           string
 	AgentType           string
+	AgentRuntime        string
+	AgentKind           string
 	Arch                string
 	AgentGlibc          string
 	AgentDynload        string
@@ -547,6 +564,8 @@ type detectLoopOptions struct {
 	CC                  string
 	Sandbox             string
 	Iterations          int
+	MechanismAttempts   int
+	PredictionAttempts  int
 	Stages              []string
 	Process             string
 	Format              string
@@ -658,6 +677,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.AgentSourceDir, _ = cmd.Flags().GetString("agent-source-dir")
 	opts.Shellcode, _ = cmd.Flags().GetString("shellcode")
 	opts.AgentType, _ = cmd.Flags().GetString("agent-type")
+	opts.AgentRuntime, _ = cmd.Flags().GetString("agent-runtime")
 	opts.Arch, _ = cmd.Flags().GetString("arch")
 	opts.AgentGlibc, _ = cmd.Flags().GetString("agent-glibc")
 	opts.AgentDynload, _ = cmd.Flags().GetString("agent-dynload")
@@ -674,6 +694,8 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.CC, _ = cmd.Flags().GetString("cc")
 	opts.Sandbox, _ = cmd.Flags().GetString("sandbox")
 	opts.Iterations, _ = cmd.Flags().GetInt("iterations")
+	opts.MechanismAttempts, _ = cmd.Flags().GetInt("mechanism-attempts")
+	opts.PredictionAttempts, _ = cmd.Flags().GetInt("prediction-attempts")
 	opts.Stages, _ = cmd.Flags().GetStringSlice("stages")
 	opts.Process, _ = cmd.Flags().GetString("process")
 	opts.Format, _ = cmd.Flags().GetString("format")
@@ -741,25 +763,9 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		logging.Errorf("detect_loop: load labs: %v", err)
 		return
 	}
+	opts.AgentRuntime = strings.ToLower(strings.TrimSpace(opts.AgentRuntime))
 	if opts.AgentType = strings.ToLower(strings.TrimSpace(opts.AgentType)); opts.AgentType == "" {
 		opts.AgentType = "auto"
-	}
-	if opts.Platform == "linux" {
-		switch opts.AgentType {
-		case "auto", "linux_so", "linux_shellcode":
-			opts.AgentType = "linux_so"
-		default:
-			logging.Errorf("detect_loop: stager_linux uses agent type linux_so")
-			return
-		}
-	} else {
-		switch opts.AgentType {
-		case "auto", builder.PayloadTypeWindowsExecutable, builder.PayloadTypeWindowsDLL:
-		default:
-			logging.Errorf("detect_loop: agent type must be auto, %s, or %s",
-				builder.PayloadTypeWindowsExecutable, builder.PayloadTypeWindowsDLL)
-			return
-		}
 	}
 	if opts.Arch != "amd64" {
 		logging.Errorf("detect_loop: this payload is built for amd64; use --arch amd64")
@@ -782,23 +788,21 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		logging.Errorf("detect_loop: module directory %q is not readable", opts.ModuleDir)
 		return
 	}
-	if opts.AgentSourceDir == "" {
-		if opts.Platform == "linux" {
-			opts.AgentSourceDir = detection.DefaultAgentSourceDir(opts.ModuleDir)
-		} else {
-			opts.AgentSourceDir = detection.DefaultGoAgentSourceDir(opts.ModuleDir)
-		}
+	plan, err := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
+		detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
+	if err != nil {
+		logging.Errorf("detect_loop: %v", err)
+		return
 	}
-	opts.AgentSourceDir = detection.ExpandHomePath(opts.AgentSourceDir)
-	if info, err := os.Stat(opts.AgentSourceDir); err != nil || !info.IsDir() {
-		if opts.Platform == "windows" {
-			logging.Warningf("detect_loop: Go agent source %q is not readable; using the installed source or prebuilt stub", opts.AgentSourceDir)
-			opts.AgentSourceDir = ""
-		} else {
-			logging.Errorf("detect_loop: C agent source directory %q is not readable", opts.AgentSourceDir)
-			return
-		}
+	if opts.Platform == "linux" && plan.Kind != builder.BeaconKindSO {
+		logging.Errorf("detect_loop: stager_linux embeds a linux_so beacon; use --agent-type linux_so")
+		return
 	}
+	opts.AgentRuntime = plan.Runtime
+	opts.AgentSourceDir = plan.SourceDir
+	opts.AgentType = plan.AgentType()
+	opts.AgentKind = plan.Kind
+
 	if opts.Platform == "linux" {
 		if len(opts.Producers) > 0 {
 			logging.Errorf("detect_loop: stager_linux always uses the shipped malasada producer; remove --producer")
@@ -940,49 +944,58 @@ func parseGuestSSHEndpoint(value string) (user, host string, port int, err error
 }
 
 func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (shellcode, agentArtifact, producer, agentType, agentUUID string, err error) {
-	if opts.Platform == "linux" {
-		return generateLinuxAgentShellcode(opts, logf)
-	}
-	producers, err := detection.ParseProducerDirs(opts.Producers)
+	plan, err := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
+		detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
 	if err != nil {
 		return "", "", "", "", "", err
 	}
-	producer, producerDir, agentType := chooseShellcodeProducer(producers, opts.AgentType)
-	if producer == "" {
-		return "", "", "", "", "", fmt.Errorf("no shellcode producer configured for agent type %s; pass --shellcode or add a matching --producer entry", opts.AgentType)
-	}
-	agentCfg := builder.AgentConfig{}
-	if strings.TrimSpace(opts.CC) != "" {
-		cc := strings.TrimSpace(opts.CC)
-		agentCfg.CCAddress = &cc
-	}
-	agentCfg.BuildTags = opts.AgentTags
-	logf("agent type: %s; producer: %s", agentType, producer)
+	logf("beacon: %s %s/%s from %s", plan.Runtime, plan.Platform, plan.Kind, plan.SourceDir)
 	// The builder mutates shared runtime and on-disk config; serialize with
-	// the manual generate commands and the model's GenerateAgent tool.
+	// the manual generate commands and the model's BuildBeacon tool.
 	generationMu.Lock()
-	result, err := builder.GenerateAgentArtifactFromSource(agentCfg, agentType, opts.Arch, opts.AgentSourceDir, client.SignAgent)
-	if err != nil {
-		logf("signed generation failed (%v); building without a C2 signature", err)
-		result, err = builder.GenerateAgentArtifactFromSource(agentCfg, agentType, opts.Arch, opts.AgentSourceDir, nil)
-	}
+	result, err := detection.BuildBeaconArtifact(opts.CC, detection.AgentBuildOptions{
+		Type: plan.AgentType(), Runtime: plan.Runtime, Kind: plan.Kind,
+		Arch: opts.Arch, Platform: plan.Platform, SourceDir: plan.SourceDir,
+		BuildTags: opts.AgentTags,
+		Glibc:     opts.AgentGlibc, Dynload: opts.AgentDynload, Libc: opts.AgentLibc,
+	}, client.SignAgent)
 	generationMu.Unlock()
 	if err != nil {
 		return "", "", "", "", "", err
 	}
-	if result == nil || strings.TrimSpace(result.OutputFile) == "" {
-		return "", "", "", "", "", fmt.Errorf("agent build produced no artifact")
+	if result == nil || strings.TrimSpace(result.ArtifactPath) == "" {
+		return "", "", "", "", "", fmt.Errorf("beacon build produced no artifact")
 	}
 
-	flags := map[string]string{"output": result.OutputFile + "." + producerShellcodeExt(producer)}
-	switch producer {
-	case "crystal_pack":
-		flags["dll"] = result.OutputFile
-	case "donut":
-		flags["input"] = result.OutputFile
-	default:
-		return "", "", "", "", "", fmt.Errorf("producer %q has no agent wrapper", producer)
+	if plan.Platform == "linux" {
+		pic, err := buildMalasadaShellcode(opts, result.ArtifactPath, result.AgentUUID, logf)
+		if err != nil {
+			return "", "", "", "", "", err
+		}
+		return pic, result.ArtifactPath, "malasada", plan.AgentType(), result.AgentUUID, nil
 	}
+
+	producers, err := detection.ParseProducerDirs(opts.Producers)
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	producer, producerDir, agentType := chooseShellcodeProducer(producers, plan.AgentType())
+	if producer == "" {
+		if _, ok := producers["crystal_pack"]; ok {
+			return "", "", "", "", "", fmt.Errorf("crystal_pack wraps only a windows_dll beacon; pass --agent-type windows_dll or install donut for %s", plan.AgentType())
+		}
+		return "", "", "", "", "", fmt.Errorf("no shellcode producer configured for beacon type %s; pass --shellcode or add a matching --producer entry", plan.AgentType())
+	}
+	if err := detection.ValidateProducerInput(producer, result.ArtifactPath); err != nil {
+		return "", "", "", "", "", err
+	}
+	logf("agent type: %s; producer: %s", agentType, producer)
+	wrap, err := detection.LoadProducer(producers, producer)
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	output := result.ArtifactPath + "." + detection.ProducerShellcodeExt(producer)
+	flags := wrap.WrapFlags(result.ArtifactPath, output, nil)
 	buildLog, err := modules.BuildLocalModuleAt(producerDir, producer, flags)
 	if err != nil {
 		return "", "", "", "", "", fmt.Errorf("%s producer: %w\n%s", producer, err, lastLogLines(buildLog, 20))
@@ -991,57 +1004,7 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 	if len(payloads) == 0 {
 		return "", "", "", "", "", fmt.Errorf("%s producer did not report a generated payload", producer)
 	}
-	return payloads[len(payloads)-1].Path, result.OutputFile, producer, agentType, result.AgentUUID, nil
-}
-
-// generateLinuxAgentShellcode builds the C agent PIC that stager_linux embeds.
-// The source tree is the same writable c_agent root the model edits.
-func generateLinuxAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (shellcode, agentArtifact, producer, agentType, agentUUID string, err error) {
-	sourceDir := strings.TrimSpace(opts.AgentSourceDir)
-	if sourceDir == "" {
-		sourceDir = detection.DefaultAgentSourceDir(opts.ModuleDir)
-	}
-	agentCfg := builder.AgentConfig{IsStager: true}
-	if strings.TrimSpace(opts.CC) != "" {
-		cc := strings.TrimSpace(opts.CC)
-		agentCfg.CCAddress = &cc
-	}
-	libc := strings.TrimSpace(opts.AgentLibc)
-	if libc == "" {
-		libc = "glibc"
-	}
-	glibc := strings.TrimSpace(opts.AgentGlibc)
-	if glibc == "" {
-		glibc = "2.17"
-	}
-	dynload := strings.TrimSpace(opts.AgentDynload)
-	if dynload == "" {
-		dynload = "auto"
-	}
-	dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
-	providers := builder.CAgentProviders{
-		Format: "so", Arch: opts.Arch, Libc: libc,
-		Glibc: glibc, Dynload: dynload,
-	}
-	logf("C agent source: %s", sourceDir)
-	generationMu.Lock()
-	result, err := builder.GenerateCAgentWorkflowAt(sourceDir, agentCfg, providers, client.SignAgent)
-	if err != nil {
-		logf("signed C agent generation failed (%v); building without a C2 signature", err)
-		result, err = builder.GenerateCAgentWorkflowAt(sourceDir, agentCfg, providers, nil)
-	}
-	generationMu.Unlock()
-	if err != nil {
-		return "", "", "", "", "", err
-	}
-	if result == nil || strings.TrimSpace(result.OutputFile) == "" {
-		return "", "", "", "", "", fmt.Errorf("c agent build produced no artifact")
-	}
-	pic, err := buildMalasadaShellcode(opts, result.OutputFile, result.AgentUUID, logf)
-	if err != nil {
-		return "", "", "", "", "", err
-	}
-	return pic, result.OutputFile, "malasada", "linux_so", result.AgentUUID, nil
+	return payloads[len(payloads)-1].Path, result.ArtifactPath, producer, agentType, result.AgentUUID, nil
 }
 
 // buildMalasadaShellcode runs the installed malasada module on a C agent
@@ -1056,11 +1019,14 @@ func buildMalasadaShellcode(opts detectLoopOptions, soPath, agentUUID string, lo
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return "", fmt.Errorf("create shellcode directory: %w", err)
 	}
+	wrap, err := detection.LoadProducer(map[string]string{"malasada": dir}, "malasada")
+	if err != nil {
+		return "", err
+	}
 	output := filepath.Join(outDir, "malasada-"+strings.TrimSpace(agentUUID)+".bin")
 	logf("malasada producer: %s -> %s", soPath, output)
-	buildLog, err := modules.BuildLocalModuleAt(dir, "malasada", map[string]string{
-		"input": soPath, "output": output, "call-export": "main", "compress": "on",
-	})
+	flags := wrap.WrapFlags(soPath, output, map[string]string{"call-export": "main", "compress": "on"})
+	buildLog, err := modules.BuildLocalModuleAt(dir, "malasada", flags)
 	if err != nil {
 		return "", fmt.Errorf("malasada producer: %w\n%s", err, lastLogLines(buildLog, 20))
 	}
@@ -1092,20 +1058,13 @@ func chooseShellcodeProducer(producers map[string]string, requested string) (pro
 		}
 		return "", "", ""
 	}
-	if dir := strings.TrimSpace(producers["donut"]); dir != "" {
-		return "donut", dir, builder.PayloadTypeWindowsExecutable
-	}
 	if dir := strings.TrimSpace(producers["crystal_pack"]); dir != "" && modules.CrystalPackAvailable(dir) {
 		return "crystal_pack", dir, builder.PayloadTypeWindowsDLL
 	}
-	return "", "", ""
-}
-
-func producerShellcodeExt(producer string) string {
-	if producer == "crystal_pack" {
-		return "pico.bin"
+	if dir := strings.TrimSpace(producers["donut"]); dir != "" {
+		return "donut", dir, builder.PayloadTypeWindowsDLL
 	}
-	return "bin"
+	return "", "", ""
 }
 
 func lastLogLines(log string, n int) string {
