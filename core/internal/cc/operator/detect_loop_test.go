@@ -69,15 +69,16 @@ func TestKnowledgeSyncArgsUsesResolvedCachePath(t *testing.T) {
 	}
 }
 
-func TestChooseShellcodeProducerUsesDonutForAuto(t *testing.T) {
+func TestChooseShellcodeProducerPrefersCrystalPackForAuto(t *testing.T) {
 	donutDir := t.TempDir()
+	crystalDir := crystalPackFixture(t)
 	producers := map[string]string{
-		"crystal_pack": crystalPackFixture(t),
+		"crystal_pack": crystalDir,
 		"donut":        donutDir,
 	}
 	producer, gotDir, agentType := chooseShellcodeProducer(producers, "auto")
-	if producer != "donut" || gotDir != donutDir || agentType != builder.PayloadTypeWindowsExecutable {
-		t.Fatalf("auto = %q %q %q, want donut with an EXE", producer, gotDir, agentType)
+	if producer != "crystal_pack" || gotDir != crystalDir || agentType != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("auto = %q %q %q, want crystal_pack with a DLL", producer, gotDir, agentType)
 	}
 }
 
@@ -94,8 +95,8 @@ func TestChooseShellcodeProducerFallsBackWhenCrystalPalaceIsMissing(t *testing.T
 	donutDir := t.TempDir()
 	producers := map[string]string{"donut": donutDir}
 	producer, gotDir, agentType := chooseShellcodeProducer(producers, "auto")
-	if producer != "donut" || gotDir != donutDir || agentType != builder.PayloadTypeWindowsExecutable {
-		t.Fatalf("auto = %q %q %q, want donut with an EXE", producer, gotDir, agentType)
+	if producer != "donut" || gotDir != donutDir || agentType != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("auto = %q %q %q, want donut with a DLL", producer, gotDir, agentType)
 	}
 }
 

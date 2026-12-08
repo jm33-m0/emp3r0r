@@ -7,12 +7,10 @@ import (
 	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 // liveDetectC2Backend executes the loop's scoped builder and verification
@@ -139,87 +137,12 @@ func runVerifyModuleOnC2(ctx context.Context, agent *def.Emp3r0rAgent, module st
 	}
 }
 
-// generateDetectionCAgent builds the C agent PIC that stager_linux embeds.
-// It uses the source tree the loop exposes to the model, so edits to the C
-// agent are part of the payload under test.
-func generateDetectionCAgent(agentCfg builder.AgentConfig, opts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
-	libc := strings.TrimSpace(opts.Libc)
-	if libc == "" {
-		libc = "glibc"
-	}
-	glibc := strings.TrimSpace(opts.Glibc)
-	if glibc == "" {
-		glibc = "2.17"
-	}
-	dynload := strings.TrimSpace(opts.Dynload)
-	if dynload == "" {
-		dynload = "auto"
-	}
-	dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
-	providers := builder.CAgentProviders{
-		Format:  "so",
-		Arch:    opts.Arch,
-		Libc:    libc,
-		Glibc:   glibc,
-		Dynload: dynload,
-	}
-	agentCfg.IsStager = true
-	res, err := builder.GenerateCAgentWorkflowAt(opts.SourceDir, agentCfg, providers, client.SignAgent)
-	if err != nil {
-		logging.Warningf("detect_loop: signed C agent generation failed (%v); building without a C2 signature", err)
-		res, err = builder.GenerateCAgentWorkflowAt(opts.SourceDir, agentCfg, providers, nil)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if res == nil || strings.TrimSpace(res.OutputFile) == "" {
-		return nil, fmt.Errorf("c agent build produced no artifact")
-	}
-	artifact, err := detection.InspectArtifact(res.OutputFile)
-	if err != nil {
-		return nil, err
-	}
-	return &detection.AgentBuildResult{
-		ArtifactPath: res.OutputFile, ShellcodePath: res.OutputFile,
-		Type: "linux_so", Arch: opts.Arch, Platform: "linux",
-		AgentUUID: res.AgentUUID, SHA256: artifact.SHA256, Size: artifact.Size,
-	}, nil
-}
-
+// generateDetectionAgentWithCC builds one beacon from the resolved stage. The
+// runtime, kind, and source tree decide the compiler pipeline; the platform
+// never does.
 func generateDetectionAgentWithCC(ccAddress string, opts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
 	// Serialize builder mutations across concurrent console requests.
 	generationMu.Lock()
 	defer generationMu.Unlock()
-
-	agentCfg := builder.AgentConfig{}
-	if cc := strings.TrimSpace(ccAddress); cc != "" {
-		agentCfg.CCAddress = &cc
-	}
-	agentCfg.BuildTags = opts.BuildTags
-	if opts.Platform == "linux" {
-		return generateDetectionCAgent(agentCfg, opts)
-	}
-	res, err := builder.GenerateAgentArtifactFromSource(agentCfg, opts.Type, opts.Arch, opts.SourceDir, client.SignAgent)
-	if err != nil {
-		logging.Warningf("detect_loop: signed agent generation failed (%v); building without a C2 signature", err)
-		res, err = builder.GenerateAgentArtifactFromSource(agentCfg, opts.Type, opts.Arch, opts.SourceDir, nil)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if res == nil || strings.TrimSpace(res.OutputFile) == "" {
-		return nil, fmt.Errorf("agent build produced no artifact")
-	}
-	artifact, err := detection.InspectArtifact(res.OutputFile)
-	if err != nil {
-		return nil, err
-	}
-	return &detection.AgentBuildResult{
-		ArtifactPath: res.OutputFile,
-		Type:         opts.Type,
-		Arch:         opts.Arch,
-		AgentUUID:    res.AgentUUID,
-		SHA256:       artifact.SHA256,
-		Size:         artifact.Size,
-	}, nil
+	return detection.BuildBeaconArtifact(ccAddress, opts, client.SignAgent)
 }
