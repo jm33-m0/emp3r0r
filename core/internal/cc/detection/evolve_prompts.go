@@ -144,12 +144,16 @@ const buildOptionsPrompt = `Build options:
   effective values and choices, sets them, or resets them to the module default.
   The host records the effective options in every cycle and restores the last
   executing values with the shellcode on a rollback.
-- loader_windows exposes format (service, exe, dll), inject (apc, ct, self),
+- loader_windows exposes format (exe, dll, service), inject (self, apc, ct),
   process, process-args, smw (on, off), verify-ms, and key. The host fills
-  shellcode, output, and arch. Changing inject changes the loading path:
-  self removes the stage DLL and child process; apc changes the remote thread
-  and APC telemetry; ct changes the thread creation signal. format, process,
-  and smw change the host image, the child process, and the call-stack/ETW-TI
+  shellcode, output, and arch. Changing inject changes only where the payload
+  runs: self (default) runs in the loader's own process and removes the stage
+  DLL and child process; apc adds remote APC telemetry; ct adds thread
+  creation. Every inject path carries the same hardening, so smw on/off
+  changes call-stack spoofing for self exactly as for apc and ct, and a
+  callstack or unbacked-execute finding on a self path is a spoofing or
+  staging question, not a reason to switch to injection. format, process, and
+  smw change the host image, the child process, and the call-stack/ETW-TI
   surface. A build-option change is a valid cycle change; name the resulting
   path in the mechanism when injection changes, otherwise use mechanism=build-flags.
 - BuildShellcode options are the producer's build options. They persist for the

@@ -11,10 +11,11 @@ from a Donut sRDI shellcode blob. Operator help is in the module manifest:
 - `loader.c`, `reflect.c`, `reflect.h` — reflective DLL mapping and export
   resolution for the encrypted payload.
 - `stager.c`, `pack.c` — payload decryption and stage handoff.
-- `selfload.c` — minimal `--inject self --format exe` runner. It decrypts the
-  blob, copies it into one private allocation, marks it executable, calls it,
-  and sleeps forever. It is compiled without the stage DLL, `reflect.c`,
-  `stager.c`, `bootstrap.c`, `ntsys`, or SilentMoonwalk.
+- `selfload.c` — the `--inject self` runner (`--format exe` or `dll`). It
+  decrypts the blob, stages it in a private allocation, marks it executable,
+  calls it, and sleeps forever. It is compiled without the stage DLL,
+  `reflect.c`, `stager.c`, or `bootstrap.c`, but it keeps the `ntsys`
+  indirect-syscall layer and SilentMoonwalk when `smw=on`.
 - `dllhost.c` — DLL host that exports `Run()`.
 - `config.h`, `config.json` — compile-time defaults and module metadata.
 - `winapi.c`, `winapi.h`, `winapi_types.h`, `wl_hashes.h` — hash-resolved loader Win32 entry points.
@@ -41,14 +42,22 @@ RC4-encrypted and embedded in the host with `.incbin` through `stage_data.S`.
 `.incbin` approach rather than RCDATA so the DLL form still works when mapped in
 memory.
 
-`--inject self` is a separate, minimal build and requires `--format exe`. It
-compiles only `selfload.c`, `rc4.c`, and a payload-only `stage_data.S`; the
-result is one executable. There is no stage DLL, reflective mapping, injection,
-sacrificial process, verification loop, `ntsys` layer, or SilentMoonwalk.
+`--inject self` is the default loading path and requires `--format exe` or
+`--format dll`. It compiles `selfload.c`, `rc4.c`, a payload-only
+`stage_data.S`, and on x64 `ntsys`, plus SilentMoonwalk when `smw=on`; the
+result is one artifact. There is no stage DLL, reflective mapping, injection
+into another process, sacrificial process, or verification loop. "No
+injection" is not "no evasion": the in-process container issues the same NT
+syscalls as the injected loader, so the indirect-syscall layer and the
+call-stack spoofer apply to it unchanged.
 
-`nasm` is required for the default SilentMoonwalk path on x64 `apc`/`ct`
-builds. `smw=off` must remain a build without that dependency, and `self` never
-requires it.
+`--inject` selects where the payload runs, never whether the artifact is
+hardened. `smw` applies to every inject path, and `format=service` selects `apc`
+automatically when `--inject` was not given explicitly, because a service
+container runs the payload from another process.
+
+`nasm` is required whenever `smw=on` on x64, on every inject path. `smw=off`
+must remain a build without that dependency.
 
 Release images carry no `.buildid` or `.comment` section, no debug-directory entry, and a zero COFF timestamp. Both DLL forms export only `Run`. Host executables and the stage DLL have an empty import table: kernel32 and advapi32 entry points are resolved by DJB2 hash from the PEB export tables, while memory, sleep, wait, thread, and injection operations use `core/c_agent`'s indirect-syscall backend. SilentMoonwalk resolves KernelBase, kernel32, and ntdll through the same resolver. After the embedded blob is decrypted, the host wipes the ciphertext and RC4 key; the reflectively mapped stage likewise drops its PE headers, import names, and export directory once `Run` has been resolved.
 
@@ -69,13 +78,14 @@ Verify by inspecting the returned path and size, and by running the artifact on
 a disposable Windows target. `--verify-ms` controls the loader's own post-
 injection check.
 
-`--inject self` selects the minimal in-process path. The executable allocates
-the decrypted blob in its own process, calls the entry, and stays resident for
-the life of the payload; it spawns no sacrificial process and frees no mapping
-after the call. It is selected at build time and is only valid with
-`--format exe`.
+`--inject self` selects the in-process path, which is the default. The
+container allocates the decrypted blob in its own process through the indirect
+syscall layer, calls the entry, and stays resident for the life of the payload;
+it spawns no sacrificial process and frees no mapping after the call. It is
+selected at build time and is valid with `--format exe` or `--format dll`.
 
-A `format=exe` build without `--inject self` uses remote injection. If the
+A `format=exe` build with `--inject apc` or `--inject ct` uses remote
+injection. If the
 sacrificial process exits before the injected blob survives the post-injection
 check, the loader reports the failure and exits; it does not fall back to
 in-process execution.

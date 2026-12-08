@@ -10,8 +10,8 @@ import (
 func TestDetectLoopCompletionsIncludeInjectAndProcess(t *testing.T) {
 	cmd := detectLoopCmd()
 	cases := map[string][]string{
-		"inject":  {"apc", "ct", "self"},
-		"format":  {"exe", "service", "dll"},
+		"inject":  {"self", "apc", "ct"},
+		"format":  {"exe", "dll", "service"},
 		"process": {"dllhost.exe", "notepad.exe"},
 	}
 	for flag, want := range cases {

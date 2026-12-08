@@ -237,14 +237,14 @@ func TestEffectiveBuildOptionsReadsLoaderSummary(t *testing.T) {
     format:    exe
     process:   dllhost.exe
     inject:    self
-    stage:     none (plain in-process runner)
-    smw:       n/a (minimal)
+    stage:     none (in-process runner)
+    smw:       enabled (x64)
     verify:    5000 ms
 `
 	got := effectiveBuildOptions(log)
 	want := map[string]string{
 		"format": "exe", "process": "dllhost.exe", "inject": "self",
-		"stage": "none (plain in-process runner)", "smw": "n/a (minimal)", "verify": "5000 ms",
+		"stage": "none (in-process runner)", "smw": "enabled (x64)", "verify": "5000 ms",
 	}
 	for key, value := range want {
 		if got[key] != value {

@@ -109,9 +109,9 @@ func checkStagedLoaderPE(t *testing.T, path string) {
 	checkStagedLoaderPEMachine(t, path, 0x8664)
 }
 
-// TestStagedLoaderBuildFormats builds every host container (service exe,
-// plain exe, DLL) from the same packed stage and checks each is a valid amd64
-// PE. The DLL must export Run.
+// TestStagedLoaderBuildFormats builds every host container (default in-process
+// exe, service exe, explicit exe, DLL) from the same packed stage and checks
+// each is a valid amd64 PE. The DLL must export Run.
 func TestStagedLoaderBuildFormats(t *testing.T) {
 	stagedLoaderRequireTools(t)
 	dir := stagedLoaderDir(t)
@@ -127,8 +127,15 @@ func TestStagedLoaderBuildFormats(t *testing.T) {
 	}
 	keyHex := "feedfacecafebeefdeadbeef01234567"
 
-	svc := filepath.Join(tmp, "staged_loader.exe")
-	stagedLoaderBuild(t, dir, scPath, svc, "--key", keyHex)
+	// No --format and no --inject: the default pair is self + exe.
+	inProc := filepath.Join(tmp, "staged_loader_default.exe")
+	stagedLoaderBuild(t, dir, scPath, inProc, "--key", keyHex)
+	checkStagedLoaderPE(t, inProc)
+
+	// A service container cannot run the payload in its own process, so
+	// format=service selects apc when --inject was not given.
+	svc := filepath.Join(tmp, "staged_loader_svc.exe")
+	stagedLoaderBuild(t, dir, scPath, svc, "--key", keyHex, "--format", "service")
 	checkStagedLoaderPE(t, svc)
 
 	exe := filepath.Join(tmp, "staged_loader_plain.exe")
@@ -230,7 +237,7 @@ func TestStagedLoaderAPCInjectionX86(t *testing.T) {
 
 	loader := filepath.Join(tmp, "staged_loader_x86.exe")
 	stagedLoaderBuildArch(t, dir, "x86", scPath, loader,
-		"--format", "exe", "--process", victimPath, "--verify-ms", "0")
+		"--format", "exe", "--inject", "apc", "--process", victimPath, "--verify-ms", "0")
 
 	// The parked victim inherits the loader's stdio, so a CombinedOutput pipe
 	// would stay open until the victim exits. Leave stdio nil (os.DevNull) and
