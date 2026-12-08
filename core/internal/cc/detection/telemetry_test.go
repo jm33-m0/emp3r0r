@@ -322,6 +322,21 @@ func TestFindingsKeepCaptureProvenanceAndPriority(t *testing.T) {
 	}
 }
 
+func TestParseHexRegionRejectsOverflow(t *testing.T) {
+	if got := parseHexRegion("0x7fffffffffffffff"); got != 0x7fffffffffffffff {
+		t.Fatalf("max int64 = %d, want %d", got, int64(0x7fffffffffffffff))
+	}
+	if got := parseHexRegion("0x8000000000000000"); got != 0 {
+		t.Fatalf("overflowing uint64 = %d, want 0", got)
+	}
+	if got := parseHexRegion("0xffffffffffffffff"); got != 0 {
+		t.Fatalf("max uint64 = %d, want 0", got)
+	}
+	if got := parseHexRegion("0x63000"); got != 0x63000 {
+		t.Fatalf("valid region = 0x%x, want 0x63000", got)
+	}
+}
+
 func TestTelemetryRejectsWriteQueries(t *testing.T) {
 	db := openTestTelemetry(t)
 	for _, statement := range []string{
