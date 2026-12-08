@@ -342,6 +342,11 @@ func telemetrySignal(event *telemetryEvent, payloadPID int64, payloadImage strin
 			return "signal"
 		}
 		return "info"
+	case "alert":
+		if event.Severity == "critical" || event.Severity == "high" || event.Severity == "medium" {
+			return "signal"
+		}
+		return "info"
 	case "image", "module":
 		if event.Image == "" || isSystemImage(event.Image) || sameWindowsPath(event.Image, payloadImage) {
 			return "baseline"

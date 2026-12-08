@@ -824,6 +824,7 @@ func (t *TelemetryDB) ImportSandbox(ctx context.Context, results SandboxResults,
 	} else {
 		parsed.Events = append(parsed.Events, sandboxAnalysisEvents(results, opts.Source)...)
 	}
+	parsed.Events = append(parsed.Events, sandboxEDRAlertEvents(results.EDR, opts.ArtifactSHA256, opts.Source)...)
 	if len(parsed.Events) == 0 {
 		return TelemetryTrace{}, fmt.Errorf("sandbox results carry no telemetry events")
 	}
@@ -893,11 +894,93 @@ func sandboxAnalysisEvents(results SandboxResults, source string) []telemetryEve
 	return events
 }
 
+// sandboxEDRAlertEvents turns each structured EDR alert into its own event so
+// the alert's title, severity, process, and file evidence are queryable. The
+// per-profile analysis event stays as the analyzer coverage row.
+func sandboxEDRAlertEvents(blocks map[string]json.RawMessage, artifactSHA, source string) []telemetryEvent {
+	names := make([]string, 0, len(blocks))
+	for name := range blocks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	artifactSHA = strings.ToLower(strings.TrimSpace(artifactSHA))
+	var out []telemetryEvent
+	for _, name := range names {
+		if !strings.EqualFold(strings.TrimSpace(name), "elastic") {
+			continue
+		}
+		var block elasticBlock
+		if json.Unmarshal(blocks[name], &block) != nil {
+			continue
+		}
+		profile := blockProfile(block)
+		for _, alert := range block.Alerts {
+			event := elasticAlertEvent(profile, block, alert, artifactSHA, source)
+			if event.Event != "" {
+				out = append(out, event)
+			}
+		}
+	}
+	return out
+}
+
+// elasticAlertEvent maps one Elastic alert onto the shared telemetry event
+// model. A file or process hash that equals the detonated artifact marks the
+// alert as payload-attributed; an unrelated alert stays unattributed.
+func elasticAlertEvent(profile string, block elasticBlock, alert elasticAlert, artifactSHA, source string) telemetryEvent {
+	title := firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription,
+		alert.Details.EventCode, alert.Details.EventAction)
+	if title == "" {
+		return telemetryEvent{}
+	}
+	severity, _ := elasticSeverity(alert.Severity, alert.Details.RiskScore)
+	if severity == "" {
+		severity = "medium"
+	}
+	event := telemetryEvent{
+		Type:        "alert",
+		Source:      source,
+		Event:       title,
+		Provider:    profile,
+		Category:    "alert",
+		Severity:    severity,
+		Operation:   alert.Details.EventAction,
+		Status:      alert.Details.EventOutcome,
+		PID:         int64(alert.Details.Process.PID),
+		Process:     alert.Details.Process.Name,
+		Image:       alert.Details.Process.Executable,
+		Path:        alert.Details.File.Path,
+		TargetImage: alert.Details.File.Path,
+		Command:     alert.Details.Process.CommandLine,
+		EventKey: "alert:" + strings.ToLower(profile) + ":" + firstNonEmpty(alert.DetectedAt, title) +
+			":" + slugRule(title),
+	}
+	if attrs, err := json.Marshal(map[string]any{
+		"profile": profile,
+		"host":    block.Hostname,
+		"status":  block.Status,
+		"alert":   alert,
+	}); err == nil {
+		event.Attrs = string(attrs)
+	}
+	fileSHA := alert.Details.File.SHA256
+	processSHA := alert.Details.Process.SHA256
+	if artifactSHA != "" && (strings.EqualFold(fileSHA, artifactSHA) || strings.EqualFold(processSHA, artifactSHA)) {
+		event.Role = "payload"
+	}
+	if alert.DetectedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, alert.DetectedAt); err == nil {
+			event.TS = ts.UTC()
+		}
+	}
+	return event
+}
+
 // parsedAnalyzer reports whether this package reads the analyzer's own
 // findings from its result block, so the aggregate row is only context.
 func parsedAnalyzer(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "hsb", "moneta", "patriot", "pe_sieve", "pe-sieve":
+	case "hsb", "moneta", "patriot", "pe_sieve", "pe-sieve", "edr/elastic":
 		return true
 	}
 	return false
@@ -1399,6 +1482,56 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 			detail += "; the analyzer's own findings are imported separately with its rule and region evidence"
 		}
 		if finding := addSignal(severity, "analyzer/"+name, name, detail, "info"); finding != nil {
+			finding.Source = "litterbox"
+			finding.SeveritySource = "analyzer"
+		}
+	}
+
+	// EDR alert events carry the analyzer's structured detections; the
+	// aggregate analyzer row above is coverage context only.
+	edrAlerts, err := t.rows(ctx, `SELECT event, provider, severity, pid, process, path, command, attrs
+		FROM events WHERE trace_pk = ? AND category = 'alert' AND signal = 'signal'
+		ORDER BY id LIMIT 32`, traceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range edrAlerts {
+		name := row.string("event")
+		if name == "" {
+			continue
+		}
+		provider := firstNonEmpty(row.string("provider"), "edr")
+		alert, _ := row.json("attrs")["alert"].(map[string]any)
+		details, _ := alert["details"].(map[string]any)
+		detail := provider + " reported " + name
+		risk := int64(0)
+		if value, ok := numberValue(details["risk_score"]); ok {
+			risk = elasticRiskScore(value)
+		}
+		if risk > 0 {
+			detail += fmt.Sprintf(" risk=%d", risk)
+		}
+		if code := stringField(details, "event_code"); code != "" {
+			detail += " code=" + code
+		}
+		if pid := row.int("pid"); pid != 0 {
+			detail += fmt.Sprintf(" pid=%d", pid)
+		}
+		if process := row.string("process"); process != "" {
+			detail += " process=" + process
+		}
+		if path := row.string("path"); path != "" {
+			detail += " file=" + path
+		}
+		if command := row.string("command"); command != "" {
+			detail += " cmd=" + command
+		}
+		if file, ok := details["file"].(map[string]any); ok {
+			if sha := stringField(file, "sha256"); sha != "" {
+				detail += " sha256=" + sha
+			}
+		}
+		if finding := addSignal(row.string("severity"), analyzerRule(provider, name), name, detail, "signal"); finding != nil {
 			finding.Source = "litterbox"
 			finding.SeveritySource = "analyzer"
 		}
