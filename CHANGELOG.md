@@ -13,6 +13,17 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.13.1](https://github.com/jm33-m0/emp3r0r/compare/v5.13.0...v5.13.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* attribute findings to analyser ([419723f](https://github.com/jm33-m0/emp3r0r/commit/419723f0990223a24e1cda5892f337d749a3bd3e))
+* int parsing ([08a8bd0](https://github.com/jm33-m0/emp3r0r/commit/08a8bd0a1f6be2249d1753466df51c51e05a355e))
+* key reigions by owner and band sampled findings ([da5541c](https://github.com/jm33-m0/emp3r0r/commit/da5541c0e7264587a9793b7ab5f770ccfb59f9ef))
+* **loader:** make `self` a hardened default ([f7aa511](https://github.com/jm33-m0/emp3r0r/commit/f7aa511aeabe7841fed8aaabdb15cd9725b3ae29))
+* model payloads as beacon stage; budget retries per technique ([f34ddd7](https://github.com/jm33-m0/emp3r0r/commit/f34ddd7331abf69bb76fdbc58218e8090da0e653))
+
 ## [5.13.0](https://github.com/jm33-m0/emp3r0r/compare/v5.12.3...v5.13.0) (2026-12-07)
 
 
