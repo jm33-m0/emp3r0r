@@ -317,14 +317,79 @@ func stageSelected(stage Stage, opts RunOptions) bool {
 	return false
 }
 
-// trimRaw bounds a sandbox result before it is persisted.
+// rawLimits bounds one tightening pass over an oversized sandbox result.
+type rawLimits struct {
+	maxString int
+	maxArray  int
+	maxDepth  int
+}
+
+// trimRaw bounds a sandbox result before it is persisted. A document over the
+// bound is walked and its oversized strings and lists are shortened, so the
+// analyzer blocks keep their shape and their findings still parse back. Only a
+// document that stays oversized under the tightest limits is replaced with a
+// note: replacing every oversized document with a note discarded the findings
+// of every noisy cycle, and the planner then planned against an empty result.
 func trimRaw(raw json.RawMessage) json.RawMessage {
 	if len(raw) <= maxStageResultBytes {
 		return raw
 	}
+	var decoded any
+	if json.Unmarshal(raw, &decoded) != nil {
+		return truncatedRawNote(len(raw))
+	}
+	for _, limits := range []rawLimits{
+		{maxString: 1024, maxArray: 256, maxDepth: 24},
+		{maxString: 256, maxArray: 64, maxDepth: 16},
+		{maxString: 64, maxArray: 16, maxDepth: 8},
+	} {
+		shrunk, err := json.Marshal(shrinkJSON(decoded, limits, 0))
+		if err == nil && len(shrunk) <= maxStageResultBytes {
+			return shrunk
+		}
+	}
+	return truncatedRawNote(len(raw))
+}
+
+// rawTruncationMarker stands in for a subtree a shrink pass cut off.
+const rawTruncationMarker = "[truncated]"
+
+// shrinkJSON rebuilds a decoded sandbox result with every string and list
+// bounded. It never mutates the decoded original, so each tightening pass
+// starts from the complete document.
+func shrinkJSON(value any, limits rawLimits, depth int) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		if depth >= limits.maxDepth {
+			// Keep the key with a marker instead of dropping the whole
+			// subtree: an analyzer block that exists but is marked truncated
+			// is still evidence that the analyzer ran.
+			return rawTruncationMarker
+		}
+		out := make(map[string]any, len(typed))
+		for key, child := range typed {
+			out[key] = shrinkJSON(child, limits, depth+1)
+		}
+		return out
+	case []any:
+		if len(typed) > limits.maxArray {
+			typed = typed[:limits.maxArray]
+		}
+		out := make([]any, len(typed))
+		for i, child := range typed {
+			out[i] = shrinkJSON(child, limits, depth+1)
+		}
+		return out
+	case string:
+		return clipUTF8(typed, limits.maxString)
+	}
+	return value
+}
+
+func truncatedRawNote(size int) json.RawMessage {
 	replacement, _ := json.Marshal(map[string]any{
 		"truncated":      true,
-		"original_bytes": len(raw),
+		"original_bytes": size,
 		"note":           "sandbox result exceeded the persistence bound",
 	})
 	return replacement
