@@ -39,7 +39,7 @@ func TestEvolveAgentEditsBuildsAndComparesPayloads(t *testing.T) {
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"planner": {
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"test","mechanism":"self-load","prediction":"the defender behavior disappears","editor_brief":"remove the detected default from bootstrap.c","reason":"the baseline has a real verdict"}`),
+				llm.TextBlock(`{"action":"test","mechanism":"self-load","technique":"hook-less-entry","prediction":"the defender behavior disappears","editor_brief":"remove the detected default from bootstrap.c","reason":"the baseline has a real verdict"}`),
 			}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 				llm.TextBlock(`{"action":"stop","reason":"done","final":{"summary":"edited","verdicts_before":["Behavior:Win32/Test.A"],"verdicts_after":[],"edits":[{"file":"bootstrap.c","reason":"default"}],"residual":[],"cycles":2}}`),
@@ -76,6 +76,15 @@ func TestEvolveAgentEditsBuildsAndComparesPayloads(t *testing.T) {
 	}
 	if len(result.Cycles) != 2 {
 		t.Fatalf("cycles = %d", len(result.Cycles))
+	}
+	// The plan's technique is recorded with the cycle even when the editor
+	// omits it, so the attempt budget keys on the hypothesis the planner chose.
+	var planned cycleSummary
+	if err := json.Unmarshal([]byte(result.Cycles[1].Summary), &planned); err != nil {
+		t.Fatal(err)
+	}
+	if planned.Mechanism != "self-load" || planned.Technique != "hook-less-entry" {
+		t.Fatalf("cycle hypothesis = %q/%q, want self-load/hook-less-entry", planned.Mechanism, planned.Technique)
 	}
 	if dynamicCalls.Load() != 2 {
 		t.Fatalf("dynamic calls = %d", dynamicCalls.Load())

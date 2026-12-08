@@ -3,6 +3,8 @@ package detection
 import (
 	"context"
 	"database/sql"
+	"debug/elf"
+	"debug/pe"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,19 +31,20 @@ const (
 // buildShellcodeTool runs a configured shellcode producer module with validated
 // options and makes its artifact the shellcode for the next loader build.
 func (e *evolver) buildShellcodeTool() tool.CoreTool {
-	description := "Run a configured shellcode producer module (donut or crystal_pack) with validated options. " +
-		"The output is written under the detection store and becomes the shellcode every later DetectionCycle loads. " +
-		"Call GenerateAgent first when a dynamic cycle needs a fresh agent UUID; reusing a shellcode violates TOFU. " +
-		"Editing the producer module first (module=\"donut\") changes how the generator itself behaves; its build options, " +
-		"including Crystal Palace link options, are changed with BuildShellcode options or the BuildOptions tool. " +
-		"Options persist for the active producer and are reused when the host rotates the agent, so a wrapper change is not lost. " +
-		"crystal_pack requires a DLL: call GenerateAgent with agent_type=windows_dll and pass its artifact_path as the dll option."
+	description := "Run the configured shellcode producer on the active beacon artifact. " +
+		"The host supplies the input, output path, and arch from the pipeline; pass producer and its declared options only. " +
+		"The output becomes the shellcode every later DetectionCycle loads. " +
+		"Call BuildBeacon first when a dynamic cycle needs a fresh UUID; reusing a shellcode violates TOFU. " +
+		"Edit the producer module first (module=\"donut\") to change how the generator itself behaves; its build options, " +
+		"including Crystal Palace link options, are changed with options or the BuildOptions tool. " +
+		"Options persist for the active producer and survive agent rotation. " +
+		"crystal_pack accepts only a dll beacon; the host rejects any other kind before the build."
 	producerDescription := "Producer module name: donut or crystal_pack."
 	if e.platform() == platformLinux {
-		description = "Run the malasada producer on the C agent shared object. " +
-			"It writes a raw PIC blob under the detection store and makes it the shellcode every later DetectionCycle embeds in stager_linux. " +
-			"Call GenerateAgent first for a fresh UUID and pass its artifact_path as the input option. " +
-			"Editing malasada source changes its ELF patching or stage0 behavior; options are call-export and compress."
+		description = "Run the malasada producer on the active linux_so beacon. " +
+			"The host supplies the input, output path, and arch; pass producer and its declared options only. " +
+			"It writes a raw PIC blob that becomes the shellcode every later DetectionCycle embeds in stager_linux. " +
+			"Call BuildBeacon first for a fresh UUID. Malasada source changes its ELF patching or stage0 behavior; options are call-export and compress."
 		producerDescription = "Producer module name: malasada."
 	}
 	return tool.Build(tool.Spec{
@@ -152,12 +155,13 @@ func producerInputName(producer string, declared def.ModOptions) (string, error)
 	if _, ok := declared["dll"]; ok {
 		return "dll", nil
 	}
+	names := producerOptionNames(declared)
 	for name, opt := range declared {
 		if opt != nil && opt.Required && !opt.Internal {
 			return name, nil
 		}
 	}
-	return "", fmt.Errorf("%s declares no input parameter", producer)
+	return "", fmt.Errorf("%s declares no input parameter (declared: %s)", producer, names)
 }
 
 // validateProducerPathOption keeps every file-path option a producer accepts
@@ -199,12 +203,9 @@ func validateProducerPathOption(name, value, baseDir string) error {
 func (e *evolver) producerInput(producer, inputName, value string) (string, error) {
 	input := strings.TrimSpace(value)
 	if input == "" {
-		// Rotation and the default producer run use the agent the host just
+		// Rotation and the default producer run use the beacon the host just
 		// built. A producer that needs a DLL gets the same artifact.
 		input = e.agentArtifact
-		if input == "" {
-			input = strings.TrimSuffix(e.activeShellcode(), ".bin")
-		}
 	}
 	if input == "" {
 		return "", fmt.Errorf("%s requires %q", producer, inputName)
@@ -278,34 +279,71 @@ func producerArtifact(buildLog, want string) (Artifact, error) {
 	return artifact, nil
 }
 
+// producerInputKind enforces the artifact kind a producer can consume. The
+// producer's own build script would otherwise fail late with a linker error,
+// or silently produce a PICO that cannot execute, so the host rejects the
+// combination before the build.
+func producerInputKind(producer, path string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(producer)) {
+	case "crystal_pack":
+		if !isWindowsDLL(path) {
+			return "", fmt.Errorf("crystal_pack wraps only a Windows DLL; build the beacon with kind=dll")
+		}
+		return "dll", nil
+	case "malasada":
+		if !isELFSharedObject(path) {
+			return "", fmt.Errorf("malasada wraps only a Linux ELF shared object; build the beacon with kind=so")
+		}
+		return "so", nil
+	case "donut":
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".exe", ".dll", ".bin":
+			return "pe", nil
+		}
+		return "", fmt.Errorf("donut wraps only a Windows PE executable, DLL, or shellcode file")
+	}
+	return "", nil
+}
+
+// ValidateProducerInput exposes the producer input contract to the operator
+// and MCP build paths, which build the beacon before running the producer.
+func ValidateProducerInput(producer, path string) error {
+	_, err := producerInputKind(producer, path)
+	return err
+}
+
+func isWindowsDLL(path string) bool {
+	file, err := pe.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return file.Characteristics&pe.IMAGE_FILE_DLL != 0
+}
+
+func isELFSharedObject(path string) bool {
+	file, err := elf.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	return file.Type == elf.ET_DYN
+}
+
 // buildShellcodeWithProducer validates the producer options, runs the
 // producer, records the output, and makes it the active shellcode. The model
 // tool and automatic agent rotation share this path.
 func (e *evolver) buildShellcodeWithProducer(ctx context.Context, producerName string, supplied map[string]string, note string) (Artifact, map[string]string, string, error) {
-	producer, dir, err := e.producer(producerName)
+	cfg, err := LoadProducer(e.cfg.ProducerDirs, producerName)
 	if err != nil {
 		return Artifact{}, nil, "", err
 	}
-	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
-	if err != nil {
-		return Artifact{}, nil, "", fmt.Errorf("read %s module config: %w", producer, err)
-	}
-	var options def.ModOptions
-	for _, cfg := range configs {
-		if cfg != nil && strings.EqualFold(cfg.Name, producer) {
-			options = cfg.Options
-			break
-		}
-	}
-	if options == nil {
-		return Artifact{}, nil, "", fmt.Errorf("%s is not defined in %s/config.json", producer, dir)
-	}
-	inputName, err := producerInputName(producer, options)
-	if err != nil {
-		return Artifact{}, nil, "", err
-	}
+	producer, inputName := cfg.Name, cfg.InputName
 	supplied = e.mergeProducerOptions(producer, supplied)
-	flags, err := validateProducerOptions(producer, options, supplied, inputName)
+	if value, ok := supplied[inputName]; ok && strings.TrimSpace(value) != "" {
+		return Artifact{}, nil, "", fmt.Errorf("%s input is host-filled from the active beacon artifact; call BuildBeacon first", producer)
+	}
+	flags, err := validateProducerOptions(producer, cfg.Options, supplied, inputName)
 	if err != nil {
 		return Artifact{}, nil, "", err
 	}
@@ -322,6 +360,9 @@ func (e *evolver) buildShellcodeWithProducer(ctx context.Context, producerName s
 	if err != nil {
 		return Artifact{}, nil, "", err
 	}
+	if _, err := producerInputKind(producer, input); err != nil {
+		return Artifact{}, nil, "", err
+	}
 	flags[inputName] = input
 	e.shellSeq++
 	outDir := filepath.Join(e.cfg.StoreRoot, "shellcode", sanitizeName(e.cfg.LoopID))
@@ -329,13 +370,13 @@ func (e *evolver) buildShellcodeWithProducer(ctx context.Context, producerName s
 		return Artifact{}, nil, "", fmt.Errorf("create shellcode directory: %w", err)
 	}
 	output := filepath.Join(outDir, fmt.Sprintf("%s-%d.bin", producer, e.shellSeq))
-	flags["output"] = output
+	flags = cfg.WrapFlags(input, output, flags)
 	e.logClass(logging.ClassBuild, "producer %s: building %s -> %s", producer, input, output)
 	build := e.cfg.BuildProducer
 	if build == nil {
 		build = modules.BuildLocalModuleAt
 	}
-	buildLog, buildErr := build(dir, producer, flags)
+	buildLog, buildErr := build(cfg.Dir, producer, flags)
 	if len(buildLog) > maxEvolveBuildLog {
 		buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
 	}

@@ -115,6 +115,207 @@ func (e *evolver) usedCycles() int {
 	return e.globalUsed + e.iter
 }
 
+// mechanismAttempts is the number of verified cycles one mechanism/technique
+// may run without measurable progress. Negative disables the cap; zero uses
+// the default.
+func (e *evolver) mechanismAttempts() int {
+	switch {
+	case e.cfg.MechanismAttempts < 0:
+		return 0
+	case e.cfg.MechanismAttempts == 0:
+		return defaultMechanismAttempts
+	default:
+		return e.cfg.MechanismAttempts
+	}
+}
+
+// predictionAttempts is the separate budget for consecutive missed
+// predictions under one mechanism/technique. Negative disables the cap; zero
+// uses the default.
+func (e *evolver) predictionAttempts() int {
+	switch {
+	case e.cfg.PredictionAttempts < 0:
+		return 0
+	case e.cfg.PredictionAttempts == 0:
+		return defaultPredictionAttempts
+	default:
+		return e.cfg.PredictionAttempts
+	}
+}
+
+// mechanismWideAttempts is the total verified-cycle budget for one mechanism
+// across all its techniques. It is wider than the per-technique budget so a
+// broad mechanism can host several independent techniques, but finite so
+// relabelling a failure cannot extend it without bound.
+func (e *evolver) mechanismWideAttempts() int {
+	perTechnique := e.mechanismAttempts()
+	if perTechnique == 0 {
+		return 0
+	}
+	return perTechnique * mechanismTechniqueFactor
+}
+
+// progressKey is the progress-budget identity of a hypothesis. A mechanism
+// alone is too coarse: producer, agent, and stager each host several
+// independent techniques, and one failed technique must not spend the budget
+// of another. An empty technique keys on the mechanism alone.
+func progressKey(mechanism, technique string) string {
+	mechanism = normalizeMechanismKey(mechanism)
+	technique = normalizeTechnique(technique)
+	if mechanism == "" {
+		return ""
+	}
+	if technique == "" {
+		return mechanism
+	}
+	return mechanism + "/" + technique
+}
+
+// normalizeMechanismKey reduces a mechanism label to a stable key. It does not
+// validate against the catalog: the baseline and a planner label must keep
+// their own identity instead of collapsing into "other".
+func normalizeMechanismKey(value string) string {
+	return clip(strings.ToLower(strings.TrimSpace(value)), 80)
+}
+
+// normalizeTechnique reduces a free-form technique label to a stable key. The
+// planner may phrase it as prose; the key must survive a round trip through
+// stored summaries.
+func normalizeTechnique(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '-', r == '_', r == ' ', r == '/', r == '.':
+			b.WriteRune('-')
+		}
+	}
+	key := strings.Trim(b.String(), "-")
+	for strings.Contains(key, "--") {
+		key = strings.ReplaceAll(key, "--", "-")
+	}
+	return clip(key, 60)
+}
+
+// cycleHypothesis is one cycle's mechanism and technique, read from its
+// stored summary. Cycles written before the technique dimension existed have
+// no technique and key on the mechanism alone.
+func cycleHypothesis(cycle Cycle) (mechanism, technique string) {
+	var summary cycleSummary
+	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
+		return "", ""
+	}
+	mechanism = normalizeMechanismKey(summary.Mechanism)
+	if mechanism == "" {
+		return "", ""
+	}
+	return mechanism, normalizeTechnique(summary.Technique)
+}
+
+// verifiedRun returns the verified cycles of one hypothesis in the recent
+// window, oldest first. Unverified cycles are execution repairs, not
+// experiments: they neither consume the budget nor demonstrate progress.
+// Interleaved cycles of other hypotheses are ignored, so alternating between
+// two exhausted hypotheses cannot reset either budget.
+func (e *evolver) verifiedRun(mechanism, technique string) []Cycle {
+	key := progressKey(mechanism, technique)
+	if key == "" {
+		return nil
+	}
+	cycles := e.recentCycles(maxProgressWindow)
+	run := make([]Cycle, 0, len(cycles))
+	for _, cycle := range cycles {
+		if cycle.Execution != executionVerified {
+			continue
+		}
+		cycleMechanism, cycleTechnique := cycleHypothesis(cycle)
+		if cycleMechanism == "" || progressKey(cycleMechanism, cycleTechnique) != key {
+			continue
+		}
+		run = append(run, cycle)
+	}
+	return run
+}
+
+// verifiedMechanismRun is verifiedRun without the technique dimension: it
+// counts every verified cycle of one mechanism, so relabelling a failure as a
+// new technique cannot buy an unbounded budget.
+func (e *evolver) verifiedMechanismRun(mechanism string) []Cycle {
+	mechanism = normalizeMechanismKey(mechanism)
+	if mechanism == "" {
+		return nil
+	}
+	cycles := e.recentCycles(maxProgressWindow)
+	run := make([]Cycle, 0, len(cycles))
+	for _, cycle := range cycles {
+		if cycle.Execution != executionVerified {
+			continue
+		}
+		cycleMechanism, _ := cycleHypothesis(cycle)
+		if cycleMechanism != mechanism {
+			continue
+		}
+		run = append(run, cycle)
+	}
+	return run
+}
+
+// attemptsSinceProgress counts the verified cycles of a run after its last
+// measurable improvement. A run with no improvement counts every cycle.
+func attemptsSinceProgress(run []Cycle) int {
+	for i := len(run) - 1; i > 0; i-- {
+		if progressBetween(run[i-1], run[i]) {
+			return len(run) - i
+		}
+	}
+	return len(run)
+}
+
+// progressBetween reports whether a verified run made measurable progress: it
+// removed a verdict, reduced the comparable finding set, or closed an analyzer
+// coverage gap that made the earlier cycle incomparable.
+func progressBetween(first, last Cycle) bool {
+	var firstSummary, lastSummary cycleSummary
+	if json.Unmarshal([]byte(first.Summary), &firstSummary) != nil ||
+		json.Unmarshal([]byte(last.Summary), &lastSummary) != nil {
+		return false
+	}
+	if !coverageComplete(lastSummary) {
+		// An incomplete last cycle has no comparable result.
+		return false
+	}
+	if !coverageComplete(firstSummary) {
+		// Closing the gap that made the earlier cycle incomparable is itself
+		// progress.
+		return true
+	}
+	return findingsImproved(cycleFindingCounts(&first), cycleFindingCounts(&last))
+}
+
+// predictionStreak returns the verified cycles of one hypothesis whose
+// prediction was graded and not observed, after the last observed prediction.
+// "unclear" is not evidence against the hypothesis, and an unverified cycle
+// cannot grade a prediction at all.
+func (e *evolver) predictionStreak(mechanism, technique string) []Cycle {
+	run := e.verifiedRun(mechanism, technique)
+	graded := make([]Cycle, 0, len(run))
+	for _, cycle := range run {
+		var summary cycleSummary
+		if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
+			continue
+		}
+		switch summary.PredictionResult {
+		case predictionMatched:
+			graded = graded[:0]
+		case predictionNotObserved:
+			graded = append(graded, cycle)
+		}
+	}
+	return graded
+}
+
 func (e *evolver) recentCycles(limit int) []Cycle {
 	all := make([]Cycle, 0, len(e.priorCycles)+len(e.cycles))
 	all = append(all, e.priorCycles...)

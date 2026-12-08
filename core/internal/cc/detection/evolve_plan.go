@@ -14,9 +14,11 @@ const (
 	predictionUnclear     = "unclear"
 )
 
-// cyclePreconditions rejects a no-op cycle and a third attempt at a mechanism
-// whose last two predictions were not observed.
-func (e *evolver) cyclePreconditions(mechanism string) error {
+// cyclePreconditions rejects a no-op cycle and a cycle under a hypothesis whose
+// prediction budget is spent. It is separate from the progress budget: a
+// hypothesis can lose progress without missing every prediction, and a
+// prediction can be graded while the finding set improves.
+func (e *evolver) cyclePreconditions(mechanism, technique string) error {
 	if e.last == nil {
 		return nil
 	}
@@ -35,22 +37,16 @@ func (e *evolver) cyclePreconditions(mechanism string) error {
 			return fmt.Errorf("no source or design change since cycle %d; edit the module, change a build/producer option, or change the producer/agent before another cycle", e.last.Iteration)
 		}
 	}
-	cycles := e.recentCycles(2)
-	if len(cycles) < 2 {
+	limit := e.predictionAttempts()
+	if limit == 0 {
 		return nil
 	}
-	var previous, latest cycleSummary
-	if json.Unmarshal([]byte(cycles[len(cycles)-2].Summary), &previous) != nil ||
-		json.Unmarshal([]byte(cycles[len(cycles)-1].Summary), &latest) != nil {
+	streak := e.predictionStreak(mechanism, technique)
+	if len(streak) < limit {
 		return nil
 	}
-	if previous.Mechanism != "" && previous.Mechanism == latest.Mechanism &&
-		latest.Mechanism == mechanism &&
-		previous.PredictionResult == predictionNotObserved &&
-		latest.PredictionResult == predictionNotObserved {
-		return fmt.Errorf("the last two predictions for mechanism %q were not observed; change the mechanism or the predicted behavior", mechanism)
-	}
-	return nil
+	return fmt.Errorf("the last %d predictions for %s were not observed; change the technique or the predicted behavior",
+		len(streak), progressKey(mechanism, technique))
 }
 
 func (e *evolver) bindCycleMechanism(requested string) (string, error) {
@@ -64,6 +60,27 @@ func (e *evolver) bindCycleMechanism(requested string) (string, error) {
 	}
 	if requested != "" && !strings.EqualFold(requested, planned) {
 		return "", fmt.Errorf("mechanism %q does not match the plan's %q; return to the planner if the hypothesis changed", requested, planned)
+	}
+	return planned, nil
+}
+
+// bindCycleTechnique resolves the cycle's technique. The planner names it when
+// the hypothesis is concrete; the editor may name it instead, but cannot
+// contradict the plan. The pair keys the attempt budgets, so a listed
+// mechanism must carry a technique rather than silently reusing the mechanism
+// name.
+func (e *evolver) bindCycleTechnique(requested string) (string, error) {
+	requested = normalizeTechnique(requested)
+	planned := normalizeTechnique(e.plannedTechnique)
+	switch {
+	case requested == "" && planned == "":
+		return "", nil
+	case planned == "":
+		return requested, nil
+	case requested == "":
+		return planned, nil
+	case requested != planned:
+		return "", fmt.Errorf("technique %q does not match the plan's %q; return to the planner if the hypothesis changed", requested, planned)
 	}
 	return planned, nil
 }

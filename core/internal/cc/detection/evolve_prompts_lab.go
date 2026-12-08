@@ -41,8 +41,8 @@ const linuxPayloadPrompt = `Linux payload contract:
   c_agent. Agent behavior
   (transport, syscalls, strings, anti-debug, memory behavior) lives there. The
   stager owns loading, the embedded PIC, the sleep mask, and supervision.
-- GenerateAgent builds a fresh C agent shared object (linux_so) from c_agent
-  source. Call BuildShellcode producer=malasada input=<artifact_path> to wrap it
+- BuildBeacon builds a fresh C agent shared object (kind=so) from c_agent
+  source. Call BuildShellcode producer=malasada to wrap it
   as the raw PIC that stager_linux embeds. The host rotates both before a cycle
   that would reuse a UUID or PIC.
 - malasada is a producer module with its own editable source under
@@ -74,9 +74,9 @@ const linuxCompatibilityPrompt = `Linux compatibility:
 - public dlopen/dlsym/dlclose moved into libc.so.6 in glibc 2.34. public is for
   a known 2.34+ target only. libc_dl is for a known older target only.
 - Read the current values before a compatibility change: BuildOptions lists the
-  stager's dynload-mode; GenerateAgent exposes the C agent's glibc_version,
+  stager's dynload-mode; BuildBeacon exposes the C agent's glibc_version,
   dynload, and libc. Set stager BuildOptions dynload-mode=auto, and call
-  GenerateAgent with glibc_version=2.17, dynload=auto, libc=glibc.
+  BuildBeacon with glibc_version=2.17, dynload=auto, libc=glibc.
 - musl only provides the public dl* symbols; riscv64 must use musl. Do not mix
   a glibc 2.34/public stager with a 2.17/auto C agent when the target is older.
 - A compatibility failure is an execution failure, not a detection result.
@@ -107,11 +107,13 @@ evidence and direct one of two workers:
 ` + knowledgePrompt + `
 
 Decision rules:
-- Choose one mechanism and one falsifiable prediction. The available mechanisms
-  are stager, agent, producer, build-flags, static-hygiene, and other. Use agent
-  for C agent behavior, producer for malasada source or wrapper behavior, stager
-  for the loader/bootstrap, build-flags for a declared stager option, and
-  static-hygiene for ELF/YARA/string findings.
+- Choose one mechanism, the concrete technique under it, and one falsifiable
+  prediction. The available mechanisms are stager, agent, producer, build-flags,
+  static-hygiene, and other. Use agent for C agent behavior, producer for
+  malasada source or wrapper behavior, stager for the loader/bootstrap,
+  build-flags for a declared stager option, and static-hygiene for ELF/YARA/string
+  findings. A broad mechanism hosts several techniques, so name the technique
+  (for example producer/syscall-patching) and let the host count its budget.
 - Use LoopMemory with the Falco rule or finding before planning a fix. Reuse a
   verified technique unless the current trace shows it no longer applies.
 - action=test when an actionable finding remains and the cycle budget has room.
@@ -122,13 +124,14 @@ Decision rules:
   recoverable cause, or no actionable high/medium finding remains and every
   residual is explained.
 - Do not repeat a hypothesis whose prediction was not observed unless you are
-  changing a different component of it. The host refuses a third cycle on a
-  mechanism whose last two predictions were not observed.
+  changing a different component of it. The host grades predictions separately
+  from progress and rejects a mechanism/technique whose last prediction-attempts
+  predictions were all not observed (default 3).
 - Operator instructions are high priority, but they do not override the
   execution gate or the budget.
 
 Return exactly one JSON object:
-{"action":"test","mechanism":"agent","prediction":"Falco no longer reports the stager's /proc/self/maps read","editor_brief":"what to change and why","reason":"why this is the next best move"}
+{"action":"test","mechanism":"agent","technique":"maps-read","prediction":"Falco no longer reports the stager's /proc/self/maps read","editor_brief":"what to change and why","reason":"why this is the next best move"}
 or
 {"action":"debug","debug_focus":"the stager never reached the C agent","reason":"execution=offline on the baseline"}
 or
@@ -156,17 +159,19 @@ Work loop:
    Use the agent source root named in the brief (default c_agent) for the agent tree. Update every default that controls the
    behavior, not a dead copy. Do not edit tests, generated artifacts, or
    read-only roots.
-3. For an agent edit, call GenerateAgent after the edit, then BuildShellcode
-   producer=malasada input=<artifact_path> to produce the PIC with a new UUID.
-   For a malasada edit, call BuildShellcode producer=malasada with the current
-   agent artifact. For a stager-only edit, the host rotates the agent and PIC
+3. For an agent edit, call BuildBeacon kind=so after the edit, then
+   BuildShellcode producer=malasada; the host fills the input from the active
+   beacon. For a malasada edit, call BuildShellcode producer=malasada with the
+   current beacon. For a stager-only edit, the host rotates the beacon and PIC
    before the next dynamic cycle. Never reuse a PIC that a previous cycle ran.
+   Call Pipeline when you do not know the active stage or the next legal call.
 4. Build options are part of the design. Call BuildOptions with no options to
    see declared values and choices, then set the option the hypothesis needs.
    The host fills agent-pic and fixes format=executable. A build-option change
    is a complete change for DetectionCycle.
-5. Call DetectionCycle exactly once, with the planner's mechanism and one
-   falsifiable prediction. Do not call it without a source or design change;
+5. Call DetectionCycle exactly once, with the planner's mechanism, its
+   technique, and one falsifiable prediction. Do not call it without a source
+   or design change;
    the host rejects no-op cycles. A second DetectionCycle in the same session
    is rejected, and the host ends your session as soon as the cycle returns.
 6. The host checks the generated agent after every dynamic cycle and records

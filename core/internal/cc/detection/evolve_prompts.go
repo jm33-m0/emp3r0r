@@ -172,10 +172,10 @@ const goAgentPrompt = `Go agent source:
   the host harness. build.py is the agent build script.
 - Use SourceTree to map the root before reading files. Use the writable agent
   source root named in the brief (default go_agent) with EditSource,
-  SourceWrite, SourceMultiEdit, SourceDelete, or SourceMove, then GenerateAgent
+  SourceWrite, SourceMultiEdit, SourceDelete, or SourceMove, then BuildBeacon
   to rebuild the EXE or DLL from that source. SourceTree hides vendor by
   default; set include_vendor only when a dependency is the target.
-- GenerateAgent tags select the exact Go feature set, for example
+- BuildBeacon tags select the exact Go feature set, for example
   ["with_mesh","with_kcp"] or [] for the slim agent. Omit tags to keep the
   operator transport's derived set. The loader module still owns loading,
   injection, and the wrapper.`
@@ -255,26 +255,35 @@ Decision rules:
   checks in. Report size growth and any new finding.
 - mechanism=producer edits the current producer's source. mechanism=producer-swap
   changes the wrapper itself: the brief's mechanism contract states the
-  producer's declared input option and the agent type it requires. Call
-  GenerateAgent for that agent type, then BuildShellcode with that input. Do not
-  label a source edit of the current producer as a swap.
+  producer's declared input option and the kind it requires. Call
+  BuildBeacon with that kind, then BuildShellcode. Do not label a source edit
+  of the current producer as a swap.
 - If two verified cycles did not reduce high findings or static findings and
   the brief names a configured producer that is not active, plan one
   producer-swap before repeating the same mechanism. If no such producer is
   named, producer-swap is unavailable: use mechanism=producer on the active
   producer, or another available mechanism.
-- If the last two cycles used the same mechanism and did not remove a real
-  verdict or reduce high findings or static findings, choose a different
-  mechanism or record
-  the concrete constraint that makes every alternative infeasible. The host
-  refuses a third cycle on a mechanism whose last two cycles made no progress.
+- Broad mechanisms (producer, producer-swap, agent, stager, build-flags,
+  static-hygiene, other) host several independent techniques. Name the
+  technique in every plan. The attempt and prediction budgets are counted per
+  mechanism/technique (--mechanism-attempts, default 4 each), with a wider total
+  per mechanism, so relabelling a failure buys only its own bounded budget.
+- The host allows a limited number of verified cycles on one hypothesis while
+  it keeps making progress. Only a cycle whose agent checked in can prove
+  progress: an offline cycle is an execution repair and does not spend the
+  budget. When a hypothesis stops removing real verdicts or reducing
+  high/static findings, choose a different technique or mechanism. A budget is
+  a routing signal, not a stop: the host asks you to switch and synthesizes a
+  plan itself if you repeat the spent hypothesis.
 - Do not repeat a hypothesis whose prediction was not observed unless you are
-  changing a different component of it.
+  changing a different component of it. Predictions, not progress, are graded
+  separately: a hypothesis whose last 3 verified predictions were not observed
+  is rejected even if its finding counts moved.
 - Operator instructions in the brief are high priority, but they do not override
   the execution gate or the budget.
 
 Return exactly one JSON object:
-{"action":"test","mechanism":"section-map","prediction":"pe-sieve no longer reports RX private memory for the loader","editor_brief":"what to change and why","reason":"why this is the next best move"}
+{"action":"test","mechanism":"section-map","technique":"file-view","prediction":"pe-sieve no longer reports RX private memory for the loader","editor_brief":"what to change and why","reason":"why this is the next best move"}
 
 or
 
@@ -330,25 +339,31 @@ Work loop:
    pe/checksum and pe/sections are build/source fixes; use the listed source
    hint, not BuildOptions. Do not edit generated artifacts.
 4. The shellcode producer is part of the design. Edit the configured producer
-   (donut, crystal_pack), then call BuildShellcode. The output replaces the
-   shellcode every later cycle loads. A producer change is the right move when
+   (donut, crystal_pack), then call BuildShellcode with the producer and its
+   declared options. The host fills the input and output path. The output
+   replaces the shellcode every later cycle loads. A producer change is the right move when
    the signal is a signature or layout in the generated blob. Producer options
    persist for the active producer and survive rotation; Crystal Palace
    link_options are build options, not a source redesign.
-5. GenerateAgent rebuilds the Go agent from the editable agent source root named
-   in the brief (default go_agent). Its artifact can be wrapped by donut or crystal_pack. Switching agent type or producer is a design change,
-   not a replacement of the agent payload: the new artifact is a freshly built
-   agent with the same configuration. Never shrink the shellcode or build a
-   loader that skips the payload; the host rejects an artifact too small to
-   contain the active shellcode.
+5. BuildBeacon rebuilds the beacon from the editable agent source root named in
+   the brief. runtime selects go or c and kind selects dll, exe, or so; both
+   runtimes support every kind their platform allows, and the host rejects a
+   source tree that does not match the requested runtime. Switching kind or
+   producer is a design change, not a replacement of the agent payload: the new
+   artifact is a freshly built agent with the same configuration. BuildShellcode
+   takes no input argument; the host fills it from the active beacon. Never
+   shrink the shellcode or build a loader that skips the payload; the host
+   rejects an artifact too small to contain the active shellcode. Call Pipeline
+   when you do not know the active stage or the next legal call.
 6. Every dynamic cycle needs a fresh agent identity and shellcode. The host
    rotates them before a cycle that would reuse the active shellcode or UUID;
-   you may rotate explicitly with GenerateAgent and BuildShellcode. Never reuse
+   you may rotate explicitly with BuildBeacon and BuildShellcode. Never reuse
    a shellcode that a previous cycle already ran.
-7. Call DetectionCycle exactly once, with the planner's mechanism and one
-   falsifiable prediction. The host records the prediction, observed result, and
-   prediction_result, and refuses a third cycle on a mechanism whose last two
-   cycles made no high-finding, static-finding, or verdict progress.
+7. Call DetectionCycle exactly once, with the planner's mechanism, its
+   technique, and one falsifiable prediction. The host records the prediction,
+   observed result, and prediction_result, and rejects a hypothesis that has
+   spent its prediction budget or its verified-attempt budget without
+   high-finding, static-finding, or verdict progress.
    mechanism=producer-swap is
    rejected unless the active shellcode producer changed. Do not call
    DetectionCycle without a source or design change: fresh shellcode alone is

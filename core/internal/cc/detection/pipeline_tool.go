@@ -1,0 +1,151 @@
+package detection
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/tool"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+// pipelineTool reports the resolved beacon, producer, loader, carrier, and the
+// exact next call. The model never has to infer a default or an argument the
+// host can fill.
+func (e *evolver) pipelineTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name:        "Pipeline",
+		Description: "Report the resolved payload pipeline: beacon runtime/kind/source, the active producer and the input kind it accepts, the loader module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
+		Prompt:      "Show the resolved payload pipeline and the next call.",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+			kind := e.cfg.AgentKind
+			if kind == "" {
+				kind = BeaconKindFromType(e.cfg.AgentType)
+			}
+			beacon := map[string]any{
+				"runtime":    e.cfg.AgentRuntime,
+				"kind":       kind,
+				"agent_type": e.cfg.AgentType,
+				"arch":       e.cfg.AgentArch,
+				"source":     e.cfg.AgentSourceDir,
+				"artifact":   e.agentArtifact,
+				"uuid":       e.expectedAgentUUID,
+				"editable":   e.cfg.BuildAgent != nil,
+			}
+			producer := map[string]any{"active": e.activeProducer, "configured": e.producerNames()}
+			if e.activeProducer != "" {
+				producer["input_kind"] = e.producerAgentType(e.activeProducer)
+				producer["options"] = e.activeProducerOptions()
+			}
+			shellcode := e.activeShellcode()
+			loader := map[string]any{
+				"module": e.cfg.Module, "editable": true, "carrier": e.cfg.Module,
+			}
+			next := map[string]any{"tool": "DetectionCycle", "reason": "the pipeline is ready; the cycle builds and detonates the carrier"}
+			switch {
+			case e.cfg.BuildAgent != nil && (strings.TrimSpace(e.agentArtifact) == "" || e.agentSourceDirty.Load()):
+				next = map[string]any{"tool": "BuildBeacon", "reason": "build the beacon from the editable source"}
+			case e.cfg.BuildAgent != nil && (strings.TrimSpace(shellcode) == "" || e.agentNeedsWrap.Load()):
+				next = map[string]any{"tool": "BuildShellcode", "reason": "wrap the active beacon"}
+			}
+			out := map[string]any{
+				"platform":  e.platform(),
+				"beacon":    beacon,
+				"producer":  producer,
+				"shellcode": shellcode,
+				"loader":    loader,
+				"carrier":   map[string]any{"name": e.cfg.Module, "runnable": true},
+				"editable":  e.editableStages(),
+				"next":      next,
+			}
+			if strings.TrimSpace(shellcode) == "" {
+				out["carrier"] = map[string]any{"name": e.cfg.Module, "runnable": false, "reason": "no active shellcode"}
+			}
+			data, _ := json.Marshal(out)
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
+func (e *evolver) editableStages() []string {
+	stages := make([]string, 0, 3)
+	if e.cfg.BuildAgent != nil {
+		stages = append(stages, "beacon")
+	}
+	if len(e.cfg.ProducerDirs) > 0 {
+		stages = append(stages, "producer")
+	}
+	if strings.TrimSpace(e.cfg.ModuleDir) != "" {
+		stages = append(stages, "loader")
+	}
+	return stages
+}
+
+// buildLoaderTool rebuilds the loader with the active shellcode and returns the
+// carrier without detonating. DetectionCycle still performs the real build; this
+// tool is the deterministic preview that catches a loader-side build failure.
+func (e *evolver) buildLoaderTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name:        "BuildLoader",
+		Description: "Rebuild the payload loader with the active shellcode and return the carrier artifact without detonating it. Use it to check a loader-side source or build-option change before DetectionCycle. The host fills shellcode, output, and arch; build options are set with BuildOptions.",
+		Prompt:      "Build the loader with the active shellcode.",
+		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			if e.cfg.Build == nil && strings.TrimSpace(e.cfg.ModuleDir) == "" {
+				return tool.Errorf("loader build is not configured for this loop"), nil
+			}
+			shellcode := e.activeShellcode()
+			if strings.TrimSpace(shellcode) == "" {
+				return tool.Errorf("no active shellcode; call BuildShellcode first"), nil
+			}
+			build := e.cfg.Build
+			if build == nil {
+				build = func(dir string, values map[string]string) (string, error) {
+					return modules.BuildLocalModuleAt(dir, e.cfg.Module, values)
+				}
+			}
+			buildLog, err := build(e.cfg.ModuleDir, e.payloadBuildFlags(shellcode, e.iter+1))
+			if len(buildLog) > maxEvolveBuildLog {
+				buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
+			}
+			e.logClass(logging.ClassBuild, "%s", buildLog)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("build loader: %v\n%s", err, clipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))), nil
+			}
+			payloads := ParseGeneratedPayloads(buildLog)
+			if len(payloads) == 0 {
+				return tool.Errorf("loader build did not report a generated payload"), nil
+			}
+			artifact, err := InspectArtifact(payloads[len(payloads)-1].Path)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("inspect carrier: %v", err)), nil
+			}
+			if strings.EqualFold(e.cfg.Module, "loader_windows") {
+				if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+			}
+			out := map[string]any{
+				"loader":   e.cfg.Module,
+				"carrier":  artifact.Path,
+				"sha256":   artifact.SHA256,
+				"size":     artifact.Size,
+				"runnable": true,
+				"message":  "the loader is built; call DetectionCycle to detonate this carrier",
+				"next":     map[string]any{"tool": "DetectionCycle", "reason": "detonate the carrier"},
+			}
+			data, _ := json.Marshal(out)
+			return tool.Text(string(data)), nil
+		},
+	})
+}

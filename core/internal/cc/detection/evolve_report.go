@@ -894,7 +894,11 @@ func reportFindingChanges(cycles []Cycle, finalIndex int, edits []EditRecord) ([
 		}
 		parts := []string{fmt.Sprintf("First absent in cycle %d", cycle.Iteration)}
 		if mechanism := strings.TrimSpace(summary.Mechanism); mechanism != "" {
-			parts = append(parts, "mechanism `"+sanitizeLine(mechanism)+"`")
+			label := mechanism
+			if technique := strings.TrimSpace(summary.Technique); technique != "" {
+				label += "/" + technique
+			}
+			parts = append(parts, "mechanism `"+sanitizeLine(label)+"`")
 		}
 		if note := strings.TrimSpace(summary.Note); note != "" {
 			parts = append(parts, "note: "+sanitizeLine(note))

@@ -125,7 +125,7 @@ func (e *evolver) rotationAgentType() string {
 	}
 	agentType := strings.ToLower(strings.TrimSpace(e.cfg.AgentType))
 	if agentType == "" || agentType == "auto" {
-		return "windows_executable"
+		return "windows_dll"
 	}
 	return agentType
 }
@@ -171,7 +171,8 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	e.logClass(logging.ClassCycle, "rotating test agent: building a fresh %s/%s agent (previous %s)",
 		agentType, arch, headerOrNone(oldUUID))
 	result, err := e.cfg.BuildAgent(AgentBuildOptions{
-		Type: agentType, Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
+		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: BeaconKindFromType(agentType),
+		Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
 		Glibc: e.agentGlibc, Dynload: e.agentDynload, Libc: e.agentLibc,
 		BuildTags: e.cfg.AgentTags,
 	})
@@ -222,6 +223,7 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	e.expectedAgentUUID = newUUID
 	e.payloadSeenOnline.Store(false)
 	e.cfg.AgentType = agentType
+	e.cfg.AgentKind = BeaconKindFromType(agentType)
 	e.cfg.AgentArch = arch
 	if oldUUID != "" {
 		if err := e.forgetAgent(ctx, oldUUID); err != nil {

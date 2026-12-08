@@ -1,0 +1,123 @@
+package detection
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+func writeGoBeaconTree(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"go.mod", "build.py"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func writeCBeaconTree(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte("all:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestResolveBeaconDetectsRuntimeAndKind(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	plan, err := ResolveBeacon("windows", "", "", cTree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "c" || plan.Kind != "dll" || plan.AgentType() != "windows_dll" {
+		t.Fatalf("plan = %+v", plan)
+	}
+
+	goTree := writeGoBeaconTree(t)
+	plan, err = ResolveBeacon("linux", "", "so", goTree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "go" || plan.Kind != "so" || plan.AgentType() != "linux_so" {
+		t.Fatalf("plan = %+v", plan)
+	}
+
+	plan, err = ResolveBeacon("windows", "go", "exe", goTree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != "exe" || plan.AgentType() != "windows_executable" {
+		t.Fatalf("plan = %+v", plan)
+	}
+}
+
+func TestResolveBeaconRejectsMismatchedRuntime(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	if _, err := ResolveBeacon("windows", "go", "", cTree, ""); err == nil {
+		t.Fatal("a C tree was accepted for a Go build")
+	}
+}
+
+func TestResolveBeaconRejectsPlatformKindMismatch(t *testing.T) {
+	goTree := writeGoBeaconTree(t)
+	if _, err := ResolveBeacon("windows", "go", "so", goTree, ""); err == nil {
+		t.Fatal("windows/so was accepted")
+	}
+	if _, err := ResolveBeacon("linux", "c", "dll", writeCBeaconTree(t), ""); err == nil {
+		t.Fatal("linux/dll was accepted")
+	}
+}
+
+func TestPipelineToolReportsNextCall(t *testing.T) {
+	e := &evolver{
+		cfg: EvolveConfig{
+			Module: "loader_windows", ModuleDir: t.TempDir(),
+			AgentType: "windows_dll", AgentKind: "dll", AgentRuntime: "go",
+			AgentSourceDir: "/nonexistent-beacon",
+			BuildAgent:     func(AgentBuildOptions) (*AgentBuildResult, error) { return nil, nil },
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	result, err := e.pipelineTool().Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("pipeline error: %s", result.Flatten())
+	}
+	var out struct {
+		Next   map[string]any `json:"next"`
+		Beacon map[string]any `json:"beacon"`
+	}
+	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Next["tool"] != "BuildBeacon" {
+		t.Fatalf("next = %v, want BuildBeacon", out.Next)
+	}
+	if out.Beacon["kind"] != "dll" || out.Beacon["runtime"] != "go" {
+		t.Fatalf("beacon = %v", out.Beacon)
+	}
+
+	e.agentArtifact = "/tmp/beacon.dll"
+	result, err = e.pipelineTool().Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Next["tool"] != "BuildShellcode" {
+		t.Fatalf("next = %v, want BuildShellcode", out.Next)
+	}
+}

@@ -248,7 +248,7 @@ func TestSummarizeCycleTopFindingsExcludeContext(t *testing.T) {
 	summary := summarizeCycle("loop", 1, Run{ID: "run"}, Feedback{Findings: []Finding{
 		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "medium", Indicator: ".rUJzD"},
 		{Stage: StageStatic, Tool: "pe-info", Severity: "medium", Rule: "pe/checksum", Indicator: "PE checksum"},
-	}}, "", "", "self-load", "agent.bin", "donut", executionVerified, nil, 0, false)
+	}}, "", hypothesis{Mechanism: "self-load"}, "agent.bin", "donut", executionVerified, nil, 0, false)
 	if len(summary.TopFindings) != 1 || !strings.Contains(summary.TopFindings[0], "pe/checksum") {
 		t.Fatalf("top findings = %+v, want only the stable hygiene finding", summary.TopFindings)
 	}

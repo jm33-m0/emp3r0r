@@ -2,12 +2,8 @@ package detection
 
 import (
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/def"
-	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
 
 // mechanismSpec is the harness-side operational contract for one loading
@@ -103,7 +99,7 @@ var mechanismSpecs = map[string]mechanismSpec{
 		Name: "producer-swap", Layer: "producer",
 		Summary: "Switch to a different shellcode producer and regenerate the agent for its input type.",
 		Constraints: []string{
-			"GenerateAgent for the new producer's required agent type first.",
+			"BuildBeacon for the new producer's required agent type first.",
 			"BuildShellcode with the new producer and its declared input option.",
 			"The swap is not a source edit of the old producer.",
 		},
@@ -150,7 +146,7 @@ var mechanismSpecs = map[string]mechanismSpec{
 		Summary: "Change the C agent source, then rebuild the PIC that stager_linux embeds.",
 		Constraints: []string{
 			"The C agent source tree is the writable c_agent root; the stager module does not contain the agent behavior.",
-			"Call GenerateAgent after agent edits so the new PIC has a fresh UUID and is the payload under test.",
+			"Call BuildBeacon after agent edits so the new PIC has a fresh UUID and is the payload under test.",
 			"An agent change cannot fix a stager that never starts the PIC; use stager for that failure.",
 		},
 		Signals:      []string{"agent source diff", "runtime syscalls and strings", "Falco rules", "network/check-in"},
@@ -194,34 +190,17 @@ func (e *evolver) mechanismSpecFor(name string) mechanismSpec {
 	if spec.Name != "producer" && spec.Name != "producer-swap" {
 		return spec
 	}
-	producer := strings.ToLower(strings.TrimSpace(e.activeProducer))
-	dir := strings.TrimSpace(e.cfg.ProducerDirs[producer])
-	if producer == "" || dir == "" {
-		return spec
-	}
-	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	cfg, err := LoadProducer(e.cfg.ProducerDirs, e.activeProducer)
 	if err != nil {
 		return spec
 	}
-	var declared def.ModOptions
-	for _, config := range configs {
-		if config != nil && strings.EqualFold(config.Name, producer) {
-			declared = config.Options
-			break
-		}
-	}
-	if declared == nil {
-		return spec
-	}
-	if input, err := producerInputName(producer, declared); err == nil {
-		spec.Constraints = append(spec.Constraints, fmt.Sprintf("active producer %s declares input option %q", producer, input))
-		if e.platform() == platformLinux {
-			spec.Constraints = append(spec.Constraints, "this producer takes the C agent shared object and emits raw PIC for stager_linux")
-		} else if input == "dll" {
-			spec.Constraints = append(spec.Constraints, "this producer requires agent_type=windows_dll")
-		} else {
-			spec.Constraints = append(spec.Constraints, "this producer takes a PE input; keep the agent type compatible")
-		}
+	spec.Constraints = append(spec.Constraints, fmt.Sprintf("active producer %s declares input option %q", cfg.Name, cfg.InputName))
+	if e.platform() == platformLinux {
+		spec.Constraints = append(spec.Constraints, "this producer takes the C agent shared object and emits raw PIC for stager_linux")
+	} else if cfg.InputName == "dll" {
+		spec.Constraints = append(spec.Constraints, "this producer requires kind=dll")
+	} else {
+		spec.Constraints = append(spec.Constraints, "this producer takes a PE input; keep the agent kind compatible")
 	}
 	return spec
 }
@@ -233,9 +212,13 @@ func mechanismCatalogBrief() string {
 	return mechanismCatalogBriefFor(platformWindows)
 }
 
+// mechanismCatalogBriefFor lists the mechanisms one platform can run and names
+// which of them host several independent techniques. The attempt budget is
+// counted per mechanism/technique, so a broad mechanism still needs a concrete
+// technique in the plan.
 func mechanismCatalogBriefFor(platform string) string {
 	var b strings.Builder
-	b.WriteString("Mechanism catalog (read methodology/mechanism-<name> for limits):\n")
+	b.WriteString("Mechanism catalog (name a technique under broad mechanisms; read methodology/mechanism-<name> for limits):\n")
 	for _, name := range mechanismNames() {
 		if name == "other" {
 			continue
@@ -247,9 +230,24 @@ func mechanismCatalogBriefFor(platform string) string {
 			continue
 		}
 		spec := mechanismSpecs[name]
+		if mechanismNeedsTechnique(name) {
+			fmt.Fprintf(&b, "- %s (%s, several techniques)\n", spec.Name, spec.Layer)
+			continue
+		}
 		fmt.Fprintf(&b, "- %s (%s)\n", spec.Name, spec.Layer)
 	}
 	return b.String()
+}
+
+// mechanismNeedsTechnique reports a mechanism that hosts independent
+// techniques. The progress and prediction budgets are counted per technique so
+// one failed attempt under producer does not spend an unrelated one.
+func mechanismNeedsTechnique(name string) bool {
+	switch normalizeMechanism(name) {
+	case "producer", "producer-swap", "agent", "stager", "build-flags", "static-hygiene", "other":
+		return true
+	}
+	return false
 }
 
 func (e *evolver) mechanismCatalogBrief() string {
@@ -304,40 +302,26 @@ func (e *evolver) mechanismBrief(name string) string {
 	return b.String()
 }
 
-// producerSwapHelp describes the concrete GenerateAgent/BuildShellcode steps
+// producerSwapHelp describes the concrete BuildBeacon/BuildShellcode steps
 // for a producer target, using that module's declared input option. It keeps
 // the swap instructions general instead of assuming one producer's input.
 func (e *evolver) producerSwapHelp(name string) string {
 	if e.platform() == platformLinux {
-		return "Linux uses the malasada producer; call GenerateAgent then BuildShellcode producer=malasada input=<artifact_path>, then mechanism=producer"
+		return "Linux uses the malasada producer; call BuildBeacon then BuildShellcode producer=malasada, then mechanism=producer"
 	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	dir := strings.TrimSpace(e.cfg.ProducerDirs[name])
-	if name == "" || dir == "" {
-		return "the producer is not configured"
-	}
-	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	cfg, err := LoadProducer(e.cfg.ProducerDirs, name)
 	if err != nil {
-		return fmt.Sprintf("read %s config: %v", name, err)
+		return err.Error()
 	}
-	var declared def.ModOptions
-	for _, config := range configs {
-		if config != nil && strings.EqualFold(config.Name, name) {
-			declared = config.Options
-			break
-		}
-	}
-	if declared == nil {
-		return fmt.Sprintf("%s is not defined in its config.json", name)
-	}
-	input, err := producerInputName(name, declared)
-	if err != nil {
-		return fmt.Sprintf("%s: %v", name, err)
-	}
+	name, input := cfg.Name, cfg.InputName
 	if input == "dll" {
-		return fmt.Sprintf("%s needs GenerateAgent agent_type=windows_dll, then BuildShellcode producer=%s dll=<artifact_path>, then mechanism=producer-swap", name, name)
+		return fmt.Sprintf("%s needs BuildBeacon kind=dll, then BuildShellcode producer=%s, then mechanism=producer-swap", name, name)
 	}
-	return fmt.Sprintf("%s needs GenerateAgent with a compatible agent type, then BuildShellcode producer=%s %s=<artifact_path>, then mechanism=producer-swap", name, name, input)
+	kind := "dll"
+	if input == "exe" {
+		kind = "exe"
+	}
+	return fmt.Sprintf("%s needs BuildBeacon kind=%s, then BuildShellcode producer=%s, then mechanism=producer-swap", name, kind, name)
 }
 
 // producerRequiresDLL reports whether a producer's declared input is a DLL.
@@ -345,38 +329,27 @@ func (e *evolver) producerRequiresDLL(name string) bool {
 	return e.producerAgentType(name) == "windows_dll"
 }
 
-// producerAgentType derives the agent type a producer needs from its declared
-// input option. It is the general replacement for hardcoding one producer's
-// input format.
+// producerAgentType derives the payload type a producer needs from its declared
+// input option, so a new producer needs no host-side switch.
 func (e *evolver) producerAgentType(name string) string {
-	if e.platform() == platformLinux {
+	cfg, err := LoadProducer(e.cfg.ProducerDirs, name)
+	if err != nil {
+		return ""
+	}
+	return BeaconPayloadTypeForInput(e.platform(), cfg.InputName)
+}
+
+// BeaconPayloadTypeForInput maps a producer's declared input option to the
+// beacon payload type it consumes.
+func BeaconPayloadTypeForInput(platform, input string) string {
+	switch strings.ToLower(strings.TrimSpace(input)) {
+	case "dll":
+		return "windows_dll"
+	case "input":
+		if platform == platformWindows {
+			return "windows_executable"
+		}
 		return "linux_so"
 	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	dir := strings.TrimSpace(e.cfg.ProducerDirs[name])
-	if name == "" || dir == "" {
-		return ""
-	}
-	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
-	if err != nil {
-		return ""
-	}
-	var declared def.ModOptions
-	for _, config := range configs {
-		if config != nil && strings.EqualFold(config.Name, name) {
-			declared = config.Options
-			break
-		}
-	}
-	if declared == nil {
-		return ""
-	}
-	input, err := producerInputName(name, declared)
-	if err != nil {
-		return ""
-	}
-	if input == "dll" {
-		return "windows_dll"
-	}
-	return "windows_executable"
+	return ""
 }

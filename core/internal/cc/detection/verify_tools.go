@@ -75,7 +75,7 @@ func (e *evolver) agentStatusTool() tool.CoreTool {
 			}
 			if e.expectedAgentUUID == "" {
 				e.audit("agent_status_denied", "", "no expected agent UUID")
-				return tool.Errorf("no expected agent UUID; call GenerateAgent and BuildShellcode first"), nil
+				return tool.Errorf("no expected agent UUID; call BuildBeacon and BuildShellcode first"), nil
 			}
 			status, err := e.cfg.Verify.AgentStatus(ctx, e.expectedAgentUUID)
 			if err != nil {
@@ -134,7 +134,7 @@ func (e *evolver) runModuleTool() tool.CoreTool {
 			}
 			if e.expectedAgentUUID == "" {
 				e.audit("run_module_denied", "", "no expected agent UUID")
-				return tool.Errorf("no expected agent UUID; call GenerateAgent and BuildShellcode first"), nil
+				return tool.Errorf("no expected agent UUID; call BuildBeacon and BuildShellcode first"), nil
 			}
 			res, err := e.cfg.Verify.RunVerifyModule(ctx, e.expectedAgentUUID, module)
 			if err != nil {
@@ -156,7 +156,7 @@ func (e *evolver) runModuleTool() tool.CoreTool {
 func (e *evolver) cleanupAgentTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "CleanupAgent",
-		Description: "Forget the expected test agent from the C2 (database, live registry, and lock). GenerateAgent does this automatically.",
+		Description: "Forget the expected test agent from the C2 (database, live registry, and lock). BuildBeacon does this automatically.",
 		Prompt:      "Remove the previous test agent from the C2.",
 		Schema: map[string]any{
 			"type":       "object",
