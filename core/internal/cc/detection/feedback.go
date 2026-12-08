@@ -217,7 +217,7 @@ func BuildFeedback(run Run) Feedback {
 				addFinding(&fb, finding, locator.locate)
 			}
 		case StageEDR:
-			for _, finding := range parseGeneric(stage.Raw, stage.Kind) {
+			for _, finding := range parseEDRResults(stage.Tool, stage.Raw) {
 				finding.Tool = stage.Tool
 				finding.Executes = true
 				addFinding(&fb, finding, locator.locate)
@@ -923,6 +923,12 @@ func dedupeFindings(findings []Finding) []Finding {
 		key := rule + "|" + strings.ToLower(strings.TrimSpace(finding.Indicator))
 		if index, ok := seen[key]; ok {
 			if severityRank(finding.Severity) < severityRank(out[index].Severity) {
+				out[index] = finding
+			} else if severityRank(finding.Severity) == severityRank(out[index].Severity) &&
+				out[index].Stage == StageTelemetry && finding.Stage != StageTelemetry {
+				// The telemetry store repeats an analyzer finding as a
+				// summary row. On equal severity the analyzer's own stage
+				// keeps its fuller evidence.
 				out[index] = finding
 			}
 			continue
