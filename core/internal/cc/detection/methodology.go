@@ -190,7 +190,7 @@ var methodologyEntries = []methodologyEntry{
 		Scenario: "The finding depends on the loader's container, injection path, child process, or call-stack spoofing, or on a producer or linker option, not on a source-level behavior.",
 		Steps: []string{
 			"Call BuildOptions for the payload module and read the declared options, defaults, choices, and current values.",
-			"Match the finding to the option: format changes the host container, inject selects self-load or remote injection, process and process-args change the child, smw changes call-stack spoofing, and verify-ms changes the post-injection check.",
+			"Match the finding to the option: format changes the host container, inject selects where the payload runs (self, apc, or ct) without changing hardening, process and process-args change the child, smw changes call-stack spoofing on every path, and verify-ms changes the post-injection check.",
 			"Set one option or one combined design with BuildOptions and predict the exact event or absence the cycle must show.",
 			"The cycle summary records build_options and producer_options; the host restores the last executing values on a regression.",
 			"If the prediction is not observed, call RevertToPayload or BuildOptions reset before trying the next option.",
@@ -199,7 +199,8 @@ var methodologyEntries = []methodologyEntry{
 		Constraints: []string{
 			"Do not change Makefile or common.mk compile flags to chase a detection; those flags are correctness fixes.",
 			"Do not drop or shrink the payload; the host rejects an artifact too small to contain the active shellcode.",
-			"inject=self is only valid with format=exe; inject=ct needs a sacrificial process that stays alive.",
+			"inject=self is only valid with format=exe or dll; inject=ct needs a sacrificial process that stays alive.",
+			"inject selects where the payload runs, not whether it is hardened: smw applies to self, apc, and ct alike, so a callstack finding on a self path is fixed by spoofing or by the staging strategy, not by switching to injection.",
 			"A build option change is not a source redesign. Report it as a build change, not as an EditSource result.",
 		},
 		Verification: "the cycle summary records the new options and the expected agent checks in",

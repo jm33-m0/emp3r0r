@@ -197,11 +197,18 @@ func TestStagedLoaderConfigParse(t *testing.T) {
 
 	// The build-time knobs the module exposes alongside the existing ones.
 	format := mustOption("format")
-	if format.Val != "service" {
-		t.Fatalf("format default = %q, want service", format.Val)
+	if format.Val != "exe" {
+		t.Fatalf("format default = %q, want exe", format.Val)
 	}
-	if len(format.Vals) != 3 || format.Vals[0] != "service" || format.Vals[1] != "exe" || format.Vals[2] != "dll" {
-		t.Fatalf("format choices = %v, want [service exe dll]", format.Vals)
+	if len(format.Vals) != 3 || format.Vals[0] != "exe" || format.Vals[1] != "dll" || format.Vals[2] != "service" {
+		t.Fatalf("format choices = %v, want [exe dll service]", format.Vals)
+	}
+	inject := mustOption("inject")
+	if inject.Val != "self" {
+		t.Fatalf("inject default = %q, want self", inject.Val)
+	}
+	if len(inject.Vals) != 3 || inject.Vals[0] != "self" || inject.Vals[1] != "apc" || inject.Vals[2] != "ct" {
+		t.Fatalf("inject choices = %v, want [self apc ct]", inject.Vals)
 	}
 	smw := mustOption("smw")
 	if smw.Val != "on" {
