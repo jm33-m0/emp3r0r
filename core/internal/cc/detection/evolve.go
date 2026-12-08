@@ -2553,15 +2553,27 @@ func countFindings(findings []Finding) findingCounts {
 	return counts
 }
 
+// findingNoiseBand is how far the sampled finding score may move between two
+// verified cycles without being treated as progress or as a regression. The
+// same source and build options do not produce the same finding set twice: a
+// thread-sampling analyzer reports a callstack alert on some runs and not
+// others, and a memory analyzer reports a region on some runs and not others.
+// Four runs of one design in one loop reported 12, 12, 15, and 17 detection
+// mediums, and ten runs of another design reported 13 to 16. The observed
+// swing is two to five mediums, five weighted, so the band is one step larger
+// than the widest measured swing. Within the band the cycle is reported as
+// unchanged and the edit neither passes nor fails the gate.
+const findingNoiseBand = 10.0
+
 // findingRegression reports whether current is worse than previous. A new
 // detection or hygiene high is always a regression. With the high counts
 // unchanged, a verdict change decides: a real detection is the loop's primary
 // objective, so losing one is progress even when the medium count rises, and
 // gaining one is a regression even when the weighted score improves. Only when
-// the verdict count is unchanged does the weighted finding score decide, so a
-// material static or hygiene win can outweigh a medium increase; an exact score
-// tie falls back to the stable total. Build-random context never decides a
-// regression.
+// the verdict count is unchanged does the weighted finding score decide, and
+// only outside findingNoiseBand, so a material static or hygiene win can
+// outweigh a medium increase while run-to-run drift cannot decide anything.
+// Build-random context never decides a regression.
 func findingRegression(previous, current findingCounts) bool {
 	if current.HygieneHigh > previous.HygieneHigh || current.DetectionHigh > previous.DetectionHigh {
 		return true
@@ -2569,10 +2581,33 @@ func findingRegression(previous, current findingCounts) bool {
 	if current.Verdicts != previous.Verdicts {
 		return current.Verdicts > previous.Verdicts
 	}
-	if score := findingScore(previous, current); score != 0 {
-		return score < 0
+	// A high or a static signature is a property of the artifact, not of a
+	// sampling window, so those counts are compared exactly and can still
+	// outweigh a medium increase.
+	deterministic := deterministicFindingScore(previous, current)
+	if deterministic != 0 {
+		return deterministic < 0
 	}
-	return current.StableTotal > previous.StableTotal
+	// The sampled score decides only outside the band. A stable-total
+	// tiebreak would defeat it: the total is mostly sampled mediums, so it
+	// moves with them and cannot separate drift from an effect.
+	return sampledFindingScore(previous, current) < -findingNoiseBand
+}
+
+// deterministicFindingScore weights the counts a rebuild decides: a static
+// signature, a hygiene high. The analyzers' medium counts are excluded because
+// they move between runs of one artifact.
+func deterministicFindingScore(previous, current findingCounts) float64 {
+	return 4*float64(previous.DetectionHigh-current.DetectionHigh) +
+		3*float64(previous.Static-current.Static) +
+		3*float64(previous.HygieneHigh-current.HygieneHigh)
+}
+
+// sampledFindingScore weights only the medium findings the analyzers sample at
+// run time. Their count moves between runs of one artifact, so this score is
+// compared against findingNoiseBand rather than against zero.
+func sampledFindingScore(previous, current findingCounts) float64 {
+	return 2 * float64(previous.DetectionMedium-current.DetectionMedium)
 }
 
 // findingsImproved is the inverse comparison used by the mechanism gate.

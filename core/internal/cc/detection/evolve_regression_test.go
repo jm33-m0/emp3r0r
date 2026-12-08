@@ -289,11 +289,20 @@ func TestFindingRegressionPrefersMediumReduction(t *testing.T) {
 		want    bool
 	}{
 		{"medium reduction with more low findings", findingCounts{High: 1, Medium: 15, Static: 0, Total: 60, DetectionHigh: 1, DetectionMedium: 15, StableTotal: 60}, false},
-		{"medium increase", findingCounts{High: 1, Medium: 17, Static: 0, Total: 39, DetectionHigh: 1, DetectionMedium: 17, StableTotal: 39}, true},
-		{"equal medium and more total", findingCounts{High: 1, Medium: 16, Static: 0, Total: 40, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 40}, true},
+		// One design produced 12, 12, 15, and 17 detection mediums across four
+		// verified runs, so a one- or two-finding move is drift, not an effect.
+		{"one medium more is inside the noise band", findingCounts{High: 1, Medium: 17, Static: 0, Total: 39, DetectionHigh: 1, DetectionMedium: 17, StableTotal: 39}, false},
+		{"two mediums more is inside the noise band", findingCounts{High: 1, Medium: 18, Static: 0, Total: 41, DetectionHigh: 1, DetectionMedium: 18, StableTotal: 41}, false},
+		{"six mediums more exceeds the noise band", findingCounts{High: 1, Medium: 22, Static: 0, Total: 45, DetectionHigh: 1, DetectionMedium: 22, StableTotal: 45}, true},
+		{"equal medium and more total is inside the band", findingCounts{High: 1, Medium: 16, Static: 0, Total: 40, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 40}, false},
 		{"equal medium and equal total", findingCounts{High: 1, Medium: 16, Static: 0, Total: 39, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 39}, false},
 		{"context medium increase is not progress", findingCounts{High: 1, Medium: 20, Static: 0, Total: 45, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 39}, false},
 		{"new static high signature", findingCounts{High: 2, Medium: 0, Static: 1, Total: 0, DetectionHigh: 1, HygieneHigh: 1, HygieneStatic: 1, StableTotal: 2}, true},
+		// A removed high outranks a medium increase, as it did in the run this
+		// band was calibrated from: hygiene high 1 -> 0 with two new mediums.
+		{"removed high outweighs two new mediums", findingCounts{High: 0, Medium: 18, Static: 0, Total: 27, DetectionHigh: 0, DetectionMedium: 18, StableTotal: 18}, false},
+		{"new high is a regression even with fewer mediums", findingCounts{High: 2, Medium: 10, Static: 0, Total: 20, DetectionHigh: 2, DetectionMedium: 10, StableTotal: 20}, true},
+		{"new static signature is a regression", findingCounts{High: 1, Medium: 16, Static: 1, Total: 40, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 40}, true},
 	}
 	for _, tc := range cases {
 		if got := findingRegression(base, tc.current); got != tc.want {
@@ -489,5 +498,57 @@ func TestComparisonBaselineExcludesCurrentCycle(t *testing.T) {
 	}
 	if e.lastComparison == nil || e.lastComparison.ID != 1 {
 		t.Fatalf("comparison = %+v, want cycle 1", e.lastComparison)
+	}
+}
+
+// TestRegionFindingKeyIgnoresBaseAddress is the regression for the churn this
+// key was fixed for: the loader and producer are reloaded at a fresh address
+// every run, so an address-keyed region read as one resolved finding and one
+// new finding in the same comparison.
+func TestRegionFindingKeyIgnoresBaseAddress(t *testing.T) {
+	previous := Finding{
+		Rule: "moneta/abnormal-private-executable-memory", Severity: "medium",
+		Indicator:  "0x00000223b9db0000:0x62000 Abnormal private executable memory",
+		Owner:      "loader outer PICO",
+		RegionBase: "223b9db0000", RegionSize: 0x62000,
+	}
+	current := previous
+	current.Indicator = "0x000002bbb11f0000:0x62000 Abnormal private executable memory"
+	current.RegionBase = "2bbb11f0000"
+
+	if findingKey(previous) != findingKey(current) {
+		t.Fatalf("same region at a new base changed identity:\n previous=%q\n current =%q",
+			findingKey(previous), findingKey(current))
+	}
+	// A different owner or size class is a different region.
+	other := current
+	other.Owner = "producer inner PICO"
+	if findingKey(previous) == findingKey(other) {
+		t.Fatal("a region with a different owner kept the same identity")
+	}
+	other = current
+	other.RegionSize = 0x46000
+	if findingKey(previous) == findingKey(other) {
+		t.Fatal("a region with a different size class kept the same identity")
+	}
+	// An unattributed finding keeps its literal identity, so a static rule
+	// still compares by indicator.
+	static := Finding{Rule: "pe/entropy", Indicator: ".rdata"}
+	if findingKey(static) != "pe/entropy|.rdata" {
+		t.Fatalf("static key = %q", findingKey(static))
+	}
+}
+
+// TestRegionSizeClassRoundsToPages keeps an unaligned committed size from
+// splitting one region into two identities.
+func TestRegionSizeClassRoundsToPages(t *testing.T) {
+	if got := regionSizeClass(0x62000); got != 0x62000 {
+		t.Fatalf("aligned size changed: 0x%x", got)
+	}
+	if got := regionSizeClass(0x62001); got != 0x63000 {
+		t.Fatalf("unaligned size = 0x%x, want 0x63000", got)
+	}
+	if got := regionSizeClass(0); got != 0 {
+		t.Fatalf("zero size = 0x%x", got)
 	}
 }
