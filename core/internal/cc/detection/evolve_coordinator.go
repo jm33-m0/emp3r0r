@@ -400,14 +400,8 @@ func (c *coordinator) forceSwitch(gate progressGate) (plannerPlan, bool) {
 // when a configured producer other than the active one exists.
 func (c *coordinator) alternativeMechanisms(gate progressGate) []string {
 	var out []string
-	for _, name := range mechanismNames() {
+	for _, name := range mechanismsForPlatform(c.e.platform()) {
 		if name == "other" || name == "baseline" || name == gate.Mechanism {
-			continue
-		}
-		if c.e.platform() == platformLinux && !linuxMechanism(name) {
-			continue
-		}
-		if c.e.platform() == platformWindows && linuxOnlyMechanism(name) {
 			continue
 		}
 		if name == "producer-swap" && c.producerSwapTarget() == "" {
@@ -698,6 +692,8 @@ func (c *coordinator) afterCycle(ctx context.Context, cycle *Cycle) error {
 	}
 	gate := c.e.recordExecution(cycle, summary)
 	c.e.recordTechniqueMemory(ctx, *cycle, summary, gate)
+	c.e.setRetainedBaseline(cycle, gate)
+	c.e.suppressProgressHighs(ctx, cycle, gate)
 	if gate == gateExecuting {
 		c.lastDiagnosis = nil
 		c.forcedFixes = 0

@@ -386,7 +386,7 @@ func runEditorScriptLoop(t *testing.T, editor []llm.Message) (*EvolveResult, str
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil

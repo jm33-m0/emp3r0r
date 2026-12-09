@@ -2,7 +2,7 @@ package detection
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -169,8 +169,46 @@ func mechanismNames() []string {
 	for name := range mechanismSpecs {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
+}
+
+// mechanismAllowedOn is the single platform filter for the catalog, forced
+// plans, methodology, and DetectionCycle's schema.
+func mechanismAllowedOn(platform, name string) bool {
+	if platform == platformLinux {
+		return linuxMechanism(name)
+	}
+	if platform == platformWindows {
+		return !linuxOnlyMechanism(name)
+	}
+	return true
+}
+
+// mechanismsForPlatform is the ordered mechanism menu for one platform:
+// baseline first, platform-specific mechanisms in catalog order, other last.
+func mechanismsForPlatform(platform string) []string {
+	names := []string{"baseline"}
+	for _, name := range mechanismNames() {
+		if name == "other" || !mechanismAllowedOn(platform, name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return append(names, "other")
+}
+
+// mechanismPromptList is the planner's concrete-mechanism list. Baseline is
+// not a hypothesis the model chooses; other remains the escape hatch.
+func mechanismPromptList(platform string) string {
+	names := mechanismsForPlatform(platform)
+	out := make([]string, 0, len(names)-1)
+	for _, name := range names {
+		if name != "baseline" {
+			out = append(out, name)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func normalizeMechanism(name string) string {
@@ -219,14 +257,8 @@ func mechanismCatalogBrief() string {
 func mechanismCatalogBriefFor(platform string) string {
 	var b strings.Builder
 	b.WriteString("Mechanism catalog (name a technique under broad mechanisms; read methodology/mechanism-<name> for limits):\n")
-	for _, name := range mechanismNames() {
-		if name == "other" {
-			continue
-		}
-		if platform == platformLinux && !linuxMechanism(name) {
-			continue
-		}
-		if platform == platformWindows && linuxOnlyMechanism(name) {
+	for _, name := range mechanismsForPlatform(platform) {
+		if name == "baseline" || name == "other" {
 			continue
 		}
 		spec := mechanismSpecs[name]

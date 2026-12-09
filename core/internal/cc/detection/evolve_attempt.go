@@ -108,6 +108,12 @@ func (e *evolver) loadAttemptState(ctx context.Context) error {
 		if json.Unmarshal([]byte(restoreCycle.Summary), &summary) == nil {
 			e.summaryBuildOptions(&summary)
 		}
+		e.retainedBaseline = restoreCycle
+		if e.lastExecuting != nil {
+			e.setPreservedShellcode(cycleShellcode(e.lastExecuting))
+		} else if e.bestEDR != nil {
+			e.setPreservedShellcode(cycleShellcode(e.bestEDR))
+		}
 	}
 	e.log("attempt %d (%s): carried %d prior cycles, %d pending edits, last executing payload %s, build options %s",
 		e.attempt, attemptLabel(e.attempt), len(e.priorCycles), len(e.pendingEdits), lastGoodRef(e.priorLastGood),

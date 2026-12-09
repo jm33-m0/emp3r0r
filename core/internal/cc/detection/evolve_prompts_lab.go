@@ -110,14 +110,15 @@ evidence and direct one of two workers:
 
 Decision rules:
 - Choose one mechanism, the concrete technique under it, and one falsifiable
-  prediction. The available mechanisms are stager, agent, producer, build-flags,
-  static-hygiene, and other. Use agent for C agent behavior, producer for
-  malasada source or wrapper behavior, stager for the loader/bootstrap,
-  build-flags for a declared stager option, and static-hygiene for ELF/YARA/string
-  findings. A broad mechanism hosts several techniques, so name the technique
-  (for example producer/syscall-patching) and let the host count its budget.
-- Use LoopMemory with the Falco rule or finding before planning a fix. Reuse a
-  verified technique unless the current trace shows it no longer applies.
+  prediction. Use the brief's mechanism catalog. Use agent for C agent behavior,
+  producer for malasada source or wrapper behavior, stager for the
+  loader/bootstrap, build-flags for a declared stager option, and static-hygiene
+  for ELF/YARA/string findings. A broad mechanism hosts several techniques, so
+  name the technique (for example producer/syscall-patching) and let the host
+  count its budget.
+- Use LoopMemory with rule=<exact Falco rule or finding> before planning a fix.
+  Reuse a winning technique and its example edit; when it has losses, inspect
+  the note and examples so a losing variant is not repeated unchanged.
 - action=test when an actionable finding remains and the cycle budget has room.
   Give the editor a brief that says what to change and why.
 - action=debug only for execution=offline when a debugger is available. Never
@@ -226,7 +227,11 @@ func (e *evolver) systemPrompt(role evolveRole) string {
 	if e.platform() == platformLinux {
 		return e.linuxSystemPrompt(role)
 	}
-	return roleSystemPrompt(role, e.cfg.Stages)
+	prompt := roleSystemPrompt(role, e.cfg.Stages)
+	if role != roleDebugger {
+		prompt = composePrompt(prompt, peSoundnessPrompt)
+	}
+	return prompt
 }
 
 // linuxSystemPrompt keeps the shared Linux prompt text but swaps in the

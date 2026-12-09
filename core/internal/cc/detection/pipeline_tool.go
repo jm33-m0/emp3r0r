@@ -137,6 +137,17 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 					return tool.Errorf(fmt.Sprintf("%v", err)), nil
 				}
 			}
+			var peIssues []PEIssue
+			if artifact.Kind == "pe" {
+				validation, validateErr := ValidatePE(artifact.Path)
+				if validateErr != nil {
+					return tool.Errorf(fmt.Sprintf("validate PE: %v", validateErr)), nil
+				}
+				if validation.Fatal() {
+					return tool.Errorf(fmt.Sprintf("PE preflight failed; fix the artifact before detonation:\n%s", validation.String())), nil
+				}
+				peIssues = validation.Issues
+			}
 			out := map[string]any{
 				"loader":   e.cfg.Module,
 				"carrier":  artifact.Path,
@@ -145,6 +156,9 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 				"runnable": true,
 				"message":  "the loader is built; call DetectionCycle to detonate this carrier",
 				"next":     map[string]any{"tool": "DetectionCycle", "reason": "detonate the carrier"},
+			}
+			if len(peIssues) > 0 {
+				out["pe_issues"] = peIssues
 			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil

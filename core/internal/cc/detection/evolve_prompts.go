@@ -97,6 +97,12 @@ func staticHygieneFor(detectionStage, edr bool) string {
 	return "Static hygiene:\n" + first + "\n" + staticHygieneRules
 }
 
+const peSoundnessPrompt = `PE soundness (host preflight):
+- The host parses every Windows PE build before detonation. Invalid headers, overlapping or misaligned sections, an inconsistent SizeOfImage or SizeOfHeaders, a bad checksum, or a malformed resource tree stops the cycle; it is not a detection test.
+- The host reports PE hygiene findings (zero/1970 timestamp, empty import table, malformed VS_VERSIONINFO) as static findings. Fix them before adding another detection-shape change.
+- The editor can call BuildLoader before DetectionCycle when the edit touches the PE image; it returns the same host PE issues without spending a detonation.
+- A resource or version-info edit is valid only after the artifact parses as a normal Windows image. Do not enrich a broken resource tree.`
+
 const hostLimitsPrompt = `Host limits:
 - Read budgets are enforced; call tools until the host blocks you. The brief states the limits; do not stop early on an assumed budget.
 - An empty turn or invalid JSON is retried in the same session; continue from evidence already in the conversation instead of re-reading.
@@ -166,16 +172,8 @@ func plannerSystemPrompt(stages []string) string {
 	static, dynamic, edr := promptStages(stages)
 	parts := []string{plannerIntro, dataPolicyFor(edr), knowledgePrompt, buildOptionsPrompt}
 	parts = append(parts, stageSections(static, dynamic, edr)...)
-	parts = append(parts, plannerRulesFor(dynamic, edr, static))
+	parts = append(parts, plannerRulesFor(dynamic, edr))
 	return composePrompt(parts...)
-}
-
-func mechanismList(static bool) string {
-	paths := "self-load, remote-apc, remote-thread, section-map, module-stomp, pe-image, producer, producer-swap, build-flags"
-	if static {
-		paths += ", static-hygiene"
-	}
-	return paths + ", other"
 }
 
 const plannerJSON = `Return exactly one JSON object:
@@ -191,23 +189,24 @@ or
 
 Stop honestly: a lower finding count is not success while verdicts remain or a new surface appeared. A guest-debugger recovery is not a monitored execution and is not a finding baseline.`
 
-func plannerRulesFor(dynamic, edr, static bool) string {
+func plannerRulesFor(dynamic, edr bool) string {
 	execRule := "Never debug verified."
 	if edr {
 		execRule = "Never debug verified or blocked. For blocked, plan an evasion change against the EDR evidence."
 	}
 	lines := []string{
 		"- Return one hypothesis: one mechanism, one technique, one falsifiable prediction. Do not design the edit; the editor does that.",
-		"- Plan action=test while an actionable finding remains and the cycle budget has room. Name the concrete mechanism from: " + mechanismList(static) + ".",
+		"- Plan action=test while an actionable finding remains and the cycle budget has room. Name the concrete mechanism from: " + mechanismPromptList(platformWindows) + ".",
 	}
 	if dynamic || edr {
 		lines = append(lines, "- An active detection is the objective before static hygiene. Static findings are residuals while it remains; do not plan a cleanup cycle for them.")
 	}
 	if edr {
 		lines = append(lines, "- While an EDR verdict is active, target the endpoint score, not static counts. A static-shape change is only a hypothesis for lowering the score; if the score does not improve, change a different PE feature family.")
+		lines = append(lines, "- A blocked run with a worse last endpoint score than the best is a loss for that variant. Do not repeat the losing variant unchanged; inspect the examples and prefer a winning variant with a lower score.")
 	}
 	lines = append(lines,
-		"- Before planning a fix for a known rule, call LoopMemory. Reuse a verified technique unless the current trace shows it no longer applies.",
+		"- Before planning a fix for a known rule, call LoopMemory with rule=<exact rule>. Reuse a winning technique and its example edit. When a technique has losses, inspect the note and examples: a losing variant must not be repeated unchanged, and its winning variant is the better starting point.",
 		"- mechanism=producer edits the active producer. mechanism=producer-swap changes the wrapper and needs a second configured producer, a fresh BuildBeacon, and BuildShellcode. A source edit of the current producer is producer, not producer-swap.",
 		"- Build options are a hypothesis dimension: name the values to test when the finding points at the host container, the injection or child surface, the sacrificial process, or call-stack spoofing. Use the resulting loading path as the mechanism when inject changes; otherwise build-flags. Crystal Palace link options are mechanism=producer.",
 		"- Attempt and prediction budgets are per mechanism/technique. Verified, blocked, and static-only cycles are detection attempts and spend the budget; offline is an execution repair and does not. Relabelling does not buy budget. Switch technique or mechanism when a budget is spent; do not repeat a hypothesis whose prediction was not observed unless another component changes.",
@@ -244,7 +243,7 @@ func editorWorkLoopFor(static, edr bool) string {
 	}
 	lines := []string{
 		"Work loop:",
-		"1. Read the planner brief and the dossier. Inspect the relevant source and trace each finding to its cause; check RedEdr and type='analysis' analyzers before declaring a finding resolved. For a known rule, call LoopMemory and reuse the verified note and example edit.",
+		"1. Read the planner brief and the dossier. Inspect the relevant source and trace each finding to its cause; check RedEdr and type='analysis' analyzers before declaring a finding resolved. For a known rule, call LoopMemory with rule=<exact rule> and reuse a winning note and example edit; do not repeat a variant that recorded losses or a worse endpoint score.",
 		"2. Apply every edit the change needs. EditSource replaces exact text (replace_all for repeats), SourceMultiEdit does several replacements in one file, SourceWrite creates or replaces a file, SourceMove renames or moves, SourceDelete removes. There is no edit limit: a redesign that adds, removes, splits, merges, or replaces files is one change. Do not settle for renaming, reordering, or hiding the same behavior; update every default that controls it. Use module=<name> to edit a producer or read a dependency. Call RevertToPayload first when the planner asks for a revert. The DetectionCycle note persists as the technique recipe: state what changed, the rule it targets, and the detail a later cycle needs.",
 		"3. Build options are part of the design. Call BuildOptions with no options to see declared values, then set the option the hypothesis needs. A build-option change is a complete change for DetectionCycle; do not add a source edit to satisfy the no-op check. Change one option set per cycle." + staticFix,
 		"4. Edit the configured producer and call BuildShellcode with its declared options; the host fills input and output. Producer options persist and survive rotation; Crystal Palace link_options are build options, not a source redesign.",

@@ -414,6 +414,10 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_cycles", "execution", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_cycles", "agent_online", "INTEGER"},
 		{"loop_cycles", "network_events", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_memory_techniques", "last_execution", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_memory_techniques", "last_ml_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {

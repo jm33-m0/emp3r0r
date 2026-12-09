@@ -72,6 +72,15 @@ func TestLoopMemoryRecordsAndQueriesVerifiedTechnique(t *testing.T) {
 	if len(technique.Examples) != 1 || !strings.Contains(technique.Examples[0].New, "recomputed") {
 		t.Fatalf("examples = %+v, want the source edit", technique.Examples)
 	}
+	// Free-text search is a set of terms, not one literal phrase. A planner
+	// asking for "pe/checksum recompute" must still get the recipe.
+	techniques, err = e.memorySearch(ctx, "", "", "pe/checksum recompute", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(techniques) != 1 || techniques[0].Name != technique.Name {
+		t.Fatalf("free-text techniques = %+v, want the pe/checksum recipe", techniques)
+	}
 
 	result, err := e.loopMemoryTool().Call(ctx, json.RawMessage(`{"rule":"pe/checksum"}`), nil)
 	if err != nil {
@@ -312,5 +321,114 @@ func TestLoopMemoryRecordsFirstVerifiedCycleAfterBlockedBaseline(t *testing.T) {
 	}
 	if !strings.Contains(techniques[0].Note, ".rsrc") {
 		t.Fatalf("note = %q, want the implementation note", techniques[0].Note)
+	}
+}
+
+func TestLoopMemoryRecordsBlockedScoreOutcomes(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw"}}}
+	baseline := cycleSummary{
+		Execution:    executionBlocked,
+		MLScore:      0.932,
+		HighFindings: 1,
+		TopFindings: []string{
+			"high elastic/malware-prevention-alert Malware Prevention Alert",
+			"high pe/entropy .rdata",
+		},
+		Telemetry: coverage,
+	}
+	baselineJSON, _ := json.Marshal(baseline)
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: "loop-blocked", Stages: []string{"edr"}},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.cycles = []Cycle{{ID: 1, LoopID: "loop-blocked", Iteration: 1, Execution: executionBlocked, Summary: string(baselineJSON)}}
+	e.bestEDR = &e.cycles[0]
+	e.bestEDRScore = baseline.MLScore
+	e.retainedBaseline = &e.cycles[0]
+	if err := db.SaveEdit(ctx, EditRecord{
+		LoopID: "loop-blocked", Iteration: 2, Module: "loader_windows", File: "pack.c",
+		Old: "raw", New: "b64", Reason: "encode the container", Kind: EditKindModel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	progress := cycleSummary{
+		Execution:    executionBlocked,
+		MLScore:      0.841,
+		Mechanism:    "static-hygiene",
+		HighFindings: 1,
+		TopFindings: []string{
+			"high elastic/malware-prevention-alert Malware Prevention Alert",
+		},
+		Telemetry: coverage,
+	}
+	progressJSON, _ := json.Marshal(progress)
+	progressCycle := Cycle{ID: 2, LoopID: "loop-blocked", Iteration: 2, Execution: executionBlocked, Findings: 1, TraceID: 2, Summary: string(progressJSON)}
+	e.cycles = append(e.cycles, progressCycle)
+	e.recordTechniqueMemory(ctx, progressCycle, progress, gateScoreProgress)
+
+	techniques, err := e.memorySearch(ctx, "pe/entropy", "", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(techniques) != 1 {
+		t.Fatalf("progress techniques = %+v, want the blocked improvement", techniques)
+	}
+	progressTechnique := techniques[0]
+	if progressTechnique.Wins != 1 || progressTechnique.Losses != 0 ||
+		progressTechnique.LastExecution != executionBlocked || progressTechnique.LastMLScore != 0.841 {
+		t.Fatalf("progress technique = %+v, want one blocked win at 0.841", progressTechnique)
+	}
+	if !strings.Contains(memoryOutcome(progressTechnique), "blocked endpoint score 0.841") {
+		t.Fatalf("outcome = %q, want the endpoint score", memoryOutcome(progressTechnique))
+	}
+	var evidenceScore float64
+	if err := db.db.QueryRowContext(ctx,
+		`SELECT ml_score FROM loop_memory_evidence WHERE technique_id = ?`, progressTechnique.ID).Scan(&evidenceScore); err != nil {
+		t.Fatal(err)
+	}
+	if evidenceScore != 0.841 {
+		t.Fatalf("evidence ml_score = %v, want 0.841", evidenceScore)
+	}
+
+	// A later header change moved the endpoint score the wrong way without
+	// changing the finding list. It must still be recorded as a loss, or the
+	// next planner repeats the change.
+	if err := db.SaveEdit(ctx, EditRecord{
+		LoopID: "loop-blocked", Iteration: 3, Module: "loader_windows", File: "build.sh",
+		Old: "timestamp 0", New: "timestamp real", Reason: "normalize headers", Kind: EditKindModel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	regressed := progress
+	regressed.MLScore = 0.963
+	regressedJSON, _ := json.Marshal(regressed)
+	regressedCycle := Cycle{ID: 3, LoopID: "loop-blocked", Iteration: 3, Execution: executionBlocked, Findings: 1, TraceID: 3, Summary: string(regressedJSON)}
+	e.cycles = append(e.cycles, regressedCycle)
+	e.bestEDR = &progressCycle
+	e.bestEDRScore = progress.MLScore
+	e.retainedBaseline = &progressCycle
+	e.recordTechniqueMemory(ctx, regressedCycle, regressed, gateScoreRegressed)
+
+	techniques, err = e.memorySearch(ctx, "elastic/malware-prevention-alert", "", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(techniques) != 1 {
+		t.Fatalf("regression techniques = %+v, want the blocked regression", techniques)
+	}
+	regressionTechnique := techniques[0]
+	if regressionTechnique.Losses != 1 || regressionTechnique.LastMLScore != 0.963 {
+		t.Fatalf("regression technique = %+v, want one loss at 0.963", regressionTechnique)
+	}
+	if outcome := memoryOutcome(regressionTechnique); !strings.Contains(outcome, "1 loss") ||
+		!strings.Contains(outcome, "blocked endpoint score 0.963") {
+		t.Fatalf("outcome = %q, want a blocked loss", outcome)
 	}
 }
