@@ -245,21 +245,56 @@ func memoryTechniqueName(mechanism string, target memoryFinding, direction strin
 	return clipUTF8(name, 180)
 }
 
-// recordTechniqueMemory persists a verified observation after the execution
-// gate has accepted or rejected the cycle. Invalid observations (offline,
-// incomplete coverage, first sighting of a changed instrumentation set) are
-// not learned from, so the memory cannot teach the loop noise.
+// memoryScoreTarget picks the detection rule a score-only blocked test was
+// measured against. Static hygiene changes often leave the finding list
+// unchanged while moving the endpoint score, so the rule must still be
+// queryable later.
+func memoryScoreTarget(current, previous cycleSummary) memoryFinding {
+	for _, summary := range []cycleSummary{current, previous} {
+		for _, text := range summary.TopFindings {
+			if finding, ok := parseMemoryFinding(text); ok && finding.Rule != "" {
+				return finding
+			}
+		}
+	}
+	return memoryFinding{}
+}
+
+// recordTechniqueMemory persists an observation after the execution gate.
+// Verified cycles teach which finding a change removed. A blocked cycle is
+// still evidence: the endpoint verdict is the real objective, so a lower
+// malware score is a win even when the payload did not run, and a higher score
+// is a loss even when static findings disappeared. Those blocked outcomes are
+// what keep a later planner from repeating a proven regression.
 func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summary cycleSummary, gate executionGate) {
 	if e == nil || e.db == nil || e.db.db == nil {
 		return
 	}
-	if summary.Execution != executionVerified || !coverageComplete(summary) {
+	if !coverageComplete(summary) {
 		return
 	}
-	if gate != gateExecuting && gate != gateRegressed {
+	blocked := summary.Execution == executionBlocked
+	switch {
+	case summary.Execution == executionVerified:
+		if gate != gateExecuting && gate != gateRegressed {
+			return
+		}
+	case blocked:
+		if !e.edrSelected() || summary.MLScore <= 0 {
+			return
+		}
+		switch gate {
+		case gateScoreProgress, gateScoreRegressed, gateDetectionRegressed:
+		default:
+			return
+		}
+	default:
 		return
 	}
-	previous := e.lastComparison
+	previous := e.retainedBaseline
+	if previous == nil {
+		previous = e.lastComparison
+	}
 	if previous == nil {
 		previous = e.comparisonBaselineFor(&cycle, &summary)
 	}
@@ -277,17 +312,28 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 	currentCounts := summaryFindingCounts(summary, cycle.Findings)
 	mechanism := sanitizeMemoryText(summary.Mechanism, 80)
 	removed, added := diffMemoryFindings(previousSummary, summary, mechanism)
-	if len(removed) == 0 && len(added) == 0 {
-		return
-	}
 	var target memoryFinding
 	direction := "removed"
-	if len(removed) > 0 {
+	switch {
+	case len(removed) > 0:
 		target = removed[0]
-	} else {
+	case len(added) > 0:
 		target = added[0]
 		direction = "added"
+	case blocked:
+		// A header or metadata change can move the endpoint score without
+		// changing a static finding. Attach it to the detection rule it was
+		// tested against so a later planner can query that rule and see the
+		// endpoint outcome instead of retrying the change blind.
+		target = memoryScoreTarget(summary, previousSummary)
+		direction = "observed"
+	default:
+		return
 	}
+	if target.Rule == "" && target.Indicator == "" {
+		return
+	}
+	target.Direction = direction
 	target = sanitizeMemoryFinding(target)
 
 	loopID := strings.TrimSpace(cycle.LoopID)
@@ -363,17 +409,28 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 	name := memoryTechniqueName(mechanism, target, direction, files)
 	score := findingScore(previousCounts, currentCounts)
 	win, loss := 0, 0
-	if score > 0 {
+	if blocked {
+		switch gate {
+		case gateScoreProgress:
+			win = 1
+		case gateScoreRegressed, gateDetectionRegressed:
+			loss = 1
+		}
+	} else if score > 0 {
 		win = 1
 	} else if score < 0 {
 		loss = 1
+	}
+	mlScore := 0.0
+	if summary.MLScore > 0 {
+		mlScore = summary.MLScore
 	}
 	now := time.Now().UnixMilli()
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques
-			(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, updated_at)
-		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
+		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, name) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
@@ -387,8 +444,14 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 			last_loop = excluded.last_loop,
 			last_iteration = excluded.last_iteration,
 			last_trace = excluded.last_trace,
+			last_execution = excluded.last_execution,
+			last_ml_score = excluded.last_ml_score,
+			best_ml_score = CASE
+				WHEN excluded.best_ml_score <= 0 THEN best_ml_score
+				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
+				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		mechanism, name, module, strings.Join(files, ","), note, win, loss, score, score, score, loopID, cycle.Iteration, cycle.TraceID, now); err != nil {
+		mechanism, name, module, strings.Join(files, ","), note, win, loss, score, score, score, loopID, cycle.Iteration, cycle.TraceID, summary.Execution, mlScore, mlScore, now); err != nil {
 		e.logClass(logging.ClassWarning, "loop memory: upsert technique: %v", err)
 		return
 	}
@@ -446,6 +509,9 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 	}
 	link(removed)
 	link(added)
+	if direction == "observed" {
+		link([]memoryFinding{target})
+	}
 	if linkErr != nil {
 		e.logClass(logging.ClassWarning, "loop memory: link findings: %v", linkErr)
 		return
@@ -457,9 +523,9 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO loop_memory_evidence
-			(technique_id, loop_id, iteration, trace_id, score, execution, coverage, note, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		techniqueID, loopID, cycle.Iteration, cycle.TraceID, score, summary.Execution,
+			(technique_id, loop_id, iteration, trace_id, score, ml_score, execution, coverage, note, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		techniqueID, loopID, cycle.Iteration, cycle.TraceID, score, mlScore, summary.Execution,
 		delivered, note, now); err != nil {
 		e.logClass(logging.ClassWarning, "loop memory: evidence: %v", err)
 		return
@@ -498,6 +564,9 @@ type memoryTechnique struct {
 	BestScore     float64         `json:"best_score"`
 	LastLoop      string          `json:"last_loop,omitempty"`
 	LastIteration int             `json:"last_iteration,omitempty"`
+	LastExecution string          `json:"last_execution,omitempty"`
+	LastMLScore   float64         `json:"last_ml_score,omitempty"`
+	BestMLScore   float64         `json:"best_ml_score,omitempty"`
 	Direction     string          `json:"direction,omitempty"`
 	Count         int             `json:"count,omitempty"`
 	Examples      []memoryExample `json:"examples,omitempty"`
@@ -532,10 +601,23 @@ func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query strin
 			like := "%" + rule + "%"
 			args = append(args, rule, rule, like, like)
 		}
-		if query != "" {
-			where = append(where, "(f.rule LIKE ? OR f.indicator LIKE ? OR t.note LIKE ? OR t.name LIKE ?)")
-			like := "%" + query + "%"
-			args = append(args, like, like, like, like)
+		if terms := strings.Fields(query); len(terms) > 0 {
+			// A free-text query is a set of independent terms, not a phrase.
+			// "pe/entropy endpointpe score" must still find the pe/entropy
+			// recipe; requiring the whole sentence as a substring returns
+			// nothing and sends the planner to a worse technique. Cap the
+			// terms like elasticFTSQuery: each term adds four binds, and a
+			// worker can send an arbitrarily long query.
+			if len(terms) > 8 {
+				terms = terms[:8]
+			}
+			clauses := make([]string, 0, len(terms))
+			for _, term := range terms {
+				clauses = append(clauses, "(f.rule LIKE ? OR f.indicator LIKE ? OR t.note LIKE ? OR t.name LIKE ?)")
+				like := "%" + term + "%"
+				args = append(args, like, like, like, like)
+			}
+			where = append(where, "("+strings.Join(clauses, " OR ")+")")
 		}
 		if mechanism != "" {
 			where = append(where, "t.mechanism = ?")
@@ -545,7 +627,8 @@ func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query strin
 		rows, err = e.db.db.QueryContext(ctx, `
 			SELECT t.id, t.mechanism, t.name, t.module, t.files, t.note,
 			       t.samples, t.wins, t.losses, t.avg_score, t.best_score,
-			       t.last_loop, t.last_iteration, l.direction, l.count
+			       t.last_loop, t.last_iteration, t.last_execution,
+			       t.last_ml_score, t.best_ml_score, l.direction, l.count
 			FROM loop_memory_findings f
 			JOIN loop_memory_links l ON l.finding_id = f.id
 			JOIN loop_memory_techniques t ON t.id = l.technique_id
@@ -557,7 +640,8 @@ func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query strin
 		rows, err = e.db.db.QueryContext(ctx, `
 			SELECT id, mechanism, name, module, files, note,
 			       samples, wins, losses, avg_score, best_score,
-			       last_loop, last_iteration, '', 0
+			       last_loop, last_iteration, last_execution,
+			       last_ml_score, best_ml_score, '', 0
 			FROM loop_memory_techniques
 			ORDER BY wins DESC, avg_score DESC, updated_at DESC
 			LIMIT ?`, limit)
@@ -570,7 +654,8 @@ func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query strin
 		var item memoryTechnique
 		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.Module, &item.Files, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.AvgScore, &item.BestScore,
-			&item.LastLoop, &item.LastIteration, &item.Direction, &item.Count); err != nil {
+			&item.LastLoop, &item.LastIteration, &item.LastExecution,
+			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -579,6 +664,7 @@ func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query strin
 		item.Module = sanitizeMemoryText(item.Module, 200)
 		item.Files = sanitizeMemoryText(item.Files, 500)
 		item.Note = sanitizeMemoryText(item.Note, 4000)
+		item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 		item.Direction = sanitizeMemoryText(item.Direction, 20)
 		out = append(out, item)
 	}
@@ -623,11 +709,14 @@ func (e *evolver) memoryExamples(ctx context.Context, techniqueID int64) []memor
 func (e *evolver) loopMemoryTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: "LoopMemory",
-		Description: "Query the loop's verified local technique memory by detection rule (for example pe/checksum, " +
+		Description: "Query the loop's local technique memory by detection rule (for example pe/checksum, " +
 			"pe/sections, telemetry/thread-suspend) or free text. Returns techniques that removed or added the " +
-			"finding, verified-run counts and scores, actionable notes, and example source edits (old/new). " +
-			"This is the loop's own tested memory, not the remote knowledge cache.",
-		Prompt: "Query this before planning or implementing a fix for a known detector rule.",
+			"finding, wins and losses, the last execution and endpoint malware score, actionable notes, and " +
+			"example source edits (old/new). A loss or a worse endpoint score is a proven-bad variant for the " +
+			"same context; inspect the examples and do not repeat the losing variant unchanged. A blocked run " +
+			"with a lower endpoint score is progress evidence, not a verified execution. This is the loop's own " +
+			"tested memory, not the remote cache.",
+		Prompt: "Query this with rule=<exact rule> before planning or implementing a fix for a known detector rule.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -659,22 +748,41 @@ func (e *evolver) loopMemoryTool() tool.CoreTool {
 			data, _ := json.Marshal(map[string]any{
 				"rule": args.Rule, "mechanism": args.Mechanism, "query": args.Query,
 				"techniques": techniques,
-				"note":       "verified local loop memory; example edits are the exact source changes that produced the result",
+				"note":       "local loop memory: verified execution and blocked endpoint outcomes are both recorded; example edits are the exact source changes that produced the result",
 			})
 			return tool.Text(string(data)), nil
 		},
 	})
 }
 
-// loopMemoryBrief surfaces the most relevant verified techniques in the
-// planner and editor briefs so the model does not have to discover the table.
+func memoryOutcome(technique memoryTechnique) string {
+	var parts []string
+	if technique.Losses > 0 {
+		parts = append(parts, fmt.Sprintf("%d loss(es)", technique.Losses))
+	}
+	if technique.LastMLScore > 0 {
+		execution := "endpoint"
+		if technique.LastExecution != "" {
+			execution = technique.LastExecution + " endpoint"
+		}
+		parts = append(parts, fmt.Sprintf("%s score %.3f", execution, technique.LastMLScore))
+		if technique.BestMLScore > 0 && technique.BestMLScore < technique.LastMLScore-edrScoreEpsilon {
+			parts = append(parts, fmt.Sprintf("best %.3f", technique.BestMLScore))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// loopMemoryBrief surfaces the most relevant verified and endpoint-scored
+// techniques in the planner and editor briefs so the model does not have to
+// discover the table.
 func (e *evolver) loopMemoryBrief() string {
 	if e == nil || e.db == nil || e.db.db == nil {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	view := "Loop memory (verified local techniques; use LoopMemory to query a rule):"
+	view := "Loop memory (verified and endpoint-scored local techniques; query it with rule=<exact rule>):"
 	var lines []string
 	seen := map[string]bool{}
 	if e.last != nil {
@@ -704,10 +812,13 @@ func (e *evolver) loopMemoryBrief() string {
 					continue
 				}
 				seen[technique.Name] = true
-				lines = append(lines, fmt.Sprintf("- %s: `%s` (%s) removed it in %d/%d verified runs, avg score %.1f; %s",
+				line := fmt.Sprintf("- %s: `%s` (%s): %d win(s)/%d run(s)",
 					finding.Rule, technique.Name, technique.Mechanism,
-					technique.Wins, technique.Samples, technique.AvgScore,
-					clipUTF8(technique.Note, 220)))
+					technique.Wins, technique.Samples)
+				if outcome := memoryOutcome(technique); outcome != "" {
+					line += "; " + outcome
+				}
+				lines = append(lines, line+"; "+clipUTF8(technique.Note, 220))
 				if len(lines) >= 3 {
 					break
 				}
@@ -718,9 +829,12 @@ func (e *evolver) loopMemoryBrief() string {
 		techniques, err := e.memorySearch(ctx, "", "", "", 2)
 		if err == nil {
 			for _, technique := range techniques {
-				lines = append(lines, fmt.Sprintf("- `%s` (%s): %d/%d verified runs, avg score %.1f; %s",
-					technique.Name, technique.Mechanism, technique.Wins, technique.Samples,
-					technique.AvgScore, clipUTF8(technique.Note, 200)))
+				line := fmt.Sprintf("- `%s` (%s): %d win(s)/%d run(s)",
+					technique.Name, technique.Mechanism, technique.Wins, technique.Samples)
+				if outcome := memoryOutcome(technique); outcome != "" {
+					line += "; " + outcome
+				}
+				lines = append(lines, line+"; "+clipUTF8(technique.Note, 200))
 			}
 		}
 	}

@@ -30,7 +30,7 @@ func TestEvolveAgentEditsBuildsAndComparesPayloads(t *testing.T) {
 	build := func(_ string, _ map[string]string) (string, error) {
 		n := buildCount.Add(1)
 		path := filepath.Join(t.TempDir(), fmt.Sprintf("loader%d.exe", n))
-		if err := os.WriteFile(path, append([]byte("MZ"+strings.Repeat("M", 40000)), byte(n)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(byte(n)), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (10 bytes)\n", path), nil
@@ -310,7 +310,7 @@ func TestEvolveFallsBackWhenAgentTextIsNotJSON(t *testing.T) {
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
@@ -635,7 +635,7 @@ func TestEvolveRecoversFromAgentSessionFailure(t *testing.T) {
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
@@ -940,7 +940,7 @@ func TestEvolveResumesPlannerAfterDeadline(t *testing.T) {
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
@@ -989,7 +989,7 @@ func TestEvolveForcesPlanAfterPlannerTimeout(t *testing.T) {
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
@@ -1086,7 +1086,7 @@ func TestEvolveDoesNotStopAfterStalledSessions(t *testing.T) {
 	}
 	build := func(_ string, _ map[string]string) (string, error) {
 		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, []byte("MZ"+strings.Repeat("M", 40000)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
@@ -1149,7 +1149,7 @@ func TestEditorBuildFailureRestoresSourceAndRetries(t *testing.T) {
 			return "compile error: bootstrap.c does not compile", errors.New("compile failed")
 		}
 		path := filepath.Join(t.TempDir(), fmt.Sprintf("loader%d.exe", n))
-		if err := os.WriteFile(path, append([]byte("MZ"+strings.Repeat("M", 40000)), byte(n)), 0o600); err != nil {
+		if err := os.WriteFile(path, testPEImage(byte(n)), 0o600); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("[+] generated payload: %s (10 bytes)\n", path), nil
@@ -1226,5 +1226,97 @@ func TestEditorBuildFailureRestoresSourceAndRetries(t *testing.T) {
 	}
 	if !strings.Contains(logText, "editor build failed (1/2)") {
 		t.Fatalf("editor was not retried after its session ended; logs:\n%s", logText)
+	}
+}
+
+func TestRetainedBaselineTracksRollback(t *testing.T) {
+	best := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:best"}
+	discarded := &Cycle{ID: 2, Iteration: 2, PayloadKey: "sha256:discarded"}
+	e := &evolver{bestEDR: best}
+	e.setRetainedBaseline(discarded, gateScoreRegressed)
+	if got := e.retainedFindingBaseline(); got != best {
+		t.Fatalf("retained baseline after score rollback = %+v, want the restored best", got)
+	}
+	e.setRetainedBaseline(discarded, gateScoreProgress)
+	if got := e.retainedFindingBaseline(); got != discarded {
+		t.Fatalf("retained baseline after progress = %+v, want the kept cycle", got)
+	}
+	e = &evolver{lastExecuting: best}
+	e.setRetainedBaseline(discarded, gateDetectionRegressed)
+	if got := e.retainedFindingBaseline(); got != best {
+		t.Fatalf("retained baseline after detection rollback = %+v, want the executing payload", got)
+	}
+}
+
+func TestHighRegressionHintSkippedWhenBestEDR(t *testing.T) {
+	last := &Cycle{ID: 3, Iteration: 3, Summary: `{"new_high_findings":["pe/entropy .rdata"]}`}
+	e := &evolver{last: last, bestEDR: last}
+	if hint := e.highRegressionHint(); hint != "" {
+		t.Fatalf("best endpoint cycle produced regression hint %q", hint)
+	}
+	e.bestEDR = &Cycle{ID: 1, Iteration: 1}
+	if hint := e.highRegressionHint(); !strings.Contains(hint, "pe/entropy") {
+		t.Fatalf("hint = %q, want the real regression", hint)
+	}
+}
+
+func TestCleanupShellcodePreservesBestEndpoint(t *testing.T) {
+	store := t.TempDir()
+	path := filepath.Join(store, "shellcode", "best.bin")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("BEST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(cycleSummary{Shellcode: path})
+	e := &evolver{
+		cfg:       EvolveConfig{StoreRoot: store, Stages: []string{"edr"}},
+		shellcode: filepath.Join(store, "shellcode", "current.bin"),
+		bestEDR:   &Cycle{ID: 1, Summary: string(encoded)},
+		logf:      func(logging.Class, string, ...any) {},
+	}
+	e.cleanupShellcode(path)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("best endpoint shellcode was deleted: %v", err)
+	}
+}
+
+func TestBlockedBestEDRPreservesShellcode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "best.bin")
+	if err := os.WriteFile(path, []byte("BEST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg:  EvolveConfig{Stages: []string{"edr"}},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	cycle := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:best"}
+	e.recordExecution(cycle, cycleSummary{Execution: executionBlocked, MLScore: 0.9, Shellcode: path})
+	if e.preservedShellcode != path {
+		t.Fatalf("preserved shellcode = %q, want %q", e.preservedShellcode, path)
+	}
+}
+
+func TestProgressSuppressesFalseNewHigh(t *testing.T) {
+	encoded, _ := json.Marshal(cycleSummary{NewHighFindings: []string{"pe/entropy .rdata"}})
+	cycle := &Cycle{ID: 1, Summary: string(encoded)}
+	e := &evolver{last: cycle, logf: func(logging.Class, string, ...any) {}}
+	e.suppressProgressHighs(context.Background(), cycle, gateScoreProgress)
+	var summary cycleSummary
+	if err := json.Unmarshal([]byte(cycle.Summary), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.NewHighFindings) != 0 {
+		t.Fatalf("progress cycle kept new highs: %v", summary.NewHighFindings)
+	}
+	kept, _ := json.Marshal(cycleSummary{NewHighFindings: []string{"pe/entropy .rdata"}})
+	other := &Cycle{ID: 2, Summary: string(kept)}
+	e.suppressProgressHighs(context.Background(), other, gateScoreRegressed)
+	if err := json.Unmarshal([]byte(other.Summary), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.NewHighFindings) == 0 {
+		t.Fatal("a score regression lost its new-high annotation")
 	}
 }

@@ -1,0 +1,570 @@
+package detection
+
+import (
+	"cmp"
+	"debug/pe"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"unicode/utf16"
+)
+
+const (
+	peSectionExecute  = 0x20000000
+	peFileDLL         = 0x2000
+	peResourceVersion = 16
+)
+
+// PEIssue is one host-side PE soundness result. Fatal issues stop a cycle
+// before detonation; the rest are hygiene findings the model must see.
+type PEIssue struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"`
+	Detail   string `json:"detail"`
+	Fatal    bool   `json:"fatal,omitempty"`
+}
+
+func (i PEIssue) String() string {
+	if i.Fatal {
+		return fmt.Sprintf("%s: %s", i.Code, i.Detail)
+	}
+	return fmt.Sprintf("%s (%s): %s", i.Code, i.Severity, i.Detail)
+}
+
+type PEValidation struct {
+	Path   string    `json:"path"`
+	Issues []PEIssue `json:"issues,omitempty"`
+}
+
+func (v PEValidation) Fatal() bool {
+	for _, issue := range v.Issues {
+		if issue.Fatal {
+			return true
+		}
+	}
+	return false
+}
+
+func (v PEValidation) String() string {
+	lines := make([]string, 0, len(v.Issues))
+	for _, issue := range v.Issues {
+		lines = append(lines, "- "+issue.String())
+	}
+	if len(lines) == 0 {
+		return "PE preflight passed"
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Findings turns non-fatal PE defects into static hygiene findings, so the
+// planner sees them in the next brief instead of discovering them by luck.
+func (v PEValidation) Findings() []Finding {
+	out := make([]Finding, 0, len(v.Issues))
+	for _, issue := range v.Issues {
+		if issue.Fatal {
+			continue
+		}
+		out = append(out, Finding{
+			Stage: StageStatic, Tool: "pe-validator",
+			Severity: issue.Severity, Rule: issue.Code, Indicator: issue.Detail,
+			Detail: issue.Detail,
+		})
+	}
+	return out
+}
+
+type peOptional struct {
+	sectionAlignment uint32
+	fileAlignment    uint32
+	sizeOfImage      uint32
+	sizeOfHeaders    uint32
+	entryPoint       uint32
+	checksum         uint32
+	dataDirs         []pe.DataDirectory
+	dll              bool
+}
+
+// ValidatePE checks the structural PE properties the loop's build can break.
+// It is deliberately a preflight: malformed headers, sections, or resources
+// block detonation, while metadata hygiene is reported as findings.
+func ValidatePE(path string) (PEValidation, error) {
+	v := PEValidation{Path: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		return v, fmt.Errorf("stat PE: %w", err)
+	}
+	if info.Size() > maxSignatureArtifact {
+		return v, fmt.Errorf("PE file is %d bytes; limit is %d", info.Size(), int64(maxSignatureArtifact))
+	}
+	f, err := pe.Open(path)
+	if err != nil {
+		return v, fmt.Errorf("parse PE: %w", err)
+	}
+	defer f.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return v, fmt.Errorf("read PE: %w", err)
+	}
+	opt, err := readPEOptional(f)
+	if err != nil {
+		v.add("pe/header", "critical", err.Error(), true)
+		return v, nil
+	}
+	if f.FileHeader.TimeDateStamp == 0 || f.FileHeader.TimeDateStamp < 86400 {
+		v.add("pe/timestamp", "low",
+			fmt.Sprintf("COFF TimeDateStamp is %d (zero/1970 is a packer tell)", f.FileHeader.TimeDateStamp), false)
+	}
+	if opt.fileAlignment == 0 || opt.sectionAlignment == 0 {
+		v.add("pe/header", "critical", "FileAlignment or SectionAlignment is zero", true)
+		return v, nil
+	}
+	if opt.fileAlignment&(opt.fileAlignment-1) != 0 ||
+		opt.fileAlignment < 512 || opt.fileAlignment > 65536 {
+		v.add("pe/header", "critical", fmt.Sprintf("invalid FileAlignment %#x", opt.fileAlignment), true)
+	}
+	if opt.sectionAlignment < opt.fileAlignment ||
+		opt.sectionAlignment&(opt.sectionAlignment-1) != 0 {
+		v.add("pe/header", "critical", fmt.Sprintf("invalid SectionAlignment %#x", opt.sectionAlignment), true)
+	}
+	if opt.sizeOfHeaders == 0 || uint64(opt.sizeOfHeaders) > uint64(len(data)) ||
+		opt.sizeOfHeaders%opt.fileAlignment != 0 {
+		v.add("pe/header", "critical", fmt.Sprintf("invalid SizeOfHeaders %#x", opt.sizeOfHeaders), true)
+	}
+	if opt.sizeOfImage == 0 || opt.sizeOfImage%opt.sectionAlignment != 0 {
+		v.add("pe/header", "critical", fmt.Sprintf("invalid SizeOfImage %#x", opt.sizeOfImage), true)
+	}
+	if len(f.Sections) == 0 {
+		v.add("pe/sections", "critical", "PE has no sections", true)
+	}
+	var virtualRanges, rawRanges []peRange
+	for _, sec := range f.Sections {
+		name := strings.TrimRight(sec.Name, "\x00")
+		if sec.VirtualAddress%opt.sectionAlignment != 0 {
+			v.add("pe/sections", "critical",
+				fmt.Sprintf("section %s VirtualAddress %#x is not section-aligned", name, sec.VirtualAddress), true)
+		}
+		if sec.Size > 0 {
+			if sec.Offset%opt.fileAlignment != 0 ||
+				sec.Size%opt.fileAlignment != 0 {
+				v.add("pe/sections", "critical",
+					fmt.Sprintf("section %s raw range %#x+%#x is not file-aligned", name, sec.Offset, sec.Size), true)
+			}
+			if uint64(sec.Offset)+uint64(sec.Size) > uint64(len(data)) {
+				v.add("pe/sections", "critical",
+					fmt.Sprintf("section %s raw data exceeds the file", name), true)
+			}
+			rawRanges = append(rawRanges, peRange{
+				start: uint64(sec.Offset),
+				end:   uint64(sec.Offset) + uint64(sec.Size),
+			})
+		}
+		extent := max(sec.VirtualSize, sec.Size)
+		end := uint64(sec.VirtualAddress) + uint64(extent)
+		if end > uint64(opt.sizeOfImage) {
+			v.add("pe/sections", "critical",
+				fmt.Sprintf("section %s virtual range exceeds SizeOfImage", name), true)
+		}
+		if extent > 0 {
+			virtualRanges = append(virtualRanges, peRange{
+				start: uint64(sec.VirtualAddress), end: end,
+			})
+		}
+	}
+	checkPERanges(virtualRanges, "virtual", &v)
+	checkPERanges(rawRanges, "raw", &v)
+	if opt.entryPoint != 0 {
+		ok := false
+		for _, sec := range f.Sections {
+			extent := max(sec.VirtualSize, sec.Size)
+			if opt.entryPoint >= sec.VirtualAddress &&
+				uint64(opt.entryPoint) < uint64(sec.VirtualAddress)+uint64(extent) {
+				ok = sec.Characteristics&peSectionExecute != 0
+				break
+			}
+		}
+		if !ok {
+			v.add("pe/entrypoint", "critical",
+				fmt.Sprintf("AddressOfEntryPoint %#x is not in an executable section", opt.entryPoint), true)
+		}
+	} else if !opt.dll {
+		v.add("pe/entrypoint", "low", "AddressOfEntryPoint is zero in a non-DLL image", false)
+	}
+	if sum, err := peChecksum(data); err != nil {
+		v.add("pe/checksum", "critical", err.Error(), true)
+	} else if opt.checksum == 0 {
+		v.add("pe/checksum", "low",
+			fmt.Sprintf("PE checksum is zero (computed %#x)", sum), false)
+	} else if sum != opt.checksum {
+		v.add("pe/checksum", "critical",
+			fmt.Sprintf("PE checksum mismatch: stored %#x, computed %#x", opt.checksum, sum), true)
+	}
+	if len(opt.dataDirs) <= 1 || opt.dataDirs[1].VirtualAddress == 0 || opt.dataDirs[1].Size == 0 {
+		v.add("pe/imports", "low", "import directory is empty", false)
+	}
+	if len(opt.dataDirs) > 2 && opt.dataDirs[2].VirtualAddress != 0 && opt.dataDirs[2].Size != 0 {
+		validatePEResources(data, f.Sections, opt, opt.dataDirs[2], &v)
+	}
+	return v, nil
+}
+
+func (v *PEValidation) add(code, severity, detail string, fatal bool) {
+	v.Issues = append(v.Issues, PEIssue{Code: code, Severity: severity, Detail: detail, Fatal: fatal})
+}
+
+func readPEOptional(f *pe.File) (peOptional, error) {
+	var out peOptional
+	out.dll = f.Characteristics&peFileDLL != 0
+	switch h := f.OptionalHeader.(type) {
+	case *pe.OptionalHeader32:
+		out.sectionAlignment = h.SectionAlignment
+		out.fileAlignment = h.FileAlignment
+		out.sizeOfImage = h.SizeOfImage
+		out.sizeOfHeaders = h.SizeOfHeaders
+		out.entryPoint = h.AddressOfEntryPoint
+		out.checksum = h.CheckSum
+		out.dataDirs = h.DataDirectory[:]
+	case *pe.OptionalHeader64:
+		out.sectionAlignment = h.SectionAlignment
+		out.fileAlignment = h.FileAlignment
+		out.sizeOfImage = h.SizeOfImage
+		out.sizeOfHeaders = h.SizeOfHeaders
+		out.entryPoint = h.AddressOfEntryPoint
+		out.checksum = h.CheckSum
+		out.dataDirs = h.DataDirectory[:]
+	default:
+		return out, fmt.Errorf("PE has no optional header")
+	}
+	return out, nil
+}
+
+type peRange struct {
+	start uint64
+	end   uint64
+}
+
+func checkPERanges(ranges []peRange, label string, v *PEValidation) {
+	slices.SortFunc(ranges, func(a, b peRange) int { return cmp.Compare(a.start, b.start) })
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i].start < ranges[i-1].end {
+			v.add("pe/sections", "critical",
+				fmt.Sprintf("%s section ranges overlap at %#x", label, ranges[i].start), true)
+		}
+	}
+}
+
+// peChecksum implements the PE image checksum: sum 16-bit words with the
+// checksum field skipped, fold carries, then add the file length.
+func peChecksum(data []byte) (uint32, error) {
+	if len(data) < 0x40 {
+		return 0, fmt.Errorf("file is too small for a PE header")
+	}
+	lfanew := int(binary.LittleEndian.Uint32(data[0x3c:]))
+	opt := lfanew + 4 + 20
+	if lfanew < 0 || opt < 0 || opt+64+4 > len(data) {
+		return 0, fmt.Errorf("optional header is out of bounds")
+	}
+	checksumOffset := opt + 64
+	var sum uint32
+	for i := 0; i < len(data); i += 2 {
+		if i >= checksumOffset && i < checksumOffset+4 {
+			continue
+		}
+		var word uint16
+		if i+1 < len(data) {
+			word = binary.LittleEndian.Uint16(data[i:])
+		} else {
+			word = uint16(data[i])
+		}
+		sum += uint32(word)
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	sum = (sum & 0xffff) + (sum >> 16)
+	sum += uint32(len(data))
+	return sum, nil
+}
+
+type peResourceValidator struct {
+	data     []byte
+	sections []*pe.Section
+	opt      peOptional
+	issues   *PEValidation
+	base     int
+	size     int
+	visited  map[uint32]bool
+}
+
+func validatePEResources(data []byte, sections []*pe.Section, opt peOptional, dir pe.DataDirectory, v *PEValidation) {
+	base, ok := peRVAOffset(data, sections, opt.sizeOfHeaders, dir.VirtualAddress, dir.Size)
+	if !ok {
+		v.add("pe/resource", "critical",
+			fmt.Sprintf("resource directory %#x+%#x is outside the mapped image", dir.VirtualAddress, dir.Size), true)
+		return
+	}
+	r := peResourceValidator{
+		data: data, sections: sections, opt: opt, issues: v,
+		base: base, size: int(dir.Size), visited: make(map[uint32]bool),
+	}
+	r.parseDir(0, 0, 0)
+}
+
+func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
+	if depth > 8 {
+		r.add("pe/resource", "critical", "resource directory is nested too deeply", true)
+		return false
+	}
+	if off < 0 || uint64(off)+16 > uint64(r.size) {
+		r.add("pe/resource", "critical", "resource directory header is outside the resource range", true)
+		return false
+	}
+	start := r.base + off
+	if start+16 > len(r.data) {
+		r.add("pe/resource", "critical", "resource directory header is outside the file", true)
+		return false
+	}
+	if r.visited[uint32(off)] {
+		r.add("pe/resource", "critical", fmt.Sprintf("resource directory cycle at %#x", off), true)
+		return false
+	}
+	r.visited[uint32(off)] = true
+	named := int(binary.LittleEndian.Uint16(r.data[start+12:]))
+	ids := int(binary.LittleEndian.Uint16(r.data[start+14:]))
+	count := named + ids
+	if count > 4096 {
+		r.add("pe/resource", "critical", fmt.Sprintf("resource directory has %d entries", count), true)
+		return false
+	}
+	entries := start + 16
+	if entries+count*8 > len(r.data) || uint64(off)+16+uint64(count)*8 > uint64(r.size) {
+		r.add("pe/resource", "critical", "resource directory entries are outside the resource range", true)
+		return false
+	}
+	for i := 0; i < count; i++ {
+		name := binary.LittleEndian.Uint32(r.data[entries+i*8:])
+		offset := binary.LittleEndian.Uint32(r.data[entries+i*8+4:])
+		entryType := typeID
+		if depth == 0 {
+			if name&0x80000000 == 0 {
+				entryType = name
+			} else {
+				entryType = 0
+			}
+		}
+		if name&0x80000000 != 0 {
+			nameOff := int(name & 0x7fffffff)
+			if nameOff < 0 || uint64(nameOff)+2 > uint64(r.size) || r.base+nameOff+2 > len(r.data) {
+				r.add("pe/resource", "critical", "resource name is outside the resource range", true)
+				return false
+			}
+			nameLen := int(binary.LittleEndian.Uint16(r.data[r.base+nameOff:]))
+			if uint64(nameOff)+2+uint64(nameLen)*2 > uint64(r.size) ||
+				r.base+nameOff+2+nameLen*2 > len(r.data) {
+				r.add("pe/resource", "critical", "resource name exceeds the resource range", true)
+				return false
+			}
+		}
+		dataOff := int(offset & 0x7fffffff)
+		if offset&0x80000000 != 0 {
+			if depth >= 2 {
+				r.add("pe/resource", "critical", "resource data directory appears below the language level", true)
+				return false
+			}
+			if !r.parseDir(dataOff, depth+1, entryType) {
+				return false
+			}
+			continue
+		}
+		if depth < 2 {
+			r.add("pe/resource", "critical", "resource data entry appears before the language level", true)
+			return false
+		}
+		if uint64(dataOff)+16 > uint64(r.size) || r.base+dataOff+16 > len(r.data) {
+			r.add("pe/resource", "critical", "resource data entry is outside the resource range", true)
+			return false
+		}
+		entry := r.base + dataOff
+		dataRVA := binary.LittleEndian.Uint32(r.data[entry:])
+		dataSize := binary.LittleEndian.Uint32(r.data[entry+4:])
+		if dataSize == 0 {
+			r.add("pe/resource", "low", fmt.Sprintf("resource type %d has empty data", entryType), false)
+			continue
+		}
+		dataOffFile, ok := peRVAOffset(r.data, r.sections, r.opt.sizeOfHeaders, dataRVA, dataSize)
+		if !ok {
+			r.add("pe/resource", "critical",
+				fmt.Sprintf("resource data %#x+%#x is outside the mapped image", dataRVA, dataSize), true)
+			return false
+		}
+		if entryType == peResourceVersion {
+			validateVersionInfo(r.data[dataOffFile:dataOffFile+int(dataSize)], r.issues)
+		}
+	}
+	return true
+}
+
+func (r *peResourceValidator) add(code, severity, detail string, fatal bool) {
+	r.issues.add(code, severity, detail, fatal)
+}
+
+func peRVAOffset(data []byte, sections []*pe.Section, sizeOfHeaders, rva, size uint32) (int, bool) {
+	total := uint64(rva) + uint64(size)
+	if rva < sizeOfHeaders {
+		if total > uint64(sizeOfHeaders) || total > uint64(len(data)) {
+			return 0, false
+		}
+		return int(rva), true
+	}
+	for _, sec := range sections {
+		extent := max(sec.VirtualSize, sec.Size)
+		start := uint64(sec.VirtualAddress)
+		end := start + uint64(extent)
+		if uint64(rva) < start || uint64(rva) >= end {
+			continue
+		}
+		delta := uint64(rva) - start
+		if delta+uint64(size) > uint64(sec.Size) {
+			return 0, false
+		}
+		off := uint64(sec.Offset) + delta
+		if off+uint64(size) > uint64(len(data)) {
+			return 0, false
+		}
+		return int(off), true
+	}
+	return 0, false
+}
+
+// validateVersionInfo walks a VS_VERSIONINFO tree. The common failure is a
+// forged .rsrc whose child blocks omit StringFileInfo/StringTable keys; that
+// parses as a malformed PE even when the checksum is valid.
+func validateVersionInfo(data []byte, v *PEValidation) {
+	if len(data) < 6 {
+		v.add("pe/resource", "critical", "VS_VERSIONINFO is empty", true)
+		return
+	}
+	if _, ok := parseVersionBlock(data, 0, len(data), 0, "", v); !ok {
+		return
+	}
+}
+
+// versionBlockTypeOK accepts the container types Windows resource compilers
+// emit. A container with an empty value may carry wType 0; a non-empty value
+// must be the text type 1.
+func versionBlockTypeOK(blockType uint16, valueLength int) bool {
+	if blockType == 1 {
+		return true
+	}
+	return blockType == 0 && valueLength == 0
+}
+
+func parseVersionBlock(data []byte, off, end, depth int, parent string, v *PEValidation) (int, bool) {
+	if depth > 8 {
+		v.add("pe/resource", "critical", "VS_VERSIONINFO nesting exceeds 8 levels", true)
+		return end, false
+	}
+	if off < 0 || off+6 > end {
+		v.add("pe/resource", "critical", "VS_VERSIONINFO block header is truncated", true)
+		return end, false
+	}
+	length := int(binary.LittleEndian.Uint16(data[off:]))
+	valueLength := int(binary.LittleEndian.Uint16(data[off+2:]))
+	blockType := binary.LittleEndian.Uint16(data[off+4:])
+	if length < 6 || off+length > end {
+		v.add("pe/resource", "critical", fmt.Sprintf("VS_VERSIONINFO block length %d is invalid", length), true)
+		return end, false
+	}
+	blockEnd := off + length
+	key, keyEnd, ok := readPEUTF16Z(data, off+6, blockEnd)
+	if !ok {
+		v.add("pe/resource", "critical", "VS_VERSIONINFO key is not null-terminated", true)
+		return blockEnd, false
+	}
+	switch depth {
+	case 0:
+		if key != "VS_VERSION_INFO" || blockType != 0 || valueLength != 52 {
+			v.add("pe/resource", "critical",
+				fmt.Sprintf("VS_VERSIONINFO root is invalid (key=%q type=%d value=%d)", key, blockType, valueLength), true)
+			return blockEnd, false
+		}
+	case 1:
+		if (key != "StringFileInfo" && key != "VarFileInfo") || !versionBlockTypeOK(blockType, valueLength) {
+			v.add("pe/resource", "critical",
+				fmt.Sprintf("VS_VERSIONINFO child key %q is not StringFileInfo/VarFileInfo", key), true)
+			return blockEnd, false
+		}
+	case 2:
+		if parent == "StringFileInfo" && (len(key) != 8 || !isHex8(key) || !versionBlockTypeOK(blockType, valueLength)) {
+			v.add("pe/resource", "critical",
+				fmt.Sprintf("StringTable key %q is not a language/codepage id", key), true)
+			return blockEnd, false
+		}
+	}
+	valueStart := align4(keyEnd)
+	valueBytes := valueLength
+	if blockType == 1 {
+		valueBytes *= 2
+	}
+	if valueStart+valueBytes > blockEnd {
+		v.add("pe/resource", "critical",
+			fmt.Sprintf("VS_VERSIONINFO %q value exceeds its block", key), true)
+		return blockEnd, false
+	}
+	child := align4(valueStart + valueBytes)
+	for child < blockEnd {
+		if child+6 > blockEnd {
+			v.add("pe/resource", "critical",
+				fmt.Sprintf("VS_VERSIONINFO %q has a truncated child", key), true)
+			return blockEnd, false
+		}
+		childLength := int(binary.LittleEndian.Uint16(data[child:]))
+		if childLength == 0 {
+			break
+		}
+		next, ok := parseVersionBlock(data, child, blockEnd, depth+1, key, v)
+		if !ok {
+			return blockEnd, false
+		}
+		if next <= child {
+			v.add("pe/resource", "critical", "VS_VERSIONINFO child does not advance", true)
+			return blockEnd, false
+		}
+		// A child's wLength need not be 4-byte aligned. The zero padding
+		// before the next sibling is outside the child block, so advancing to
+		// next lands on 0x0000 and stops the sibling loop early.
+		child = align4(next)
+	}
+	return blockEnd, true
+}
+
+func readPEUTF16Z(data []byte, off, end int) (string, int, bool) {
+	units := make([]uint16, 0, 32)
+	for off+2 <= end {
+		unit := binary.LittleEndian.Uint16(data[off:])
+		off += 2
+		if unit == 0 {
+			return string(utf16.Decode(units)), off, true
+		}
+		units = append(units, unit)
+	}
+	return "", off, false
+}
+
+func align4(value int) int {
+	if value < 0 {
+		return 0
+	}
+	return (value + 3) &^ 3
+}
+
+func isHex8(value string) bool {
+	if len(value) != 8 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') && !(r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}

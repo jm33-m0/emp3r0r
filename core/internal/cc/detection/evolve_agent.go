@@ -52,9 +52,22 @@ func (e *evolver) cleanupGeneratedFile(path string) {
 	}
 }
 
+// cycleShellcode returns the shellcode path recorded with a cycle.
+func cycleShellcode(cycle *Cycle) string {
+	if cycle == nil {
+		return ""
+	}
+	var summary cycleSummary
+	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
+		return ""
+	}
+	return strings.TrimSpace(summary.Shellcode)
+}
+
 // cleanupShellcode removes a superseded shellcode unless the operator supplied
-// it explicitly or it belongs to the last payload that executed. That shellcode
-// is the execution gate's restore target.
+// it explicitly or it belongs to a payload a gate can restore. Both the last
+// executing payload and the best endpoint score are restore targets; a blocked
+// score baseline is not an executing payload, so it needs the same protection.
 func (e *evolver) cleanupShellcode(path string) {
 	path = strings.TrimSpace(path)
 	if path == "" || path == strings.TrimSpace(e.shellcode) {
@@ -63,11 +76,8 @@ func (e *evolver) cleanupShellcode(path string) {
 	if path == strings.TrimSpace(e.preservedShellcode) {
 		return
 	}
-	if e.lastExecuting != nil {
-		var summary cycleSummary
-		if json.Unmarshal([]byte(e.lastExecuting.Summary), &summary) == nil &&
-			strings.TrimSpace(summary.Shellcode) == path {
-			e.preservedShellcode = path
+	for _, baseline := range []*Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison, e.regressionBaseline} {
+		if cycleShellcode(baseline) == path {
 			return
 		}
 	}

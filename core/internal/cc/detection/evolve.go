@@ -436,6 +436,10 @@ type evolver struct {
 	// the memory recorder must use this value instead of scanning for a
 	// same-instrumentation cycle and finding the current cycle itself.
 	lastComparison *Cycle
+	// retainedBaseline is the payload whose source state the next cycle will
+	// edit. A score rollback restores an older payload, so a discarded cycle
+	// must not be the finding baseline for new-high detection.
+	retainedBaseline *Cycle
 	// executionCheckTimeout overrides PayloadVerifyTimeout in tests.
 	executionCheckTimeout time.Duration
 
@@ -1584,6 +1588,21 @@ func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
 			return Cycle{}, err
 		}
 	}
+	var peValidation PEValidation
+	if artifact.Kind == "pe" {
+		peValidation, err = ValidatePE(artifact.Path)
+		if err != nil {
+			return Cycle{}, fmt.Errorf("validate PE: %w", err)
+		}
+		if peValidation.Fatal() {
+			return Cycle{}, fmt.Errorf("PE preflight failed; fix the artifact before detonation:\n%s", peValidation.String())
+		}
+		for _, issue := range peValidation.Issues {
+			if !issue.Fatal {
+				e.logClass(logging.ClassWarning, "PE preflight: %s", issue.String())
+			}
+		}
+	}
 	if err := e.loop.Store.RecordArtifact(e.cfg.Module, artifact); err != nil {
 		return Cycle{}, err
 	}
@@ -1642,6 +1661,7 @@ func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
 		}
 	}
 	feedback := BuildFeedback(run)
+	feedback.Findings = append(feedback.Findings, peValidation.Findings()...)
 	attributeFindingOwners(feedback.Findings, shellcode)
 	sortFindings(feedback.Findings)
 	if (dynamic || edr) && !run.Executed {
@@ -1703,12 +1723,19 @@ func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
 			e.logClass(logging.ClassWarning, "cycle %d: %s", iteration, note)
 		}
 		// A high that appears only because the sandbox started delivering a
-		// new source is not a payload change. Compare highs only within one
-		// instrumentation era, the same way finding counts are compared.
+		// new source is not a payload change. Compare highs against the
+		// payload whose source survived the previous gate, not the previous
+		// observation: a score rollback restores an older source, so the
+		// discarded cycle cannot be the baseline.
 		if !summary.InstrumentationChanged {
-			if highs := newHighFindings(prev.TopFindings, summary.TopFindings); len(highs) > 0 {
-				summary.NewHighFindings = highs
-				e.logClass(logging.ClassWarning, "cycle %d added high finding(s): %s", iteration, strings.Join(highs, ", "))
+			if baseline := e.retainedFindingBaseline(); baseline != nil {
+				var baselineSummary cycleSummary
+				if json.Unmarshal([]byte(baseline.Summary), &baselineSummary) == nil {
+					if highs := newHighFindings(baselineSummary.TopFindings, summary.TopFindings); len(highs) > 0 {
+						summary.NewHighFindings = highs
+						e.logClass(logging.ClassWarning, "cycle %d added high finding(s): %s", iteration, strings.Join(highs, ", "))
+					}
+				}
 			}
 		}
 	}
@@ -1898,6 +1925,76 @@ func (e *evolver) dynamicRegionHint() string {
 		". A region matching the active shellcode is the loader's outer PICO; an unmatched executable region is inside the producer PICO. A loader-only edit cannot remove an unmatched producer region: plan one change per owner or a producer-swap that covers both."
 }
 
+// setRetainedBaseline records the payload whose source survives the execution
+// gate. A score rollback restores the best endpoint payload; a verified or
+// progress cycle keeps its own source. New-high detection and the planner's
+// history must use this payload, not the cycle that was just discarded.
+func (e *evolver) setRetainedBaseline(cycle *Cycle, gate executionGate) {
+	if e == nil {
+		return
+	}
+	switch gate {
+	case gateScoreRegressed:
+		e.retainedBaseline = e.bestEDR
+	case gateDetectionRegressed, gateRestore:
+		e.retainedBaseline = e.lastExecuting
+	default:
+		if cycle != nil {
+			e.retainedBaseline = cycle
+		}
+	}
+}
+
+// suppressProgressHighs removes a new-high annotation from a cycle whose
+// endpoint score improved. The annotation was computed before the score gate
+// and can name the restored baseline's own finding after a rollback; a score
+// improvement is not a static regression.
+func (e *evolver) suppressProgressHighs(ctx context.Context, cycle *Cycle, gate executionGate) {
+	if e == nil || cycle == nil || gate != gateScoreProgress {
+		return
+	}
+	var summary cycleSummary
+	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil || len(summary.NewHighFindings) == 0 {
+		return
+	}
+	summary.NewHighFindings = nil
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		return
+	}
+	cycle.Summary = string(encoded)
+	for i := range e.cycles {
+		if cycle.ID != 0 && e.cycles[i].ID == cycle.ID {
+			e.cycles[i].Summary = cycle.Summary
+		}
+	}
+	if e.db != nil && e.db.db != nil && cycle.ID != 0 {
+		if _, err := e.db.db.ExecContext(ctx,
+			`UPDATE loop_cycles SET summary = ? WHERE id = ?`, cycle.Summary, cycle.ID); err != nil {
+			e.logClass(logging.ClassWarning, "clear progress high findings: %v", err)
+		}
+	}
+}
+
+// retainedFindingBaseline returns the payload whose findings are the valid
+// comparison for the source tree the next cycle edits. Fallbacks cover a
+// resumed attempt and older callers that did not set the explicit baseline.
+func (e *evolver) retainedFindingBaseline() *Cycle {
+	if e == nil {
+		return nil
+	}
+	if e.retainedBaseline != nil {
+		return e.retainedBaseline
+	}
+	if e.lastExecuting != nil {
+		return e.lastExecuting
+	}
+	if e.bestEDR != nil {
+		return e.bestEDR
+	}
+	return e.lastComparison
+}
+
 // previousInstrumentationSummary returns the last cycle whose telemetry can be
 // used for an instrumentation comparison. A run that ended before dynamic
 // analysis is skipped; any other run, including an offline one, observed the
@@ -2026,6 +2123,12 @@ func stringSet(values []string) map[string]bool {
 // worse than the baseline even when the cycle did not execute.
 func (e *evolver) highRegressionHint() string {
 	if e == nil || e.last == nil {
+		return ""
+	}
+	// A cycle that set the best endpoint score is not a static regression.
+	// Its high findings can only be the restored baseline's own findings when
+	// the comparison baseline was stale; the score gate already accepted it.
+	if e.bestEDR != nil && sameCycle(e.last, e.bestEDR) {
 		return ""
 	}
 	var summary cycleSummary
@@ -3222,9 +3325,11 @@ func (e *evolver) recordBlockedScore(cycle *Cycle, summary cycleSummary) executi
 	switch {
 	case e.bestEDR == nil:
 		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
+		e.setPreservedShellcode(summary.Shellcode)
 		return gateUnchanged
 	case summary.MLScore < e.bestEDRScore-edrScoreEpsilon:
 		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
+		e.setPreservedShellcode(summary.Shellcode)
 		return gateScoreProgress
 	case summary.MLScore > e.bestEDRScore+edrScoreEpsilon:
 		return gateScoreRegressed
@@ -3240,6 +3345,8 @@ func (e *evolver) applyExecutionGate(ctx context.Context, cycle *Cycle, summary 
 	if cycle != nil {
 		e.recordTechniqueMemory(ctx, *cycle, summary, gate)
 	}
+	e.setRetainedBaseline(cycle, gate)
+	e.suppressProgressHighs(ctx, cycle, gate)
 	switch gate {
 	case gateBlocked:
 		return
@@ -3271,9 +3378,9 @@ func (e *evolver) applyExecutionGate(ctx context.Context, cycle *Cycle, summary 
 	}
 }
 
-// setPreservedShellcode records the shellcode that belongs to the last
-// executing payload. Rotation keeps it so the execution gate can restore a
-// state that is known to run.
+// setPreservedShellcode records the shellcode that belongs to the payload the
+// execution or score gate can restore. Rotation keeps it so a rollback can
+// return to a known executing state or the best endpoint score.
 func (e *evolver) setPreservedShellcode(path string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -3282,7 +3389,7 @@ func (e *evolver) setPreservedShellcode(path string) {
 	previous := e.preservedShellcode
 	e.preservedShellcode = path
 	if previous != "" && previous != path {
-		e.cleanupGeneratedFile(previous)
+		e.cleanupShellcode(previous)
 	}
 }
 
@@ -3378,6 +3485,7 @@ func (e *evolver) restoreExecutingStateTo(ctx context.Context, baseline *Cycle, 
 			e.logClass(logging.ClassEdit, "restored shellcode %s (producer %s)", path, headerOrNone(summary.Producer))
 		}
 	}
+	e.retainedBaseline = baseline
 	e.restoreErr = errors.Join(errs...)
 	if e.restoreErr == nil {
 		e.agentSourceDirty.Store(false)
@@ -3942,16 +4050,12 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 		"Call it after a source or design change with one falsifiable prediction; a cycle with no source, build-option, producer, or agent change " +
 		"is rejected. The mechanism and technique must match the planner's plan. The note is stored in loop memory as the technique recipe, so make it " +
 		"actionable: the rule it targets and the implementation detail a later cycle needs."
-	mechanisms := []string{
-		"baseline", "self-load", "remote-apc", "remote-thread",
-		"section-map", "module-stomp", "pe-image", "producer", "producer-swap", "build-flags", "static-hygiene", "other",
-	}
+	mechanisms := mechanismsForPlatform(e.platform())
 	if e.platform() == platformLinux {
 		description = "Rebuild stager_linux and detonate its ELF in PenguinBox. " +
 			"The C agent PIC and Tracee/Falco telemetry are stored in SQLite; this returns a bounded summary. " +
 			"The host checks the generated agent with AgentStatus and reports execution=verified, offline, or unverified. " +
 			"Call it after an edit to stager_linux or c_agent, a BuildBeacon rebuild, or a BuildOptions change, with the planner's technique and one falsifiable prediction."
-		mechanisms = []string{"baseline", "stager", "agent", "producer", "build-flags", "static-hygiene", "other"}
 	}
 	return tool.Build(tool.Spec{
 		Name:        "DetectionCycle",

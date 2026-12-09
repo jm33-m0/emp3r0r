@@ -315,11 +315,8 @@ func methodologyEntriesAll() []methodologyEntry {
 // suggestion to translate them into a memfd.
 func methodologyEntriesFor(platform string) []methodologyEntry {
 	entries := append([]methodologyEntry{}, methodologyEntries...)
-	for _, name := range mechanismNames() {
-		if platform == platformLinux && !linuxMechanism(name) {
-			continue
-		}
-		if platform == platformWindows && linuxOnlyMechanism(name) {
+	for _, name := range mechanismsForPlatform(platform) {
+		if name == "baseline" || name == "other" {
 			continue
 		}
 		spec := mechanismSpecs[name]
