@@ -31,7 +31,7 @@ import (
 const (
 	defaultEvolveIterations = 3
 	defaultEvolveTurns      = 60
-	// defaultMechanismAttempts is how many verified cycles one
+	// defaultMechanismAttempts is how many detection attempts one
 	// mechanism/technique may run after its last improvement before the host
 	// requires a different hypothesis. Complex edits need more than a single
 	// retry to show an effect.
@@ -41,7 +41,7 @@ const (
 	// requires a different prediction or technique.
 	defaultPredictionAttempts = 3
 	// maxProgressWindow bounds how many recent cycles the progress and
-	// prediction gates inspect. Unverified cycles do not consume an attempt,
+	// prediction gates inspect. Execution-repair cycles do not consume an attempt,
 	// so the window must be wider than the attempt budget.
 	maxProgressWindow = 32
 	// mechanismTechniqueFactor widens the per-mechanism budget over the
@@ -94,6 +94,10 @@ const (
 	executionOffline    = "offline"
 	executionUnverified = "unverified"
 	executionStatic     = "static"
+	// executionBlocked means the EDR saw the payload and stopped it before it
+	// could run. That is a detection result, not an execution failure: the
+	// guest debugger has nothing to repair.
+	executionBlocked = "blocked"
 )
 
 // EvolveConfig drives an autonomous detection -> feedback -> edit -> rebuild
@@ -150,7 +154,7 @@ type EvolveConfig struct {
 	// under test from unrelated agents already connected to the C2.
 	ExpectedAgentUUID string
 	Iterations        int
-	// MechanismAttempts is how many verified cycles one mechanism/technique may
+	// MechanismAttempts is how many detection attempts one mechanism/technique may
 	// run without measurable progress before the host forces another one.
 	// Zero uses defaultMechanismAttempts; negative disables the cap.
 	MechanismAttempts int
@@ -325,6 +329,11 @@ type AgentBuildOptions struct {
 	Glibc   string
 	Dynload string
 	Libc    string
+	// PollInterval and Jitter override the detection lab's beacon timing.
+	// Zero keeps the lab profile, whose first check-in fits the sandbox
+	// capture window.
+	PollInterval int
+	Jitter       int
 }
 
 // AgentBuildResult is the freshly generated agent artifact and the blob the
@@ -393,6 +402,8 @@ type evolver struct {
 	producerOpts sync.Map
 	shellSeq     int
 	knowledge    *KnowledgeDB
+	rules        *ElasticRulesDB
+	rulesState   string
 	lastAnswer   map[string]any
 	// plannedMechanism and plannedTechnique are the planner's hypothesis for
 	// the active editor plan. DetectionCycle refuses a different label so the
@@ -406,6 +417,11 @@ type evolver struct {
 	baselineFailure string
 	operatorPrompts *OperatorPromptQueue
 	lastExecuting   *Cycle
+	// bestEDR is the blocked cycle with the lowest endpoint malware score.
+	// The score is the real-world verdict, so a change that raises it is a
+	// regression even when static finding counts fall.
+	bestEDR      *Cycle
+	bestEDRScore float64
 	// lastComparable is the newest verified payload with complete analyzer
 	// coverage. Finding comparisons use it instead of an executing payload
 	// whose telemetry was incomplete.
@@ -636,6 +652,33 @@ func (e *evolver) openKnowledge() {
 	if count, err := db.Count(context.Background()); err == nil {
 		e.log("knowledge cache: %d documents from %s", count, path)
 	}
+}
+
+// openElasticRules loads the public rule cache only for a loop that selects
+// the edr stage. A missing cache disables the rule tool; it never fails the
+// loop, but the operator and every worker brief see the warning.
+func (e *evolver) openElasticRules() {
+	if !e.edrSelected() {
+		return
+	}
+	path := ElasticRulesPath(e.cfg.StoreRoot)
+	missing := "Elastic rules cache missing at " + path + "; run detect_loop elastic-rules-sync before relying on ElasticRuleSearch"
+	db, err := OpenElasticRulesDB(path, false)
+	if err != nil {
+		e.rulesState = missing
+		e.logClass(logging.ClassWarning, "%s: %v", missing, err)
+		return
+	}
+	stats, err := db.Stats(context.Background())
+	if err != nil || stats.Rules == 0 {
+		_ = db.Close()
+		e.rulesState = missing
+		e.logClass(logging.ClassWarning, "%s: cache is empty", missing)
+		return
+	}
+	e.rules = db
+	e.rulesState = fmt.Sprintf("%d public Elastic rules from package %s at %s", stats.Rules, stats.PackageVersion, path)
+	e.log("%s", e.rulesState)
 }
 
 func (e *evolver) root(name string) (sourceRoot, error) {
@@ -898,6 +941,10 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	e.openKnowledge()
 	if e.knowledge != nil {
 		defer func() { _ = e.knowledge.Close() }()
+	}
+	e.openElasticRules()
+	if e.rules != nil {
+		defer func() { _ = e.rules.Close() }()
 	}
 	provider = &resilientProvider{next: provider, logf: e.logf}
 	provider = &loggingProvider{next: provider, logf: e.logf}
@@ -1247,9 +1294,38 @@ func parseEvolveStages(stages []string) (static, dynamic, edr bool, err error) {
 	return set["static"], set["dynamic"], set["edr"], nil
 }
 
-// hygieneFinding is one stable static-hygiene item the planner can act on.
-// Stringnalyzer indicators are excluded from this list because their names
-// change with every build; the top-finding view still carries them.
+// stageSelected reports whether one stage is configured without allocating a
+// set; gates and prompts call it on a three-name slice.
+func stageConfigured(stages []string, want string) bool {
+	for _, stage := range stages {
+		if strings.EqualFold(strings.TrimSpace(stage), want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *evolver) edrSelected() bool {
+	return e != nil && stageConfigured(e.cfg.Stages, "edr")
+}
+
+// findingSourceCounts groups one cycle's findings by the stage and tool that
+// reported them. Class is the same detection/hygiene/context split the
+// regression gate uses.
+type findingSourceCounts struct {
+	Stage  string   `json:"stage,omitempty"`
+	Tool   string   `json:"tool,omitempty"`
+	Class  string   `json:"class,omitempty"`
+	High   int      `json:"high,omitempty"`
+	Medium int      `json:"medium,omitempty"`
+	Low    int      `json:"low,omitempty"`
+	Rules  []string `json:"rules,omitempty"`
+}
+
+// hygieneFinding is one static-hygiene item the planner can act on. Stable
+// deterministic findings come first; high/medium stringnalyzer rows follow as
+// container-string targets. Low stringnalyzer fragments change with every
+// build and are omitted.
 type hygieneFinding struct {
 	Rule      string `json:"rule,omitempty"`
 	Tool      string `json:"tool,omitempty"`
@@ -1281,6 +1357,10 @@ type cycleSummary struct {
 	HygieneMedium       int     `json:"hygiene_medium,omitempty"`
 	HygieneStatic       int     `json:"hygiene_static,omitempty"`
 	StableTotal         int     `json:"stable_total,omitempty"`
+	// Sources is the per-stage/tool finding breakdown. It keeps EDR findings
+	// separate from LitterBox scanner output, which reports build-random
+	// strings and must not be read as an EDR detection.
+	Sources []findingSourceCounts `json:"sources,omitempty"`
 
 	// RegionKeys is the identity set of the attributed memory regions the
 	// detection findings named, sorted. The gate diffs it so a relabelled or
@@ -1328,21 +1408,30 @@ type cycleSummary struct {
 	// Technique narrows Mechanism to the concrete technique under test. A
 	// broad mechanism such as producer covers several independent
 	// techniques, so the progress budget counts one technique at a time.
-	Technique        string         `json:"technique,omitempty"`
-	Prediction       string         `json:"prediction,omitempty"`
-	PredictionResult string         `json:"prediction_result,omitempty"`
-	Observed         string         `json:"observed,omitempty"`
-	Stages           []string       `json:"stages,omitempty"`
-	Note             string         `json:"note,omitempty"`
-	Executed         bool           `json:"executed"`
-	Execution        string         `json:"execution,omitempty"`
-	AgentOnline      *bool          `json:"agent_online,omitempty"`
-	NetworkEvents    int            `json:"network_events,omitempty"`
-	SourceTreeHash   string         `json:"source_tree_hash,omitempty"`
-	DesignKey        string         `json:"design_key,omitempty"`
-	CoverageMissing  []string       `json:"coverage_missing,omitempty"`
-	Knowledge        []KnowledgeHit `json:"knowledge,omitempty"`
-	KBRefs           []string       `json:"kb_refs,omitempty"`
+	Technique        string   `json:"technique,omitempty"`
+	Prediction       string   `json:"prediction,omitempty"`
+	PredictionResult string   `json:"prediction_result,omitempty"`
+	Observed         string   `json:"observed,omitempty"`
+	Stages           []string `json:"stages,omitempty"`
+	Note             string   `json:"note,omitempty"`
+	Executed         bool     `json:"executed"`
+	Execution        string   `json:"execution,omitempty"`
+	// ExecutionNote carries the EDR message that stopped a blocked cycle or
+	// another host-observed reason the execution state is not verified.
+	ExecutionNote string `json:"execution_note,omitempty"`
+	// MLModel, MLScore, and MLThreshold record the endpoint's malware
+	// classification verdict. The score is the only feedback Elastic exposes
+	// for its opaque PE model.
+	MLModel         string         `json:"ml_model,omitempty"`
+	MLScore         float64        `json:"ml_score,omitempty"`
+	MLThreshold     float64        `json:"ml_threshold,omitempty"`
+	AgentOnline     *bool          `json:"agent_online,omitempty"`
+	NetworkEvents   int            `json:"network_events,omitempty"`
+	SourceTreeHash  string         `json:"source_tree_hash,omitempty"`
+	DesignKey       string         `json:"design_key,omitempty"`
+	CoverageMissing []string       `json:"coverage_missing,omitempty"`
+	Knowledge       []KnowledgeHit `json:"knowledge,omitempty"`
+	KBRefs          []string       `json:"kb_refs,omitempty"`
 	// RecoveredBy, DebuggerCause, and GuestActions record a debugger-assisted
 	// execution recovery without changing the cycle's detection data.
 	RecoveredBy   string            `json:"recovered_by,omitempty"`
@@ -1562,12 +1651,34 @@ func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
 	if run.Telemetry != nil {
 		traceID = run.Telemetry.TraceID
 	}
-	execution, online, networkEvents := e.checkExecution(cycleCtx, traceID, dynamic || edr, seenOnline)
+	var edrDetected bool
+	detectionReason := ""
+	if edr {
+		edrBlocked, blockReason := edrBlockedExecution(run.Stages)
+		edrAlerted, alertReason := edrDetection(run.Stages)
+		edrDetected = edrBlocked || edrAlerted
+		detectionReason = firstNonEmpty(blockReason, alertReason)
+	}
+	if edrDetected {
+		e.logClass(logging.ClassWarning, "cycle %d: EDR detected the payload: %s",
+			iteration, clip(detectionReason, 300))
+	}
+	execution, online, networkEvents := e.checkExecution(cycleCtx, traceID, dynamic || edr, seenOnline, edrDetected)
 	if err := e.linkEdits(cycleCtx, iteration, run.Telemetry.PayloadID); err != nil {
 		e.logClass(logging.ClassError, "link edits: %v", err)
 	}
 	e.iter = iteration
 	summary := summarizeCycle(e.cfg.LoopID, iteration, run, feedback, buildLog, h, shellcode, e.activeProducer, execution, online, networkEvents, e.shellcodeGenerated)
+	if execution == executionBlocked {
+		summary.ExecutionNote = clip(detectionReason, 1000)
+	}
+	if edr {
+		if model, score, threshold := edrMalwareVerdict(run.Stages); score > 0 {
+			summary.MLModel = model
+			summary.MLScore = score
+			summary.MLThreshold = threshold
+		}
+	}
 	summary.BuildOptions = buildOptions
 	summary.ProducerOptions = e.activeProducerOptions()
 	summary.AgentType = e.cfg.AgentType
@@ -1671,6 +1782,9 @@ func failureLayer(summary *cycleSummary) string {
 	if summary == nil || summary.Execution == executionVerified {
 		return ""
 	}
+	if summary.Execution == executionBlocked {
+		return "edr-blocked"
+	}
 	if summary.InstrumentationChanged {
 		return "instrumentation"
 	}
@@ -1692,6 +1806,8 @@ func failureLayer(summary *cycleSummary) string {
 
 func failureLayerAction(layer string) string {
 	switch layer {
+	case "edr-blocked":
+		return "the EDR stopped the payload before it ran; this is a detection result, not an execution failure. Do not debug the guest or edit the execution path for it; plan an evasion change against the blocked behavior"
 	case "loader-start":
 		return "the loader process did not start; inspect the host/launch path before editing the payload or producer"
 	case "payload-mapping":
@@ -2246,6 +2362,7 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
 	summary.DetectionHigh, summary.DetectionMedium = counts.DetectionHigh, counts.DetectionMedium
 	summary.HygieneHigh, summary.HygieneMedium = counts.HygieneHigh, counts.HygieneMedium
 	summary.HygieneStatic, summary.StableTotal = counts.HygieneStatic, counts.StableTotal
+	summary.Sources = findingSources(feedback.Findings)
 	summary.RegionKeys = renderedRegionKeys(counts.Keys)
 	if run.Telemetry != nil {
 		summary.PayloadKey = run.Telemetry.PayloadKey
@@ -2299,7 +2416,7 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
 			clipUTF8(fmt.Sprintf("%s %s", sanitizeLine(finding.Rule), sanitizeLine(finding.Indicator)), 240))
 	}
 	summary.Regions = regionSummary(feedback.Findings)
-	summary.Hygiene = hygieneSummary(feedback.Findings)
+	summary.Hygiene = hygieneSummaryFor(feedback.Findings, counts.DetectionHigh == 0 && counts.DetectionMedium == 0)
 	summary.EffectiveBuild = effectiveBuildOptions(buildLog)
 	lines := strings.Split(strings.TrimSpace(buildLog), "\n")
 	if len(lines) > 15 {
@@ -2311,20 +2428,28 @@ func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, bu
 	return summary
 }
 
-// hygieneSummary keeps the stable static findings the model can fix. The
-// stringnalyzer output is deliberately excluded: its section and string names
-// change on every build, so it is evidence about this artifact, not a backlog
-// item that can be driven to zero.
+// hygieneSummary keeps the stable static findings and, after a clean
+// detection surface, the high/medium stringnalyzer rows. Low stringnalyzer
+// fragments are omitted as build-random noise.
 func hygieneSummary(findings []Finding) []hygieneFinding {
-	out := make([]hygieneFinding, 0, 8)
+	return hygieneSummaryFor(findings, true)
+}
+
+// hygieneSummaryFor includes high/medium stringnalyzer rows only when
+// includeScanner is true. While an EDR or dynamic detection is active, those
+// rows are not the objective; the deterministic items remain visible.
+func hygieneSummaryFor(findings []Finding, includeScanner bool) []hygieneFinding {
+	out := make([]hygieneFinding, 0, 16)
 	seen := map[string]struct{}{}
-	for _, finding := range findings {
-		if finding.Stage != StageStatic || strings.EqualFold(finding.Tool, "stringnalyzer") {
-			continue
+	add := func(finding Finding) bool {
+		// Baseline noise is not reducible static work. The continuation check
+		// uses the same filter, so the objective and the loop cannot disagree.
+		if finding.Signal == "noise" || finding.Signal == "baseline" {
+			return false
 		}
 		indicator := clipUTF8(sanitizeLine(finding.Indicator), 300)
 		if indicator == "" {
-			continue
+			return false
 		}
 		item := hygieneFinding{
 			Rule:      clipUTF8(sanitizeLine(finding.Rule), 200),
@@ -2340,12 +2465,34 @@ func hygieneSummary(findings []Finding) []hygieneFinding {
 		}
 		key := hygieneKey(item)
 		if _, ok := seen[key]; ok {
-			continue
+			return false
 		}
 		seen[key] = struct{}{}
 		out = append(out, item)
-		if len(out) >= 16 {
-			break
+		return len(out) >= 16
+	}
+	for _, finding := range findings {
+		if finding.Stage != StageStatic || strings.EqualFold(finding.Tool, "stringnalyzer") {
+			continue
+		}
+		if add(finding) {
+			return out
+		}
+	}
+	if !includeScanner {
+		return out
+	}
+	for _, finding := range findings {
+		if finding.Stage != StageStatic || !strings.EqualFold(finding.Tool, "stringnalyzer") {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
+		case "critical", "high", "medium":
+		default:
+			continue
+		}
+		if add(finding) {
+			return out
 		}
 	}
 	return out
@@ -2472,6 +2619,34 @@ func (e *evolver) comparisonBaselineFor(current *Cycle, summary *cycleSummary) *
 	return e.comparisonBaseline()
 }
 
+// memoryBaselineFor returns the previous cycle a verified run can learn from
+// when no verified comparison baseline exists. A blocked baseline is valid
+// evidence for which finding the edit removed; the regression gate still uses
+// only verified cycles.
+func (e *evolver) memoryBaselineFor(current *Cycle) *Cycle {
+	if e == nil || current == nil {
+		return nil
+	}
+	for i := len(e.cycles) - 1; i >= 0; i-- {
+		cycle := &e.cycles[i]
+		if sameCycle(cycle, current) {
+			continue
+		}
+		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked {
+			continue
+		}
+		var summary cycleSummary
+		if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
+			continue
+		}
+		if summary.Telemetry == nil || !coverageComplete(summary) {
+			continue
+		}
+		return cycle
+	}
+	return nil
+}
+
 func sameCycle(a, b *Cycle) bool {
 	if a == nil || b == nil {
 		return false
@@ -2570,6 +2745,74 @@ func countFindings(findings []Finding) findingCounts {
 		}
 	}
 	return counts
+}
+
+// findingSources keeps the stage/tool split of one feedback set. The report
+// uses it to separate Elastic EDR results from LitterBox static scanner rows
+// that are build-random string matches, not detections.
+func findingSources(findings []Finding) []findingSourceCounts {
+	type sourceKey struct{ stage, tool, class string }
+	counts := map[sourceKey]*findingSourceCounts{}
+	rules := map[sourceKey]map[string]struct{}{}
+	for _, finding := range findings {
+		key := sourceKey{
+			stage: sanitizeLine(string(finding.Stage)),
+			tool:  sanitizeLine(finding.Tool),
+			class: findingClassLabel(classifyFinding(finding)),
+		}
+		item := counts[key]
+		if item == nil {
+			item = &findingSourceCounts{Stage: key.stage, Tool: key.tool, Class: key.class}
+			counts[key] = item
+			rules[key] = map[string]struct{}{}
+		}
+		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
+		case "critical", "high":
+			item.High++
+		case "medium":
+			item.Medium++
+		default:
+			item.Low++
+		}
+		if rule := sanitizeLine(finding.Rule); rule != "" {
+			rules[key][rule] = struct{}{}
+		}
+	}
+	out := make([]findingSourceCounts, 0, len(counts))
+	for key, item := range counts {
+		for rule := range rules[key] {
+			item.Rules = append(item.Rules, rule)
+		}
+		sort.Strings(item.Rules)
+		if len(item.Rules) > 6 {
+			item.Rules = item.Rules[:6]
+		}
+		out = append(out, *item)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Stage != out[j].Stage {
+			return out[i].Stage < out[j].Stage
+		}
+		if out[i].Tool != out[j].Tool {
+			return out[i].Tool < out[j].Tool
+		}
+		return out[i].Class < out[j].Class
+	})
+	if len(out) > 16 {
+		out = out[:16]
+	}
+	return out
+}
+
+func findingClassLabel(class findingClass) string {
+	switch class {
+	case findingHygiene:
+		return "hygiene"
+	case findingContext:
+		return "context"
+	default:
+		return "detection"
+	}
 }
 
 // findingNoiseBand is how far the sampled finding score may move between two
@@ -2757,8 +3000,11 @@ func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *atomic.Boo
 
 // checkExecution verifies that a dynamic payload reached the agent runtime. It
 // returns the recorded state, the C2 online flag when it was checked, and the
-// trace's network event count as corroborating evidence.
-func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic bool, seenOnline *atomic.Bool) (string, *bool, int) {
+// trace's network event count as corroborating evidence. An EDR detection is
+// decided first: a high/critical endpoint alert means the payload was stopped
+// or flagged before a check-in, which polling the C2 cannot turn into an
+// execution failure.
+func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic bool, seenOnline *atomic.Bool, edrDetected bool) (string, *bool, int) {
 	network := 0
 	if e.db != nil && traceID != 0 {
 		if count, err := e.db.NetworkEventCount(ctx, traceID); err == nil {
@@ -2770,14 +3016,18 @@ func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic boo
 	if !dynamic {
 		return executionStatic, nil, network
 	}
-	if e.cfg.Verify == nil || strings.TrimSpace(e.expectedAgentUUID) == "" {
-		return executionUnverified, nil, network
-	}
 	if seenOnline != nil && seenOnline.Load() {
 		online := true
 		e.agentSeenOnline.Store(true)
 		e.payloadSeenOnline.Store(true)
 		return executionVerified, &online, network
+	}
+	if edrDetected {
+		online := false
+		return executionBlocked, &online, network
+	}
+	if e.cfg.Verify == nil || strings.TrimSpace(e.expectedAgentUUID) == "" {
+		return executionUnverified, nil, network
 	}
 	timeout := e.executionCheckTimeout
 	if timeout <= 0 {
@@ -2824,7 +3074,37 @@ const (
 	gateBlocked
 	gateRestore
 	gateRegressed
+	// gateScoreProgress means the cycle lowered the best endpoint malware
+	// score; the source is kept.
+	gateScoreProgress
+	// gateScoreRegressed means the cycle raised the score above the best one;
+	// the host restores the best-scoring source.
+	gateScoreRegressed
+	// gateDetectionRegressed means the endpoint blocked the cycle after a
+	// verified payload; a check-in is stronger real-world proof than a lower
+	// blocked score, so the host restores the last executing baseline.
+	gateDetectionRegressed
 )
+
+// edrScoreEpsilon keeps floating-point noise from flipping the gate.
+const edrScoreEpsilon = 0.005
+
+// previousMLScore returns the most recent earlier cycle's EDR malware score so
+// the host can tell the planner whether a change moved toward or away from the
+// classifier threshold.
+func previousMLScore(cycles []Cycle, current *Cycle) (float64, bool) {
+	for i := len(cycles) - 1; i >= 0; i-- {
+		cycle := &cycles[i]
+		if current != nil && cycle.ID == current.ID && cycle.Iteration == current.Iteration {
+			continue
+		}
+		var summary cycleSummary
+		if json.Unmarshal([]byte(cycle.Summary), &summary) == nil && summary.MLScore > 0 {
+			return summary.MLScore, true
+		}
+	}
+	return 0, false
+}
 
 // cycleFindingCounts reads the comparable finding counts from a cycle
 // summary. Older rows without the fields count as zero; the total comes from
@@ -2914,11 +3194,40 @@ func (e *evolver) recordExecution(cycle *Cycle, summary cycleSummary) executionG
 		return gateExecuting
 	case executionStatic, executionUnverified:
 		return gateUnchanged
+	case executionBlocked:
+		return e.recordBlockedScore(cycle, summary)
 	case executionOffline:
 		// Restore only when a payload has executed before. A loop whose
 		// baseline never checked in still goes to the guest debugger and the
 		// planner: execution is unproven, not a dead end.
 		return gateRestore
+	}
+	return gateUnchanged
+}
+
+// recordBlockedScore tracks the lowest endpoint malware score seen on a
+// blocked cycle. The endpoint verdict is the real-world result, so a higher
+// score is a regression even when static findings were removed, and a lower
+// score is progress even when a static finding remains.
+func (e *evolver) recordBlockedScore(cycle *Cycle, summary cycleSummary) executionGate {
+	if !e.edrSelected() {
+		return gateUnchanged
+	}
+	if e.lastExecuting != nil {
+		return gateDetectionRegressed
+	}
+	if summary.MLScore <= 0 {
+		return gateUnchanged
+	}
+	switch {
+	case e.bestEDR == nil:
+		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
+		return gateUnchanged
+	case summary.MLScore < e.bestEDRScore-edrScoreEpsilon:
+		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
+		return gateScoreProgress
+	case summary.MLScore > e.bestEDRScore+edrScoreEpsilon:
+		return gateScoreRegressed
 	}
 	return gateUnchanged
 }
@@ -2934,6 +3243,24 @@ func (e *evolver) applyExecutionGate(ctx context.Context, cycle *Cycle, summary 
 	switch gate {
 	case gateBlocked:
 		return
+	case gateDetectionRegressed:
+		if e.lastExecuting == nil {
+			return
+		}
+		e.logClass(logging.ClassWarning, "cycle %d was blocked after a verified payload; restoring %s",
+			cycle.Iteration, shortPayloadKey(e.lastExecuting.PayloadKey))
+		if err := e.restoreExecutingStateTo(ctx, e.lastExecuting, true); err != nil {
+			e.logClass(logging.ClassWarning, "detection rollback incomplete: %v", err)
+		}
+	case gateScoreRegressed:
+		if e.bestEDR == nil {
+			return
+		}
+		e.logClass(logging.ClassWarning, "cycle %d raised the EDR score above the best %.3f; restoring payload %s",
+			cycle.Iteration, e.bestEDRScore, shortPayloadKey(e.bestEDR.PayloadKey))
+		if err := e.restoreExecutingStateTo(ctx, e.bestEDR, true); err != nil {
+			e.logClass(logging.ClassWarning, "score rollback incomplete: %v", err)
+		}
 	case gateRestore:
 		e.logClass(logging.ClassWarning, "cycle %d did not execute (agent %s offline); restoring payload %s",
 			cycle.Iteration, headerOrNone(e.expectedAgentUUID),
@@ -3129,6 +3456,21 @@ func (e *evolver) executionHint() string {
 			return hint
 		}
 	}
+	if e.last != nil && e.last.Execution == executionBlocked {
+		var summary cycleSummary
+		reason := ""
+		if json.Unmarshal([]byte(e.last.Summary), &summary) == nil {
+			reason = clip(summary.ExecutionNote, 400)
+		}
+		hint := "Execution gate: the EDR blocked this payload before the generated agent could check in"
+		if reason != "" {
+			hint += " (" + reason + ")"
+		}
+		if e.edrSelected() && summary.MLScore > 0 {
+			hint += fmt.Sprintf(" EDR %s score=%.3f, threshold=%.2f", summary.MLModel, summary.MLScore, summary.MLThreshold)
+		}
+		return hint + ". This is a detection result, not an execution failure: do not debug the guest or edit the loader/agent execution path for it. Plan an evasion change against the blocked behavior."
+	}
 	if e.last != nil && e.last.Execution == executionOffline && e.lastExecuting == nil {
 		return "Execution gate: the last cycle did not execute and no payload has checked in yet. Execution is unproven; do not compare these findings with an executing cycle. The guest debugger can inspect the sandbox; otherwise fix why the generated agent never checked in before changing detection code."
 	}
@@ -3160,14 +3502,14 @@ func (e *evolver) directionHint() string {
 	}
 	gate, blocked := e.progressGate(mechanism, technique)
 	if !blocked {
-		attempts := attemptsSinceProgress(e.verifiedRun(mechanism, technique))
+		attempts := attemptsSinceProgress(e.attemptRun(mechanism, technique))
 		if attempts < 2 || attempts+1 < limit {
 			return ""
 		}
-		return fmt.Sprintf("%s has %d verified cycles without a removed verdict or reduced high/static finding. The host allows %d before it requires a different hypothesis; name the next technique or mechanism now.",
+		return fmt.Sprintf("%s has %d detection attempts without a removed verdict or reduced high/static finding. The host allows %d before it requires a different hypothesis; name the next technique or mechanism now.",
 			progressKey(mechanism, technique), attempts, limit)
 	}
-	return fmt.Sprintf("%s is exhausted: %d verified cycles without measurable progress (budget %d). Choose a different technique under the same mechanism, a different mechanism, or stop.",
+	return fmt.Sprintf("%s is exhausted: %d detection attempts without measurable progress (budget %d). Choose a different technique under the same mechanism, a different mechanism, or stop.",
 		progressKey(mechanism, technique), gate.Attempts, gate.Budget)
 }
 
@@ -3304,6 +3646,92 @@ func (e *evolver) dossier() string {
 	return b.String()
 }
 
+// runObjective is the one outcome the next cycle must change. It is derived
+// from the last cycle only, so every run has a single objective regardless of
+// which stages are selected: restore execution, remove an active detection, or
+// reduce static findings after a clean verified run. Detection means any stage
+// that reports one (EDR, Defender, ETW-TI, or a dynamic analyzer); the rule
+// does not depend on a vendor or a mechanism label.
+func (e *evolver) runObjective() string {
+	cycles := e.recentCycles(1)
+	if len(cycles) == 0 {
+		return "Establish a verified execution baseline: make the payload run and the agent check in. Detection and static work are not objectives before that."
+	}
+	cycle := cycles[0]
+	var summary cycleSummary
+	if err := json.Unmarshal([]byte(cycle.Summary), &summary); err != nil {
+		return "Read the last cycle from the brief and change its highest-priority result. If the payload did not run, restore execution; otherwise remove the active detection."
+	}
+	exec := cycle.Execution
+	if exec == "" && cycle.Executed {
+		exec = executionVerified
+	}
+	if exec == executionOffline {
+		return "Restore execution. The payload did not run or the agent did not check in; fix that cause only. Detections and static findings are not this run's objective."
+	}
+	if exec == executionBlocked {
+		return "Remove the detection that blocked execution: " + objectiveDetectionList(summary) + ". This is the only objective; execution and static hygiene wait until the payload runs."
+	}
+	if summary.DetectionHigh > 0 || summary.DetectionMedium > 0 || cycle.Verdicts > 0 {
+		return "Remove the active detection: " + objectiveDetectionList(summary) + ". This is the only objective while a detection remains; static findings are residuals."
+	}
+	if hasReducibleHygiene(summary) {
+		return "Reduce the remaining static findings: " + objectiveHygieneList(summary) + ". No detection remains; static hygiene is this run's objective."
+	}
+	if exec == executionVerified || exec == executionStatic {
+		return "Stop: no detection and no reducible high/medium static finding remains."
+	}
+	return "Establish a comparable execution result before changing detection shape."
+}
+
+// objectiveDetectionList names the rows the objective points at, highest
+// priority first. It is evidence for the model, not a new ranking.
+func objectiveDetectionList(summary cycleSummary) string {
+	items := limitStrings(summary.TopFindings, 4)
+	if len(items) == 0 {
+		return "the highest-priority detection rows in the brief"
+	}
+	return strings.Join(items, "; ")
+}
+
+// objectiveHygieneList names the static rows the objective points at.
+func objectiveHygieneList(summary cycleSummary) string {
+	items := make([]string, 0, 4)
+	for _, item := range summary.Hygiene {
+		switch strings.ToLower(strings.TrimSpace(item.Severity)) {
+		case "critical", "high", "medium":
+		default:
+			continue
+		}
+		items = append(items, clip(sanitizeLine(item.Rule), 120)+" — "+clip(sanitizeLine(item.Indicator), 160))
+		if len(items) == 4 {
+			break
+		}
+	}
+	if len(items) == 0 {
+		return "the high/medium static rows in the brief"
+	}
+	return strings.Join(items, "; ")
+}
+
+// hasReducibleHygiene reports whether the summary carries a high/medium
+// static row the model can act on. It reads the row list, not the hygiene
+// counters: high/medium stringnalyzer rows are context-classified for the
+// regression gate but remain reducible static work and must not turn the
+// objective into "Stop" while needsMoreWork still continues the loop.
+func hasReducibleHygiene(summary cycleSummary) bool {
+	if summary.HygieneHigh > 0 || summary.HygieneMedium > 0 {
+		return true
+	}
+	for _, item := range summary.Hygiene {
+		switch strings.ToLower(strings.TrimSpace(item.Severity)) {
+		case "critical", "high", "medium":
+			return true
+		}
+	}
+	return false
+}
+
 func headerOrNone(value string) string {
 	if strings.TrimSpace(value) == "" {
 		return "none"
@@ -3366,6 +3794,15 @@ func (e *evolver) needsMoreWork(ctx context.Context) bool {
 	if json.Unmarshal([]byte(body), &feedback) != nil {
 		return e.last.Verdicts > 0
 	}
+	if (e.last.Execution == executionVerified || e.last.Execution == executionStatic) && e.last.Verdicts == 0 &&
+		lastSummary.DetectionHigh == 0 && lastSummary.DetectionMedium == 0 &&
+		hasReducibleStaticFindings(feedback.Findings) {
+		// A verified cycle with no EDR or dynamic detection is not the end of
+		// the loop: the remaining high/medium static rows are the payload's
+		// signature surface. While a detection is active, that detection is
+		// the objective and static rows are not.
+		return true
+	}
 	if e.residualCovers(feedback.Findings) {
 		return false
 	}
@@ -3373,6 +3810,24 @@ func (e *evolver) needsMoreWork(ctx context.Context) bool {
 		return true
 	}
 	return hasActionableFindings(feedback.Findings)
+}
+
+// hasReducibleStaticFindings reports whether a high/medium static finding
+// remains. Low build-random string fragments are not a target.
+func hasReducibleStaticFindings(findings []Finding) bool {
+	for _, finding := range findings {
+		if finding.Signal == "noise" || finding.Signal == "baseline" {
+			continue
+		}
+		if finding.Stage != StageStatic {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
+		case "critical", "high", "medium":
+			return true
+		}
+	}
+	return false
 }
 
 // residualCovers reports whether the final answer names every actionable
@@ -3405,6 +3860,9 @@ func actionableFinding(finding Finding) bool {
 		return false
 	}
 	if finding.Rule == "defender/verdict" {
+		return true
+	}
+	if isEDRDetection(finding) {
 		return true
 	}
 	// An analyzer region attributed to the loader or the producer is
@@ -3577,6 +4035,8 @@ func (e *evolver) detectionCycleTool() tool.CoreTool {
 			switch cycle.Execution {
 			case executionVerified:
 				message = "the payload executed and its agent checked in; full feedback and build log are in SQLite"
+			case executionBlocked:
+				message = "the EDR blocked the payload before the generated agent checked in; this is a detection result, not an execution failure. Its findings stand and the guest debugger does not run for it. Plan an evasion change."
 			case executionOffline:
 				if e.lastExecuting != nil {
 					message = "the payload did not execute; the debugger will inspect the guest before the host restores the last executing source and shellcode. Fix agent check-in before changing detection code."

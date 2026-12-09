@@ -929,7 +929,7 @@ func sandboxEDRAlertEvents(blocks map[string]json.RawMessage, artifactSHA, sourc
 // alert as payload-attributed; an unrelated alert stays unattributed.
 func elasticAlertEvent(profile string, block elasticBlock, alert elasticAlert, artifactSHA, source string) telemetryEvent {
 	title := firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription,
-		alert.Details.EventCode, alert.Details.EventAction)
+		alert.Details.EventCode, string(alert.Details.EventAction))
 	if title == "" {
 		return telemetryEvent{}
 	}
@@ -944,7 +944,7 @@ func elasticAlertEvent(profile string, block elasticBlock, alert elasticAlert, a
 		Provider:    profile,
 		Category:    "alert",
 		Severity:    severity,
-		Operation:   alert.Details.EventAction,
+		Operation:   string(alert.Details.EventAction),
 		Status:      alert.Details.EventOutcome,
 		PID:         int64(alert.Details.Process.PID),
 		Process:     alert.Details.Process.Name,

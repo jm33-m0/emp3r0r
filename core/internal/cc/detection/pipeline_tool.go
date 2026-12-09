@@ -18,7 +18,7 @@ import (
 func (e *evolver) pipelineTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "Pipeline",
-		Description: "Report the resolved payload pipeline: beacon runtime/kind/source, the active producer and the input kind it accepts, the loader module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
+		Description: "Report the resolved payload pipeline: the current run objective, configured stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the loader module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
 		Prompt:      "Show the resolved payload pipeline and the next call.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
@@ -56,6 +56,8 @@ func (e *evolver) pipelineTool() tool.CoreTool {
 				next = map[string]any{"tool": "BuildShellcode", "reason": "wrap the active beacon"}
 			}
 			out := map[string]any{
+				"objective": e.runObjective(),
+				"stages":    e.cfg.Stages,
 				"platform":  e.platform(),
 				"beacon":    beacon,
 				"producer":  producer,

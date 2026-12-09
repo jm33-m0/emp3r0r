@@ -37,17 +37,17 @@ func RenderLoopSummary(answer map[string]any, cycles []Cycle, edits []EditRecord
 	if summary == "" {
 		summary = "The agent did not return a final summary."
 	}
-	fmt.Fprintf(&b, "**Outcome:** %s\n\n", clipProse(summary, 700))
-
-	mechanism := answerString(answer, "mechanism")
-	if mechanism == "" && len(cycles) > 0 {
-		var last cycleSummary
-		if json.Unmarshal([]byte(cycles[reportFinalIndex(cycles, answer)].Summary), &last) == nil {
-			mechanism = last.Mechanism
+	if len(cycles) > 0 {
+		finalIndex := reportFinalIndex(cycles, answer)
+		if changes := cycleArtifactChanges(cycles[finalIndex]); len(changes) > 0 {
+			fmt.Fprintf(&b, "**Verified artifact changes:** %s\n\n", inlineCodeList(changes))
+		} else if mechanism := answerString(answer, "mechanism"); mechanism != "" {
+			fmt.Fprintf(&b, "**Model-reported mechanism (unverified):** `%s`\n\n", sanitizeLine(mechanism))
 		}
 	}
-	if mechanism != "" {
-		fmt.Fprintf(&b, "**Mechanism:** `%s`\n\n", sanitizeLine(mechanism))
+	fmt.Fprintf(&b, "**Outcome (model-reported):** %s\n\n", clipProse(summary, 700))
+	if len(cycles) > 0 {
+		renderNarrativeCaveats(&b, answer, cycles, reportFinalIndex(cycles, answer))
 	}
 	if len(cycles) > 0 {
 		finalIndex := reportFinalIndex(cycles, answer)
@@ -91,6 +91,9 @@ func RenderLoopSummary(answer map[string]any, cycles []Cycle, edits []EditRecord
 		if last.Execution == executionOffline {
 			fmt.Fprintf(&b, "\n> The final cycle did not execute; its finding counts are not comparable with an executing cycle.\n")
 		}
+		if last.Execution == executionBlocked {
+			fmt.Fprintf(&b, "\n> The final cycle was blocked by the EDR before the agent checked in; its findings are a detection result, not an execution failure.\n")
+		}
 		if removed, added := deliveredDiff(cycleDelivered(first), cycleDelivered(last)); len(removed) > 0 || len(added) > 0 {
 			fmt.Fprintf(&b, "\n> **Counts are not comparable:** cycle 1 delivered `%s`; cycle %d delivered `%s`",
 				strings.Join(cycleDelivered(first), ", "), last.Iteration, strings.Join(cycleDelivered(last), ", "))
@@ -116,6 +119,10 @@ func RenderLoopSummary(answer map[string]any, cycles []Cycle, edits []EditRecord
 		fmt.Fprintf(&b, "| Run | Value |\n| --- | --- |\n")
 		fmt.Fprintf(&b, "| Tokens | %s in / %s out |\n", formatTokenCount(usage.Input), formatTokenCount(usage.Output))
 		fmt.Fprintf(&b, "| Estimated cost | %s |\n\n", costLabel(usage))
+	}
+
+	if len(cycles) > 0 {
+		renderFindingSources(&b, cycles, reportFinalIndex(cycles, answer), true)
 	}
 
 	fmt.Fprintf(&b, "\n## Finding-to-change map\n\n")
@@ -170,13 +177,16 @@ func RenderLoopReport(answer map[string]any, cycles []Cycle, edits []EditRecord)
 	}
 	fmt.Fprintf(&b, "# Detection loop `%s`\n\n", loopID)
 
+	finalIndex := reportFinalIndex(cycles, answer)
+	renderVerifiedChanges(&b, cycles, finalIndex, edits)
+
 	summary := answerString(answer, "summary")
 	if summary == "" {
 		summary = "The agent did not return a final summary."
 	}
-	fmt.Fprintf(&b, "## Outcome\n\n%s\n\n", summary)
+	fmt.Fprintf(&b, "## Outcome (model-reported)\n\n%s\n\n", summary)
+	renderNarrativeCaveats(&b, answer, cycles, finalIndex)
 
-	finalIndex := reportFinalIndex(cycles, answer)
 	var before, after []string
 	if len(cycles) > 0 && finalIndex >= 0 {
 		before = cycleVerdictNames(cycles[0])
@@ -196,6 +206,7 @@ func RenderLoopReport(answer map[string]any, cycles []Cycle, edits []EditRecord)
 	}
 
 	renderFindingObjective(&b, cycles, finalIndex)
+	renderFindingSources(&b, cycles, finalIndex, false)
 	renderFindingChangeMap(&b, cycles, finalIndex, edits)
 
 	fmt.Fprintf(&b, "## Findings status\n\n")
@@ -222,6 +233,9 @@ func RenderLoopReport(answer map[string]any, cycles []Cycle, edits []EditRecord)
 			shortPayloadKey(last.PayloadKey), counts.High, counts.Medium, counts.Static, counts.Total, last.Verdicts, headerOrNone(last.Execution))
 		if last.Execution == executionOffline {
 			fmt.Fprintf(&b, "- Final payload did not execute; its finding counts are not comparable with an executing cycle.\n")
+		}
+		if last.Execution == executionBlocked {
+			fmt.Fprintf(&b, "- Final payload was blocked by the EDR before check-in; its findings are a detection result, not an execution failure.\n")
 		}
 		if counts.Static == 0 && last.Execution == executionVerified {
 			fmt.Fprintf(&b, "- No static YARA/CheckPlz/Stringnalyzer signature finding was recorded in the final cycle.\n")
@@ -570,9 +584,9 @@ func renderHygieneBacklog(b *strings.Builder, cycles []Cycle, finalIndex int) {
 	}
 	b.WriteString("## Static hygiene\n\n")
 	if reportPlatform(cycles) == platformLinux {
-		b.WriteString("Stable elf/*, YARA, and string findings; stringnalyzer indicators are omitted because they change per build.\n\n")
+		b.WriteString("Stable elf/*, YARA, and CheckPlz findings first, then high/medium stringnalyzer rows; low stringnalyzer fragments change per build and are omitted.\n\n")
 	} else {
-		b.WriteString("Stable pe/*, YARA, and CheckPlz findings; stringnalyzer indicators are omitted because they change per build.\n\n")
+		b.WriteString("Stable pe/*, YARA, and CheckPlz findings first, then high/medium stringnalyzer rows; low stringnalyzer fragments change per build and are omitted.\n\n")
 	}
 	b.WriteString("| Finding | Severity | First seen | Last seen | Final status | Source |\n")
 	b.WriteString("| --- | --- | ---: | ---: | --- | --- |\n")
@@ -817,6 +831,131 @@ func reportAttributableFinding(top string) bool {
 	return ok && finding.Rule != "" && !memoryVolatileFinding(finding)
 }
 
+// reportCycleObservedFinding reports whether one cycle's stored findings can
+// show whether this finding was reported. A blocked cycle still ran the static
+// scanners and the EDR, so absence there is evidence for those findings; a
+// dynamic finding needs a payload that actually ran.
+func reportCycleObservedFinding(cycle Cycle, top string) bool {
+	switch cycle.Execution {
+	case executionVerified, executionBlocked:
+		return true
+	case executionOffline:
+		return false
+	}
+	return reportStaticOrEDRFinding(top)
+}
+
+func reportStaticOrEDRFinding(top string) bool {
+	key := reportFindingKey(top)
+	for _, prefix := range []string{
+		"pe/", "elf/", "static/", "yara", "checkplz",
+		"elastic/", "edr/", "defender/", "falco/",
+	} {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// cycleArtifactChanges returns the factual container changes from the build
+// log. The planner's note is a hypothesis, and it can name an edit that was
+// reverted or neutralized later in the loop.
+func cycleArtifactChanges(cycle Cycle) []string {
+	if cycle.Execution == executionOffline {
+		return nil
+	}
+	var summary cycleSummary
+	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range summary.BuildTail {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "pack:") {
+			continue
+		}
+		out = append(out, clipUTF8(sanitizeLine(line), 220))
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return out
+}
+
+// artifactChangeDelta names what one cycle's build log added or removed
+// relative to the artifact attempted before it. That delta is the verifiable
+// change, not the planner's note and not a later edit that was reverted.
+func artifactChangeDelta(cycles []Cycle, index int) (added, removed []string, previous int) {
+	if index <= 0 || index >= len(cycles) {
+		return nil, nil, 0
+	}
+	before := cycleArtifactChanges(cycles[index-1])
+	after := cycleArtifactChanges(cycles[index])
+	if len(before) == 0 || len(after) == 0 {
+		return nil, nil, 0
+	}
+	beforeSet := map[string]struct{}{}
+	for _, line := range before {
+		beforeSet[artifactChangeKey(line)] = struct{}{}
+	}
+	afterSet := map[string]struct{}{}
+	for _, line := range after {
+		key := artifactChangeKey(line)
+		afterSet[key] = struct{}{}
+		if _, ok := beforeSet[key]; !ok {
+			added = append(added, line)
+		}
+	}
+	for _, line := range before {
+		if _, ok := afterSet[artifactChangeKey(line)]; !ok {
+			removed = append(removed, line)
+		}
+	}
+	return added, removed, cycles[index-1].Iteration
+}
+
+// artifactChangeKey drops the size/count numbers that change when the agent
+// is rotated, so a delta names the structural change (base64, overlay, .rsrc)
+// rather than a new byte count for the same operation.
+func artifactChangeKey(line string) string {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.Contains(lower, "base64-encoded"):
+		return "base64"
+	case strings.Contains(lower, "as overlay"):
+		return "overlay"
+	case strings.Contains(lower, ".rsrc identity"):
+		return "rsrc"
+	case strings.Contains(lower, "encrypted with"):
+		return "encrypted"
+	}
+	return lower
+}
+
+func quoteCode(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, "`"+value+"`")
+	}
+	return out
+}
+
+func inlineCodeList(values []string) string {
+	return strings.Join(quoteCode(values), ", ")
+}
+
+func editPaths(edits []EditRecord) []string {
+	var out []string
+	for _, edit := range edits {
+		path := sanitizeLine(editPath(edit))
+		if path != "" {
+			out = appendUnique(out, path)
+		}
+	}
+	return out
+}
+
 // reportFindingChanges maps each baseline top finding to its final status and
 // the first cycle where it was no longer reported. It deliberately says
 // "not in final top findings" rather than "removed": the stored top-finding
@@ -863,7 +1002,7 @@ func reportFindingChanges(cycles []Cycle, finalIndex int, edits []EditRecord) ([
 		}
 		firstAbsent := -1
 		for i := 1; i < len(cycles); i++ {
-			if cycles[i].Execution != executionVerified {
+			if !reportCycleObservedFinding(cycles[i], top) {
 				continue
 			}
 			if !containsFindingKey(findings[i].keys, key) {
@@ -877,7 +1016,7 @@ func reportFindingChanges(cycles []Cycle, finalIndex int, edits []EditRecord) ([
 			continue
 		}
 		cycle := cycles[firstAbsent]
-		summary := findings[firstAbsent].summary
+		artifactChanges := cycleArtifactChanges(cycle)
 		if telemetryFinding(top) {
 			if removed, _ := deliveredDiff(cycleDelivered(cycles[0]), cycleDelivered(cycle)); len(removed) > 0 {
 				change.Change = fmt.Sprintf("Not attributable: cycle %d was captured without `%s`; the telemetry finding was not observed.",
@@ -886,34 +1025,32 @@ func reportFindingChanges(cycles []Cycle, finalIndex int, edits []EditRecord) ([
 				continue
 			}
 		}
-		if strings.Contains(key, "pe/entropy") && strings.Contains(strings.ToLower(summary.Note), "overlay") {
+		if strings.Contains(key, "pe/entropy") && strings.Contains(strings.ToLower(strings.Join(artifactChanges, " ")), "overlay") {
 			change.Change = fmt.Sprintf("Section entropy is no longer reported because the blob moved to a PE overlay in cycle %d; pe-info does not scan overlays, so this is an analyzer blind spot rather than a reduction in the blob's entropy.",
 				cycle.Iteration)
 			changes = append(changes, change)
 			continue
 		}
 		parts := []string{fmt.Sprintf("First absent in cycle %d", cycle.Iteration)}
-		if mechanism := strings.TrimSpace(summary.Mechanism); mechanism != "" {
-			label := mechanism
-			if technique := strings.TrimSpace(summary.Technique); technique != "" {
-				label += "/" + technique
+		added, removed, previous := artifactChangeDelta(cycles, firstAbsent)
+		switch {
+		case len(added)+len(removed) > 0:
+			var delta []string
+			if len(added) > 0 {
+				delta = append(delta, "added "+strings.Join(quoteCode(added), ", "))
 			}
-			parts = append(parts, "mechanism `"+sanitizeLine(label)+"`")
+			if len(removed) > 0 {
+				delta = append(delta, "removed "+strings.Join(quoteCode(removed), ", "))
+			}
+			parts = append(parts, fmt.Sprintf("artifact delta vs cycle %d: %s", previous, strings.Join(delta, "; ")))
+		case len(artifactChanges) > 0:
+			parts = append(parts, "artifact log: "+strings.Join(quoteCode(artifactChanges), "; "))
 		}
-		if note := strings.TrimSpace(summary.Note); note != "" {
-			parts = append(parts, "note: "+sanitizeLine(note))
-		}
-		cycleEdits := cycleReportEdits(cycles, edits, firstAbsent)
-		if len(cycleEdits) == 0 {
+		cycleEdits := modelEdits(cycleReportEdits(cycles, edits, firstAbsent))
+		if files := editPaths(cycleEdits); len(files) == 0 {
 			parts = append(parts, "no source edit recorded in that cycle")
 		} else {
-			for i, edit := range cycleEdits {
-				if i >= 2 {
-					parts = append(parts, fmt.Sprintf("and %d more edit(s)", len(cycleEdits)-i))
-					break
-				}
-				parts = append(parts, fmt.Sprintf("`%s`: %s", sanitizeLine(editPath(edit)), sanitizeLine(edit.Reason)))
-			}
+			parts = append(parts, "source edits: "+strings.Join(quoteCode(files), ", "))
 		}
 		change.Change = strings.Join(parts, "; ")
 		changes = append(changes, change)
@@ -965,6 +1102,304 @@ func renderFindingChangeMap(b *strings.Builder, cycles []Cycle, finalIndex int, 
 			clipUTF8(strings.Join(limitStrings(newFinal, 4), "; "), 500))
 	}
 	fmt.Fprintf(b, "> Top findings are capped at eight per cycle. A finding absent from the final top findings is not proof of removal; use the counts above and the saved feedback for the full picture.\n\n")
+}
+
+// renderVerifiedChanges lists what the final build log and the surviving
+// source edits actually changed. The outcome paragraph is model prose and can
+// credit an edit that was reverted or neutralized later in the loop.
+func renderVerifiedChanges(b *strings.Builder, cycles []Cycle, finalIndex int, edits []EditRecord) {
+	if len(cycles) == 0 || finalIndex < 0 || finalIndex >= len(cycles) {
+		return
+	}
+	changes := cycleArtifactChanges(cycles[finalIndex])
+	finalEdits := modelEdits(cycleReportEdits(cycles, edits, finalIndex))
+	if len(changes) == 0 && len(finalEdits) == 0 {
+		return
+	}
+	b.WriteString("## Verified changes\n\n")
+	b.WriteString("Read from the final build log and the non-reverted source edits. Where the model's outcome paragraph names a change that is not listed here, that change did not survive in the final artifact.\n\n")
+	for _, change := range changes {
+		fmt.Fprintf(b, "- Artifact: `%s`\n", change)
+	}
+	if files := editPaths(finalEdits); len(files) > 0 {
+		fmt.Fprintf(b, "- Source edits: %s\n", strings.Join(quoteCode(files), ", "))
+	}
+	b.WriteString("\n")
+}
+
+// renderNarrativeCaveats names a mechanism the model summary claims but the
+// final build log does not show. A reverted edit or a scrubbed build field is
+// not part of the delivered artifact.
+func renderNarrativeCaveats(b *strings.Builder, answer map[string]any, cycles []Cycle, finalIndex int) {
+	if len(cycles) == 0 || finalIndex < 0 || finalIndex >= len(cycles) {
+		return
+	}
+	text := strings.ToLower(answerString(answer, "summary"))
+	if text == "" {
+		return
+	}
+	artifact := strings.ToLower(strings.Join(cycleArtifactChanges(cycles[finalIndex]), " "))
+	var caveats []string
+	if strings.Contains(text, "overlay") && !strings.Contains(artifact, "overlay") {
+		caveats = append(caveats, "the model outcome mentions an overlay, but the final build log has no overlay; that change did not survive")
+	}
+	if strings.Contains(text, "timestamp") && !strings.Contains(artifact, "timestamp") {
+		caveats = append(caveats, "the model outcome mentions a timestamp, but the final build log does not verify that the artifact kept it")
+	}
+	var final cycleSummary
+	_ = json.Unmarshal([]byte(cycles[finalIndex].Summary), &final)
+	if strings.Contains(text, "score") && final.MLScore <= 0 && !topFindingsContain(final.TopFindings, "malware-prevention") {
+		caveats = append(caveats, "the final trace has no malware-prevention verdict or classifier score; the absence of a verdict is not a score of zero")
+	}
+	if len(caveats) > 0 {
+		fmt.Fprintf(b, "> %s.\n\n", strings.Join(caveats, "; "))
+	}
+}
+
+type reportSourceRow struct {
+	Label             string
+	High, Medium, Low int
+	Rows              int
+	Rules             []string
+}
+
+type reportSourcePair struct {
+	Label    string
+	Baseline reportSourceRow
+	Final    reportSourceRow
+}
+
+// renderFindingSources separates the EDR result from LitterBox scanner rows.
+// The raw finding count mixes Elastic alerts, static string matches, and
+// analyzer summary bookkeeping, so a count increase can look like a detection
+// increase when no EDR verdict changed.
+func renderFindingSources(b *strings.Builder, cycles []Cycle, finalIndex int, compact bool) {
+	if len(cycles) == 0 || finalIndex < 0 || finalIndex >= len(cycles) {
+		return
+	}
+	var firstSummary, finalSummary cycleSummary
+	if json.Unmarshal([]byte(cycles[0].Summary), &firstSummary) != nil {
+		return
+	}
+	if json.Unmarshal([]byte(cycles[finalIndex].Summary), &finalSummary) != nil {
+		return
+	}
+	pairs := mergeSourceRows(reportSourceRows(firstSummary), reportSourceRows(finalSummary))
+	if len(pairs) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\n## Findings by source\n\n")
+	if compact {
+		fmt.Fprintf(b, "| Source | Baseline | Final |\n| --- | --- | --- |\n")
+		for _, pair := range pairs {
+			fmt.Fprintf(b, "| %s | %s | %s |\n", markdownCell(pair.Label),
+				markdownCell(reportSourceCell(pair.Baseline)), markdownCell(reportSourceCell(pair.Final)))
+		}
+		b.WriteString("\n")
+	} else {
+		fmt.Fprintf(b, "| Source | Baseline | Final | Rules |\n| --- | --- | --- | --- |\n")
+		for _, pair := range pairs {
+			var rules []string
+			for _, rule := range pair.Baseline.Rules {
+				rules = appendUnique(rules, rule)
+			}
+			for _, rule := range pair.Final.Rules {
+				rules = appendUnique(rules, rule)
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %s |\n", markdownCell(pair.Label),
+				markdownCell(reportSourceCell(pair.Baseline)), markdownCell(reportSourceCell(pair.Final)),
+				markdownCell(strings.Join(rules, ", ")))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Detection-class rows are EDR/dynamic results. Static-stage rows are LitterBox analyzers; `stringnalyzer` strings change with every build and are not EDR detections.\n\n")
+	if finalSummary.detectionRows() == len(finalSummary.TopFindings) {
+		if rule := sharedTopFindingPrefix(finalSummary.TopFindings); rule != "" {
+			fmt.Fprintf(b, "The final detection rows are one rule (`%s`) expanded per alert field, not separate detections.\n\n", rule)
+			if strings.Contains(strings.ToLower(rule), elasticHarnessCleanupRule) {
+				b.WriteString("The current parser marks this sandbox-cleanup rule as baseline and excludes it from detection counts.\n\n")
+			}
+		}
+	}
+	if finalSummary.HighFindings > finalSummary.DetectionHigh {
+		b.WriteString("The difference between total high findings and detection high is static-scanner or analyzer context, not another EDR detection.\n\n")
+	}
+	if topFindingsContain(firstSummary.TopFindings, "malware-prevention") &&
+		!topFindingsContain(finalSummary.TopFindings, "malware-prevention") {
+		b.WriteString("No `malware-prevention` whole-file classifier finding remains in the final top findings.\n\n")
+	}
+}
+
+func reportSourceRows(summary cycleSummary) []reportSourceRow {
+	if len(summary.Sources) > 0 {
+		grouped := map[string]*reportSourceRow{}
+		for _, source := range summary.Sources {
+			label := reportSourceLabel(source)
+			row := grouped[label]
+			if row == nil {
+				row = &reportSourceRow{Label: label}
+				grouped[label] = row
+			}
+			row.High += source.High
+			row.Medium += source.Medium
+			row.Low += source.Low
+			row.Rows += source.High + source.Medium + source.Low
+			for _, rule := range source.Rules {
+				row.Rules = appendUnique(row.Rules, rule)
+			}
+		}
+		out := make([]reportSourceRow, 0, len(grouped))
+		for _, row := range grouped {
+			out = append(out, *row)
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Label < out[j].Label })
+		return out
+	}
+	var out []reportSourceRow
+	detectionRows := summary.detectionRows()
+	if detectionRows > 0 {
+		out = append(out, reportSourceRow{
+			Label: "EDR / dynamic detection",
+			High:  summary.DetectionHigh, Medium: summary.DetectionMedium,
+			Rows: detectionRows,
+		})
+	}
+	if summary.StaticFindings > 0 {
+		out = append(out, reportSourceRow{
+			Label: "LitterBox static stage",
+			High:  summary.HygieneHigh, Medium: summary.HygieneMedium,
+			Rows: summary.StaticFindings,
+		})
+	}
+	if other := summary.Findings - detectionRows - summary.StaticFindings; other > 0 {
+		out = append(out, reportSourceRow{Label: "Telemetry / other", Rows: other})
+	}
+	return out
+}
+
+// detectionRows is the detection-class count the stored summary can back.
+// Older summaries only carry high and medium detection counts.
+func (s cycleSummary) detectionRows() int {
+	return s.DetectionHigh + s.DetectionMedium
+}
+
+func reportSourceLabel(source findingSourceCounts) string {
+	if source.Class == "context" && (source.Stage == string(StageEDR) || source.Stage == string(StageDynamic)) {
+		return "EDR / dynamic baseline"
+	}
+	switch source.Stage {
+	case string(StageEDR), string(StageDynamic):
+		return "EDR / dynamic detection"
+	case string(StageStatic):
+		return "LitterBox static stage"
+	case string(StageTelemetry):
+		return "Telemetry / other"
+	}
+	if source.Stage != "" {
+		return source.Stage
+	}
+	return "Unclassified"
+}
+
+func mergeSourceRows(first, final []reportSourceRow) []reportSourcePair {
+	byLabel := map[string]*reportSourcePair{}
+	for _, row := range first {
+		pair := byLabel[row.Label]
+		if pair == nil {
+			pair = &reportSourcePair{Label: row.Label}
+			byLabel[row.Label] = pair
+		}
+		pair.Baseline = row
+	}
+	for _, row := range final {
+		pair := byLabel[row.Label]
+		if pair == nil {
+			pair = &reportSourcePair{Label: row.Label}
+			byLabel[row.Label] = pair
+		}
+		pair.Final = row
+	}
+	out := make([]reportSourcePair, 0, len(byLabel))
+	for _, pair := range byLabel {
+		out = append(out, *pair)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Label < out[j].Label })
+	return out
+}
+
+func reportSourceCell(row reportSourceRow) string {
+	if row.Rows == 0 && row.High == 0 && row.Medium == 0 && row.Low == 0 {
+		return "—"
+	}
+	var parts []string
+	if row.High > 0 {
+		parts = append(parts, fmt.Sprintf("%d high", row.High))
+	}
+	if row.Medium > 0 {
+		parts = append(parts, fmt.Sprintf("%d medium", row.Medium))
+	}
+	if row.Low > 0 {
+		parts = append(parts, fmt.Sprintf("%d low", row.Low))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%d rows", row.Rows)
+	}
+	return fmt.Sprintf("%d rows (%s)", row.Rows, strings.Join(parts, ", "))
+}
+
+func topFindingsContain(findings []string, needle string) bool {
+	needle = strings.ToLower(needle)
+	for _, finding := range findings {
+		if strings.Contains(strings.ToLower(finding), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sharedTopFindingPrefix(findings []string) string {
+	prefix := ""
+	for i, finding := range findings {
+		body := reportFindingBody(finding)
+		if body == "" {
+			return ""
+		}
+		if i == 0 {
+			prefix = body
+			continue
+		}
+		prefix = commonPrefixFold(prefix, body)
+	}
+	prefix = strings.TrimSpace(prefix)
+	if len(prefix) < 12 {
+		return ""
+	}
+	return prefix
+}
+
+func reportFindingBody(text string) string {
+	text = strings.TrimSpace(text)
+	lower := strings.ToLower(text)
+	for _, prefix := range []string{"high ", "medium ", "low ", "info "} {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(text[len(prefix):])
+		}
+	}
+	return text
+}
+
+func commonPrefixFold(a, b string) string {
+	la, lb := strings.ToLower(a), strings.ToLower(b)
+	limit := len(la)
+	if len(lb) < limit {
+		limit = len(lb)
+	}
+	for i := range limit {
+		if la[i] != lb[i] {
+			return a[:i]
+		}
+	}
+	return a[:limit]
 }
 
 func signedChange(delta int) string {

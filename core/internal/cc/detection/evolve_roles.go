@@ -103,6 +103,12 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 	if e.knowledge != nil {
 		tools = append(tools, e.knowledgeStatsTool(), e.knowledgeListTool())
 	}
+	if e.edrSelected() && (role == rolePlanner || role == roleEditor) {
+		tools = append(tools, e.elasticRuleSearchTool(), e.signatureLocateTool())
+	}
+	if (e.edrSelected() || stageConfigured(e.cfg.Stages, "static")) && (role == rolePlanner || role == roleEditor) {
+		tools = append(tools, e.signatureDivideTool())
+	}
 	if e.git != nil {
 		tools = append(tools, e.gitHistoryTool())
 	}
@@ -182,7 +188,7 @@ func readOnlyToolName(name string) bool {
 	switch name {
 	case "SourceTree", "SourceList", "SourceRead", "SourceSearch", "TelemetryQuery", "Pipeline",
 		"InspectFeedback", "Payloads", "ComparePayloads", "GitHistory",
-		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList",
+		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList", "ElasticRuleSearch", "SignatureLocate", "SignatureDivide",
 		"AgentStatus":
 		return true
 	}

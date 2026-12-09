@@ -763,6 +763,64 @@ func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 	})
 }
 
+func (e *evolver) elasticRuleSearchTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name: "ElasticRuleSearch",
+		Description: "Search the offline cache of public Elastic detection and endpoint-protection rules: SIEM rules, " +
+			"Elastic Defend behavior prevention rules, YARA signatures, and ransomware artifacts. Use the EDR alert's rule_id, title, " +
+			"process, image, or API when an alert fires. The result gives the rule kind, name, severity, MITRE " +
+			"technique, description, and query. The rule explains the behavior Elastic matches; it does not " +
+			"explain the opaque endpoint malware-classification score.",
+		Prompt: "Look up the public rule behind an EDR alert before choosing an evasion change.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query":   map[string]any{"type": "string", "description": "Alert title, rule name, process, image, API, or MITRE technique."},
+				"rule_id": map[string]any{"type": "string", "description": "Exact Elastic rule UUID from the alert, when present."},
+				"limit":   map[string]any{"type": "integer", "description": "Maximum hits, default 5, at most 20."},
+			},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var args struct {
+				Query  string `json:"query"`
+				RuleID string `json:"rule_id"`
+				Limit  int    `json:"limit"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return tool.Errorf("invalid arguments"), nil
+			}
+			if e.rules == nil {
+				return tool.Errorf("Elastic rule cache is empty; ask the operator to run detect_loop elastic-rules-sync"), nil
+			}
+			if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.RuleID) == "" {
+				return tool.Errorf("query or rule_id is required"), nil
+			}
+			hits, err := e.rules.Search(ctx, args.Query, args.RuleID, args.Limit)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("search Elastic rules: %v", err)), nil
+			}
+			if len(hits) == 0 {
+				return tool.Text("no public Elastic rule matched; continue with the alert evidence"), nil
+			}
+			for i := range hits {
+				hits[i].Description = clip(hits[i].Description, 1200)
+				hits[i].Query = clip(hits[i].Query, 1500)
+				hits[i].Threats = clip(hits[i].Threats, 800)
+			}
+			data, _ := json.Marshal(map[string]any{
+				"query": args.Query, "rule_id": args.RuleID, "hits": hits,
+				"note": "public Elastic detection and endpoint-protection rules (Elastic License 2.0); rule text is reference, not payload telemetry",
+			})
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
 func (e *evolver) knowledgeReadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: "KnowledgeRead",

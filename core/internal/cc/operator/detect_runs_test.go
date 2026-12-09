@@ -61,6 +61,21 @@ func TestDetectRunRegistryStopsAndPrompts(t *testing.T) {
 	}
 }
 
+func TestEvolveConfigCarriesStageSelection(t *testing.T) {
+	opts := detectLoopOptions{
+		Module:  "loader_windows",
+		Sandbox: "http://127.0.0.1:1337",
+		Stages:  []string{"static", "edr"},
+	}
+	cfg := newEvolveConfig(opts, "loop-a", "loop-a", 1, "/tmp/payload", nil, nil, nil, liveDetectC2Backend{})
+	if len(cfg.Stages) != 2 || cfg.Stages[0] != "static" || cfg.Stages[1] != "edr" {
+		t.Fatalf("config stages = %v, want the operator selection [static edr]", cfg.Stages)
+	}
+	if cfg.Module != opts.Module || cfg.SandboxURL != opts.Sandbox {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
 func TestDetectRunRegistryRejectsDuplicateID(t *testing.T) {
 	id := "loop-20261116-130001"
 	_, _ = fakeDetectRun(t, id)

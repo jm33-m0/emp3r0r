@@ -406,49 +406,7 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 			logf("restarted loop %s with agent %s", currentID, agentUUID)
 		}
 
-		cfg := detection.EvolveConfig{
-			LoopID: currentID, BaseLoopID: baseID, Attempt: attempt,
-			Module: currentOpts.Module, ModuleDir: currentOpts.ModuleDir,
-			Platform: currentOpts.Platform, AgentSourceDir: currentOpts.AgentSourceDir,
-			Shellcode: currentShellcode, InitialAgentArtifact: currentOpts.AgentArtifact,
-			InitialShellcodeGenerated: currentOpts.ShellcodeGenerated,
-			SandboxURL:                currentOpts.Sandbox,
-			StoreRoot:                 filepath.Join(live.EmpWorkSpace, "detection"),
-			Process:                   currentOpts.Process, Format: currentOpts.Format,
-			Inject: currentOpts.Inject, SMW: currentOpts.SMW,
-			ProducerDirs: producers, InitialProducer: currentOpts.ShellcodeProducer,
-			ReadRoots: currentOpts.ReadRoots, KnowledgePath: currentOpts.Knowledge,
-			ExpectedAgentUUID: currentOpts.AgentUUID,
-			Iterations:        currentOpts.Iterations, Turns: currentOpts.Turns,
-			MechanismAttempts: currentOpts.MechanismAttempts, PredictionAttempts: currentOpts.PredictionAttempts,
-			Git:          currentOpts.Git,
-			PlannerTurns: currentOpts.PlannerTurns, PlannerTimeout: currentOpts.PlannerTimeout,
-			PlannerReadBudget: currentOpts.PlannerReadBudget, EditorReadBudget: currentOpts.EditorReadBudget,
-			DebuggerToolBudget: currentOpts.DebuggerToolBudget,
-			EditorTimeout:      currentOpts.EditorTimeout, EditorTurns: currentOpts.EditorTurns,
-			DebuggerTurns: currentOpts.DebuggerTurns, DebuggerTimeout: currentOpts.DebuggerTimeout,
-			DebuggerPolicy: currentOpts.DebuggerPolicy,
-			Pricing:        currentOpts.Pricing,
-			WorkerModels:   currentOpts.WorkerModels, Guest: guest,
-			CycleTimeout:    currentOpts.CycleTimeout,
-			SessionTimeout:  currentOpts.SessionTimeout,
-			ToolIdleTimeout: currentOpts.ToolIdleTimeout,
-			Goal:            currentOpts.Goal, AgentType: currentOpts.AgentType,
-			AgentRuntime: currentOpts.AgentRuntime, AgentKind: currentOpts.AgentKind,
-			AgentArch: currentOpts.Arch, AgentCC: currentOpts.CC,
-			AgentGlibc: currentOpts.AgentGlibc, AgentDynload: currentOpts.AgentDynload, AgentLibc: currentOpts.AgentLibc,
-			AgentTags: currentOpts.AgentTags,
-			Prompts:   run.prompts,
-			BuildAgent: func(buildOpts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
-				return backend.GenerateAgent(currentOpts.CC, buildOpts)
-			},
-			Verify: backend,
-			FinalVerify: func(ctx context.Context, uuid string) (string, error) {
-				return backend.FinalVerify(ctx, uuid, detection.DefaultVerifyModule)
-			},
-			Audit: backend.Audit,
-			Logf:  logClassf(run.logger),
-		}
+		cfg := newEvolveConfig(currentOpts, currentID, baseID, attempt, currentShellcode, producers, guest, run, backend)
 		result, runErr := detection.RunEvolve(run.ctx, cfg)
 		if runErr != nil {
 			if errors.Is(runErr, detection.ErrCycleBudgetExhausted) {
@@ -509,6 +467,70 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 	}
 	if run.ctx.Err() == nil {
 		run.setError(fmt.Errorf("loop ended without a verified payload"))
+	}
+}
+
+func newEvolveConfig(
+	currentOpts detectLoopOptions,
+	currentID, baseID string,
+	attempt int,
+	currentShellcode string,
+	producers map[string]string,
+	guest *detection.GuestSSHConfig,
+	run *detectRun,
+	backend liveDetectC2Backend,
+) detection.EvolveConfig {
+	var prompts *detection.OperatorPromptQueue
+	var logf func(logging.Class, string, ...any)
+	if run != nil {
+		prompts = run.prompts
+		logf = logClassf(run.logger)
+	}
+	return detection.EvolveConfig{
+		LoopID: currentID, BaseLoopID: baseID, Attempt: attempt,
+		Module: currentOpts.Module, ModuleDir: currentOpts.ModuleDir,
+		Platform: currentOpts.Platform, AgentSourceDir: currentOpts.AgentSourceDir,
+		Shellcode: currentShellcode, InitialAgentArtifact: currentOpts.AgentArtifact,
+		InitialShellcodeGenerated: currentOpts.ShellcodeGenerated,
+		SandboxURL:                currentOpts.Sandbox,
+		StoreRoot:                 filepath.Join(live.EmpWorkSpace, "detection"),
+		Process:                   currentOpts.Process, Format: currentOpts.Format,
+		Inject: currentOpts.Inject, SMW: currentOpts.SMW,
+		// The operator stage selection is part of the loop contract; leaving it
+		// out silently runs the detection default (static+dynamic) instead.
+		Stages:       currentOpts.Stages,
+		ProducerDirs: producers, InitialProducer: currentOpts.ShellcodeProducer,
+		ReadRoots: currentOpts.ReadRoots, KnowledgePath: currentOpts.Knowledge,
+		ExpectedAgentUUID: currentOpts.AgentUUID,
+		Iterations:        currentOpts.Iterations, Turns: currentOpts.Turns,
+		MechanismAttempts: currentOpts.MechanismAttempts, PredictionAttempts: currentOpts.PredictionAttempts,
+		Git:          currentOpts.Git,
+		PlannerTurns: currentOpts.PlannerTurns, PlannerTimeout: currentOpts.PlannerTimeout,
+		PlannerReadBudget: currentOpts.PlannerReadBudget, EditorReadBudget: currentOpts.EditorReadBudget,
+		DebuggerToolBudget: currentOpts.DebuggerToolBudget,
+		EditorTimeout:      currentOpts.EditorTimeout, EditorTurns: currentOpts.EditorTurns,
+		DebuggerTurns: currentOpts.DebuggerTurns, DebuggerTimeout: currentOpts.DebuggerTimeout,
+		DebuggerPolicy: currentOpts.DebuggerPolicy,
+		Pricing:        currentOpts.Pricing,
+		WorkerModels:   currentOpts.WorkerModels, Guest: guest,
+		CycleTimeout:    currentOpts.CycleTimeout,
+		SessionTimeout:  currentOpts.SessionTimeout,
+		ToolIdleTimeout: currentOpts.ToolIdleTimeout,
+		Goal:            currentOpts.Goal, AgentType: currentOpts.AgentType,
+		AgentRuntime: currentOpts.AgentRuntime, AgentKind: currentOpts.AgentKind,
+		AgentArch: currentOpts.Arch, AgentCC: currentOpts.CC,
+		AgentGlibc: currentOpts.AgentGlibc, AgentDynload: currentOpts.AgentDynload, AgentLibc: currentOpts.AgentLibc,
+		AgentTags: currentOpts.AgentTags,
+		Prompts:   prompts,
+		BuildAgent: func(buildOpts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
+			return backend.GenerateAgent(currentOpts.CC, buildOpts)
+		},
+		Verify: backend,
+		FinalVerify: func(ctx context.Context, uuid string) (string, error) {
+			return backend.FinalVerify(ctx, uuid, detection.DefaultVerifyModule)
+		},
+		Audit: backend.Audit,
+		Logf:  logf,
 	}
 }
 

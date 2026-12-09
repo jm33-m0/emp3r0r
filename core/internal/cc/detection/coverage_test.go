@@ -137,11 +137,12 @@ func TestRenderLoopReportWarnsAboutCoverage(t *testing.T) {
 }
 
 func TestReportMarksInstrumentationAndOverlayBlindSpots(t *testing.T) {
-	reportCycle := func(iteration int, delivered []string, tops []string, note string, high, static int) Cycle {
+	reportCycle := func(iteration int, delivered []string, tops []string, note string, buildTail []string, high, static int) Cycle {
 		summary, err := json.Marshal(cycleSummary{
 			Execution:      executionVerified,
 			TopFindings:    tops,
 			Note:           note,
+			BuildTail:      buildTail,
 			HighFindings:   high,
 			StaticFindings: static,
 			Telemetry:      &TelemetryStats{Coverage: TelemetryCoverage{Delivered: delivered}},
@@ -152,13 +153,79 @@ func TestReportMarksInstrumentationAndOverlayBlindSpots(t *testing.T) {
 		return Cycle{LoopID: "loop", Iteration: iteration, Execution: executionVerified, Findings: len(tops), Summary: string(summary)}
 	}
 	cycles := []Cycle{
-		reportCycle(1, []string{"etw", "etwti"}, []string{"high telemetry/thread-suspend SuspendThread", "high pe/entropy .rdata"}, "baseline", 2, 29),
-		reportCycle(2, []string{"etw"}, []string{"high telemetry/process-access OpenProcess"}, "Container move: RC4 key+ciphertext appended as a PE overlay", 1, 31),
+		reportCycle(1, []string{"etw", "etwti"}, []string{"high telemetry/thread-suspend SuspendThread", "high pe/entropy .rdata"}, "baseline", nil, 2, 29),
+		reportCycle(2, []string{"etw"}, []string{"high telemetry/process-access OpenProcess"}, "Container move", []string{"pack: appended 100-byte container as overlay at 1234"}, 1, 31),
 	}
 	out := RenderLoopSummary(map[string]any{"loop_id": "loop"}, cycles, nil)
 	for _, want := range []string{"Counts are not comparable", "removed `etwti`", "Not attributable", "analyzer blind spot"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestBlockedCyclesSpendAttemptBudget(t *testing.T) {
+	mk := func(execution string, score float64) Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "static-hygiene", Technique: "container",
+			Execution: execution, MLScore: score, MLThreshold: 0.58,
+			PredictionResult: predictionNotObserved,
+		})
+		return Cycle{Execution: execution, Summary: string(summary)}
+	}
+	offline := Cycle{
+		Execution: executionOffline,
+		Summary:   `{"mechanism":"static-hygiene","technique":"container","execution":"offline"}`,
+	}
+	e := &evolver{
+		cycles: []Cycle{mk(executionBlocked, 0.93), offline, mk(executionBlocked, 0.95)},
+		logf:   func(logging.Class, string, ...any) {},
+	}
+	e.cfg.MechanismAttempts = 2
+	// The blocked cycle is a detection result: two non-improving attempts
+	// spend the budget, and the offline repair between them does not.
+	gate, blocked := e.progressGate("static-hygiene", "container")
+	if !blocked || gate.Attempts != 2 {
+		t.Fatalf("gate = %+v blocked=%v, want two detection attempts", gate, blocked)
+	}
+	if attempts := len(e.predictionStreak("static-hygiene", "container")); attempts != 2 {
+		t.Fatalf("predictionStreak = %d, want the two blocked predictions", attempts)
+	}
+
+	// A lower endpoint score is progress and resets the same budget.
+	e.cycles = []Cycle{mk(executionBlocked, 0.95), mk(executionBlocked, 0.90)}
+	if gate, blocked := e.progressGate("static-hygiene", "container"); blocked {
+		t.Fatalf("gate = %+v, want the score improvement to reset the budget", gate)
+	}
+
+	// A cleared verdict is progress too.
+	e.cycles = []Cycle{mk(executionBlocked, 0.95), mk(executionVerified, 0)}
+	if gate, blocked := e.progressGate("static-hygiene", "container"); blocked {
+		t.Fatalf("gate = %+v, want the cleared verdict to reset the budget", gate)
+	}
+
+	// A static-only cycle is also a detection attempt, not an execution repair.
+	e.cycles = []Cycle{mk(executionStatic, 0), mk(executionStatic, 0)}
+	if gate, blocked := e.progressGate("static-hygiene", "container"); !blocked || gate.Attempts != 2 {
+		t.Fatalf("gate = %+v blocked=%v, want two static-only attempts", gate, blocked)
+	}
+}
+
+func TestBudgetBriefShowsBlockedAttempts(t *testing.T) {
+	mk := func() Cycle {
+		summary, _ := json.Marshal(cycleSummary{
+			Mechanism: "static-hygiene", Technique: "container",
+			Execution: executionBlocked, MLScore: 0.93, MLThreshold: 0.58,
+		})
+		return Cycle{Execution: executionBlocked, Summary: string(summary)}
+	}
+	e := &evolver{
+		cycles: []Cycle{mk(), mk()},
+		logf:   func(logging.Class, string, ...any) {},
+	}
+	c := &coordinator{e: e}
+	brief := c.budgetBrief()
+	if !strings.Contains(brief, "static-hygiene/container 2/4") {
+		t.Fatalf("budget brief did not show the blocked attempts:\n%s", brief)
 	}
 }

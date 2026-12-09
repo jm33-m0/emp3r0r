@@ -264,6 +264,9 @@ func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle Cycle, summar
 		previous = e.comparisonBaselineFor(&cycle, &summary)
 	}
 	if previous == nil {
+		previous = e.memoryBaselineFor(&cycle)
+	}
+	if previous == nil {
 		return
 	}
 	var previousSummary cycleSummary

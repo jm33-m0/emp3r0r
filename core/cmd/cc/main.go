@@ -197,7 +197,7 @@ Zsh:
 	}
 
 	// Add subcommands to root
-	rootCmd.AddCommand(clientCmd, serverCmd, mcpCmd, operator.KnowledgeSyncCmd(), completionCmd)
+	rootCmd.AddCommand(clientCmd, serverCmd, mcpCmd, operator.KnowledgeSyncCmd(), operator.ElasticRulesSyncCmd(), completionCmd)
 
 	// Default behavior if no subcommand is given (backwards compatibility)
 	rootCmd.Run = func(cmd *cobra.Command, args []string) {

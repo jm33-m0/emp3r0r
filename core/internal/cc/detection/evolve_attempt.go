@@ -43,6 +43,10 @@ func (e *evolver) loadAttemptState(ctx context.Context) error {
 			if summary.SourceTreeHash != "" {
 				e.priorSourceHash = summary.SourceTreeHash
 			}
+			if e.edrSelected() && summary.MLScore > 0 && (e.bestEDR == nil || summary.MLScore < e.bestEDRScore) {
+				e.bestEDR = &e.priorCycles[i]
+				e.bestEDRScore = summary.MLScore
+			}
 		}
 	}
 	for i := len(prior) - 1; i >= 0; i-- {
@@ -115,7 +119,7 @@ func (e *evolver) usedCycles() int {
 	return e.globalUsed + e.iter
 }
 
-// mechanismAttempts is the number of verified cycles one mechanism/technique
+// mechanismAttempts is the number of detection attempts one mechanism/technique
 // may run without measurable progress. Negative disables the cap; zero uses
 // the default.
 func (e *evolver) mechanismAttempts() int {
@@ -214,12 +218,13 @@ func cycleHypothesis(cycle Cycle) (mechanism, technique string) {
 	return mechanism, normalizeTechnique(summary.Technique)
 }
 
-// verifiedRun returns the verified cycles of one hypothesis in the recent
-// window, oldest first. Unverified cycles are execution repairs, not
-// experiments: they neither consume the budget nor demonstrate progress.
+// attemptRun returns the detection attempts of one hypothesis in the recent
+// window, oldest first. A verified, EDR-blocked, or static-only cycle is a
+// detection result and spends the budget. Offline and unverified cycles are
+// execution repairs: they neither consume the budget nor demonstrate progress.
 // Interleaved cycles of other hypotheses are ignored, so alternating between
 // two exhausted hypotheses cannot reset either budget.
-func (e *evolver) verifiedRun(mechanism, technique string) []Cycle {
+func (e *evolver) attemptRun(mechanism, technique string) []Cycle {
 	key := progressKey(mechanism, technique)
 	if key == "" {
 		return nil
@@ -227,7 +232,7 @@ func (e *evolver) verifiedRun(mechanism, technique string) []Cycle {
 	cycles := e.recentCycles(maxProgressWindow)
 	run := make([]Cycle, 0, len(cycles))
 	for _, cycle := range cycles {
-		if cycle.Execution != executionVerified {
+		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked && cycle.Execution != executionStatic {
 			continue
 		}
 		cycleMechanism, cycleTechnique := cycleHypothesis(cycle)
@@ -239,10 +244,10 @@ func (e *evolver) verifiedRun(mechanism, technique string) []Cycle {
 	return run
 }
 
-// verifiedMechanismRun is verifiedRun without the technique dimension: it
-// counts every verified cycle of one mechanism, so relabelling a failure as a
-// new technique cannot buy an unbounded budget.
-func (e *evolver) verifiedMechanismRun(mechanism string) []Cycle {
+// attemptMechanismRun is attemptRun without the technique dimension: it
+// counts every detection attempt of one mechanism, so relabelling a failure
+// as a new technique cannot buy an unbounded budget.
+func (e *evolver) attemptMechanismRun(mechanism string) []Cycle {
 	mechanism = normalizeMechanismKey(mechanism)
 	if mechanism == "" {
 		return nil
@@ -250,7 +255,7 @@ func (e *evolver) verifiedMechanismRun(mechanism string) []Cycle {
 	cycles := e.recentCycles(maxProgressWindow)
 	run := make([]Cycle, 0, len(cycles))
 	for _, cycle := range cycles {
-		if cycle.Execution != executionVerified {
+		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked && cycle.Execution != executionStatic {
 			continue
 		}
 		cycleMechanism, _ := cycleHypothesis(cycle)
@@ -262,8 +267,8 @@ func (e *evolver) verifiedMechanismRun(mechanism string) []Cycle {
 	return run
 }
 
-// attemptsSinceProgress counts the verified cycles of a run after its last
-// measurable improvement. A run with no improvement counts every cycle.
+// attemptsSinceProgress counts the detection attempts of a run after its
+// last measurable improvement. A run with no improvement counts every cycle.
 func attemptsSinceProgress(run []Cycle) int {
 	for i := len(run) - 1; i > 0; i-- {
 		if progressBetween(run[i-1], run[i]) {
@@ -273,9 +278,10 @@ func attemptsSinceProgress(run []Cycle) int {
 	return len(run)
 }
 
-// progressBetween reports whether a verified run made measurable progress: it
-// removed a verdict, reduced the comparable finding set, or closed an analyzer
-// coverage gap that made the earlier cycle incomparable.
+// progressBetween reports whether a detection run made measurable progress: it
+// cleared a verdict, lowered the endpoint score or detection severity, reduced
+// the comparable finding set, or closed an analyzer coverage gap that made the
+// earlier cycle incomparable.
 func progressBetween(first, last Cycle) bool {
 	var firstSummary, lastSummary cycleSummary
 	if json.Unmarshal([]byte(first.Summary), &firstSummary) != nil ||
@@ -291,15 +297,30 @@ func progressBetween(first, last Cycle) bool {
 		// progress.
 		return true
 	}
+	if first.Execution == executionBlocked || last.Execution == executionBlocked {
+		// A blocked cycle's result is the endpoint verdict, so a lower ML score
+		// is progress and a cleared verdict is progress. Static counts alone
+		// are not progress while the endpoint still blocks the file.
+		if first.Execution == executionVerified && firstSummary.MLScore <= 0 &&
+			last.Execution == executionBlocked && lastSummary.MLScore > 0 {
+			return false
+		}
+		if last.Execution == executionVerified && lastSummary.MLScore <= 0 {
+			return true
+		}
+		if firstSummary.MLScore > 0 && lastSummary.MLScore > 0 {
+			return lastSummary.MLScore < firstSummary.MLScore-edrScoreEpsilon
+		}
+	}
 	return findingsImproved(cycleFindingCounts(&first), cycleFindingCounts(&last))
 }
 
-// predictionStreak returns the verified cycles of one hypothesis whose
+// predictionStreak returns the detection attempts of one hypothesis whose
 // prediction was graded and not observed, after the last observed prediction.
 // "unclear" is not evidence against the hypothesis, and an unverified cycle
 // cannot grade a prediction at all.
 func (e *evolver) predictionStreak(mechanism, technique string) []Cycle {
-	run := e.verifiedRun(mechanism, technique)
+	run := e.attemptRun(mechanism, technique)
 	graded := make([]Cycle, 0, len(run))
 	for _, cycle := range run {
 		var summary cycleSummary

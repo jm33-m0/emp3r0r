@@ -5,8 +5,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/jm33-m0/emp3r0r/core/internal/live"
+)
+
+// beaconBuildMu serializes BuildBeaconArtifact because builder.MakeConfig
+// writes the process-wide live.RuntimeConfig. Operator callers hold
+// generationMu, but the MCP server and direct callers do not, so the mutation
+// and its timing restore need one lock at this entry point.
+var beaconBuildMu sync.Mutex
+
+// A lab capture is much shorter than a fleet deployment. LitterBox stops the
+// payload at the end of its dynamic window (~16s), while the C agent draws its
+// first check-in delay from one fleet jitter window: interval * jitter%, up to
+// 30s with the shipped 60s/50% profile. A detection build therefore embeds a
+// lab profile whose initial delay fits the capture window and whose offline
+// grace still covers the post-run verification.
+const (
+	labPollInterval = 10
+	labPollJitter   = 10
+	// labMaxInitialDelay bounds the C agent's first check-in wait. The
+	// sandbox kills the process after ~16s; leave startup and transport time.
+	labMaxInitialDelay = 2
 )
 
 // BeaconPlan is the resolved beacon stage: which implementation builds the
@@ -167,7 +189,15 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 		arch = plan.Arch
 	}
 
-	agentCfg := builder.AgentConfig{BuildTags: opts.BuildTags}
+	interval, jitter, err := labBeaconTiming(opts)
+	if err != nil {
+		return nil, err
+	}
+	agentCfg := builder.AgentConfig{
+		BuildTags:    opts.BuildTags,
+		PollInterval: &interval,
+		Jitter:       &jitter,
+	}
 	if strings.TrimSpace(ccAddress) != "" {
 		cc := strings.TrimSpace(ccAddress)
 		agentCfg.CCAddress = &cc
@@ -191,6 +221,25 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 		providers.Glibc = glibc
 		providers.Dynload = dynload
 	}
+
+	// MakeConfig applies the build options to the process-wide runtime config
+	// before embedding it. The lab timing is per-build, so put the operator's
+	// profile back for every other generator in this process. Hold the lock
+	// until the restore below has run; defers are LIFO, so the restore runs
+	// before the unlock.
+	beaconBuildMu.Lock()
+	defer beaconBuildMu.Unlock()
+	prevInterval, prevJitter := 0, 0
+	haveLive := live.RuntimeConfig != nil
+	if haveLive {
+		prevInterval, prevJitter = live.RuntimeConfig.PollInterval, live.RuntimeConfig.Jitter
+	}
+	defer func() {
+		if haveLive {
+			live.RuntimeConfig.PollInterval = prevInterval
+			live.RuntimeConfig.Jitter = prevJitter
+		}
+	}()
 
 	result, err := builder.BuildBeacon(builder.BeaconBuildOptions{
 		Runtime: plan.Runtime, Platform: plan.Platform, Kind: plan.Kind,
@@ -217,4 +266,27 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 		built.ShellcodePath = ""
 	}
 	return built, nil
+}
+
+// labBeaconTiming resolves the schedule a detection build embeds. The C agent
+// waits a random time inside one jitter window before its first check-in, so a
+// fleet profile (up to 30s) can outlive the sandbox's capture window and never
+// reach the C2. Overrides may shorten the schedule but not exceed the window.
+func labBeaconTiming(opts AgentBuildOptions) (int, int, error) {
+	interval := opts.PollInterval
+	if interval <= 0 {
+		interval = labPollInterval
+	}
+	jitter := opts.Jitter
+	if jitter <= 0 {
+		jitter = labPollJitter
+	}
+	if err := builder.ValidateCAgentPollTiming(interval, jitter); err != nil {
+		return 0, 0, err
+	}
+	if initial := interval * jitter / 100; initial > labMaxInitialDelay {
+		return 0, 0, fmt.Errorf("lab beacon initial delay %ds exceeds the %ds sandbox limit; lower the interval or jitter",
+			initial, labMaxInitialDelay)
+	}
+	return interval, jitter, nil
 }
