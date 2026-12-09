@@ -1,6 +1,7 @@
 package detection
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -82,5 +83,130 @@ func TestReportFindingChangesSkipsVolatileFindings(t *testing.T) {
 	}
 	if !strings.Contains(changes[0].Finding, "pe/checksum") {
 		t.Fatalf("change = %+v, want pe/checksum", changes[0])
+	}
+}
+
+func TestReportUsesBlockedCycleEvidenceAndSeparatesFindingSources(t *testing.T) {
+	baseline, _ := json.Marshal(cycleSummary{
+		Findings: 11, HighFindings: 3, MediumFindings: 5, StaticFindings: 5,
+		DetectionClassified: true, DetectionHigh: 1, DetectionMedium: 1,
+		HygieneHigh: 1, StableTotal: 3,
+		BuildTail: []string{"pack: 401345 bytes encrypted with a 16-byte RC4 key"},
+		TopFindings: []string{
+			"high elastic/malware-prevention-alert Malware Prevention Alert",
+			"high pe/entropy .rdata",
+			"medium elastic/execution-virus Antivirus blocked spawn",
+		},
+	})
+	blocked, _ := json.Marshal(cycleSummary{
+		Findings: 26, HighFindings: 2, MediumFindings: 6, StaticFindings: 20,
+		DetectionClassified: true, DetectionHigh: 1, DetectionMedium: 1,
+		StableTotal: 2,
+		BuildTail: []string{
+			"pack: 401345 bytes encrypted with a 16-byte RC4 key",
+			"pack: 401345 bytes base64-encoded into 543490 bytes",
+		},
+		Edits: []EditRecord{{
+			Module: "loader_windows", File: "build.sh", Reason: "base64-bound the embedded ciphertext",
+		}},
+		TopFindings: []string{
+			"high elastic/malware-prevention-alert Malware Prevention Alert",
+			"medium elastic/execution-virus Antivirus blocked spawn",
+		},
+	})
+	final, _ := json.Marshal(cycleSummary{
+		Findings: 34, HighFindings: 1, MediumFindings: 15, StaticFindings: 22,
+		DetectionClassified: true, DetectionHigh: 0, DetectionMedium: 8,
+		StableTotal: 8,
+		// These are the planner's claims; the report must not present them as
+		// the verified cause.
+		Mechanism: "static-hygiene",
+		Technique: "pe-versioninfo-manifest-timestamp",
+		Note:      "move the blob to an overlay and use a real timestamp",
+		BuildTail: []string{
+			"pack: 401345 bytes encrypted with a 16-byte RC4 key",
+			"pack: 401345 bytes base64-encoded into 543490 bytes",
+			"pack: appended .rsrc identity (VERSIONINFO + manifest) -> 562176 bytes",
+		},
+		TopFindings: []string{
+			"medium Process Termination followed by Deletion Endpoint file event",
+			"medium Process Termination followed by Deletion Endpoint process event",
+			"medium Process Termination followed by Deletion T1036",
+			"medium Process Termination followed by Deletion T1070",
+			"medium Process Termination followed by Deletion process event",
+			"medium Process Termination followed by Deletion file event",
+			"medium Process Termination followed by Deletion rule",
+			"medium Process Termination followed by Deletion reason",
+		},
+	})
+	cycles := []Cycle{
+		{Iteration: 1, PayloadKey: "sha256:one", Execution: executionVerified, Findings: 11, Summary: string(baseline)},
+		{Iteration: 2, PayloadKey: "sha256:two", Execution: executionBlocked, Findings: 26, Summary: string(blocked)},
+		{Iteration: 3, PayloadKey: "sha256:three", Execution: executionVerified, Findings: 34, Summary: string(final)},
+	}
+	answer := map[string]any{"loop_id": "loop-source", "summary": "the payload checked in"}
+	report := RenderLoopReport(answer, cycles, nil)
+	for _, want := range []string{
+		"## Findings by source",
+		"EDR / dynamic detection",
+		"LitterBox static stage",
+		"| high pe/entropy .rdata | not in final top findings | First absent in cycle 2",
+		"First absent in cycle 3",
+		"artifact delta vs cycle 1: added `pack: 401345 bytes base64-encoded into 543490 bytes`",
+		"artifact delta vs cycle 2: added `pack: appended .rsrc identity (VERSIONINFO + manifest) -> 562176 bytes`",
+		"No `malware-prevention` whole-file classifier finding remains in the final top findings.",
+		"The final detection rows are one rule (`Process Termination followed by Deletion`)",
+		"## Verified changes",
+		"Artifact: `pack: appended .rsrc identity (VERSIONINFO + manifest) -> 562176 bytes`",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report missing %q:\n%s", want, report)
+		}
+	}
+	for _, unwanted := range []string{"pe-versioninfo-manifest-timestamp", "real timestamp", "overlay"} {
+		if strings.Contains(report, unwanted) {
+			t.Fatalf("report credited %q from the planner note instead of the verified artifact:\n%s", unwanted, report)
+		}
+	}
+	executive := RenderLoopSummary(answer, cycles, nil)
+	for _, want := range []string{"**Verified artifact changes:**", "base64-encoded", ".rsrc identity", "Findings by source"} {
+		if !strings.Contains(executive, want) {
+			t.Fatalf("executive summary missing %q:\n%s", want, executive)
+		}
+	}
+	for _, unwanted := range []string{"pe-versioninfo-manifest-timestamp", "real timestamp", "overlay"} {
+		if strings.Contains(executive, unwanted) {
+			t.Fatalf("executive summary credited %q:\n%s", unwanted, executive)
+		}
+	}
+}
+
+func TestReportCaveatsModelOverlayAndTimestampClaims(t *testing.T) {
+	summary, _ := json.Marshal(cycleSummary{
+		Execution: executionVerified,
+		BuildTail: []string{
+			"pack: 100 bytes base64-encoded into 200 bytes",
+			"pack: appended .rsrc identity (VERSIONINFO + manifest) -> 300 bytes",
+		},
+	})
+	cycles := []Cycle{{Iteration: 1, PayloadKey: "sha256:one", Execution: executionVerified, Summary: string(summary)}}
+	answer := map[string]any{
+		"loop_id": "loop-narrative",
+		"summary": "Moved the blob to an unmapped overlay with a real timestamp.",
+	}
+	report := RenderLoopReport(answer, cycles, nil)
+	for _, want := range []string{
+		"## Verified changes",
+		"did not survive",
+		"mentions an overlay",
+		"mentions a timestamp",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report missing %q:\n%s", want, report)
+		}
+	}
+	executive := RenderLoopSummary(answer, cycles, nil)
+	if !strings.Contains(executive, "mentions an overlay") || !strings.Contains(executive, "mentions a timestamp") {
+		t.Fatalf("executive summary lacks the narrative caveat:\n%s", executive)
 	}
 }

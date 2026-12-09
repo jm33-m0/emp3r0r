@@ -344,24 +344,24 @@ func TestCheckExecutionUsesAgentStatus(t *testing.T) {
 		executionCheckTimeout: time.Millisecond,
 		logf:                  noop,
 	}
-	execution, online, network := e.checkExecution(ctx, 0, true, nil)
+	execution, online, network := e.checkExecution(ctx, 0, true, nil, false)
 	if execution != executionVerified || online == nil || !*online || network != 0 {
 		t.Fatalf("online check = %q %v %d", execution, online, network)
 	}
 
 	e.cfg.Verify = &stubVerifyOps{offline: true}
-	execution, online, _ = e.checkExecution(ctx, 0, true, nil)
+	execution, online, _ = e.checkExecution(ctx, 0, true, nil, false)
 	if execution != executionOffline || online == nil || *online {
 		t.Fatalf("offline check = %q %v", execution, online)
 	}
 
 	e.cfg.Verify = nil
-	execution, online, _ = e.checkExecution(ctx, 0, true, nil)
+	execution, online, _ = e.checkExecution(ctx, 0, true, nil, false)
 	if execution != executionUnverified || online != nil {
 		t.Fatalf("unverified check = %q %v", execution, online)
 	}
 
-	execution, online, _ = e.checkExecution(ctx, 0, false, nil)
+	execution, online, _ = e.checkExecution(ctx, 0, false, nil, false)
 	if execution != executionStatic || online != nil {
 		t.Fatalf("static check = %q %v", execution, online)
 	}
@@ -387,6 +387,155 @@ func TestExecutionGateTracksExecutingCycles(t *testing.T) {
 	e.lastExecuting = nil
 	if gate := e.recordExecution(&Cycle{Iteration: 4}, cycleSummary{Execution: executionOffline}); gate != gateRestore {
 		t.Fatal("an offline cycle without an executing baseline must go to the debugger")
+	}
+}
+
+func TestPromptStages(t *testing.T) {
+	withEDR := plannerSystemPrompt([]string{"static", "dynamic", "edr"})
+	for _, want := range []string{
+		"EDR verdict:", "blocked:", "high/critical EDR alert", "ElasticRuleSearch", "Static hygiene is secondary",
+		"that objective is exclusive",
+		"An active detection is the objective before static hygiene",
+		"target the endpoint score, not static counts",
+		"change a different PE feature family",
+	} {
+		if !strings.Contains(withEDR, want) {
+			t.Fatalf("EDR planner prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(withEDR, "A high/medium static finding from the loader-owned container is actionable") {
+		t.Fatal("EDR planner prompt still treats container static findings as a separate objective")
+	}
+	withoutEDR := plannerSystemPrompt([]string{"static", "dynamic"})
+	for _, bad := range []string{"EDR verdict:", "blocked:", "EDR profile", "EDR alert", "ElasticRuleSearch", "endpoint score"} {
+		if strings.Contains(withoutEDR, bad) {
+			t.Fatalf("static/dynamic planner prompt mentions %q", bad)
+		}
+	}
+	if !strings.Contains(withoutEDR, "Deterministic items") {
+		t.Fatal("static/dynamic prompt dropped static hygiene")
+	}
+	for _, want := range []string{
+		"An active detection is the objective before static hygiene",
+		"Static hygiene is secondary to an active detection",
+	} {
+		if !strings.Contains(withoutEDR, want) {
+			t.Fatalf("static/dynamic prompt is missing the generic detection guard %q", want)
+		}
+	}
+	if !strings.Contains(withoutEDR, "A high/medium static finding from the loader-owned container is actionable") {
+		t.Fatal("static-only prompt dropped container static actionability")
+	}
+	edrOnly := editorSystemPrompt([]string{"edr"})
+	if strings.Contains(edrOnly, "Static hygiene:") {
+		t.Fatal("edr-only editor prompt included a static section")
+	}
+	if !strings.Contains(edrOnly, "EDR verdict:") || !strings.Contains(edrOnly, "blocked:") {
+		t.Fatal("edr-only editor prompt dropped EDR policy")
+	}
+}
+
+func TestSystemPromptStages(t *testing.T) {
+	e := &evolver{cfg: EvolveConfig{Stages: []string{"static", "dynamic"}}}
+	if strings.Contains(e.systemPrompt(rolePlanner), "EDR verdict:") {
+		t.Fatal("Windows planner prompt included EDR without the edr stage")
+	}
+	e.cfg.Stages = []string{"static", "dynamic", "edr"}
+	if !strings.Contains(e.systemPrompt(rolePlanner), "EDR verdict:") {
+		t.Fatal("Windows planner prompt omitted EDR with the edr stage")
+	}
+	e.cfg = EvolveConfig{Platform: platformLinux, Stages: []string{"dynamic"}}
+	if strings.Contains(e.systemPrompt(rolePlanner), "EDR verdict:") {
+		t.Fatal("Linux planner prompt included EDR without the edr stage")
+	}
+	e.cfg.Stages = []string{"dynamic", "edr"}
+	if !strings.Contains(e.systemPrompt(rolePlanner), "EDR verdict:") {
+		t.Fatal("Linux planner prompt omitted EDR with the edr stage")
+	}
+}
+
+func TestBlockedGateSkippedWithoutEDR(t *testing.T) {
+	noop := func(logging.Class, string, ...any) {}
+	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"static", "dynamic"}}}
+	e.lastExecuting = &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:verified"}
+	gate := e.recordExecution(&Cycle{ID: 2, Iteration: 2}, cycleSummary{Execution: executionBlocked, MLScore: 0.99})
+	if gate != gateUnchanged {
+		t.Fatalf("gate = %v without the edr stage, want gateUnchanged", gate)
+	}
+	if strings.Contains(priorityBrief(false), "EDR") {
+		t.Fatal("priority brief mentioned EDR without the edr stage")
+	}
+	if !strings.Contains(priorityBrief(true), "EDR") {
+		t.Fatal("priority brief omitted EDR with the edr stage")
+	}
+}
+
+func TestBlockedEDRScoreGate(t *testing.T) {
+	noop := func(logging.Class, string, ...any) {}
+	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
+	first := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:first"}
+	if gate := e.recordExecution(first, cycleSummary{Execution: executionBlocked, MLScore: 0.90}); gate != gateUnchanged {
+		t.Fatalf("first blocked score gate = %v", gate)
+	}
+	worse := &Cycle{ID: 2, Iteration: 2, PayloadKey: "sha256:worse"}
+	if gate := e.recordExecution(worse, cycleSummary{Execution: executionBlocked, MLScore: 0.95}); gate != gateScoreRegressed {
+		t.Fatalf("worse score gate = %v, want gateScoreRegressed", gate)
+	}
+	better := &Cycle{ID: 3, Iteration: 3, PayloadKey: "sha256:better"}
+	if gate := e.recordExecution(better, cycleSummary{Execution: executionBlocked, MLScore: 0.88}); gate != gateScoreProgress {
+		t.Fatalf("better score gate = %v, want gateScoreProgress", gate)
+	}
+	if e.bestEDR != better || e.bestEDRScore != 0.88 {
+		t.Fatalf("best = %+v/%v", e.bestEDR, e.bestEDRScore)
+	}
+	if gate := e.recordExecution(&Cycle{ID: 4, Iteration: 4}, cycleSummary{Execution: executionBlocked, MLScore: 0.92}); gate != gateScoreRegressed {
+		t.Fatalf("regressed above best gate = %v", gate)
+	}
+}
+
+func TestBlockedAfterVerifiedRestoresExecuting(t *testing.T) {
+	noop := func(logging.Class, string, ...any) {}
+	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
+	e.lastExecuting = &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:verified"}
+	gate := e.recordExecution(&Cycle{ID: 2, Iteration: 2}, cycleSummary{Execution: executionBlocked, MLScore: 0.10})
+	if gate != gateDetectionRegressed {
+		t.Fatalf("blocked after verified gate = %v, want gateDetectionRegressed", gate)
+	}
+}
+
+func TestEDRVerdictOutranksStaticHygiene(t *testing.T) {
+	edr := Finding{Stage: StageEDR, Severity: "high", Rule: "elastic/malware-prevention-alert", Signal: "signal"}
+	static := Finding{Stage: StageStatic, Severity: "high", Rule: "pe/entropy"}
+	if findingPriority(edr) <= findingPriority(static) {
+		t.Fatalf("EDR priority %d does not outrank static %d", findingPriority(edr), findingPriority(static))
+	}
+}
+
+func TestPreviousMLScore(t *testing.T) {
+	cycles := []Cycle{
+		{ID: 1, Iteration: 1, Summary: `{"ml_score":0.935177}`},
+		{ID: 2, Iteration: 2, Summary: `{"ml_score":0.979292}`},
+	}
+	score, ok := previousMLScore(cycles, &cycles[1])
+	if !ok || score != 0.935177 {
+		t.Fatalf("previous score = %v/%v", score, ok)
+	}
+	if _, ok := previousMLScore(nil, nil); ok {
+		t.Fatal("empty history produced a score")
+	}
+}
+
+func TestBlockedExecutionRestoresExecuting(t *testing.T) {
+	noop := func(logging.Class, string, ...any) {}
+	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
+	running := &Cycle{Iteration: 1, PayloadKey: "sha256:running"}
+	e.lastExecuting = running
+	cycle := &Cycle{Iteration: 2, PayloadKey: "sha256:blocked", Execution: executionBlocked}
+	if gate := e.recordExecution(cycle, cycleSummary{Execution: executionBlocked}); gate != gateDetectionRegressed {
+		t.Fatalf("gate = %v, want gateDetectionRegressed for an EDR block after a verified payload", gate)
+	}
+	if e.lastExecuting != running {
+		t.Fatal("an EDR block replaced the last executing payload")
 	}
 }
 
@@ -676,12 +825,33 @@ func TestCheckExecutionHonorsOnlineLatch(t *testing.T) {
 	}
 	var seen atomic.Bool
 	seen.Store(true)
-	state, online, _ := e.checkExecution(context.Background(), 0, true, &seen)
+	state, online, _ := e.checkExecution(context.Background(), 0, true, &seen, false)
 	if state != executionVerified || online == nil || !*online {
 		t.Fatalf("state=%q online=%v, want verified online", state, online)
 	}
 	if !e.agentSeenOnline.Load() || !e.payloadSeenOnline.Load() {
 		t.Fatal("online latches were not recorded on the evolver")
+	}
+}
+
+func TestCheckExecutionReportsEDRBlockWithoutPolling(t *testing.T) {
+	noop := func(logging.Class, string, ...any) {}
+	e := &evolver{
+		cfg:                   EvolveConfig{Verify: &stubVerifyOps{offline: true}},
+		expectedAgentUUID:     "11111111-1111-1111-1111-111111111111",
+		executionCheckTimeout: time.Hour,
+		logf:                  noop,
+	}
+	start := time.Now()
+	state, online, _ := e.checkExecution(context.Background(), 0, true, nil, true)
+	if state != executionBlocked || online == nil || *online {
+		t.Fatalf("state=%q online=%v, want blocked offline", state, online)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("blocked execution waited for the C2: %s", elapsed)
+	}
+	if e.agentSeenOnline.Load() || e.payloadSeenOnline.Load() {
+		t.Fatal("a blocked payload was recorded as online")
 	}
 }
 

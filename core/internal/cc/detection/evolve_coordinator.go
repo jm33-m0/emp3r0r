@@ -28,7 +28,7 @@ const (
 	maxPlanRetries = 2
 	// maxForcedResumes bounds how many times a stopping planner is sent back
 	// because actionable findings remain.
-	maxForcedResumes = 2
+	maxForcedResumes = 4
 	// maxRejectedPlans bounds consecutive plans that ask for an action the
 	// host cannot run (for example a debugger with no sessions left).
 	maxRejectedPlans = 2
@@ -181,7 +181,7 @@ func (c *coordinator) run(ctx context.Context) (map[string]any, error) {
 				}
 				c.stopResumes++
 				c.e.logClass(logging.ClassWarning, "planner stopped with work remaining; resuming")
-				c.plannerNote = "real verdicts or actionable high/medium findings remain; continue the loop"
+				c.plannerNote = "real verdicts, actionable high/medium findings, or reducible non-EDR static findings remain; continue the loop. With the endpoint verdict clean, reduce the static scanner rows."
 				c.editorFailures = 0
 				if !c.e.backoff(ctx, c.editorFailures, "the plan stopped while work remains") {
 					return nil, ctx.Err()
@@ -371,7 +371,7 @@ func (c *coordinator) forceSwitch(gate progressGate) (plannerPlan, bool) {
 				Mechanism:  gate.Mechanism,
 				Technique:  "",
 				Prediction: "the new technique removes or reduces the finding the exhausted technique targeted",
-				EditorBrief: fmt.Sprintf("The host exhausted technique %q under mechanism %s after %d verified cycles without progress. Pick a technique under the same mechanism that is not %q, describe it in the DetectionCycle technique field, and make one concrete source or design change.",
+				EditorBrief: fmt.Sprintf("The host exhausted technique %q under mechanism %s after %d detection attempts without progress. Pick a technique under the same mechanism that is not %q, describe it in the DetectionCycle technique field, and make one concrete source or design change.",
 					gate.Technique, gate.Mechanism, gate.Attempts, gate.Technique),
 				Reason: "the host is forcing a different technique because the previous one spent its attempt budget",
 			}, true
@@ -387,7 +387,7 @@ func (c *coordinator) forceSwitch(gate progressGate) (plannerPlan, bool) {
 			Mechanism:  name,
 			Technique:  "",
 			Prediction: "the change removes or reduces the finding the exhausted hypothesis targeted",
-			EditorBrief: fmt.Sprintf("The host exhausted %s after %d verified cycles without progress. Design a change under mechanism %s that is not a repeat of the exhausted work: inspect the dossier and the remaining findings, make one concrete source or design change, and call DetectionCycle once.",
+			EditorBrief: fmt.Sprintf("The host exhausted %s after %d detection attempts without progress. Design a change under mechanism %s that is not a repeat of the exhausted work: inspect the dossier and the remaining findings, make one concrete source or design change, and call DetectionCycle once.",
 				progressKey(gate.Mechanism, gate.Technique), gate.Attempts, name),
 			Reason: "the host is forcing a different mechanism because the previous hypothesis spent its attempt budget",
 		}, true
@@ -522,14 +522,15 @@ type progressGate struct {
 	instruction string
 }
 
-// progressGate reports whether one hypothesis has spent its verified-attempt
+// progressGate reports whether one hypothesis has spent its detection-attempt
 // budget without measurable progress.
 //
-// Progress is measured over verified cycles only: an offline or coverage-gapped
-// cycle has no comparable result, so it neither consumes an attempt nor
-// demonstrates progress (fixing execution is its own progress). The budget is
-// counted per mechanism/technique, with a wider cap per mechanism so relabelling
-// a failure as a new technique cannot extend it without bound. A budget never
+// A verified, blocked, or static-only cycle is a detection result and counts
+// as an attempt; an offline, unverified, or coverage-gapped cycle is an
+// execution repair, so it neither consumes an attempt nor demonstrates
+// progress. The budget is counted
+// per mechanism/technique, with a wider cap per mechanism so relabelling a
+// failure as a new technique cannot extend it without bound. A budget never
 // ends the loop; it only requires a different hypothesis.
 func (e *evolver) progressGate(mechanism, technique string) (progressGate, bool) {
 	perTechnique := e.mechanismAttempts()
@@ -539,24 +540,24 @@ func (e *evolver) progressGate(mechanism, technique string) (progressGate, bool)
 		return gate, false
 	}
 	if perTechnique > 0 {
-		if attempts := attemptsSinceProgress(e.verifiedRun(mechanism, technique)); attempts >= perTechnique {
+		if attempts := attemptsSinceProgress(e.attemptRun(mechanism, technique)); attempts >= perTechnique {
 			gate.Scope = "technique"
 			gate.Attempts = attempts
-			gate.reason = fmt.Sprintf("mechanism %q technique %q ran %d verified cycles without removing a verdict or reducing a high/static finding",
+			gate.reason = fmt.Sprintf("mechanism %q technique %q ran %d detection attempts without removing a verdict or reducing a high/static finding",
 				mechanism, headerOrNone(technique), attempts)
-			gate.instruction = fmt.Sprintf("The host's attempt budget for %s is spent: %d verified cycles without a verdict, high-finding, or static-finding improvement. Choose a different technique under this mechanism, a different mechanism, or action=stop; repeating this hypothesis is rejected.",
+			gate.instruction = fmt.Sprintf("The host's attempt budget for %s is spent: %d detection attempts without a verdict, high-finding, or static-finding improvement. Choose a different technique under this mechanism, a different mechanism, or action=stop; repeating this hypothesis is rejected.",
 				progressKey(mechanism, technique), attempts)
 			return gate, true
 		}
 	}
 	if perMechanism > 0 {
-		if attempts := attemptsSinceProgress(e.verifiedMechanismRun(mechanism)); attempts >= perMechanism {
+		if attempts := attemptsSinceProgress(e.attemptMechanismRun(mechanism)); attempts >= perMechanism {
 			gate.Scope = "mechanism"
 			gate.Attempts = attempts
 			gate.Budget = perMechanism
-			gate.reason = fmt.Sprintf("mechanism %q ran %d verified cycles across techniques without removing a verdict or reducing a high/static finding",
+			gate.reason = fmt.Sprintf("mechanism %q ran %d detection attempts across techniques without removing a verdict or reducing a high/static finding",
 				mechanism, attempts)
-			gate.instruction = fmt.Sprintf("Mechanism %q has spent its total attempt budget: %d verified cycles without a verdict, high-finding, or static-finding improvement. Choose a different mechanism or action=stop; another technique under it is rejected.",
+			gate.instruction = fmt.Sprintf("Mechanism %q has spent its total attempt budget: %d detection attempts without a verdict, high-finding, or static-finding improvement. Choose a different mechanism or action=stop; another technique under it is rejected.",
 				mechanism, attempts)
 			return gate, true
 		}
@@ -574,7 +575,7 @@ func (c *coordinator) finalDiagnosis(ctx context.Context, final map[string]any) 
 	if c.e.guest == nil || c.debuggerRemaining() <= 0 {
 		return
 	}
-	if c.e.last == nil || c.e.last.Execution == executionVerified || c.e.last.Execution == executionStatic {
+	if c.e.last == nil || c.e.last.Execution == executionVerified || c.e.last.Execution == executionStatic || c.e.last.Execution == executionBlocked {
 		return
 	}
 	c.finalDebugDone = true
@@ -634,6 +635,9 @@ func (c *coordinator) debuggerAvailableFor(cycle *Cycle) bool {
 	if c.e.guest == nil || c.debuggerRemaining() <= 0 {
 		return false
 	}
+	if cycle != nil && cycle.Execution == executionBlocked {
+		return false
+	}
 	if c.debuggerPolicy() != debuggerPolicyCycle {
 		return false
 	}
@@ -657,6 +661,9 @@ func (c *coordinator) debuggerUnavailableFor(cycle *Cycle) string {
 	}
 	if c.debuggerRemaining() <= 0 {
 		return fmt.Sprintf("no sessions remain (%d/%d used)", c.debuggerSessions, c.debuggerBudget())
+	}
+	if cycle != nil && cycle.Execution == executionBlocked {
+		return "the EDR blocked this payload; there is no guest execution failure to debug and the finding counts stand"
 	}
 	switch c.debuggerPolicy() {
 	case debuggerPolicyOff:
@@ -697,6 +704,53 @@ func (c *coordinator) afterCycle(ctx context.Context, cycle *Cycle) error {
 	}
 	if gate == gateBlocked {
 		c.plannerNote = "Execution is blocked: the host could not establish a usable execution path. Return action=stop with the final JSON."
+		return nil
+	}
+	if gate == gateScoreRegressed {
+		note := fmt.Sprintf("Cycle %d raised the EDR malware score to %.3f, above the best %.3f. The endpoint verdict is the real-world objective, so the host restored ", cycle.Iteration, summary.MLScore, c.e.bestEDRScore)
+		if baseline := c.e.bestEDR; baseline != nil {
+			if err := c.e.restoreExecutingStateTo(ctx, baseline, true); err != nil {
+				note += "the source incompletely: " + clip(err.Error(), 300) + "."
+			} else {
+				note += fmt.Sprintf("source, shellcode, and build options from payload %s (score %.3f).", shortPayloadKey(baseline.PayloadKey), c.e.bestEDRScore)
+			}
+		} else {
+			note += "no source because no best payload was recorded."
+		}
+		c.plannerNote = note + " Change a different PE feature family; do not build on this change."
+		return nil
+	}
+	if gate == gateDetectionRegressed {
+		baseline := c.e.lastExecuting
+		if baseline != nil {
+			note := fmt.Sprintf("Cycle %d was blocked by the endpoint after a verified payload. A check-in is stronger real-world proof than a lower blocked score, so the host restored the last executing baseline %s.", cycle.Iteration, shortPayloadKey(baseline.PayloadKey))
+			if err := c.e.restoreExecutingStateTo(ctx, baseline, true); err != nil {
+				note += " Restore incomplete: " + clip(err.Error(), 300) + "."
+			} else {
+				note += " Change a different PE feature family; do not build on the blocked change."
+			}
+			c.plannerNote = note
+			return nil
+		}
+	}
+	if summary.Execution == executionBlocked {
+		reason := clip(summary.ExecutionNote, 400)
+		if reason == "" {
+			reason = "the EDR reported a block"
+		}
+		note := fmt.Sprintf("Cycle %d was blocked by the EDR before the generated agent checked in: %s. This is a detection result, not an execution failure; the guest debugger has nothing to repair and the finding counts stand. Plan an evasion change against the blocked behavior.", cycle.Iteration, reason)
+		if c.e.edrSelected() && summary.MLScore > 0 {
+			note += fmt.Sprintf(" EDR %s score=%.3f, threshold=%.3f.", summary.MLModel, summary.MLScore, summary.MLThreshold)
+			if prev, ok := previousMLScore(c.e.cycles, cycle); ok {
+				switch {
+				case summary.MLScore > prev:
+					note += fmt.Sprintf(" The score worsened from %.3f: this change moved away from the classifier. Change a different PE feature family.", prev)
+				case summary.MLScore < prev:
+					note += fmt.Sprintf(" The score improved from %.3f: this feature family is productive.", prev)
+				}
+			}
+		}
+		c.plannerNote = note
 		return nil
 	}
 	if summary.Execution == executionVerified && !coverageComplete(summary) && gate != gateRegressed {
@@ -1157,6 +1211,8 @@ func (c *coordinator) debuggerResume(reason string) string {
 
 func (c *coordinator) plannerBrief() string {
 	var b strings.Builder
+	objective := c.e.runObjective()
+	fmt.Fprintf(&b, "Objective for this run: %s\n", objective)
 	fmt.Fprintf(&b, "Loop ID: %s\nBase loop ID: %s\nAttempt: %d (%s)\n", c.e.cfg.LoopID, c.e.baseLoopID, c.e.attempt, attemptLabel(c.e.attempt))
 	fmt.Fprintf(&b, "Module: %s\nModule source: %s\nGoal: %s\n", c.e.cfg.Module, c.e.cfg.ModuleDir, headerOrNone(c.e.cfg.Goal))
 	fmt.Fprintf(&b, "Agent C2: %s\nExpected agent UUID: %s\nAgent type: %s\n", headerOrNone(c.e.cfg.AgentCC), headerOrNone(c.e.expectedAgentUUID), headerOrNone(c.e.cfg.AgentType))
@@ -1174,7 +1230,11 @@ func (c *coordinator) plannerBrief() string {
 		fmt.Fprintf(&b, "Build option choices: %s\n", choices)
 	}
 	if backlog := c.e.hygieneLines(); len(backlog) > 0 {
-		b.WriteString("Static hygiene backlog (stable; fix deterministic items before dynamic tuning):\n")
+		if strings.HasPrefix(objective, "Reduce the remaining static findings") {
+			b.WriteString("Static hygiene backlog (this run's objective; deterministic items first, then high/medium scanner rows):\n")
+		} else {
+			b.WriteString("Static backlog (not this run's objective; use an item only as evidence for the active detection):\n")
+		}
 		for _, item := range backlog {
 			fmt.Fprintf(&b, "- %s\n", item)
 		}
@@ -1188,9 +1248,16 @@ func (c *coordinator) plannerBrief() string {
 	}
 	fmt.Fprintf(&b, "Cycle budget: %d total; %d used; %d remain\nStages: %s\n",
 		c.e.cfg.Iterations, c.e.usedCycles(), max(0, c.e.cfg.Iterations-c.e.usedCycles()), strings.Join(stageNames(c.e.cfg.Stages), ", "))
-	b.WriteString(priorityBrief() + "\n")
+	b.WriteString(priorityBrief(c.e.edrSelected()) + "\n")
 	fmt.Fprintf(&b, "Baseline: %s\nBaseline failure: %s\n", string(c.baselineJSON), headerOrNone(c.e.baselineFailure))
 	fmt.Fprintf(&b, "Execution gate: %s\nKnowledge cache: %s\n", c.e.executionHint(), c.knowledgeState)
+	if c.e.edrSelected() {
+		rules := c.e.rulesState
+		if rules == "" {
+			rules = "unavailable; run detect_loop elastic-rules-sync"
+		}
+		fmt.Fprintf(&b, "Elastic rules: %s\n", rules)
+	}
 	if hint := c.e.highRegressionHint(); hint != "" {
 		b.WriteString(hint + "\n")
 	}
@@ -1280,7 +1347,7 @@ func (c *coordinator) budgetBrief() string {
 	seen := make(map[string]bool)
 	var lines []string
 	for _, cycle := range c.e.recentCycles(maxProgressWindow) {
-		if cycle.Execution != executionVerified {
+		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked && cycle.Execution != executionStatic {
 			continue
 		}
 		mechanism, technique := cycleHypothesis(cycle)
@@ -1296,17 +1363,19 @@ func (c *coordinator) budgetBrief() string {
 			lines = append(lines, fmt.Sprintf("%s spent (%d/%d, %s)", key, gate.Attempts, gate.Budget, gate.Scope))
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s %d/%d", key, attemptsSinceProgress(c.e.verifiedRun(mechanism, technique)), c.e.mechanismAttempts()))
+		lines = append(lines, fmt.Sprintf("%s %d/%d", key, attemptsSinceProgress(c.e.attemptRun(mechanism, technique)), c.e.mechanismAttempts()))
 	}
 	if len(lines) == 0 {
 		return ""
 	}
 	slices.Sort(lines)
-	return "\nAttempt budget (verified cycles since the last improvement): " + strings.Join(lines, ", ") + "\n"
+	return "\nAttempt budget (detection attempts since the last improvement): " + strings.Join(lines, ", ") + "\n"
 }
 
 func (c *coordinator) editorBrief(plan plannerPlan) string {
 	var b strings.Builder
+	objective := c.e.runObjective()
+	fmt.Fprintf(&b, "Objective for this run: %s\n", objective)
 	fmt.Fprintf(&b, "Execute this plan as the editor worker.\nLoop ID: %s (attempt %d)\n", c.e.cfg.LoopID, c.e.attempt)
 	if plan.Action != "" {
 		fmt.Fprintf(&b, "Plan: action=%s mechanism=%s technique=%s\nPrediction: %s\nReason: %s\n",
@@ -1330,7 +1399,11 @@ func (c *coordinator) editorBrief(plan plannerPlan) string {
 		fmt.Fprintf(&b, "Build options effective in the last build: %s\n", effective)
 	}
 	if backlog := c.e.hygieneLines(); len(backlog) > 0 {
-		b.WriteString("Static hygiene backlog (fix with EditSource; pe/checksum and pe/sections are build/source fixes, not BuildOptions):\n")
+		if strings.HasPrefix(objective, "Reduce the remaining static findings") {
+			b.WriteString("Static hygiene backlog (this run's objective; fix deterministic items with EditSource first; pe/checksum and pe/sections are build/source fixes, not BuildOptions; high/medium scanner rows need a container-shape change):\n")
+		} else {
+			b.WriteString("Static backlog (not this run's objective; use an item only as evidence for the active detection):\n")
+		}
 		for _, item := range backlog {
 			fmt.Fprintf(&b, "- %s\n", item)
 		}
@@ -1357,7 +1430,7 @@ func (c *coordinator) editorBrief(plan plannerPlan) string {
 		b.WriteString(memory + "\n")
 	}
 	if c.currentGate != nil {
-		fmt.Fprintf(&b, "\nExhausted hypothesis: %s (%d verified cycles, budget %d). Do not repeat its change; the plan above is the host's routing decision. If the plan cannot be executed under that constraint, say so instead of repeating the exhausted work.\n",
+		fmt.Fprintf(&b, "\nExhausted hypothesis: %s (%d detection attempts, budget %d). Do not repeat its change; the plan above is the host's routing decision. If the plan cannot be executed under that constraint, say so instead of repeating the exhausted work.\n",
 			progressKey(c.currentGate.Mechanism, c.currentGate.Technique), c.currentGate.Attempts, c.currentGate.Budget)
 	}
 	if plan.Mechanism != "" {

@@ -173,7 +173,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
 						"mechanism_attempts":   IntegerProp("Verified cycles allowed on one mechanism/technique without measurable progress before the host requires a different hypothesis. Default 4; negative disables the cap."),
 						"prediction_attempts":  IntegerProp("Consecutive verified cycles allowed on one mechanism/technique whose prediction was not observed. Default 3; negative disables the cap."),
-						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic"}}, "description": "Stages; dynamic is required."},
+						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; dynamic or edr is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
 						"format":               StringProp("Windows loader host format: exe, dll, or service. stager_linux always builds an executable."),
 						"inject":               StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),

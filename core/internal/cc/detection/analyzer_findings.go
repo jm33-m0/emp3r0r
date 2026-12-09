@@ -550,6 +550,26 @@ type elasticBlock struct {
 	Alerts []elasticAlert `json:"alerts"`
 }
 
+// elasticText decodes Elastic's event_action, which is a single string for a
+// malware-prevention verdict and an array for a behavior correlation. Treating
+// the array as a decode failure silently dropped the structured alert parser.
+type elasticText string
+
+func (value *elasticText) UnmarshalJSON(data []byte) error {
+	var text string
+	if json.Unmarshal(data, &text) == nil {
+		*value = elasticText(text)
+		return nil
+	}
+	var list []string
+	if json.Unmarshal(data, &list) == nil {
+		*value = elasticText(strings.Join(list, ","))
+		return nil
+	}
+	*value = ""
+	return nil
+}
+
 // elasticInt decodes an analyzer integer without trusting its range. A value
 // outside int64 would otherwise fail the whole result decode; here it is
 // clamped or zeroed, so the rest of the alert still parses.
@@ -581,14 +601,14 @@ type elasticAlert struct {
 	RuleID     string `json:"rule_id"`
 	RuleUUID   string `json:"rule_uuid"`
 	Details    struct {
-		EventAction     string   `json:"event_action"`
-		EventCategory   []string `json:"event_category"`
-		EventCode       string   `json:"event_code"`
-		EventOutcome    string   `json:"event_outcome"`
-		Reason          string   `json:"reason"`
-		RuleDescription string   `json:"rule_description"`
-		RuleTags        []string `json:"rule_tags"`
-		RiskScore       float64  `json:"risk_score"`
+		EventAction     elasticText `json:"event_action"`
+		EventCategory   []string    `json:"event_category"`
+		EventCode       string      `json:"event_code"`
+		EventOutcome    string      `json:"event_outcome"`
+		Reason          string      `json:"reason"`
+		RuleDescription string      `json:"rule_description"`
+		RuleTags        []string    `json:"rule_tags"`
+		RiskScore       float64     `json:"risk_score"`
 		File            struct {
 			Name      string     `json:"name"`
 			Path      string     `json:"path"`
@@ -620,6 +640,107 @@ type elasticAlert struct {
 			Domain string `json:"domain"`
 		} `json:"user"`
 	} `json:"details"`
+	// Raw is the full Elastic document. Malware prevention records the model
+	// that made the verdict here, which the projected details omit. Without it
+	// a blocked file looks like an entropy problem instead of an ML verdict.
+	Raw struct {
+		File struct {
+			Ext struct {
+				MalwareClassification struct {
+					Identifier string  `json:"identifier"`
+					Score      float64 `json:"score"`
+					Threshold  float64 `json:"threshold"`
+					Version    string  `json:"version"`
+				} `json:"malware_classification"`
+				QuarantineMessage string `json:"quarantine_message"`
+			} `json:"Ext"`
+		} `json:"file"`
+	} `json:"raw"`
+}
+
+// edrBlockedExecution reports whether a completed EDR stage recorded that the
+// EDR stopped the payload before it ran. LitterBox marks an AV-denied spawn
+// with summary.blocked_by_av and exec_status=virus; an EDR-killed harness run
+// reports killed_by_edr. That evidence is independent of the C2, so it must
+// decide execution before the host waits for a check-in that cannot happen.
+func edrBlockedExecution(stages []StageResult) (bool, string) {
+	for _, stage := range stages {
+		if stage.Kind != StageEDR || stage.Status != "completed" || len(stage.Raw) == 0 {
+			continue
+		}
+		var block elasticBlock
+		if json.Unmarshal(stage.Raw, &block) != nil {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
+		blocked := block.Summary.BlockedByAV ||
+			strings.EqualFold(strings.TrimSpace(block.Status), "blocked_by_av") ||
+			status == "virus" || status == "killed_by_edr"
+		if !blocked {
+			continue
+		}
+		reason := strings.TrimSpace(block.Execution.Message)
+		if reason == "" {
+			reason = "exec_status=" + status
+		}
+		return true, reason
+	}
+	return false, ""
+}
+
+// edrDetection reports whether a completed EDR stage recorded a malware
+// detection even when the harness did not mark the spawn blocked. A high or
+// critical alert, or an ML score at or above its threshold, is a real endpoint
+// verdict; when the agent did not check in, the host classifies the cycle as
+// blocked instead of offline and skips the guest debugger.
+func edrDetection(stages []StageResult) (bool, string) {
+	for _, stage := range stages {
+		if stage.Kind != StageEDR || stage.Status != "completed" || len(stage.Raw) == 0 {
+			continue
+		}
+		var block elasticBlock
+		if json.Unmarshal(stage.Raw, &block) != nil {
+			continue
+		}
+		for _, alert := range block.Alerts {
+			severity, _ := elasticSeverity(alert.Severity, alert.Details.RiskScore)
+			ml := alert.Raw.File.Ext.MalwareClassification
+			detected := severity == "high" || severity == "critical" ||
+				(ml.Score > 0 && (ml.Threshold <= 0 || ml.Score >= ml.Threshold))
+			if !detected {
+				continue
+			}
+			reason := firstNonEmpty(alert.Title, alert.Details.Reason,
+				alert.Details.RuleDescription, alert.Details.EventCode, "EDR alert")
+			if ml.Identifier != "" {
+				reason = fmt.Sprintf("%s (ml=%s score=%.3f threshold=%.3f)", reason, ml.Identifier, ml.Score, ml.Threshold)
+			}
+			return true, strings.TrimSpace(reason)
+		}
+	}
+	return false, ""
+}
+
+// edrMalwareVerdict returns the strongest malware-classification verdict from
+// the completed EDR stages. The score is the only fitness signal the endpoint
+// exposes, so the loop records it alongside the block reason.
+func edrMalwareVerdict(stages []StageResult) (model string, score, threshold float64) {
+	for _, stage := range stages {
+		if stage.Kind != StageEDR || stage.Status != "completed" || len(stage.Raw) == 0 {
+			continue
+		}
+		var block elasticBlock
+		if json.Unmarshal(stage.Raw, &block) != nil {
+			continue
+		}
+		for _, alert := range block.Alerts {
+			ml := alert.Raw.File.Ext.MalwareClassification
+			if ml.Identifier != "" && ml.Score > score {
+				model, score, threshold = ml.Identifier, ml.Score, ml.Threshold
+			}
+		}
+	}
+	return model, score, threshold
 }
 
 // parseEDRResults converts one EDR profile result into findings. A profile with
@@ -632,6 +753,19 @@ func parseEDRResults(profile string, raw json.RawMessage) []Finding {
 		}
 	}
 	return parseGeneric(raw, StageEDR)
+}
+
+// elasticHarnessCleanupRule is Elastic's process-end-plus-file-deletion
+// correlation. LitterBox's harness terminates the sample and deletes it after
+// every run, so this rule reports sandbox cleanup, not payload behavior.
+const elasticHarnessCleanupRule = "process termination followed by deletion"
+
+func isElasticHarnessCleanup(alert elasticAlert) bool {
+	title := strings.ToLower(strings.TrimSpace(firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription)))
+	if !strings.Contains(title, elasticHarnessCleanupRule) {
+		return false
+	}
+	return alert.Raw.File.Ext.MalwareClassification.Identifier == ""
 }
 
 // parseElasticFindings reads the alerts Elastic Defend saved for one
@@ -647,7 +781,7 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 	seen := map[string]bool{}
 	for _, alert := range block.Alerts {
 		title := firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription,
-			alert.Details.EventCode, alert.Details.EventAction)
+			alert.Details.EventCode, string(alert.Details.EventAction))
 		severity, severitySource := elasticSeverity(alert.Severity, alert.Details.RiskScore)
 		if title == "" && severity == "" {
 			continue
@@ -656,7 +790,7 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 			title = "alert"
 		}
 		indicator := firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription,
-			alert.Details.EventCode, alert.Details.EventAction, "elastic alert")
+			alert.Details.EventCode, string(alert.Details.EventAction), "elastic alert")
 		key := strings.ToLower(title + "|" + indicator)
 		if seen[key] {
 			continue
@@ -665,10 +799,14 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 		if severity == "" {
 			severity, severitySource = "medium", "host"
 		}
+		signal := ""
+		if isElasticHarnessCleanup(alert) {
+			signal = "baseline"
+		}
 		out = append(out, Finding{
 			Stage: StageEDR, Tool: profile, Source: "litterbox",
 			SeveritySource: severitySource, Rule: analyzerRule(profile, title),
-			Severity: severity, Indicator: indicator,
+			Severity: severity, Indicator: indicator, Signal: signal,
 			Detail: clipUTF8(sanitizeMultiline(elasticAlertDetail(alert, block)), 1000), Executes: true,
 		})
 	}
@@ -743,7 +881,7 @@ func elasticAlertDetail(alert elasticAlert, block elasticBlock) string {
 	if block.Status != "" {
 		add("status", block.Status)
 	}
-	add("action", details.EventAction)
+	add("action", string(details.EventAction))
 	add("code", details.EventCode)
 	add("outcome", details.EventOutcome)
 	if risk := elasticRiskScore(details.RiskScore); risk > 0 {
@@ -782,6 +920,15 @@ func elasticAlertDetail(alert elasticAlert, block elasticBlock) string {
 		user = details.User.Domain + `\` + user
 	}
 	add("user", user)
+	if ml := alert.Raw.File.Ext.MalwareClassification; ml.Identifier != "" {
+		parts = append(parts, fmt.Sprintf("ml=%s score=%.3f threshold=%.3f", ml.Identifier, ml.Score, ml.Threshold))
+		if ml.Version != "" {
+			parts = append(parts, "ml_version="+ml.Version)
+		}
+	}
+	if q := strings.TrimSpace(alert.Raw.File.Ext.QuarantineMessage); q != "" && !strings.EqualFold(q, "Not found") {
+		parts = append(parts, "quarantine="+q)
+	}
 	return strings.Join(parts, "; ")
 }
 

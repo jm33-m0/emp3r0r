@@ -151,6 +151,7 @@ Set the model through the environment:
 	addDetectLoopFlags(cmd)
 	cmd.AddCommand(
 		KnowledgeSyncCmd(),
+		ElasticRulesSyncCmd(),
 		detectLoopStartCmd(),
 		detectLoopListCmd(),
 		detectLoopResumeCmd(),
@@ -225,7 +226,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("agent-tags", completeFlagValues(builder.AllAgentTags()...))
 	_ = cmd.RegisterFlagCompletionFunc("arch", completeFlagValues("amd64"))
 	_ = cmd.RegisterFlagCompletionFunc("smw", completeFlagValues("on", "off"))
-	_ = cmd.RegisterFlagCompletionFunc("stages", completeFlagValues("static", "dynamic"))
+	_ = cmd.RegisterFlagCompletionFunc("stages", completeFlagValues("static", "dynamic", "edr"))
 	_ = cmd.RegisterFlagCompletionFunc("debugger-policy", completeFlagValues("final", "cycle", "off"))
 	_ = cmd.RegisterFlagCompletionFunc("process", completeFlagValues("dllhost.exe", "notepad.exe", "svchost.exe", "explorer.exe", "rundll32.exe"))
 	_ = cmd.RegisterFlagCompletionFunc("producer", completeFlagValues("donut", "crystal_pack"))

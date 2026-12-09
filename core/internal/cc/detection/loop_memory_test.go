@@ -261,3 +261,56 @@ func TestLoopMemoryRecordsStaticHygieneBacklog(t *testing.T) {
 		t.Fatalf("volatile dynamic finding was recorded %d time(s)", volatile)
 	}
 }
+
+func TestLoopMemoryRecordsFirstVerifiedCycleAfterBlockedBaseline(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw", "kernel"}}}
+	blocked, _ := json.Marshal(cycleSummary{
+		Execution:    executionBlocked,
+		HighFindings: 2,
+		TopFindings: []string{
+			"high elastic/malware-prevention-alert Malware Prevention Alert",
+			"high pe/entropy .rdata",
+		},
+		Telemetry: coverage,
+	})
+	verified := cycleSummary{
+		Execution:    executionVerified,
+		Mechanism:    "static-hygiene",
+		HighFindings: 0,
+		Note:         "append .rsrc to the base64 container",
+		Telemetry:    coverage,
+	}
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: "loop-first-verified"},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.cycles = []Cycle{
+		{ID: 1, LoopID: "loop-first-verified", Iteration: 1, Execution: executionBlocked, Summary: string(blocked)},
+		{ID: 2, LoopID: "loop-first-verified", Iteration: 2, Execution: executionVerified},
+	}
+	if err := db.SaveEdit(ctx, EditRecord{
+		LoopID: "loop-first-verified", Iteration: 2, Module: "loader_windows", File: "build.sh",
+		Old: "raw", New: "rsrc", Reason: "append .rsrc to the base64 container",
+		Kind: EditKindModel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordTechniqueMemory(ctx, e.cycles[1], verified, gateExecuting)
+	techniques, err := e.memorySearch(ctx, "", "", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(techniques) != 1 {
+		t.Fatalf("techniques = %+v, want one learned from the blocked baseline", techniques)
+	}
+	if !strings.Contains(techniques[0].Note, ".rsrc") {
+		t.Fatalf("note = %q, want the implementation note", techniques[0].Note)
+	}
+}

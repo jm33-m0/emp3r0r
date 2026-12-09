@@ -782,7 +782,7 @@ func TestRenderLoopSummaryIsCompact(t *testing.T) {
 	}
 	edits := []EditRecord{{Module: "loader_windows", File: "loader.c", Reason: "replace remote injection"}}
 	out := RenderLoopSummary(answer, cycles, edits)
-	for _, want := range []string{"**Mechanism:** `self-load`", "| High findings | 0 | 0 | 0 |", "| Static findings | 0 | 0 | 0 |", "| Total findings | 57 | 50 | -7 |", "loader_windows/loader.c", "Donutloader YARA"} {
+	for _, want := range []string{"**Model-reported mechanism (unverified):** `self-load`", "| High findings | 0 | 0 | 0 |", "| Static findings | 0 | 0 | 0 |", "| Total findings | 57 | 50 | -7 |", "loader_windows/loader.c", "Donutloader YARA"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("summary missing %q:\n%s", want, out)
 		}
@@ -1155,6 +1155,7 @@ func TestReportMapsBaselineFindingsToChanges(t *testing.T) {
 		Mechanism:   "module-stomp",
 		Note:        "self-load the loader",
 		TopFindings: []string{"medium analyzer/private-exec UNSET"},
+		BuildTail:   []string{"pack: 100 bytes base64-encoded into 200 bytes"},
 		Edits: []EditRecord{{
 			Module: "loader_windows", File: "loader.c", Reason: "replace remote injection",
 		}},
@@ -1170,8 +1171,8 @@ func TestReportMapsBaselineFindingsToChanges(t *testing.T) {
 		"Behavior:Win32/Test.A",
 		"not in final top findings",
 		"First absent in cycle 2",
-		"module-stomp",
-		"self-load the loader",
+		"artifact log",
+		"base64-encoded",
 		"loader_windows/loader.c",
 		"New top findings in the final cycle",
 		"private-exec UNSET",
@@ -1179,6 +1180,11 @@ func TestReportMapsBaselineFindingsToChanges(t *testing.T) {
 	} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report missing %q:\n%s", want, report)
+		}
+	}
+	for _, unwanted := range []string{"module-stomp", "self-load the loader"} {
+		if strings.Contains(report, unwanted) {
+			t.Fatalf("report credits the planner hypothesis %q:\n%s", unwanted, report)
 		}
 	}
 	summary := RenderLoopSummary(answer, cycles, nil)
@@ -1402,5 +1408,243 @@ func TestEditSourceRejectsMemfdLoader(t *testing.T) {
 	}
 	if result, err := e.editSourceTool().Call(context.Background(), remove, nil); err != nil || result.IsError {
 		t.Fatalf("removing memfd was rejected: %v %s", err, result.Flatten())
+	}
+}
+
+func TestHygieneSummaryIncludesHighMediumScannerRows(t *testing.T) {
+	findings := []Finding{
+		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "low", Indicator: "low-fragment"},
+		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "high", Indicator: "high-fragment"},
+		{Stage: StageStatic, Tool: "pe-info", Rule: "pe/checksum", Severity: "medium", Indicator: "PE checksum"},
+		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "medium", Indicator: "medium-fragment"},
+		{Stage: StageStatic, Tool: "pe-info", Rule: "pe/baseline", Severity: "high", Indicator: "baseline-row", Signal: "baseline"},
+	}
+	items := hygieneSummary(findings)
+	if len(items) != 3 {
+		t.Fatalf("items = %+v, want stable + high + medium rows", items)
+	}
+	if items[0].Indicator != "PE checksum" {
+		t.Fatalf("first item = %+v, want the stable finding first", items[0])
+	}
+	seen := map[string]bool{}
+	for _, item := range items {
+		seen[item.Indicator] = true
+	}
+	if !seen["high-fragment"] || !seen["medium-fragment"] {
+		t.Fatalf("high/medium scanner rows missing: %+v", items)
+	}
+	if seen["low-fragment"] {
+		t.Fatalf("low scanner row must be omitted: %+v", items)
+	}
+	if seen["baseline-row"] {
+		t.Fatalf("baseline row must be omitted: %+v", items)
+	}
+	stableOnly := hygieneSummaryFor(findings, false)
+	if len(stableOnly) != 1 || stableOnly[0].Indicator != "PE checksum" {
+		t.Fatalf("stable-only hygiene = %+v, want only the deterministic row", stableOnly)
+	}
+}
+
+func TestHasReducibleStaticFindingsIgnoresBaselineAndLow(t *testing.T) {
+	cases := []struct {
+		name     string
+		findings []Finding
+		want     bool
+	}{
+		{"clean", nil, false},
+		{"low only", []Finding{{Stage: StageStatic, Tool: "stringnalyzer", Severity: "low"}}, false},
+		{"medium scanner", []Finding{{Stage: StageStatic, Tool: "stringnalyzer", Severity: "medium"}}, true},
+		{"baseline medium", []Finding{{Stage: StageStatic, Tool: "stringnalyzer", Severity: "medium", Signal: "baseline"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasReducibleStaticFindings(tc.findings); got != tc.want {
+				t.Fatalf("hasReducibleStaticFindings = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNeedsMoreWorkContinuesForStaticScannerRows(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.db.Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
+		VALUES('sha256:static', 'static', 'loader_windows', 'payload_static')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		loopID    string
+		body      string
+		summary   string
+		execution string
+		want      bool
+	}{
+		{
+			loopID:    "loop-static",
+			body:      `{"findings":[{"stage":"static","tool":"stringnalyzer","severity":"medium","indicator":"fragment"},{"stage":"edr","tool":"elastic","severity":"medium","rule":"elastic/process-termination-followed-by-deletion","signal":"baseline"}]}`,
+			execution: executionVerified,
+			want:      true,
+		},
+		{
+			loopID:    "loop-static-only",
+			body:      `{"findings":[{"stage":"static","tool":"stringnalyzer","severity":"medium","indicator":"fragment"}]}`,
+			execution: executionStatic,
+			want:      true,
+		},
+		{
+			loopID:    "loop-active-detection",
+			body:      `{"findings":[{"stage":"static","tool":"stringnalyzer","severity":"medium","indicator":"fragment"}]}`,
+			summary:   `{"detection_medium":1}`,
+			execution: executionVerified,
+			want:      false,
+		},
+		{
+			loopID:    "loop-noise",
+			body:      `{"findings":[{"stage":"static","tool":"stringnalyzer","severity":"low","indicator":"fragment"},{"stage":"edr","tool":"elastic","severity":"medium","rule":"elastic/process-termination-followed-by-deletion","signal":"baseline"}]}`,
+			execution: executionVerified,
+			want:      false,
+		},
+		{
+			loopID:    "loop-blocked",
+			body:      `{"findings":[{"stage":"static","tool":"stringnalyzer","severity":"medium","indicator":"fragment"}]}`,
+			execution: executionBlocked,
+			want:      false,
+		},
+	} {
+		if err := db.SaveFeedback(ctx, FeedbackRecord{
+			LoopID: tc.loopID, Iteration: 1, PayloadID: payloadID, RunID: "run", Body: []byte(tc.body),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		summary := tc.summary
+		if summary == "" {
+			summary = "{}"
+		}
+		e := &evolver{
+			db:         db,
+			last:       &Cycle{LoopID: tc.loopID, Iteration: 1, Execution: tc.execution, Summary: summary},
+			lastAnswer: map[string]any{},
+		}
+		if got := e.needsMoreWork(ctx); got != tc.want {
+			t.Fatalf("%s: needsMoreWork = %v, want %v", tc.loopID, got, tc.want)
+		}
+	}
+}
+
+func TestRunObjectiveIsSingleAndStageAgnostic(t *testing.T) {
+	makeCycle := func(execution string, summary cycleSummary) Cycle {
+		body, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Cycle{Execution: execution, Summary: string(body), Executed: execution == executionVerified}
+	}
+	cases := []struct {
+		name   string
+		cycle  *Cycle
+		want   string
+		absent string
+	}{
+		{
+			name: "no baseline",
+			want: "Establish a verified execution baseline",
+		},
+		{
+			name:  "offline restores execution",
+			cycle: func() *Cycle { c := makeCycle(executionOffline, cycleSummary{}); return &c }(),
+			want:  "Restore execution",
+		},
+		{
+			name: "blocked removes the detection",
+			cycle: func() *Cycle {
+				c := makeCycle(executionBlocked, cycleSummary{TopFindings: []string{"high: elastic/malware-prevention-alert — blocked"}})
+				return &c
+			}(),
+			want:   "Remove the detection that blocked execution",
+			absent: "Reduce the remaining static findings",
+		},
+		{
+			name: "etw-ti detection outranks static",
+			cycle: func() *Cycle {
+				c := makeCycle(executionVerified, cycleSummary{
+					DetectionHigh: 1,
+					HygieneHigh:   1,
+					TopFindings:   []string{"high: telemetry/remote-thread — CreateRemoteThread"},
+					Hygiene:       []hygieneFinding{{Rule: "pe/entropy", Severity: "high", Indicator: ".rdata"}},
+				})
+				return &c
+			}(),
+			want:   "Remove the active detection",
+			absent: "Reduce the remaining static findings",
+		},
+		{
+			name: "static-only loop reduces static",
+			cycle: func() *Cycle {
+				c := makeCycle(executionStatic, cycleSummary{
+					HygieneHigh: 1,
+					Hygiene:     []hygieneFinding{{Rule: "pe/checksum", Severity: "high", Indicator: "bad checksum"}},
+				})
+				return &c
+			}(),
+			want:   "Reduce the remaining static findings",
+			absent: "Remove the active detection",
+		},
+		{
+			name: "stringnalyzer medium remains reducible",
+			cycle: func() *Cycle {
+				c := makeCycle(executionVerified, cycleSummary{
+					// stringnalyzer is context-classified, so the hygiene
+					// counters stay zero while the row remains actionable.
+					Hygiene: []hygieneFinding{{
+						Rule: "stringnalyzer/encoded-url", Tool: "stringnalyzer",
+						Severity: "medium", Indicator: "http://example.invalid/a",
+					}},
+				})
+				return &c
+			}(),
+			want:   "Reduce the remaining static findings",
+			absent: "Stop: no detection",
+		},
+		{
+			name: "clean verified reduces static",
+			cycle: func() *Cycle {
+				c := makeCycle(executionVerified, cycleSummary{
+					HygieneHigh: 1,
+					Hygiene:     []hygieneFinding{{Rule: "pe/checksum", Severity: "high", Indicator: "bad checksum"}},
+				})
+				return &c
+			}(),
+			want:   "Reduce the remaining static findings",
+			absent: "Remove the active detection",
+		},
+		{
+			name:  "clean verified stops",
+			cycle: func() *Cycle { c := makeCycle(executionVerified, cycleSummary{}); return &c }(),
+			want:  "Stop: no detection and no reducible high/medium static finding remains",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &evolver{}
+			if tc.cycle != nil {
+				e.cycles = []Cycle{*tc.cycle}
+			}
+			got := e.runObjective()
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("runObjective = %q, want %q", got, tc.want)
+			}
+			if tc.absent != "" && strings.Contains(got, tc.absent) {
+				t.Fatalf("runObjective = %q, must not mention %q", got, tc.absent)
+			}
+		})
 	}
 }

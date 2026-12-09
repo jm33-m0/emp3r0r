@@ -252,8 +252,8 @@ func TestSummarizeCycleTopFindingsExcludeContext(t *testing.T) {
 	if len(summary.TopFindings) != 1 || !strings.Contains(summary.TopFindings[0], "pe/checksum") {
 		t.Fatalf("top findings = %+v, want only the stable hygiene finding", summary.TopFindings)
 	}
-	if len(summary.Hygiene) != 1 || summary.Hygiene[0].Rule != "pe/checksum" {
-		t.Fatalf("hygiene = %+v", summary.Hygiene)
+	if len(summary.Hygiene) != 2 || summary.Hygiene[0].Rule != "pe/checksum" || summary.Hygiene[1].Indicator != ".rUJzD" {
+		t.Fatalf("hygiene = %+v, want the stable finding then the medium scanner row", summary.Hygiene)
 	}
 }
 
@@ -307,11 +307,12 @@ func TestHygieneSummaryKeepsStableStaticFindings(t *testing.T) {
 		},
 		{Stage: StageStatic, Tool: "pe-info", Severity: "high", Rule: "pe/entropy", Indicator: ".rdata"},
 		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "medium", Indicator: ".rUJzD"},
+		{Stage: StageStatic, Tool: "stringnalyzer", Severity: "low", Indicator: "low-fragment"},
 		{Stage: StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "Defender threat verdict"},
 	}
 	items := hygieneSummary(findings)
-	if len(items) != 2 {
-		t.Fatalf("hygiene items = %+v, want checksum and entropy", items)
+	if len(items) != 3 {
+		t.Fatalf("hygiene items = %+v, want checksum, entropy, and the medium scanner row", items)
 	}
 	if items[0].Rule != "pe/checksum" || items[0].Source != "build.sh:12" {
 		t.Fatalf("checksum item = %+v", items[0])
@@ -319,9 +320,12 @@ func TestHygieneSummaryKeepsStableStaticFindings(t *testing.T) {
 	if items[1].Rule != "pe/entropy" || items[1].Indicator != ".rdata" {
 		t.Fatalf("entropy item = %+v", items[1])
 	}
+	if items[2].Indicator != ".rUJzD" {
+		t.Fatalf("medium scanner item = %+v", items[2])
+	}
 	for _, item := range items {
-		if item.Indicator == ".rUJzD" {
-			t.Fatalf("stringnalyzer indicator entered the stable backlog: %+v", items)
+		if item.Indicator == "low-fragment" {
+			t.Fatalf("low scanner fragment entered the backlog: %+v", items)
 		}
 	}
 	if line := formatHygiene(items[0]); !strings.Contains(line, "pe/checksum") || !strings.Contains(line, "build.sh:12") {

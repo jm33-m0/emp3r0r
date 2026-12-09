@@ -295,7 +295,7 @@ func readOnlyToolNames() []string {
 	return []string{
 		"SourceList", "SourceRead", "SourceSearch", "TelemetryQuery",
 		"InspectFeedback", "Payloads", "ComparePayloads", "GitHistory",
-		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList",
+		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList", "ElasticRuleSearch", "SignatureLocate", "SignatureDivide",
 		"AgentStatus",
 	}
 }

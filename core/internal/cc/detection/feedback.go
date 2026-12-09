@@ -84,6 +84,9 @@ const (
 // build-random context. The regression gate and top-finding view use this
 // split; the raw high/medium totals remain available for reporting.
 func classifyFinding(finding Finding) findingClass {
+	if finding.Signal == "noise" || finding.Signal == "baseline" {
+		return findingContext
+	}
 	switch finding.Stage {
 	case StageDynamic, StageEDR:
 		return findingDetection
@@ -317,16 +320,37 @@ func sortFindings(findings []Finding) {
 	})
 }
 
+// isEDRDetection reports whether a finding carries an endpoint detection. The
+// score/verdict is the real-world result, so it outranks static hygiene and is
+// actionable even without a literal source match.
+func isEDRDetection(finding Finding) bool {
+	if finding.Stage == StageEDR {
+		return true
+	}
+	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	for _, prefix := range []string{"elastic/", "edr/", "telemetry/elastic/", "telemetry/edr/"} {
+		if strings.HasPrefix(rule, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // findingPriority is the host's ranking of what to work on first. It is fixed
-// policy, not the model's choice: a real verdict outranks an attributed
-// behavior, which outranks a source-mapped static finding, which outranks an
-// unattributed analyzer summary. `priorityBrief` names the order for the
-// planner so it can see the ranking the list is sorted by.
+// policy, not the model's choice: a high or critical EDR verdict outranks a
+// Defender verdict, which outranks an attributed behavior, which outranks a
+// source-mapped static finding, which outranks an unattributed analyzer
+// summary. `priorityBrief` names the order for the planner so it can see the
+// ranking the list is sorted by.
 func findingPriority(finding Finding) int {
 	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
 	switch {
+	case isEDRDetection(finding) && (finding.Severity == "critical" || finding.Severity == "high" || finding.Signal == "verdict"):
+		return 6
 	case rule == "defender/verdict" || finding.Signal == "verdict":
 		return 5
+	case isEDRDetection(finding):
+		return 4
 	case finding.Severity == "critical" || finding.Severity == "high":
 		return 4
 	case finding.Owner != "":
@@ -341,12 +365,21 @@ func findingPriority(finding Finding) int {
 	return 1
 }
 
-// priorityBrief is the fixed ranking the finding list is sorted by.
-func priorityBrief() string {
-	return "Finding priority (fixed, highest first): 1) a real Defender verdict; " +
-		"2) a high or critical detection; 3) a medium finding the host can act on (attributed region owner, " +
-		"actionable telemetry rule, or source mapping); 4) any other medium with a source location; " +
-		"5) unattributed analyzer text; 0) analyzer result summaries, which only report that an analyzer ran."
+// priorityBrief is the fixed ranking the finding list is sorted by. EDR is
+// named only when the loop selects that stage; otherwise the ranking would
+// claim a signal the sandbox never produces.
+func priorityBrief(edr bool) string {
+	if !edr {
+		return "Finding priority (fixed, highest first): 1) a real Defender verdict; " +
+			"2) a high or critical detection; 3) a medium finding the host can act on (attributed region owner, " +
+			"actionable telemetry rule, or source mapping); 4) any other medium with a source location; " +
+			"5) unattributed analyzer text; 0) analyzer result summaries, which only report that an analyzer ran."
+	}
+	return "Finding priority (fixed, highest first): 1) a high or critical EDR alert, the real-world endpoint verdict; " +
+		"2) a real Defender verdict; 3) a high or critical detection; 4) a medium EDR alert or a medium finding the host can act on (attributed region owner, " +
+		"actionable telemetry rule, or source mapping); 5) any other medium with a source location; " +
+		"6) unattributed analyzer text; 0) analyzer result summaries, which only report that an analyzer ran. " +
+		"The sandbox harness terminating and deleting its own sample is baseline cleanup, not a payload detection; do not plan for it."
 }
 
 // telemetrySourceHint points a RedEdr behavioral finding at the loader API

@@ -74,7 +74,7 @@ Pass `artifact` to select an older build; omit it to use the newest.
 
 `dynamic` and `edr` require `approve_execution=true`. Without it the stage is
 skipped and reported as pending. `edr_profile` narrows the run to one profile;
-omit it to run every configured profile.
+omit it to run every configured profile. The autonomous loop composes its prompts, execution gate, and finding priority from the selected stages: without `edr` it omits the endpoint score, blocked state, and EDR policy; with `edr` plus `static` or `dynamic`, the EDR verdict outranks static hygiene. Each worker brief starts with one Objective derived from the last cycle: restore execution, remove the active detection (EDR, Defender, ETW-TI, or a dynamic analyzer), or reduce static findings after a clean result. A detection objective is exclusive while it remains.
 
 ## Feedback
 
@@ -164,12 +164,11 @@ The loop then runs:
    health signal. Denials and dispatches
    are written to the operator audit log;
 7. after every dynamic cycle, check the cycle's generated agent with
-   `AgentStatus` and record `execution=verified|offline|unverified`, the online
+   `AgentStatus` and record `execution=verified|offline|blocked|unverified`, the online
    flag, and the trace's network-event count in `loop_cycles` and the cycle
    summary. The host polls the C2 while the payload runs and latches the first
    check-in, so a beacon that checks in and exits before the post-run poll is
-   still `verified`. An offline cycle consumes the budget but is not a
-   comparable detection result: it does not count as progress. The host
+   still `verified`. An EDR profile that reports `blocked_by_av`, `exec_status=virus|killed_by_edr`, or a high/critical malware-prevention alert with no check-in sets `execution=blocked` immediately: the payload was stopped or flagged before it could check in, so the cycle is a detection result, not an execution failure. Its findings stand, the guest debugger does not run for it, and the endpoint score is the primary gate: a blocked cycle that raises the score above the best score is a regression and the host restores the best-scoring source, while a lower score is progress even if a static finding remains. A blocked cycle after a verified payload restores the last executing baseline; a check-in is stronger proof than a lower blocked score. The source is otherwise kept. A blocked or static-only cycle spends the detection-attempt budget like a verified cycle. An offline cycle consumes a cycle budget slot but is not a comparable detection result: it does not spend the attempt budget or count as progress. The host
    restores the editable source and active shellcode to the last clean
    verified baseline. `--debugger-policy cycle` adds a guest pass after every
    non-executing cycle; `final` (the default) reserves one pass for the stop
@@ -309,7 +308,7 @@ otherwise. `BuildShellcode`:
 - makes the artifact the shellcode for every later cycle;
 - persists the producer's non-path options for the active producer, so an automatic agent rotation rebuilds the same wrapper instead of the module defaults.
 
-`Pipeline` reports the resolved stages — beacon runtime/kind/source, the active producer and the input kind it accepts, the loader, the carrier, which stages are editable, and the next legal call — so the model does not guess a default or an argument the host can fill. `BuildLoader` rebuilds the loader with the active shellcode and returns the carrier without detonating it, which catches a loader-side build failure before the cycle spends a budget.
+`Pipeline` reports the current run objective, the resolved stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the loader, the carrier, which stages are editable, and the next legal call — so the model does not guess a default or an argument the host can fill. `BuildLoader` rebuilds the loader with the active shellcode and returns the carrier without detonating it, which catches a loader-side build failure before the cycle spends a budget.
 
 `crystal_pack` declares `link_options`, a space-separated list of Crystal Palace BTF transforms (`+optimize`, `+disco`, `+gofirst`, `+mutate`, `+shatter`, `+blockparty`, `+regdance`, `+relax`, `+unwind`). `build.sh` copies both specs into a temporary tree and inserts the selected options before each export, so the inner PICO and the outer loader both receive the linker's transforms without editing `loader.spec` or `pico.spec`. The Makefile and `common.mk` compile flags are correctness fixes and are not an evasion surface.
 
@@ -371,7 +370,18 @@ console it runs as a child process and streams its output to the output pane,
 so the prompt stays responsive; the direct CLI form still waits for the refresh
 to finish.
 
-`--inject` and `--process` seed the initial build options. The editor can change any declared loader build option at runtime with `BuildOptions`, and an empty value leaves the module's own default in control. `--iterations` defaults to 3, `--mechanism-attempts` to 4, and `--prediction-attempts` to 3; the role turn flags default to 24 for the planner and debugger and 60 for the editor. An explicit value is used as-is, and the cycle budget is shown in every worker brief and in every `DetectionCycle` result.
+### Elastic prebuilt rule cache
+
+`detect_loop elastic-rules-sync` downloads two public Elastic sources into `<store>/elastic_rules.db`, an FTS5 SQLite cache: the `security_detection_engine` SIEM package from the Elastic package registry, and the Endpoint `protections-artifacts` repository (`behavior/rules` EQL prevention rules, `yara/rules` signatures, and the ransomware protection artifact). For each SIEM `rule_id` it stores the newest version in the package. Both sources are licensed under the Elastic License 2.0; only the cache is written locally, and rules are not bundled with emp3r0r. The loop opens the cache only when the `edr` stage is selected. `ElasticRuleSearch` takes an alert's `rule_id`, title, process, image, API, or MITRE technique and returns the rule kind (`siem`, `behavior`, `yara`, or `ransomware`), source, name, severity, description, query, tags, and threat metadata, so an EDR alert can be traced to the behavior Elastic matches. The tool describes the rule, not the opaque endpoint malware-classification score; the score remains the primary EDR signal. For a `yara` hit, `SignatureLocate` scans the current payload for the rule's literal, hex, and regex strings and returns absolute offsets. Use its `offset`/`length` range to divide the sample and localize a static signature; a YARA match is a static signature candidate, not proof that `endpointpe-v4-model` fired. When no cached YARA rule matches, `SignatureDivide` splits the payload and runs the sandbox static analyzers on each part; the flagged range localizes an unknown static signature. If every part is clean, the verdict is whole-PE/ML or the signature spans a chunk boundary.
+
+```bash
+emp3r0r detect_loop elastic-rules-sync
+emp3r0r detect_loop elastic-rules-sync --version 9.6.4
+```
+
+The cache defaults to the same detection store as `knowledge.db`. A missing or empty cache disables `ElasticRuleSearch`, logs a warning, and shows the same warning in every worker brief with the sync command; it does not fail the loop.
+
+`--inject` and `--process` seed the initial build options. The editor can change any declared loader build option at runtime with `BuildOptions`, and an empty value leaves the module's own default in control. `--iterations` defaults to 3, `--mechanism-attempts` to 4, and `--prediction-attempts` to 3; the role turn flags default to 24 for the planner and debugger and 60 for the editor. An explicit value is used as-is, and the cycle budget is shown in every worker brief and in every `DetectionCycle` result. `--mechanism-attempts` and `--prediction-attempts` count verified, blocked, and static-only detection attempts; offline and other execution repairs do not spend an attempt.
 
 The loop writes one log file under `<workspace>/detection/` and opens a
 separate tmux window tailing it; `emp3r0r.log` is untouched. When verification

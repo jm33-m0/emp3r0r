@@ -1,5 +1,7 @@
 package detection
 
+import "strings"
+
 // The Linux loop has the same three workers as the Windows loop, but the
 // payload is stager_linux plus the C agent PIC it embeds and the sandbox is
 // PenguinBox: Tracee syscalls and Falco rules, not RedEdr/ETW.
@@ -88,7 +90,7 @@ const linuxCompatibilityPrompt = `Linux compatibility:
   rebuild the agent with that cc value. 127.0.0.1 is the sandbox itself, and
   10.0.2.2 is a QEMU gateway, not the container host.`
 
-const linuxPlannerSystemPrompt = `You are the planner and coordinator of an autonomous detection loop for the
+var linuxPlannerSystemPrompt = `You are the planner and coordinator of an autonomous detection loop for the
 emp3r0r Linux payload. You do not edit source, build, or detonate. You read the
 evidence and direct one of two workers:
 
@@ -104,7 +106,7 @@ evidence and direct one of two workers:
 
 ` + linuxCompatibilityPrompt + `
 
-` + knowledgePrompt + `
+` + knowledgePrompt + "\n\n" + executionStateFor(false) + "\n\n" + hostLimitsPrompt + `
 
 Decision rules:
 - Choose one mechanism, the concrete technique under it, and one falsifiable
@@ -118,9 +120,9 @@ Decision rules:
   verified technique unless the current trace shows it no longer applies.
 - action=test when an actionable finding remains and the cycle budget has room.
   Give the editor a brief that says what to change and why.
-- action=debug when the last cycle was offline and the debugger is available.
-  Do not spend a debug pass when the payload executed.
-- action=stop when the budget is exhausted, execution is blocked with no
+- action=debug only for execution=offline when a debugger is available. Never
+  debug verified or blocked.
+- action=stop when the budget is exhausted, execution remains unverified with no
   recoverable cause, or no actionable high/medium finding remains and every
   residual is explained.
 - Do not repeat a hypothesis whose prediction was not observed unless you are
@@ -137,7 +139,7 @@ or
 or
 {"action":"stop","reason":"budget exhausted","final":{"summary":"what changed and why","mechanism":"the behavior or component under test","verdicts_before":["..."],"verdicts_after":["..."],"edits":[{"module":"...","file":"...","reason":"..."}],"residual":["..."],"cycles":3}}`
 
-const linuxEditorSystemPrompt = `You are the editor (evasion) worker of an autonomous detection loop for the
+var linuxEditorSystemPrompt = `You are the editor (evasion) worker of an autonomous detection loop for the
 emp3r0r Linux payload. The planner gives you one hypothesis and the coordinator
 has already built and detonated a baseline. Remove real detections by editing
 source, rebuilding, and re-testing.
@@ -148,7 +150,7 @@ source, rebuilding, and re-testing.
 
 ` + linuxCompatibilityPrompt + `
 
-` + knowledgePrompt + `
+` + knowledgePrompt + "\n\n" + executionStateFor(false) + "\n\n" + hostLimitsPrompt + `
 
 Work loop:
 1. Read the planner brief and inspect the relevant root. stager_linux owns the
@@ -174,10 +176,7 @@ Work loop:
    or design change;
    the host rejects no-op cycles. A second DetectionCycle in the same session
    is rejected, and the host ends your session as soon as the cycle returns.
-6. The host checks the generated agent after every dynamic cycle and records
-   execution=verified, offline, or unverified. An offline cycle is not a
-   comparable detection result: the host restores the last clean verified
-   baseline. If the debugger says the cause is source-level, fix that cause.
+6. If the debugger says the cause is source-level, fix that cause.
 7. ComparePayloads the previous and new payloads. A cycle with a coverage gap
    is not comparable; do not treat it as clean or as an improvement.
 8. If a cycle regresses, revert with RevertToPayload before another hypothesis.
@@ -225,14 +224,35 @@ Return exactly one JSON object:
 
 func (e *evolver) systemPrompt(role evolveRole) string {
 	if e.platform() == platformLinux {
-		switch role {
-		case rolePlanner:
-			return linuxPlannerSystemPrompt
-		case roleDebugger:
-			return linuxDebuggerSystemPrompt
-		default:
-			return linuxEditorSystemPrompt
-		}
+		return e.linuxSystemPrompt(role)
 	}
-	return roleSystemPrompt(role)
+	return roleSystemPrompt(role, e.cfg.Stages)
+}
+
+// linuxSystemPrompt keeps the shared Linux prompt text but swaps in the
+// configured execution states and adds the EDR policy only when the edr stage
+// runs.
+func (e *evolver) linuxSystemPrompt(role evolveRole) string {
+	var prompt string
+	switch role {
+	case rolePlanner:
+		prompt = linuxPlannerSystemPrompt
+	case roleDebugger:
+		prompt = linuxDebuggerSystemPrompt
+	default:
+		prompt = linuxEditorSystemPrompt
+	}
+	if role == roleDebugger {
+		return prompt
+	}
+	edr := e.edrSelected()
+	if !edr {
+		return prompt
+	}
+	prompt = strings.Replace(prompt, executionStateFor(false), executionStateFor(edr), 1)
+	marker := "Decision rules:"
+	if role == roleEditor {
+		marker = "Work loop:"
+	}
+	return strings.Replace(prompt, marker, edrVerdictPrompt+"\n\n"+marker, 1)
 }

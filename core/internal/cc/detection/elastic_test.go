@@ -51,9 +51,81 @@ const elasticAlertFixture = `{
         "command_line": "C:\\Whiskers\\Whiskers.exe"
       },
       "user": {"name": "litterbox", "domain": "LITTERB-AT109DE"}
+    },
+    "raw": {
+      "file": {
+        "Ext": {
+          "malware_classification": {
+            "identifier": "endpointpe-v4-model",
+            "score": 0.9792921543121338,
+            "threshold": 0.58,
+            "version": "4.0.73000"
+          },
+          "quarantine_message": "Not found"
+        }
+      }
     }
   }]
 }`
+
+func TestEDRMalwareVerdict(t *testing.T) {
+	model, score, threshold := edrMalwareVerdict([]StageResult{{
+		Kind: StageEDR, Tool: "elastic", Status: "completed",
+		Raw: json.RawMessage(elasticAlertFixture),
+	}})
+	if model != "endpointpe-v4-model" {
+		t.Fatalf("model = %q", model)
+	}
+	if score != 0.9792921543121338 || threshold != 0.58 {
+		t.Fatalf("score/threshold = %v/%v", score, threshold)
+	}
+	if model, _, _ := edrMalwareVerdict([]StageResult{{Kind: StageEDR, Status: "error", Raw: json.RawMessage(elasticAlertFixture)}}); model != "" {
+		t.Fatalf("an errored EDR stage produced a verdict: %q", model)
+	}
+}
+
+func TestEDRBlockedExecution(t *testing.T) {
+	blocked, reason := edrBlockedExecution([]StageResult{{
+		Kind: StageEDR, Tool: "elastic", Status: "completed",
+		Raw: json.RawMessage(elasticAlertFixture),
+	}})
+	if !blocked || !strings.Contains(reason, "Antivirus blocked spawn") {
+		t.Fatalf("blocked=%v reason=%q", blocked, reason)
+	}
+
+	unblocked := json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"ok"},"summary":{"blocked_by_av":false}}`)
+	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: StageEDR, Tool: "elastic", Status: "completed", Raw: unblocked}}); blocked {
+		t.Fatal("a completed run was reported as blocked")
+	}
+	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: StageEDR, Tool: "elastic", Status: "error", Raw: json.RawMessage(elasticAlertFixture)}}); blocked {
+		t.Fatal("an EDR stage error was reported as a block")
+	}
+}
+
+func TestEDRDetectionFromHighAlert(t *testing.T) {
+	raw := json.RawMessage(`{
+  "profile": "elastic",
+  "status": "completed",
+  "execution": {"exec_status": "ok"},
+  "summary": {"total_alerts": 1, "high_severity_alerts": 1, "blocked_by_av": false},
+  "alerts": [{
+    "severity": "high",
+    "title": "Malware Prevention Alert",
+    "details": {"event_code": "malicious_file", "risk_score": 95, "reason": "Malware Prevention Alert"}
+  }]
+}`)
+	stages := []StageResult{{Kind: StageEDR, Tool: "elastic", Status: "completed", Raw: raw}}
+	if blocked, _ := edrBlockedExecution(stages); blocked {
+		t.Fatal("an alert-only result was reported as a harness-blocked spawn")
+	}
+	detected, reason := edrDetection(stages)
+	if !detected || !strings.Contains(reason, "Malware Prevention Alert") {
+		t.Fatalf("detected=%v reason=%q", detected, reason)
+	}
+	if detected, _ := edrDetection([]StageResult{{Kind: StageEDR, Tool: "elastic", Status: "error", Raw: raw}}); detected {
+		t.Fatal("an errored EDR stage produced a detection")
+	}
+}
 
 func TestElasticAlertsKeepTheirOwnEvidence(t *testing.T) {
 	findings := parseEDRResults("elastic", json.RawMessage(elasticAlertFixture))
@@ -81,6 +153,7 @@ func TestElasticAlertsKeepTheirOwnEvidence(t *testing.T) {
 		"process=4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
 		"parent=Whiskers.exe",
 		"host=LITTERB-AT109DE",
+		"ml=endpointpe-v4-model score=0.979 threshold=0.580",
 	} {
 		if !strings.Contains(alert.Detail, want) {
 			t.Fatalf("detail %q misses %q", alert.Detail, want)
@@ -286,5 +359,43 @@ func TestElasticHugeIntegersStillParse(t *testing.T) {
 		if !strings.Contains(findings[0].Detail, want) {
 			t.Fatalf("detail %q misses %q", findings[0].Detail, want)
 		}
+	}
+}
+
+func TestElasticHarnessCleanupIsBaseline(t *testing.T) {
+	raw := json.RawMessage(`{
+  "profile": "elastic",
+  "status": "completed",
+  "execution": {"exec_status": "killed"},
+  "summary": {"total_alerts": 1, "high_severity_alerts": 0, "blocked_by_av": false},
+  "alerts": [{
+    "severity": "medium",
+    "title": "Process Termination followed by Deletion",
+    "details": {
+      "event_action": ["deletion"],
+      "event_category": ["file"],
+      "risk_score": 47,
+      "process": {"name": "Whiskers.exe", "pid": 4648},
+      "parent": {"name": "svchost.exe", "pid": 1172},
+      "file": {"name": "sample.exe", "path": "C:\\Whiskers\\samples\\sample.exe"}
+    }
+  }]
+}`)
+	findings := parseEDRResults("elastic", raw)
+	if len(findings) != 1 {
+		t.Fatalf("findings = %+v, want the cleanup alert", findings)
+	}
+	cleanup := findings[0]
+	if cleanup.Rule != "elastic/process-termination-followed-by-deletion" {
+		t.Fatalf("rule = %q", cleanup.Rule)
+	}
+	if cleanup.Signal != "baseline" {
+		t.Fatalf("signal = %q, want baseline", cleanup.Signal)
+	}
+	if class := classifyFinding(cleanup); class != findingContext {
+		t.Fatalf("class = %v, want context", class)
+	}
+	if actionableFinding(cleanup) {
+		t.Fatal("harness cleanup must not be actionable")
 	}
 }

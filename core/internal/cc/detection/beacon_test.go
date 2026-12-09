@@ -33,6 +33,33 @@ func writeCBeaconTree(t *testing.T) string {
 	return dir
 }
 
+func TestLabBeaconTimingFitsCaptureWindow(t *testing.T) {
+	interval, jitter, err := labBeaconTiming(AgentBuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interval != labPollInterval || jitter != labPollJitter {
+		t.Fatalf("default timing = %d/%d, want %d/%d", interval, jitter, labPollInterval, labPollJitter)
+	}
+	if initial := interval * jitter / 100; initial > labMaxInitialDelay {
+		t.Fatalf("default initial delay = %ds, want <= %ds", initial, labMaxInitialDelay)
+	}
+
+	interval, jitter, err = labBeaconTiming(AgentBuildOptions{PollInterval: 5, Jitter: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interval != 5 || jitter != 20 {
+		t.Fatalf("override timing = %d/%d, want 5/20", interval, jitter)
+	}
+	if _, _, err := labBeaconTiming(AgentBuildOptions{PollInterval: 60, Jitter: 50}); err == nil {
+		t.Fatal("a fleet timing profile was accepted for a lab build")
+	}
+	if _, _, err := labBeaconTiming(AgentBuildOptions{Jitter: 200}); err == nil {
+		t.Fatal("an out-of-range jitter was accepted")
+	}
+}
+
 func TestResolveBeaconDetectsRuntimeAndKind(t *testing.T) {
 	cTree := writeCBeaconTree(t)
 	plan, err := ResolveBeacon("windows", "", "", cTree, "")
@@ -96,8 +123,9 @@ func TestPipelineToolReportsNextCall(t *testing.T) {
 		t.Fatalf("pipeline error: %s", result.Flatten())
 	}
 	var out struct {
-		Next   map[string]any `json:"next"`
-		Beacon map[string]any `json:"beacon"`
+		Next      map[string]any `json:"next"`
+		Beacon    map[string]any `json:"beacon"`
+		Objective string         `json:"objective"`
 	}
 	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
 		t.Fatal(err)
@@ -107,6 +135,9 @@ func TestPipelineToolReportsNextCall(t *testing.T) {
 	}
 	if out.Beacon["kind"] != "dll" || out.Beacon["runtime"] != "go" {
 		t.Fatalf("beacon = %v", out.Beacon)
+	}
+	if out.Objective == "" {
+		t.Fatal("pipeline report has no current objective")
 	}
 
 	e.agentArtifact = "/tmp/beacon.dll"
