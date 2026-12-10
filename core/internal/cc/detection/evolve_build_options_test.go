@@ -221,6 +221,34 @@ func TestDetonationArtifactPathIsShortAndUnique(t *testing.T) {
 	}
 }
 
+func TestRoundBuildsNameArtifactsAfterTheirSource(t *testing.T) {
+	e := newBuildOptionTestEvolver(t)
+	e.cfg.LoopID = "loop-20261210-102314"
+	first := e.payloadBuildFlagsFor("agent.bin", 2, "r1-c0")
+	second := e.payloadBuildFlagsFor("agent.bin", 2, "r1-c1")
+	if first["output"] == second["output"] {
+		t.Fatalf("two candidates in one round share artifact path %q", first["output"])
+	}
+	if first["output"] == e.payloadBuildFlags("agent.bin", 2)["output"] {
+		t.Fatal("a round candidate reused the cycle artifact path")
+	}
+	// A long identity must be folded, not clipped into a shared prefix.
+	longA := e.payloadBuildFlagsFor("agent.bin", 2, strings.Repeat("a", 40))["output"]
+	longB := e.payloadBuildFlagsFor("agent.bin", 2, strings.Repeat("a", 39)+"b")["output"]
+	if longA == longB {
+		t.Fatalf("long candidate identities collapsed onto %q", longA)
+	}
+	for _, path := range []string{first["output"], second["output"], longA, longB} {
+		base := filepath.Base(path)
+		if !strings.Contains(base, "-2-") {
+			t.Fatalf("round artifact %q does not carry the iteration and source", base)
+		}
+		if len(base) > artifactNameLimit {
+			t.Fatalf("round artifact name %q exceeds the %d-byte budget", base, artifactNameLimit)
+		}
+	}
+}
+
 func TestProducerOptionsPersistForNextBuild(t *testing.T) {
 	producerDir := t.TempDir()
 	config := `[{"name":"donut","build":"true","is_local":true,"parameters":[

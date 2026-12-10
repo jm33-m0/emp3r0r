@@ -106,7 +106,9 @@ var methodologyEntries = []methodologyEntry{
 			"Change the container or encoding in the component that embeds the blob; do not edit an unrelated producer.",
 			"Prefer moving the blob to an overlay, resource, or separate section over padding.",
 			"If encoding, account for size and entropy: base64 is about 6 bits/byte and grows 33%; hex is about 4 bits/byte and doubles size. Include the decoder in the same change.",
-			"Encoding layout (line wrapping, padding, line endings) is part of the artifact shape; test another layout if the first does not move the endpoint score.",
+			"Never embed the encoded blob as one long line. Break the encoded text into lines, or interleave random zero bytes and strip them in the loader; a single-line base64 blob is a packer tell.",
+			"Encoding layout (line wrapping, padding, line endings) is part of the artifact shape; test another layout if the first does not change the detection result.",
+			"Query LoopMemory for the exact measured layout of this rule before writing a new encoder, and reuse the best-scoring variant instead of re-deriving it.",
 			"Compress before encrypting if size matters; encrypted-compressed data is still high entropy.",
 			"Run a verified cycle after the change: the loader must decode the new container and the expected agent must check in.",
 		},
@@ -180,7 +182,7 @@ var methodologyEntries = []methodologyEntry{
 		Steps: []string{
 			"Read the build log tail; fix the named compiler, linker, or tool, not an unrelated source file.",
 			"Do not change the module contract or delete required resources to silence a build error.",
-			"Rebuild and confirm the expected artifact path exists before calling DetectionCycle.",
+			"Rebuild and confirm the expected artifact path exists before calling RoundEvaluate.",
 		},
 		Constraints: []string{
 			"A build failure is not a detection result and does not consume a cycle.",
@@ -303,6 +305,22 @@ var methodologyEntries = []methodologyEntry{
 			"Finding counts are comparable only between verified cycles.",
 		},
 		Verification: "a verified baseline exists and its source/shellcode are the active ones",
+	},
+	{
+		ID:       "pe-subsystem-identity",
+		Title:    "PE subsystem is identity, not an evasion lever",
+		Tags:     []string{"pe", "subsystem", "gui", "console", "cui", "pe-header", "identity", "elastic"},
+		Scenario: "A Windows PE carrier can declare the GUI (2) or console (3) subsystem. A worker may flip it as a cheap file-shape change, but the endpoint classifier does not consistently reward either value.",
+		Steps: []string{
+			"Read the subsystem from the Optional Header and keep the entry point consistent with it; flipping the field alone does not change execution, so execution does not validate the change.",
+			"Compare the endpoint classifier score of the two builds directly; a missing console window or a lower static count is not evidence of a lower score.",
+			"When the module manifest declares preflight.pe.subsystem, satisfy it; the host stops the cycle when the built image does not match.",
+		},
+		Constraints: []string{
+			"In the local Elastic lab (endpointpe-v4-model 4.0.73000), three controlled pairs were measured: console 3 at 0.690 vs GUI 2 at 0.849, both at 0.942, and console 3 at 0.6905 vs GUI 2 at 0.6905. GUI was never lower; two pairs were identical.",
+			"Do not spend a cycle on the subsystem alone, and do not combine the flip with another identity edit before the score comparison.",
+		},
+		Verification: "the built image reports the intended subsystem and its endpoint score is compared with the previous carrier",
 	},
 }
 

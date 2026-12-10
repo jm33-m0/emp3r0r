@@ -3,9 +3,12 @@ package detection
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
@@ -65,39 +68,147 @@ func (p ProducerConfig) WrapFlags(input, output string, supplied map[string]stri
 	return flags
 }
 
-// ProducerShellcodeExt is the artifact suffix the producer writes.
-func ProducerShellcodeExt(producer string) string {
-	if strings.EqualFold(strings.TrimSpace(producer), "crystal_pack") {
-		return "pico.bin"
+// WrapWithProducer builds one producer module over an input artifact and
+// returns the generated shellcode path plus the build log. The producer's own
+// manifest decides the input option, its declared defaults fill the rest, and
+// nothing about the producer is hardcoded here.
+func WrapWithProducer(producerDirs map[string]string, producer, input, output string, options map[string]string) (string, string, error) {
+	config, err := LoadProducer(producerDirs, producer)
+	if err != nil {
+		return "", "", err
+	}
+	flags := config.WrapFlags(input, output, options)
+	for name, opt := range config.Options {
+		if opt == nil || flags[name] != "" || name == config.InputName || name == "output" {
+			continue
+		}
+		if opt.Val != "" {
+			flags[name] = opt.Val
+		}
+	}
+	buildLog, err := modules.BuildLocalModuleAt(config.Dir, config.Name, flags)
+	if err != nil {
+		return "", buildLog, fmt.Errorf("%s: %w", config.Name, err)
+	}
+	payloads := ParseGeneratedPayloads(buildLog)
+	if len(payloads) == 0 {
+		return "", buildLog, fmt.Errorf("%s did not report a generated payload", config.Name)
+	}
+	return payloads[len(payloads)-1].Path, buildLog, nil
+}
+
+// ProducerAccepts reports whether a producer manifest declares a beacon kind.
+func ProducerAccepts(producerDirs map[string]string, producer, kind string) bool {
+	dir := strings.TrimSpace(producerDirs[strings.ToLower(strings.TrimSpace(producer))])
+	if dir == "" {
+		return false
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return false
+	}
+	for _, mod := range configs {
+		if mod == nil || !strings.EqualFold(mod.Name, producer) {
+			continue
+		}
+		for _, accepted := range mod.BeaconKinds {
+			if strings.EqualFold(strings.TrimSpace(accepted), kind) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ProducerAvailable reports whether the files and tools a producer manifest
+// requires are present.
+func ProducerAvailable(dir string) bool {
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return false
+	}
+	for _, mod := range configs {
+		if mod == nil || !mod.Producer {
+			continue
+		}
+		for _, rel := range mod.RequiresFiles {
+			if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil || !info.Mode().IsRegular() {
+				return false
+			}
+		}
+		for _, tool := range mod.RequiresTools {
+			if _, err := exec.LookPath(tool); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// ProducerNames returns the sorted names of a configured producer map.
+func ProducerNames(dirs map[string]string) []string { return producerNames(dirs) }
+
+// producerNames returns the sorted names of a configured producer map.
+func producerNames(dirs map[string]string) []string {
+	names := make([]string, 0, len(dirs))
+	for name := range dirs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ProducerShellcodeExt returns the artifact suffix the producer module in dir
+// declares. A producer that does not declare one writes a plain ".bin".
+func ProducerShellcodeExt(producerDir string) string {
+	configs, err := modconfig.ReadConfigs(filepath.Join(producerDir, "config.json"))
+	if err != nil {
+		return "bin"
+	}
+	for _, mod := range configs {
+		if mod != nil && strings.TrimSpace(mod.ShellcodeExt) != "" {
+			return strings.TrimPrefix(strings.TrimSpace(mod.ShellcodeExt), ".")
+		}
 	}
 	return "bin"
 }
 
-// ResolveProducerDirs validates the producer set for one platform. Linux has a
-// single shipped producer; Windows accepts the installed modules and explicit
-// source directories.
+// ResolveProducerDirs validates the producer set for one platform. The
+// platform's installed producer modules are the allowed set; a Linux loop
+// accepts only its shipped set, while Windows accepts installed names and
+// explicit source directories.
 func ResolveProducerDirs(platform, moduleDir string, requested map[string]string) (map[string]string, error) {
 	if platform == platformLinux {
-		malasadaDir := LinuxProducerDir(moduleDir)
-		for name, dir := range requested {
-			name = strings.ToLower(strings.TrimSpace(name))
-			if name != "malasada" {
-				return nil, fmt.Errorf("producer %q is not supported for stager_linux; use the shipped malasada module", name)
-			}
-			if malasadaDir == "" {
-				return nil, fmt.Errorf("stager_linux requires the shipped malasada producer")
-			}
-			if !strings.EqualFold(filepath.Clean(strings.TrimSpace(dir)), filepath.Clean(malasadaDir)) {
-				return nil, fmt.Errorf("malasada is shipped with emp3r0r; remove the custom producer path")
+		allowed := producerDirsForPlatform(platformLinux)
+		if len(allowed) == 0 {
+			if dir := ProducerForPlatform(platformLinux, moduleDir); dir != "" {
+				allowed = map[string]string{filepath.Base(dir): dir}
 			}
 		}
-		if malasadaDir == "" {
+		if len(allowed) == 0 {
 			return nil, nil
 		}
-		return map[string]string{"malasada": malasadaDir}, nil
+		selected := map[string]string{}
+		for name, dir := range requested {
+			name = strings.ToLower(strings.TrimSpace(name))
+			expected, ok := allowed[name]
+			if !ok {
+				return nil, fmt.Errorf("producer %q is not available for this platform; installed: %s",
+					name, strings.Join(producerNames(allowed), ", "))
+			}
+			if !strings.EqualFold(filepath.Clean(strings.TrimSpace(dir)), filepath.Clean(expected)) {
+				return nil, fmt.Errorf("%s is installed with the operator kit; remove the custom producer path", name)
+			}
+			selected[name] = expected
+		}
+		if len(selected) == 0 {
+			return allowed, nil
+		}
+		return selected, nil
 	}
 	if len(requested) == 0 {
-		return DefaultProducerDirs(), nil
+		return DefaultProducerDirs(platformWindows), nil
 	}
 	producers := make(map[string]string, len(requested))
 	for name, dir := range requested {

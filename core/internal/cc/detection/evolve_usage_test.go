@@ -107,7 +107,7 @@ func TestProgressSummaryIncludesCost(t *testing.T) {
 	line := e.progressSummary()
 	for _, want := range []string{
 		"in=1000000", "out=100000", "cache_read=10000", "cache_write=2000",
-		"cost=$4.50", "cycles=0/3",
+		"cost=$4.50", "rounds=0/3",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("progress line missing %q: %s", want, line)

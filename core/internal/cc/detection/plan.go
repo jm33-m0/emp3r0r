@@ -22,16 +22,8 @@ const PlanVersion = 1
 // The plan is built for these modules automatically after a successful build.
 func Covered(module string) bool {
 	module = strings.ToLower(strings.TrimSpace(module))
-	if mod, ok := def.GetModule(module); ok && mod != nil && mod.Detection {
-		return true
-	}
-	// Keep source-checkout tests and partially loaded registries working until
-	// the module manifest is available.
-	switch module {
-	case "loader_windows", "stager_linux":
-		return true
-	}
-	return false
+	mod, ok := def.GetModule(module)
+	return ok && mod != nil && mod.Detection
 }
 
 // Artifact is one built payload.

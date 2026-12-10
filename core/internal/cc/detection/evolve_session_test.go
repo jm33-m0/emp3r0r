@@ -2,7 +2,6 @@ package detection
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -151,51 +150,6 @@ func TestEditorReadBudgetBlocksFurtherReading(t *testing.T) {
 	}
 }
 
-func TestDebuggerOnePassPerCycleAndBudget(t *testing.T) {
-	moduleDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moduleDir, "selfload.c"), []byte("void f(void) {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
-		"debugger": {
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"cause":"never launched","evidence":["no process"],"agent_online_after":false,"source_fix_required":true,"editor_brief":"fix the launch","confidence":"high"}`),
-			}},
-		},
-	}}
-	e := &evolver{
-		cfg: EvolveConfig{
-			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,
-			StoreRoot: t.TempDir(), Iterations: 4, Turns: 4,
-			DebuggerPolicy: debuggerPolicyCycle,
-		},
-		db: db, roots: mustRoots(t, moduleDir), logf: func(logging.Class, string, ...any) {},
-		guest: &fakeGuestRunner{},
-	}
-	c := newCoordinator(e, provider, "scripted", nil, "")
-	cycle := &Cycle{ID: 7, LoopID: "loop", Iteration: 1, PayloadKey: "sha256:bad", Execution: executionOffline}
-	if !c.debuggerAvailableFor(cycle) {
-		t.Fatal("the first debugger pass should be available")
-	}
-	if _, err := c.debug(context.Background(), debugRequest{Trigger: "test", Cycle: cycle}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.debug(context.Background(), debugRequest{Trigger: "again", Cycle: cycle}); err == nil ||
-		!strings.Contains(err.Error(), "already debugged") {
-		t.Fatalf("second pass for one cycle: %v", err)
-	}
-	c.debuggerSessions = c.debuggerBudget()
-	if _, err := c.debug(context.Background(), debugRequest{Trigger: "budget", Cycle: &Cycle{ID: 8, Iteration: 2}}); err == nil ||
-		!strings.Contains(err.Error(), "limit reached") {
-		t.Fatalf("budget was not enforced: %v", err)
-	}
-}
-
 func TestSourceRootsAcceptModulePrefixedPaths(t *testing.T) {
 	base := t.TempDir()
 	moduleDir := filepath.Join(base, "module")
@@ -271,112 +225,6 @@ func TestRestorePreservesLastExecutingShellcode(t *testing.T) {
 	}
 }
 
-func TestRestoreRecordsRollbackSeparately(t *testing.T) {
-	base := t.TempDir()
-	moduleDir := filepath.Join(base, "module")
-	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	source := filepath.Join(moduleDir, "selfload.c")
-	if err := os.WriteFile(source, []byte("BAD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	goodShellcode := filepath.Join(base, "good.bin")
-	if err := os.WriteFile(goodShellcode, []byte("GOOD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(filepath.Join(base, "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx := context.Background()
-	res, err := db.db.ExecContext(ctx, `INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:bad', 'bad', 'loader_windows', 'payload_bad')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	badID, _ := res.LastInsertId()
-	goodRes, err := db.db.ExecContext(ctx, `INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:good', 'good', 'loader_windows', 'payload_good')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodID, _ := goodRes.LastInsertId()
-	if _, err := db.db.ExecContext(ctx, `INSERT INTO loop_edits(loop_id, iteration, payload_id, next_payload_id, module, file, old, new, reason, kind)
-		VALUES('loop', 2, ?, ?, 'loader_windows', 'selfload.c', 'GOOD', 'BAD', 'cycle edit', 'model')`, badID, badID); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ := json.Marshal(cycleSummary{Shellcode: goodShellcode, Producer: "donut"})
-	e := &evolver{
-		cfg: EvolveConfig{LoopID: "loop", ModuleDir: moduleDir, StoreRoot: base},
-		db:  db, roots: mustRoots(t, moduleDir), logf: func(logging.Class, string, ...any) {},
-		shellcode: "/missing/bad.bin",
-		last:      &Cycle{ID: 2, LoopID: "loop", Iteration: 2, PayloadID: badID, PayloadKey: "sha256:bad"},
-		lastExecuting: &Cycle{
-			ID: 1, LoopID: "loop", Iteration: 1, PayloadID: goodID, PayloadKey: "sha256:good",
-			Summary: string(summary),
-		},
-	}
-	if err := e.restoreExecutingState(ctx); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "GOOD" {
-		t.Fatalf("source was not restored: %q", data)
-	}
-	var kind string
-	var next any
-	if err := db.db.QueryRow(`SELECT kind, next_payload_id FROM loop_edits ORDER BY id DESC LIMIT 1`).Scan(&kind, &next); err != nil {
-		t.Fatal(err)
-	}
-	if kind != EditKindRestore || next != nil {
-		t.Fatalf("rollback record kind=%q next=%v", kind, next)
-	}
-	edits, err := db.EditsForPayload(ctx, "sha256:bad")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(edits) != 1 || edits[0].Kind != EditKindModel {
-		t.Fatalf("payload edits = %+v", edits)
-	}
-}
-
-func TestEvolveRetriesEmptyEditorTurn(t *testing.T) {
-	result, source := runEditorScriptLoop(t, []llm.Message{
-		{}, // a completed turn with no text and no tool call
-		toolUseMessage("edit-empty", "EditSource", map[string]any{
-			"file": "bootstrap.c", "old_string": "OLD", "new_string": "NEW", "reason": "retry the empty turn",
-		}),
-		toolUseMessage("cycle-empty", "DetectionCycle", map[string]any{"mechanism": "self-load"}),
-	})
-	if len(result.Cycles) != 2 {
-		t.Fatalf("cycles = %d, want baseline plus one edited cycle", len(result.Cycles))
-	}
-	if !strings.Contains(source, "NEW") {
-		t.Fatalf("the retried editor turn did not apply the edit: %q", source)
-	}
-}
-
-func TestEvolveForcesEditorCycleWithStopHook(t *testing.T) {
-	result, source := runEditorScriptLoop(t, []llm.Message{
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("nothing to do")}},
-		toolUseMessage("edit-stop", "EditSource", map[string]any{
-			"file": "bootstrap.c", "old_string": "OLD", "new_string": "NEW", "reason": "stop hook forced the cycle",
-		}),
-		toolUseMessage("cycle-stop", "DetectionCycle", map[string]any{"mechanism": "self-load"}),
-	})
-	if len(result.Cycles) != 2 {
-		t.Fatalf("cycles = %d, want baseline plus one edited cycle", len(result.Cycles))
-	}
-	if !strings.Contains(source, "NEW") {
-		t.Fatalf("the forced editor turn did not apply the edit: %q", source)
-	}
-}
-
 func runEditorScriptLoop(t *testing.T, editor []llm.Message) (*EvolveResult, string) {
 	t.Helper()
 	moduleDir := t.TempDir()
@@ -430,123 +278,10 @@ func TestInfrastructureFailureClassification(t *testing.T) {
 	if !isInfrastructureFailure(fmt.Errorf("%w: restarts", errSessionRestarts)) {
 		t.Fatal("session restart failure was not infrastructure")
 	}
-	if !isInfrastructureFailure(fmt.Errorf("%w: cycle", errCycleInfrastructure)) {
-		t.Fatal("host cycle failure was not infrastructure")
-	}
 	if !isInfrastructureFailure(fmt.Errorf("%w: health", ErrSandboxUnreachable)) {
 		t.Fatal("sandbox outage was not infrastructure")
 	}
-	if isInfrastructureFailure(errors.New("the editor returned without running DetectionCycle")) {
+	if isInfrastructureFailure(errors.New("the editor returned without running RoundEvaluate")) {
 		t.Fatal("contract failure was treated as infrastructure")
-	}
-}
-
-// A build can fail before any payload row exists, leaving the edit unlinked.
-// The host must revert that pending edit, not only edits linked to a payload.
-func TestRestoreRevertsUncycledBuildEdits(t *testing.T) {
-	base := t.TempDir()
-	moduleDir := filepath.Join(base, "module")
-	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	source := filepath.Join(moduleDir, "selfload.c")
-	if err := os.WriteFile(source, []byte("BROKEN"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	goodShellcode := filepath.Join(base, "good.bin")
-	if err := os.WriteFile(goodShellcode, []byte("GOOD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(filepath.Join(base, "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx := context.Background()
-	res, err := db.db.ExecContext(ctx, `INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:good', 'good', 'loader_windows', 'payload_good')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodID, _ := res.LastInsertId()
-	if _, err := db.db.ExecContext(ctx, `INSERT INTO loop_edits(loop_id, iteration, payload_id, module, file, old, new, reason, kind)
-		VALUES('loop', 3, ?, 'loader_windows', 'selfload.c', 'GOOD', 'BROKEN', 'cycle edit', 'model')`, goodID); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ := json.Marshal(cycleSummary{Shellcode: goodShellcode, Producer: "donut"})
-	e := &evolver{
-		cfg: EvolveConfig{LoopID: "loop", ModuleDir: moduleDir, StoreRoot: base},
-		db:  db, roots: mustRoots(t, moduleDir), logf: func(logging.Class, string, ...any) {},
-		shellcode: "/missing/bad.bin",
-		last:      &Cycle{ID: 2, LoopID: "loop", Iteration: 2, PayloadID: goodID, PayloadKey: "sha256:good"},
-		lastExecuting: &Cycle{
-			ID: 1, LoopID: "loop", Iteration: 1, PayloadID: goodID, PayloadKey: "sha256:good",
-			Summary: string(summary),
-		},
-	}
-	if err := e.restoreExecutingState(ctx); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "GOOD" {
-		t.Fatalf("pending build edit was not reverted: %q", data)
-	}
-	if err := e.restoreExecutingStateFromBuild(ctx); err != nil {
-		t.Fatalf("second build rollback was not idempotent: %v", err)
-	}
-}
-
-// A build failure happens before a payload row exists. Rolling back must not
-// replay the edits that produced the executing baseline itself.
-func TestBuildRollbackKeepsExecutingBaselineEdits(t *testing.T) {
-	base := t.TempDir()
-	moduleDir := filepath.Join(base, "module")
-	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	source := filepath.Join(moduleDir, "selfload.c")
-	if err := os.WriteFile(source, []byte("BASELINE"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	goodShellcode := filepath.Join(base, "good.bin")
-	if err := os.WriteFile(goodShellcode, []byte("GOOD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(filepath.Join(base, "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx := context.Background()
-	res, err := db.db.ExecContext(ctx, `INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:good', 'good', 'loader_windows', 'payload_good')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodID, _ := res.LastInsertId()
-	if _, err := db.db.ExecContext(ctx, `INSERT INTO loop_edits(loop_id, iteration, payload_id, next_payload_id, module, file, old, new, reason, kind)
-		VALUES('loop', 1, ?, ?, 'loader_windows', 'selfload.c', 'OLD', 'BASELINE', 'baseline edit', 'model')`, goodID, goodID); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ := json.Marshal(cycleSummary{Shellcode: goodShellcode, Producer: "donut"})
-	baseline := &Cycle{
-		ID: 1, LoopID: "loop", Iteration: 1, PayloadID: goodID, PayloadKey: "sha256:good",
-		Summary: string(summary),
-	}
-	e := &evolver{
-		cfg: EvolveConfig{LoopID: "loop", ModuleDir: moduleDir, StoreRoot: base},
-		db:  db, roots: mustRoots(t, moduleDir), logf: func(logging.Class, string, ...any) {},
-		shellcode: goodShellcode, last: baseline, lastExecuting: baseline,
-	}
-	e.rollbackFailedBuild(2, errBuildFailed)
-	data, err := os.ReadFile(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "BASELINE" {
-		t.Fatalf("build rollback reverted the executing baseline edit: %q", data)
 	}
 }

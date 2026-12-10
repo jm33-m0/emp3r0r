@@ -409,7 +409,7 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 		cfg := newEvolveConfig(currentOpts, currentID, baseID, attempt, currentShellcode, producers, guest, run, backend)
 		result, runErr := detection.RunEvolve(run.ctx, cfg)
 		if runErr != nil {
-			if errors.Is(runErr, detection.ErrCycleBudgetExhausted) {
+			if errors.Is(runErr, detection.ErrRoundBudgetExhausted) {
 				run.setError(runErr)
 				logf("%v", runErr)
 				printDetectRunReport(run, currentID)
@@ -430,22 +430,20 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 			lastAgent = result.ExpectedAgentUUID
 			currentOpts.AgentUUID = result.ExpectedAgentUUID
 		}
-		if result.Last != nil {
-			var last struct {
-				Shellcode          string `json:"shellcode"`
-				Producer           string `json:"producer"`
-				ShellcodeGenerated bool   `json:"shellcode_generated"`
+		var state struct {
+			Shellcode          string `json:"shellcode"`
+			Producer           string `json:"producer"`
+			ShellcodeGenerated bool   `json:"shellcode_generated"`
+		}
+		if json.Unmarshal(result.Answer, &state) == nil {
+			if state.Shellcode != "" {
+				currentOpts.Shellcode = state.Shellcode
+				if state.ShellcodeGenerated {
+					currentOpts.ShellcodeGenerated = true
+				}
 			}
-			if json.Unmarshal([]byte(result.Last.Summary), &last) == nil {
-				if last.Shellcode != "" {
-					currentOpts.Shellcode = last.Shellcode
-					if last.ShellcodeGenerated {
-						currentOpts.ShellcodeGenerated = true
-					}
-				}
-				if last.Producer != "" {
-					currentOpts.ShellcodeProducer = last.Producer
-				}
+			if state.Producer != "" {
+				currentOpts.ShellcodeProducer = state.Producer
 			}
 		}
 		saveLoopManifest(baseID, currentID, attempt, "running", currentOpts, run)
@@ -503,8 +501,6 @@ func newEvolveConfig(
 		ReadRoots: currentOpts.ReadRoots, KnowledgePath: currentOpts.Knowledge,
 		ExpectedAgentUUID: currentOpts.AgentUUID,
 		Iterations:        currentOpts.Iterations, Turns: currentOpts.Turns,
-		MechanismAttempts: currentOpts.MechanismAttempts, PredictionAttempts: currentOpts.PredictionAttempts,
-		Git:          currentOpts.Git,
 		PlannerTurns: currentOpts.PlannerTurns, PlannerTimeout: currentOpts.PlannerTimeout,
 		PlannerReadBudget: currentOpts.PlannerReadBudget, EditorReadBudget: currentOpts.EditorReadBudget,
 		DebuggerToolBudget: currentOpts.DebuggerToolBudget,
@@ -513,7 +509,6 @@ func newEvolveConfig(
 		DebuggerPolicy: currentOpts.DebuggerPolicy,
 		Pricing:        currentOpts.Pricing,
 		WorkerModels:   currentOpts.WorkerModels, Guest: guest,
-		CycleTimeout:    currentOpts.CycleTimeout,
 		SessionTimeout:  currentOpts.SessionTimeout,
 		ToolIdleTimeout: currentOpts.ToolIdleTimeout,
 		Goal:            currentOpts.Goal, AgentType: currentOpts.AgentType,

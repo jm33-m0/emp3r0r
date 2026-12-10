@@ -349,8 +349,12 @@ func tomlVersion(value string) int {
 		return 0
 	}
 	parts := strings.Split(value, ".")
-	n, _ := strconv.Atoi(strings.TrimFunc(parts[len(parts)-1], func(r rune) bool {
+	digits := strings.TrimFunc(parts[len(parts)-1], func(r rune) bool {
 		return r < '0' || r > '9'
-	}))
+	})
+	n, err := strconv.Atoi(digits)
+	if err != nil {
+		return 0
+	}
 	return n
 }

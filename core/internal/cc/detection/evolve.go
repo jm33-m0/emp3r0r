@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,35 +23,28 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
 
 const (
 	defaultEvolveIterations = 3
 	defaultEvolveTurns      = 60
-	// defaultMechanismAttempts is how many detection attempts one
-	// mechanism/technique may run after its last improvement before the host
-	// requires a different hypothesis. Complex edits need more than a single
-	// retry to show an effect.
-	defaultMechanismAttempts = 4
-	// defaultPredictionAttempts is the separate prediction budget: how many
-	// cycles under one technique may miss their prediction before the host
-	// requires a different prediction or technique.
-	defaultPredictionAttempts = 3
-	// maxProgressWindow bounds how many recent cycles the progress and
-	// prediction gates inspect. Execution-repair cycles do not consume an attempt,
-	// so the window must be wider than the attempt budget.
-	maxProgressWindow = 32
-	// mechanismTechniqueFactor widens the per-mechanism budget over the
-	// per-technique budget. A mechanism such as producer hosts several
-	// independent techniques, but the total stays finite.
-	mechanismTechniqueFactor = 2
-	maxEvolveBuildLog        = 8 << 20
-	// defaultCycleTimeout bounds one build/detonate/verify cycle.
-	defaultCycleTimeout = 60 * time.Minute
+	maxEvolveBuildLog       = 8 << 20
+	// maxEvolveIterations bounds the configured round budget so counters
+	// cannot overflow and a typo cannot launch an unbounded loop.
+	maxEvolveIterations = 1 << 16
+	// maxWorkerTurns bounds a per-session turn cap.
+	maxWorkerTurns = 1 << 12
+	// maxToolBudget bounds a per-session read or tool budget.
+	maxToolBudget = 1 << 16
+	// maxLoopTimeout bounds a configured session or decision window.
+	maxLoopTimeout = 7 * 24 * time.Hour
+	// defaultDebuggerTimeout bounds one debugger pass when the caller did not
+	// set DebuggerTimeout.
+	defaultDebuggerTimeout = 15 * time.Minute
 	// defaultSessionTimeout bounds one model session even when it keeps
 	// calling tools, so a stream that never terminates cannot run forever.
 	defaultSessionTimeout = 2 * time.Hour
@@ -65,16 +59,16 @@ const (
 	// defaultEditorTimeout bounds the editor's analysis before it must act.
 	// The window resets on a completed cycle.
 	defaultEditorTimeout = 10 * time.Minute
-	// Debugger policies. cycle runs a guest pass after every non-executing
-	// cycle, final reserves one pass for the stop decision, and off disables
-	// the debugger. A non-executing cycle is rolled back to the last clean
-	// baseline, so mid-loop diagnosis mostly repeats the same harness
-	// findings instead of informing a new edit.
-	debuggerPolicyCycle = "cycle"
-	debuggerPolicyFinal = "final"
-	debuggerPolicyOff   = "off"
-	// defaultDebuggerPolicy spends the guest pass once, on the last payload,
-	// instead of after every execution failure.
+	// Debugger policies. candidate runs a guest pass when a round candidate
+	// never checked in, final reserves one pass for the stop decision, and off
+	// disables the debugger. An offline candidate is rejected without a
+	// measurement, so its diagnosis is the only source-level evidence the next
+	// round can act on.
+	debuggerPolicyCandidate = "candidate"
+	debuggerPolicyFinal     = "final"
+	debuggerPolicyOff       = "off"
+	// defaultDebuggerPolicy keeps the guest pass out of the measuring rounds
+	// unless the operator opts into candidate diagnosis.
 	defaultDebuggerPolicy = debuggerPolicyFinal
 	// minAgentShellcodeBytes rejects a tiny blob that no real Go agent could
 	// have produced. It catches a loader that drops the payload to reduce
@@ -120,9 +114,6 @@ type EvolveConfig struct {
 	InitialShellcodeGenerated bool
 	SandboxURL                string
 	StoreRoot                 string
-	// Git records every writable source root in a shadow repository under the
-	// detection store. Callers enable it explicitly; the console and MCP do.
-	Git bool
 	// Process is passed to the loader build when non-empty. Leave it empty to
 	// let the module's own default control the sacrificial process, so a source
 	// edit to that default changes the next build.
@@ -154,16 +145,6 @@ type EvolveConfig struct {
 	// under test from unrelated agents already connected to the C2.
 	ExpectedAgentUUID string
 	Iterations        int
-	// MechanismAttempts is how many detection attempts one mechanism/technique may
-	// run without measurable progress before the host forces another one.
-	// Zero uses defaultMechanismAttempts; negative disables the cap.
-	MechanismAttempts int
-	// PredictionAttempts is how many consecutive cycles under one
-	// mechanism/technique may miss their prediction before the host demands a
-	// different prediction or technique. It is a separate budget from
-	// MechanismAttempts. Zero uses defaultPredictionAttempts; negative
-	// disables the cap.
-	PredictionAttempts int
 	// Turns is the per-session turn cap used when the role-specific value is
 	// zero.
 	Turns int
@@ -174,7 +155,7 @@ type EvolveConfig struct {
 	// malformed answer. Zero uses five minutes.
 	PlannerTimeout time.Duration
 	// EditorTimeout bounds the editor's model time before it must apply an
-	// edit and call DetectionCycle. A running tool or cycle suspends the
+	// edit and call RoundEvaluate. A running tool or cycle suspends the
 	// window, so a build is never cut off. Zero uses ten minutes.
 	EditorTimeout time.Duration
 	EditorTurns   int
@@ -188,7 +169,7 @@ type EvolveConfig struct {
 	// DebuggerToolBudget bounds the total calls in one debugger pass. Zero
 	// means no total cap; the turn and time limits still apply.
 	DebuggerToolBudget int
-	// DebuggerTimeout bounds one debugger session. Zero uses the cycle timeout.
+	// DebuggerTimeout bounds one debugger session. Zero uses the default.
 	DebuggerTimeout time.Duration
 	// WorkerModels overrides the model per worker role ("planner", "editor",
 	// "debugger"). Empty entries use Model.
@@ -211,11 +192,6 @@ type EvolveConfig struct {
 	Model    string
 	// RetryBase is the first recovery delay; it backs off to 30 seconds.
 	RetryBase time.Duration
-	// CycleTimeout bounds one build/detonate/verify cycle and the time a model
-	// session may run without completing a cycle. The session is stopped and
-	// the model is required to apply an edit and retry; the loop continues.
-	// Zero uses defaultCycleTimeout.
-	CycleTimeout time.Duration
 	// SessionTimeout bounds one model session. Zero uses defaultSessionTimeout.
 	SessionTimeout time.Duration
 	// ToolIdleTimeout bounds a model session that stops calling tools. Zero
@@ -265,8 +241,8 @@ type EvolveConfig struct {
 	// automatic rotation. Nil derives it from the operator runtime config; a
 	// non-nil empty slice builds the slim agent.
 	AgentTags []string
-	// Platform selects the payload model. Empty derives it from Module:
-	// loader_windows is Windows, stager_linux is Linux.
+	// Platform selects the payload model. Empty derives it from Module's
+	// manifest platform.
 	Platform string
 	// AgentSourceDir is the editable C agent tree the agent builder consumes.
 	// Linux uses it now; a future Windows C agent builder can use the same
@@ -280,34 +256,224 @@ const (
 	platformLinux   = "linux"
 )
 
-// platformForModule maps the payload module to the runtime platform whose
-// sandbox executes it.
-func platformForModule(module string) string {
-	module = strings.ToLower(strings.TrimSpace(module))
-	if mod, ok := def.GetModule(module); ok && mod != nil {
-		switch strings.ToLower(strings.TrimSpace(mod.Platform)) {
-		case platformLinux:
-			return platformLinux
-		case platformWindows:
-			return platformWindows
-		}
+// platformForManifest maps a module manifest's declared platform.
+func platformForManifest(mod *def.ModuleConfig) string {
+	if mod == nil {
+		return ""
 	}
-	switch module {
-	case "stager_linux":
+	switch strings.ToLower(strings.TrimSpace(mod.Platform)) {
+	case platformLinux:
 		return platformLinux
-	default:
+	case platformWindows:
 		return platformWindows
 	}
+	return ""
+}
+
+// readModuleConfig returns the named module from a source tree manifest.
+func readModuleConfig(dir, module string) (*def.ModuleConfig, error) {
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return nil, err
+	}
+	for _, mod := range configs {
+		if mod != nil && strings.EqualFold(mod.Name, module) {
+			return mod, nil
+		}
+	}
+	return nil, fmt.Errorf("module %q is not defined in %s", module, dir)
+}
+
+// platformForModule maps the payload module to the runtime platform whose
+// sandbox executes it. The module manifest is the only source; an unknown or
+// generic module has no derivable platform.
+func platformForModule(module string) string {
+	module = strings.ToLower(strings.TrimSpace(module))
+	mod, ok := def.GetModule(module)
+	if !ok || mod == nil {
+		return ""
+	}
+	return platformForManifest(mod)
 }
 
 // PlatformForModule is the operator-facing form of platformForModule.
 func PlatformForModule(module string) string { return platformForModule(module) }
 
+// PlatformForModuleDir derives the platform from the source manifest when the
+// module is not in the installed registry.
+func PlatformForModuleDir(module, dir string) string {
+	if mod, err := readModuleConfig(dir, module); err == nil {
+		return platformForManifest(mod)
+	}
+	return platformForModule(module)
+}
+
+// ModuleCovered reports whether the module declares detection support in its
+// source manifest, falling back to the installed registry.
+func ModuleCovered(module, dir string) bool {
+	if mod, err := readModuleConfig(dir, module); err == nil {
+		return mod.Detection
+	}
+	return Covered(module)
+}
+
 func (e *evolver) platform() string {
 	if p := strings.ToLower(strings.TrimSpace(e.cfg.Platform)); p != "" {
 		return p
 	}
+	if mod := e.moduleConfig(); mod != nil {
+		if p := platformForManifest(mod); p != "" {
+			return p
+		}
+	}
 	return platformForModule(e.cfg.Module)
+}
+
+// moduleConfig returns the current module's manifest from its source tree.
+// The detection loop builds from an explicit module directory, so the
+// manifest there is authoritative; it is read once per run.
+func (e *evolver) moduleConfig() *def.ModuleConfig {
+	if e == nil {
+		return nil
+	}
+	e.moduleCfgOnce.Do(func() {
+		mod, err := readModuleConfig(e.cfg.ModuleDir, e.cfg.Module)
+		if err != nil {
+			if e.logf != nil {
+				e.logClass(logging.ClassWarning, "module config: %v", err)
+			}
+			return
+		}
+		e.moduleCfg = mod
+	})
+	return e.moduleCfg
+}
+
+// activeProducerHelp returns the active producer's manifest description so
+// the brief carries the producer's own contract instead of a name switch.
+func (e *evolver) activeProducerHelp() string {
+	name := strings.ToLower(strings.TrimSpace(e.activeProducer))
+	if name == "" {
+		return ""
+	}
+	dir, ok := ProducerForName(name)
+	if !ok {
+		return ""
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	for _, mod := range configs {
+		if mod == nil || !strings.EqualFold(mod.Name, name) {
+			continue
+		}
+		if text := strings.TrimSpace(mod.Help); text != "" {
+			return clipUTF8(sanitizeLine(text), 600)
+		}
+		return clipUTF8(sanitizeLine(mod.Comment), 300)
+	}
+	return ""
+}
+
+// ModuleNameForDir derives the module a source directory defines. It prefers
+// a manifest entry whose name matches the directory, then the sole local
+// detection module; ambiguity returns empty so the caller asks for --module.
+func ModuleNameForDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(filepath.Clean(dir)))
+	detection := make([]string, 0, len(configs))
+	for _, mod := range configs {
+		if mod == nil {
+			continue
+		}
+		if strings.EqualFold(mod.Name, base) {
+			return strings.ToLower(mod.Name)
+		}
+		if mod.Detection && mod.IsLocal {
+			detection = append(detection, strings.ToLower(mod.Name))
+		}
+	}
+	if len(detection) == 1 {
+		return detection[0]
+	}
+	return ""
+}
+
+// DetectionModules lists installed local modules that opted into the detection
+// lab through their manifest.
+func DetectionModules() []string {
+	var out []string
+	def.ForEachModule(func(name string, mod *def.ModuleConfig) {
+		if mod != nil && mod.Detection && mod.IsLocal {
+			out = append(out, strings.ToLower(name))
+		}
+	})
+	sort.Strings(out)
+	return out
+}
+
+// moduleHasOption reports whether the module manifest declares a build
+// option. The loop uses the module's own contract instead of a module name.
+func (e *evolver) moduleHasOption(name string) bool {
+	mod := e.moduleConfig()
+	if mod == nil {
+		return false
+	}
+	_, ok := mod.Options[name]
+	return ok
+}
+
+// peSubsystemValue maps a manifest subsystem spelling to the PE value. The
+// two user-mode Windows subsystems are the only names the preflight accepts;
+// a numeric value is passed through so a custom target can name any value.
+func peSubsystemValue(value string) uint16 {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "":
+		return 0
+	case "gui", "windows":
+		return peSubsystemGUI
+	case "console", "cui":
+		return peSubsystemConsole
+	}
+	if n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16); err == nil {
+		return uint16(n)
+	}
+	return 0
+}
+
+// peValidationPolicy loads the module's preflight.pe contract. A module
+// without a preflight block gets structural validation only.
+func (e *evolver) peValidationPolicy() PEValidationPolicy {
+	if e == nil {
+		return PEValidationPolicy{}
+	}
+	e.pePolicyOnce.Do(func() {
+		mod := e.moduleConfig()
+		if mod == nil || mod.Preflight == nil || mod.Preflight.PE == nil {
+			return
+		}
+		pe := mod.Preflight.PE
+		e.pePolicy = PEValidationPolicy{
+			RequireTimestamp:   pe.RequireTimestamp,
+			RequireChecksum:    pe.RequireChecksum,
+			RequireResources:   pe.RequireResources,
+			RequireVersionInfo: pe.RequireVersionInfo,
+			RequireManifest:    pe.RequireManifest,
+			ManifestLevel:      pe.ManifestLevel,
+			MaxBase64Run:       pe.MaxBase64Run,
+			Subsystem:          peSubsystemValue(pe.Subsystem),
+			SubsystemRaw:       strings.TrimSpace(pe.Subsystem),
+		}
+	})
+	return e.pePolicy
 }
 
 // AgentBuildOptions describes one real agent rebuild. Windows loops build a Go
@@ -363,7 +529,6 @@ type EvolveResult struct {
 	Answer            json.RawMessage `json:"answer"`
 	Report            string          `json:"report"`
 	Cycles            []Cycle         `json:"cycles"`
-	Last              *Cycle          `json:"last,omitempty"`
 	PayloadVerified   bool            `json:"payload_verified"`
 	AgentOnlineSeen   bool            `json:"agent_online_seen,omitempty"`
 	ExpectedAgentUUID string          `json:"expected_agent_uuid,omitempty"`
@@ -375,7 +540,8 @@ type evolver struct {
 	loop          *Loop
 	db            *TelemetryDB
 	logf          func(logging.Class, string, ...any)
-	iter          int
+	iter          atomic.Int64
+	debugTargets  atomic.Pointer[[]debugTarget]
 	last          *Cycle
 	cycles        []Cycle
 	roots         *sourceRoots
@@ -405,16 +571,10 @@ type evolver struct {
 	rules        *ElasticRulesDB
 	rulesState   string
 	lastAnswer   map[string]any
-	// plannedMechanism and plannedTechnique are the planner's hypothesis for
-	// the active editor plan. DetectionCycle refuses a different label so the
-	// progress gate compares like with like.
-	plannedMechanism string
-	plannedTechnique string
 	// producerReads and producerQueries record the module-reading done before
 	// a PICO-contract edit. The map keys are "module|path" and "module".
 	producerReads   sync.Map
 	producerQueries sync.Map
-	baselineFailure string
 	operatorPrompts *OperatorPromptQueue
 	lastExecuting   *Cycle
 	// bestEDR is the blocked cycle with the lowest endpoint malware score.
@@ -459,13 +619,8 @@ type evolver struct {
 	// checked in. Rotation must not delete it: the execution gate restores it
 	// when a later cycle never runs.
 	preservedShellcode string
-	// restoreErr records an incomplete execution-gate restore so the next
-	// planner brief does not describe a broken state as executable.
-	restoreErr     error
-	cycleErrMu     sync.Mutex
-	lastCycleError error
-	lastReason     atomic.Value
-	usage          usageTracker
+	lastReason         atomic.Value
+	usage              usageTracker
 	// toolGate closes the race between a deadline cancelling a session and a
 	// tool starting in that same session.
 	toolGate          sync.Mutex
@@ -478,6 +633,12 @@ type evolver struct {
 	// agentSeenOnline is the loop-wide "any agent checked in" latch used for
 	// reporting and restart decisions.
 	agentSeenOnline atomic.Bool
+	// pePolicy is the module-declared PE preflight contract, loaded once so a
+	// source edit cannot loosen it mid-run.
+	moduleCfgOnce sync.Once
+	moduleCfg     *def.ModuleConfig
+	pePolicyOnce  sync.Once
+	pePolicy      PEValidationPolicy
 	// payloadSeenOnline is scoped to the current payload. It is reset at the
 	// start of every cycle and on agent rotation, so a baseline or debugger
 	// relaunch cannot make a later failed payload look verified.
@@ -490,48 +651,13 @@ type evolver struct {
 	// not yet wrapped into the active shellcode. A cycle must not reuse the
 	// previous shellcode while this is set.
 	agentNeedsWrap atomic.Bool
-	lastExecution  atomic.Value
-	lastAgent      atomic.Value
 	// guest is the debugger's sandbox surface. Nil when SSH is not configured.
 	guest GuestRunner
 	// git records source commits in shadow repositories. Nil when disabled.
 	git *gitRecorder
-	// sessionCycles counts completed DetectionCycle calls in the current
+	// sessionCycles counts completed RoundEvaluate calls in the current
 	// editor session; one plan produces one detonation.
 	sessionCycles atomic.Int32
-	// sessionCancel stops the active worker session. DetectionCycle closes it
-	// as soon as the cycle finishes so the coordinator can route an offline
-	// cycle to the debugger instead of letting the editor keep theorizing.
-	sessionCancel atomic.Pointer[sessionCanceller]
-	sessionDone   atomic.Bool
-}
-
-// sessionCanceller publishes one immutable cancel function for the active
-// session. The pointer is swapped, never mutated.
-type sessionCanceller struct {
-	cancel context.CancelFunc
-}
-
-// setSessionCancel records the cancel function for the active session and
-// clears any stop left by a previous session.
-func (e *evolver) setSessionCancel(cancel context.CancelFunc) {
-	e.sessionCancel.Store(&sessionCanceller{cancel: cancel})
-	e.sessionDone.Store(false)
-}
-
-// stopSessionAfterCycle ends the editor session as soon as its one allowed
-// cycle has completed. The coordinator then runs the execution gate and the
-// guest debugger before any more source analysis.
-func (e *evolver) stopSessionAfterCycle() {
-	e.sessionDone.Store(true)
-	if canceller := e.sessionCancel.Load(); canceller != nil {
-		canceller.cancel()
-	}
-}
-
-// sessionStopped reports whether a completed cycle closed the current session.
-func (e *evolver) sessionStopped() bool {
-	return e.sessionDone.Load()
 }
 
 func (e *evolver) dynamicEnabled() bool {
@@ -745,15 +871,6 @@ func (e *evolver) editTouchesAgentSource(root sourceRoot) bool {
 	return expected != "" && sameSourceDir(root.Dir, expected)
 }
 
-func (e *evolver) producer(name string) (string, string, error) {
-	name = strings.ToLower(strings.TrimSpace(name))
-	dir, ok := e.cfg.ProducerDirs[name]
-	if !ok || strings.TrimSpace(dir) == "" {
-		return "", "", fmt.Errorf("producer %q is not configured; available: %s", name, strings.Join(e.producerNames(), ", "))
-	}
-	return name, dir, nil
-}
-
 func (e *evolver) producerNames() []string {
 	return slices.Sorted(maps.Keys(e.cfg.ProducerDirs))
 }
@@ -785,27 +902,6 @@ func (e *evolver) waitSandbox(ctx context.Context) (Health, error) {
 		reason = "health probe failed"
 	}
 	return Health{}, fmt.Errorf("%w: %s: %s", ErrSandboxUnreachable, health.URL, reason)
-}
-
-// setCycleError records why DetectionCycle failed before a detonation. The
-// editor session can end without a cycle; the coordinator reads this cause
-// instead of reporting a generic contract failure.
-func (e *evolver) setCycleError(err error) {
-	e.cycleErrMu.Lock()
-	e.lastCycleError = err
-	e.cycleErrMu.Unlock()
-}
-
-func (e *evolver) takeCycleError() error {
-	e.cycleErrMu.Lock()
-	defer e.cycleErrMu.Unlock()
-	err := e.lastCycleError
-	e.lastCycleError = nil
-	return err
-}
-
-func (e *evolver) clearCycleError() {
-	e.setCycleError(nil)
 }
 
 // recover logs a failure and waits before the caller retries. Callers bound
@@ -904,24 +1000,39 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	}
 	e.operatorPrompts = cfg.Prompts
 	e.roots = e.sourceRoots()
-	if cfg.Git {
-		recorder, gitErr := newGitRecorder(cfg.StoreRoot, e.baseLoopID, e.roots, e.logf)
-		if gitErr != nil {
-			return nil, gitErr
-		}
-		if initErr := recorder.Init(ctx); initErr != nil {
-			return nil, fmt.Errorf("git init: %w", initErr)
-		}
-		e.git = recorder
+	recorder, gitErr := newGitRecorder(cfg.StoreRoot, e.baseLoopID, e.roots, e.logf)
+	if gitErr != nil {
+		return nil, gitErr
 	}
+	if initErr := recorder.Init(ctx); initErr != nil {
+		return nil, fmt.Errorf("git init: %w", initErr)
+	}
+	e.git = recorder
 	e.sourceTreeHash = e.computeSourceTreeHash()
 	if e.attempt > 1 || e.baseLoopID != cfg.LoopID {
 		if err := e.loadAttemptState(ctx); err != nil {
 			return nil, err
 		}
 	}
-	if e.usedCycles() >= cfg.Iterations {
-		return nil, fmt.Errorf("%w: %d of %d cycles used across attempts", ErrCycleBudgetExhausted, e.usedCycles(), cfg.Iterations)
+	if e.git != nil {
+		// A resumed attempt starts from the retained champion, never from the
+		// half-applied source a crash left behind.
+		if _, ok, err := e.db.Champion(ctx, e.roundLoopID()); err != nil {
+			e.logClass(logging.ClassWarning, "read retained champion: %v", err)
+		} else if ok {
+			if err := e.restoreLiveChampion(ctx); err != nil {
+				e.logClass(logging.ClassWarning, "restore retained champion: %v", err)
+			}
+		}
+	}
+	if e.usedRounds() >= cfg.Iterations {
+		return nil, fmt.Errorf("%w: %d of %d rounds used across attempts", ErrRoundBudgetExhausted, e.usedRounds(), cfg.Iterations)
+	}
+	if stats, backfillErr := BackfillLoopMemory(ctx, e.db, nil, false); backfillErr != nil {
+		e.logClass(logging.ClassWarning, "loop memory backfill: %v", backfillErr)
+	} else if stats.Recorded > 0 {
+		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",
+			stats.Recorded, stats.Cycles)
 	}
 	e.log("detection loop %s: base=%s attempt=%d module=%s model=%s shellcode=%s",
 		cfg.LoopID, e.baseLoopID, e.attempt, cfg.Module, model, cfg.Shellcode)
@@ -953,30 +1064,6 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	provider = &resilientProvider{next: provider, logf: e.logf}
 	provider = &loggingProvider{next: provider, logf: e.logf}
 
-	// A failed baseline goes to the model instead of a silent host retry: the
-	// model can inspect the build log and telemetry, fix the cause, and then
-	// call DetectionCycle.
-	var baseline Cycle
-	baseline, err = e.runCycle(ctx, hypothesis{Mechanism: "baseline", Note: "baseline"})
-	switch {
-	case err == nil:
-		e.last = &baseline
-	case errors.Is(err, ErrCycleBudgetExhausted):
-		return nil, err
-	case errors.Is(err, ErrSandboxUnreachable):
-		return nil, err
-	case ctx.Err() != nil:
-		return nil, ctx.Err()
-	default:
-		e.baselineFailure = clipUTF8(sanitizeLine(err.Error()), 4000)
-		e.logClass(logging.ClassWarning,
-			"baseline failed; asking the model to diagnose the failure before another attempt: %s",
-			e.baselineFailure)
-	}
-	// The baseline does not consume a model decision window: each worker
-	// session starts its own watchdog.
-	baselineJSON, _ := json.Marshal(baseline)
-
 	knowledgeState := "unavailable; ask the operator to run detect_loop knowledge-sync"
 	if e.knowledge != nil {
 		if stats, statsErr := e.knowledge.Stats(ctx); statsErr == nil {
@@ -999,7 +1086,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 			knowledgeState = "available: " + e.knowledge.Path() + " (coverage query failed; KnowledgeSearch still works)"
 		}
 	}
-	coord := newCoordinator(e, provider, model, baselineJSON, knowledgeState)
+	coord := newCoordinator(e, provider, model, knowledgeState)
 	answer, err := coord.run(ctx)
 	if err != nil {
 		return nil, err
@@ -1025,8 +1112,11 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	answer["loop_id"] = cfg.LoopID
 	answer["base_loop_id"] = e.baseLoopID
 	answer["attempt"] = e.attempt
-	answer["global_cycles"] = e.usedCycles()
+	answer["global_cycles"] = e.usedRounds()
 	answer["expected_agent_uuid"] = e.expectedAgentUUID
+	answer["shellcode"] = e.activeShellcode()
+	answer["producer"] = e.activeProducer
+	answer["shellcode_generated"] = e.shellcodeGenerated
 	e.sourceTreeHash = e.computeSourceTreeHash()
 	if e.sourceTreeHash != "" {
 		answer["source_tree_hash"] = e.sourceTreeHash
@@ -1053,11 +1143,11 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 			if verified && (verifyErr != nil || strings.TrimSpace(output) == "") {
 				answer["payload_verification_note"] = "this payload checked in; BOF output is not required because the sandbox terminates the beacon after the capture window"
 			}
-			if !verified && e.guest != nil && !payloadSeen {
+			if !verified && e.guest != nil && !payloadSeen && coord.debuggerPolicy() == debuggerPolicyFinal {
 				// A fresh agent restart cannot fix a guest-side execution
 				// fault. Let the debugger inspect the sandbox first, then
 				// retry the final check once when it reports a fix.
-				diag, diagErr := coord.debug(ctx, debugRequest{Trigger: "final payload verification", Cycle: e.last, Repeat: true})
+				diag, diagErr := coord.debug(ctx, debugRequest{Trigger: "final payload verification"})
 				if diagErr != nil {
 					e.logClass(logging.ClassWarning, "final debugger: %v", diagErr)
 				}
@@ -1089,14 +1179,18 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		return nil, fmt.Errorf("encode loop answer: %w", err)
 	}
 	edits, _ := e.db.LoopEdits(ctx, cfg.LoopID)
-	report := RenderLoopReport(answer, e.cycles, edits)
+	report := RenderLoopReport(answer, e.cycles, edits) + e.roundsReport(ctx)
 	reportPath, reportErr := writeLoopReport(cfg.StoreRoot, cfg.LoopID, report)
 	if reportErr != nil {
 		e.logClass(logging.ClassError, "write report: %v", reportErr)
 	} else {
 		e.logClass(logging.ClassAnswer, "final report: %s", reportPath)
 	}
-	if summaryPath, summaryErr := writeLoopSummary(cfg.StoreRoot, cfg.LoopID, RenderLoopSummary(answer, e.cycles, edits)); summaryErr != nil {
+	summary := RenderLoopSummary(answer, e.cycles, edits)
+	if line := e.roundSummaryLine(ctx); line != "" {
+		summary += "\n" + line
+	}
+	if summaryPath, summaryErr := writeLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
 		e.logClass(logging.ClassError, "write executive summary: %v", summaryErr)
 	} else {
 		e.logClass(logging.ClassAnswer, "executive summary: %s", summaryPath)
@@ -1111,8 +1205,8 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	completed = true
 	return &EvolveResult{
 		LoopID: cfg.LoopID, BaseLoopID: e.baseLoopID, Attempt: e.attempt,
-		GlobalCycles: e.usedCycles(), SourceTreeHash: e.sourceTreeHash,
-		Answer: encoded, Report: report, Cycles: e.cycles, Last: e.last,
+		GlobalCycles: e.usedRounds(), SourceTreeHash: e.sourceTreeHash,
+		Answer: encoded, Report: report, Cycles: e.cycles,
 		PayloadVerified: verified, AgentOnlineSeen: e.agentSeenOnline.Load(),
 		ExpectedAgentUUID: e.expectedAgentUUID, TokenUsage: usage,
 	}, nil
@@ -1121,22 +1215,11 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	cfg.Module = strings.ToLower(strings.TrimSpace(cfg.Module))
 	if cfg.Module == "" {
-		cfg.Module = "loader_windows"
+		cfg.Module = ModuleNameForDir(cfg.ModuleDir)
 	}
-	if !Covered(cfg.Module) {
-		return fmt.Errorf("module %q is not covered by the detection loop", cfg.Module)
+	if cfg.Module == "" {
+		return fmt.Errorf("module is required: pass --module or a module directory whose manifest declares a detection module")
 	}
-	platform := strings.ToLower(strings.TrimSpace(cfg.Platform))
-	if platform == "" {
-		platform = platformForModule(cfg.Module)
-	}
-	if platform != platformWindows && platform != platformLinux {
-		return fmt.Errorf("platform must be windows or linux")
-	}
-	if platform != platformForModule(cfg.Module) {
-		return fmt.Errorf("module %q is a %s payload", cfg.Module, platformForModule(cfg.Module))
-	}
-	cfg.Platform = platform
 	cfg.ModuleDir = strings.TrimSpace(cfg.ModuleDir)
 	if cfg.ModuleDir == "" {
 		return fmt.Errorf("module source directory is required")
@@ -1144,6 +1227,28 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	if info, err := os.Stat(cfg.ModuleDir); err != nil || !info.IsDir() {
 		return fmt.Errorf("module source directory %q is not readable", cfg.ModuleDir)
 	}
+	manifest, _ := readModuleConfig(cfg.ModuleDir, cfg.Module)
+	if manifest == nil || !manifest.Detection {
+		if !Covered(cfg.Module) {
+			return fmt.Errorf("module %q is not covered by the detection loop", cfg.Module)
+		}
+	}
+	platform := strings.ToLower(strings.TrimSpace(cfg.Platform))
+	if platform == "" && manifest != nil {
+		platform = platformForManifest(manifest)
+	}
+	if platform == "" {
+		platform = platformForModule(cfg.Module)
+	}
+	if platform != platformWindows && platform != platformLinux {
+		return fmt.Errorf("module %q has no windows or linux platform in its manifest", cfg.Module)
+	}
+	if manifest != nil {
+		if declared := platformForManifest(manifest); declared != "" && declared != platform {
+			return fmt.Errorf("module %q is a %s payload", cfg.Module, declared)
+		}
+	}
+	cfg.Platform = platform
 	cfg.Shellcode = strings.TrimSpace(cfg.Shellcode)
 	if cfg.Shellcode == "" {
 		return fmt.Errorf("shellcode path is required")
@@ -1237,12 +1342,7 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	if cfg.Iterations <= 0 {
 		cfg.Iterations = defaultEvolveIterations
 	}
-	if cfg.MechanismAttempts == 0 {
-		cfg.MechanismAttempts = defaultMechanismAttempts
-	}
-	if cfg.PredictionAttempts == 0 {
-		cfg.PredictionAttempts = defaultPredictionAttempts
-	}
+	cfg.Iterations = min(cfg.Iterations, maxEvolveIterations)
 	if cfg.PlannerTimeout <= 0 {
 		cfg.PlannerTimeout = defaultPlannerTimeout
 	}
@@ -1252,23 +1352,41 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	if cfg.Turns <= 0 {
 		cfg.Turns = defaultEvolveTurns
 	}
+	cfg.Turns = min(cfg.Turns, maxWorkerTurns)
+	cfg.PlannerTurns = min(max(cfg.PlannerTurns, 0), maxWorkerTurns)
+	cfg.EditorTurns = min(max(cfg.EditorTurns, 0), maxWorkerTurns)
+	cfg.DebuggerTurns = min(max(cfg.DebuggerTurns, 0), maxWorkerTurns)
+	cfg.PlannerReadBudget = min(cfg.PlannerReadBudget, maxToolBudget)
+	cfg.EditorReadBudget = min(cfg.EditorReadBudget, maxToolBudget)
+	cfg.DebuggerToolBudget = min(max(cfg.DebuggerToolBudget, 0), maxToolBudget)
+	cfg.PlannerTimeout = min(cfg.PlannerTimeout, maxLoopTimeout)
+	cfg.EditorTimeout = min(cfg.EditorTimeout, maxLoopTimeout)
+	cfg.DebuggerTimeout = min(max(cfg.DebuggerTimeout, 0), maxLoopTimeout)
+	cfg.SessionTimeout = min(max(cfg.SessionTimeout, 0), maxLoopTimeout)
+	cfg.ToolIdleTimeout = min(max(cfg.ToolIdleTimeout, 0), maxLoopTimeout)
 	if cfg.PlannerReadBudget == 0 {
 		cfg.PlannerReadBudget = plannerReadBudget
 	}
 	if cfg.EditorReadBudget == 0 {
 		cfg.EditorReadBudget = editorReadBudget
 	}
-	if cfg.Pricing.InputPerMillion < 0 || cfg.Pricing.OutputPerMillion < 0 ||
-		cfg.Pricing.CacheReadPerMillion < 0 || cfg.Pricing.CacheWritePerMillion < 0 {
-		return fmt.Errorf("token prices must not be negative")
+	for name, price := range map[string]float64{
+		"input":       cfg.Pricing.InputPerMillion,
+		"output":      cfg.Pricing.OutputPerMillion,
+		"cache read":  cfg.Pricing.CacheReadPerMillion,
+		"cache write": cfg.Pricing.CacheWritePerMillion,
+	} {
+		if price < 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+			return fmt.Errorf("%s token price must be finite and non-negative", name)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.DebuggerPolicy)) {
 	case "":
 		cfg.DebuggerPolicy = defaultDebuggerPolicy
-	case debuggerPolicyCycle, debuggerPolicyFinal, debuggerPolicyOff:
+	case debuggerPolicyCandidate, debuggerPolicyFinal, debuggerPolicyOff:
 		cfg.DebuggerPolicy = strings.ToLower(strings.TrimSpace(cfg.DebuggerPolicy))
 	default:
-		return fmt.Errorf("unknown debugger policy %q; use final, cycle, or off", cfg.DebuggerPolicy)
+		return fmt.Errorf("unknown debugger policy %q; use final, candidate, or off", cfg.DebuggerPolicy)
 	}
 	return nil
 }
@@ -1281,10 +1399,10 @@ func stageSet(stages []string) (map[string]bool, error) {
 		name := strings.ToLower(strings.TrimSpace(stage))
 		switch name {
 		case "":
-		case "static", "dynamic", "edr":
+		case string(StageStatic), string(StageDynamic), string(StageEDR):
 			set[name] = true
 		default:
-			return nil, fmt.Errorf("unknown stage %q; use static, dynamic, or edr", stage)
+			return nil, fmt.Errorf("unknown stage %q; use %s, %s, or %s", stage, StageStatic, StageDynamic, StageEDR)
 		}
 	}
 	return set, nil
@@ -1295,7 +1413,7 @@ func parseEvolveStages(stages []string) (static, dynamic, edr bool, err error) {
 	if err != nil {
 		return false, false, false, err
 	}
-	return set["static"], set["dynamic"], set["edr"], nil
+	return set[string(StageStatic)], set[string(StageDynamic)], set[string(StageEDR)], nil
 }
 
 // stageSelected reports whether one stage is configured without allocating a
@@ -1310,7 +1428,7 @@ func stageConfigured(stages []string, want string) bool {
 }
 
 func (e *evolver) edrSelected() bool {
-	return e != nil && stageConfigured(e.cfg.Stages, "edr")
+	return e != nil && stageConfigured(e.cfg.Stages, string(StageEDR))
 }
 
 // findingSourceCounts groups one cycle's findings by the stage and tool that
@@ -1508,364 +1626,20 @@ type hypothesis struct {
 	Prediction string
 }
 
-func (e *evolver) runCycle(ctx context.Context, h hypothesis) (Cycle, error) {
-	mechanism := h.Mechanism
-	if e.usedCycles() >= e.cfg.Iterations {
-		return Cycle{}, fmt.Errorf("%w: %d of %d cycles used", ErrCycleBudgetExhausted, e.usedCycles(), e.cfg.Iterations)
-	}
-	timeout := e.cfg.CycleTimeout
-	if timeout <= 0 {
-		timeout = defaultCycleTimeout
-	}
-	cycleCtx, cancelCycle := context.WithTimeout(ctx, timeout)
-	defer cancelCycle()
-	iteration := e.iter + 1
-	if mechanism == "producer-swap" {
-		previous := e.lastProducer()
-		if previous != "" && strings.EqualFold(previous, e.activeProducer) {
-			return Cycle{}, fmt.Errorf("producer-swap did not change the shellcode producer (still %s); call BuildBeacon and BuildShellcode with a different producer before DetectionCycle",
-				headerOrNone(e.activeProducer))
-		}
-	}
-
-	if _, err := e.waitSandbox(cycleCtx); err != nil {
-		return Cycle{}, err
-	}
-	if e.dynamicEnabled() {
-		// TOFU pins the first key per UUID. The host rotates the agent before
-		// reusing a shellcode instead of letting the C2 reject the check-in.
-		if err := e.ensureFreshAgent(cycleCtx); err != nil {
-			if errors.Is(err, errBuildFailed) {
-				e.rollbackFailedBuild(iteration, err)
-			}
-			return Cycle{}, err
-		}
-	}
-	// Health proof belongs to this payload, not to any earlier agent.
-	e.payloadSeenOnline.Store(false)
-
-	var gitCommits map[string]string
-	if e.git != nil {
-		commits, gitErr := e.git.CommitAll(cycleCtx, fmt.Sprintf("cycle %d: %s", iteration, mechanism))
-		if gitErr != nil {
-			e.logClass(logging.ClassWarning, "git commit: %v", gitErr)
-		} else {
-			gitCommits = commits
-		}
-	}
-	shellcode := e.activeShellcode()
-	buildOptions := e.buildOptionsSnapshot()
-	flags := e.payloadBuildFlags(shellcode, iteration)
-	e.logClass(logging.ClassCycle, "cycle %d (attempt %d, global %d): building %s (shellcode %s, options %s)",
-		iteration, e.attempt, e.globalUsed+iteration, e.cfg.Module, shellcode, formatBuildOptions(buildOptions))
-	build := e.cfg.Build
-	if build == nil {
-		build = func(dir string, values map[string]string) (string, error) {
-			return modules.BuildLocalModuleAt(dir, e.cfg.Module, values)
-		}
-	}
-	buildLog, buildErr := build(e.cfg.ModuleDir, flags)
-	if len(buildLog) > maxEvolveBuildLog {
-		buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
-	}
-	e.logClass(logging.ClassBuild, "%s", buildLog)
-	if buildErr != nil {
-		e.rollbackFailedBuild(iteration, buildErr)
-		return Cycle{}, fmt.Errorf("%w: build %s: %w\n%s", errBuildFailed, e.cfg.Module, buildErr,
-			clipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))
-	}
-	payloads := ParseGeneratedPayloads(buildLog)
-	if len(payloads) == 0 {
-		return Cycle{}, fmt.Errorf("build did not report a generated payload")
-	}
-	artifactPath := payloads[len(payloads)-1].Path
-	artifact, err := InspectArtifact(artifactPath)
-	if err != nil {
-		return Cycle{}, err
-	}
-	if strings.EqualFold(e.cfg.Module, "loader_windows") {
-		if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
-			return Cycle{}, err
-		}
-	}
-	var peValidation PEValidation
-	if artifact.Kind == "pe" {
-		peValidation, err = ValidatePE(artifact.Path)
-		if err != nil {
-			return Cycle{}, fmt.Errorf("validate PE: %w", err)
-		}
-		if peValidation.Fatal() {
-			return Cycle{}, fmt.Errorf("PE preflight failed; fix the artifact before detonation:\n%s", peValidation.String())
-		}
-		for _, issue := range peValidation.Issues {
-			if !issue.Fatal {
-				e.logClass(logging.ClassWarning, "PE preflight: %s", issue.String())
-			}
-		}
-	}
-	if err := e.loop.Store.RecordArtifact(e.cfg.Module, artifact); err != nil {
-		return Cycle{}, err
-	}
-	plan, err := e.loop.CreatePlan(cycleCtx, Request{
-		Module: e.cfg.Module, ModuleDir: e.cfg.ModuleDir,
-		AgentSourceDir: e.cfg.AgentSourceDir,
-		ArtifactPath:   artifact.Path,
-	})
-	if err != nil {
-		return Cycle{}, err
-	}
-	static, dynamic, edr, err := parseEvolveStages(e.cfg.Stages)
-	if err != nil {
-		return Cycle{}, err
-	}
-	parentKey := ""
-	if e.last != nil {
-		parentKey = e.last.PayloadKey
-	}
-	if dynamic || edr {
-		// Record the attempt before detonation: even a failed run has spent
-		// this agent identity, so the next cycle must rotate it.
-		e.markActiveAgentUsed()
-	}
-	// Watch the C2 while the payload runs. A sandbox beacon can check in and
-	// die before the post-run AgentStatus poll; seeing it once is proof that
-	// the payload executed and must not be downgraded to offline afterwards.
-	watchCtx, stopWatch := context.WithCancel(cycleCtx)
-	seenOnline := e.watchAgentOnline(watchCtx, e.expectedAgentUUID)
-	runCtx, cancel := context.WithTimeout(cycleCtx, 12*time.Minute)
-	run, runErr := e.loop.RunPlan(runCtx, plan, RunOptions{
-		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
-		Timeout: 10 * time.Minute, ParentKey: parentKey,
-	})
-	cancel()
-	stopWatch()
-	if runErr != nil {
-		return Cycle{}, fmt.Errorf("detection run %s: %w (%s)", headerOrNone(run.ID), runErr, runDiagnostics(run))
-	}
-	if run.Telemetry == nil {
-		return Cycle{}, fmt.Errorf("detection run %s produced no telemetry: %s", headerOrNone(run.ID), runDiagnostics(run))
-	}
-	// An unattributed trace is still usable evidence: the model sees the
-	// attribution finding and the run notes, and can query the stored events.
-	// Re-running the same payload without model feedback only repeats the
-	// failure, so the trace is kept and reported instead of retried here.
-	if run.Telemetry.Attribution == "unknown" {
-		if e.platform() == platformLinux {
-			e.logClass(logging.ClassWarning,
-				"run %s has no payload process; keeping trace %d (%d events) for the model",
-				headerOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
-		} else {
-			e.logClass(logging.ClassWarning,
-				"run %s has no payload PEB; keeping trace %d (%d events) for the model",
-				headerOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
-		}
-	}
-	feedback := BuildFeedback(run)
-	feedback.Findings = append(feedback.Findings, peValidation.Findings()...)
-	attributeFindingOwners(feedback.Findings, shellcode)
-	sortFindings(feedback.Findings)
-	if (dynamic || edr) && !run.Executed {
-		return Cycle{}, fmt.Errorf("dynamic or EDR stages were selected but the sandbox did not execute the artifact: %s", runDiagnostics(run))
-	}
-	traceID := int64(0)
-	if run.Telemetry != nil {
-		traceID = run.Telemetry.TraceID
-	}
-	var edrDetected bool
-	detectionReason := ""
-	if edr {
-		edrBlocked, blockReason := edrBlockedExecution(run.Stages)
-		edrAlerted, alertReason := edrDetection(run.Stages)
-		edrDetected = edrBlocked || edrAlerted
-		detectionReason = firstNonEmpty(blockReason, alertReason)
-	}
-	if edrDetected {
-		e.logClass(logging.ClassWarning, "cycle %d: EDR detected the payload: %s",
-			iteration, clip(detectionReason, 300))
-	}
-	execution, online, networkEvents := e.checkExecution(cycleCtx, traceID, dynamic || edr, seenOnline, edrDetected)
-	if err := e.linkEdits(cycleCtx, iteration, run.Telemetry.PayloadID); err != nil {
-		e.logClass(logging.ClassError, "link edits: %v", err)
-	}
-	e.iter = iteration
-	summary := summarizeCycle(e.cfg.LoopID, iteration, run, feedback, buildLog, h, shellcode, e.activeProducer, execution, online, networkEvents, e.shellcodeGenerated)
-	if execution == executionBlocked {
-		summary.ExecutionNote = clip(detectionReason, 1000)
-	}
-	if edr {
-		if model, score, threshold := edrMalwareVerdict(run.Stages); score > 0 {
-			summary.MLModel = model
-			summary.MLScore = score
-			summary.MLThreshold = threshold
-		}
-	}
-	summary.BuildOptions = buildOptions
-	summary.ProducerOptions = e.activeProducerOptions()
-	summary.AgentType = e.cfg.AgentType
-	agentTags := cloneAgentTags(e.cfg.AgentTags)
-	summary.AgentTags = &agentTags
-	summary.Attempt = e.attempt
-	summary.GlobalIteration = e.globalUsed + iteration
-	summary.Prediction = clip(h.Prediction, 500)
-	summary.Stages = stageNames(e.cfg.Stages)
-	summary.Observed = observedFindings(feedback)
-	summary.PredictionResult = evaluatePredictionWithExecution(h.Prediction, feedback, execution, online)
-	summary.DynamicRegions = dynamicRegionSummary(feedback, shellcode)
-	summary.GitCommits = gitCommits
-	summary.FailureLayer = failureLayer(&summary)
-	if prev := e.previousInstrumentationSummary(); prev != nil && iteration > 1 {
-		if earlyTermination(summary.Telemetry) {
-			e.logClass(logging.ClassWarning,
-				"cycle %d ended before dynamic analysis; instrumentation comparison skipped", iteration)
-		} else if changed, note := instrumentationDelta(prev, &summary); changed {
-			summary.InstrumentationChanged = true
-			summary.InstrumentationNote = note
-			e.logClass(logging.ClassWarning, "cycle %d: %s", iteration, note)
-		}
-		// A high that appears only because the sandbox started delivering a
-		// new source is not a payload change. Compare highs against the
-		// payload whose source survived the previous gate, not the previous
-		// observation: a score rollback restores an older source, so the
-		// discarded cycle cannot be the baseline.
-		if !summary.InstrumentationChanged {
-			if baseline := e.retainedFindingBaseline(); baseline != nil {
-				var baselineSummary cycleSummary
-				if json.Unmarshal([]byte(baseline.Summary), &baselineSummary) == nil {
-					if highs := newHighFindings(baselineSummary.TopFindings, summary.TopFindings); len(highs) > 0 {
-						summary.NewHighFindings = highs
-						e.logClass(logging.ClassWarning, "cycle %d added high finding(s): %s", iteration, strings.Join(highs, ", "))
-					}
-				}
-			}
-		}
-	}
-	e.cyclesDone.Store(int64(e.globalUsed + iteration))
-	e.lastExecution.Store(summary.Execution)
-	e.lastAgent.Store(e.expectedAgentUUID)
-	e.sourceTreeHash = e.computeSourceTreeHash()
-	summary.SourceTreeHash = e.sourceTreeHash
-	summary.DesignKey = designKey(e.sourceTreeHash, summary.BuildOptions, summary.ProducerOptions, summary.Producer, e.cfg.AgentType, e.cfg.AgentTags)
-	if edits, err := e.db.LoopEdits(cycleCtx, e.cfg.LoopID); err != nil {
-		e.logClass(logging.ClassError, "read edits for cycle summary: %v", err)
-	} else {
-		for _, edit := range edits {
-			if edit.Iteration != iteration || editKind(edit.Kind) != EditKindModel || edit.Reverted {
-				continue
-			}
-			if len(summary.Edits) >= 24 {
-				break
-			}
-			summary.Edits = append(summary.Edits, EditRecord{
-				Module: edit.Module, File: edit.File, Reason: sanitizeLine(edit.Reason),
-			})
-		}
-	}
-	e.attachKnowledge(cycleCtx, &summary, feedback)
-	summaryJSON, _ := json.Marshal(summary)
-	cycle := Cycle{
-		LoopID: e.cfg.LoopID, Iteration: iteration, Attempt: e.attempt, GlobalIteration: e.globalUsed + iteration,
-		PayloadID:  run.Telemetry.PayloadID,
-		PayloadKey: run.Telemetry.PayloadKey, RunID: run.ID, Score: feedback.Score,
-		Level: feedback.Level, Findings: len(feedback.Findings),
-		Verdicts: len(summary.Verdicts), TraceID: run.Telemetry.TraceID,
-		Executed: summary.Executed, Execution: summary.Execution,
-		AgentOnline: summary.AgentOnline, NetworkEvents: summary.NetworkEvents,
-		Summary: string(summaryJSON), CreatedAt: time.Now().UTC(),
-	}
-	cycleID, err := e.db.SaveCycle(cycleCtx, cycle)
-	if err != nil {
-		return Cycle{}, err
-	}
-	cycle.ID = cycleID
-	if body, err := json.Marshal(feedback); err == nil {
-		if err := e.db.SaveFeedback(cycleCtx, FeedbackRecord{
-			LoopID: e.cfg.LoopID, Iteration: iteration, PayloadID: run.Telemetry.PayloadID,
-			RunID: run.ID, Body: body,
-		}); err != nil {
-			e.logClass(logging.ClassError, "save feedback: %v", err)
-		}
-	}
-	if err := e.db.SaveBuild(cycleCtx, BuildRecord{
-		LoopID: e.cfg.LoopID, Iteration: iteration, PayloadID: run.Telemetry.PayloadID,
-		Artifact: artifact.Path, SHA256: artifact.SHA256, Log: buildLog,
-	}); err != nil {
-		e.logClass(logging.ClassError, "save build: %v", err)
-	}
-	e.baselineFailure = ""
-	e.last = &cycle
-	e.cycles = append(e.cycles, cycle)
-	e.logClass(logging.ClassCycle, "cycle %d: payload=%s sha=%s high=%d static=%d findings=%d verdicts=%v execution=%s",
-		iteration, cycle.PayloadKey, shortSHA(artifact.SHA256), summary.HighFindings,
-		summary.StaticFindings, cycle.Findings, summary.Verdicts, summary.Execution)
-	// The coordinator applies the execution gate after the editor session so a
-	// debugger can inspect the guest before a non-executing cycle is reverted.
-	return cycle, nil
-}
-
-// failureLayer names the load-pipeline stage where an offline cycle stopped.
-// The categories come from the trace, so this is evidence rather than a guess
-// about which source file to edit.
-func failureLayer(summary *cycleSummary) string {
-	if summary == nil || summary.Execution == executionVerified {
-		return ""
-	}
-	if summary.Execution == executionBlocked {
-		return "edr-blocked"
-	}
-	if summary.InstrumentationChanged {
-		return "instrumentation"
-	}
-	if summary.Telemetry == nil {
-		return "unknown"
-	}
-	categories := summary.Telemetry.ByCategory
-	switch {
-	case categories["process"] == 0:
-		return "loader-start"
-	case categories["memory"] == 0 && categories["thread"] == 0:
-		return "payload-mapping"
-	case categories["network"] == 0:
-		return "agent-network"
-	default:
-		return "agent-checkin"
-	}
-}
-
-func failureLayerAction(layer string) string {
-	switch layer {
-	case "edr-blocked":
-		return "the EDR stopped the payload before it ran; this is a detection result, not an execution failure. Do not debug the guest or edit the execution path for it; plan an evasion change against the blocked behavior"
-	case "loader-start":
-		return "the loader process did not start; inspect the host/launch path before editing the payload or producer"
-	case "payload-mapping":
-		return "the process ran but did not map/execute the payload; test the loader-to-producer boundary first"
-	case "agent-network":
-		return "the payload executed but produced no network/check-in; inspect the agent configuration and C2 path"
-	case "agent-checkin":
-		return "network activity exists but the expected agent did not check in; inspect the agent identity and C2 verification"
-	case "instrumentation":
-		return "the sandbox delivered a different instrumentation set; cycles across the change are not comparable, and the next verified cycle establishes a new baseline"
-	default:
-		return "the trace does not identify the stage; inspect the events before editing"
-	}
-}
-
-// knowledgeQuery builds a compact search from the last cycle's top findings and
-// mechanism. The host runs it before a worker session and puts the hits in the
-// brief, so the model is not required to spend its read budget rediscovering
-// the technique.
+// knowledgeQuery builds a compact search from the champion's findings and the
+// planned mechanism. The host runs it before a planner session so the model
+// starts from relevant references instead of spending its read budget.
 func (e *evolver) knowledgeQuery(mechanism string) string {
-	if e == nil || e.last == nil {
+	if e == nil || e.db == nil {
 		return ""
 	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil {
-		return ""
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state := e.loadRoundState(ctx)
 	var parts []string
-	for _, finding := range summary.TopFindings {
+	for _, finding := range state.champion.Findings {
 		text := strings.TrimSpace(finding)
-		for _, prefix := range []string{"high", "medium", "low"} {
+		for _, prefix := range []string{"high", "medium", "low", "critical"} {
 			text = strings.TrimSpace(strings.TrimPrefix(text, prefix))
 		}
 		if text == "" || strings.Contains(text, "analyzer/") {
@@ -1876,104 +1650,13 @@ func (e *evolver) knowledgeQuery(mechanism string) string {
 			break
 		}
 	}
-	mechanism = strings.TrimSpace(mechanism)
-	if mechanism == "" {
-		mechanism = strings.TrimSpace(summary.Mechanism)
-	}
-	if mechanism != "" {
+	if mechanism = strings.TrimSpace(mechanism); mechanism != "" {
 		parts = append(parts, mechanism)
 	}
-	if summary.Execution == executionOffline {
+	if state.hasChampion && state.champion.Execution == executionOffline {
 		parts = append(parts, "offline")
 	}
-	if summary.InstrumentationChanged {
-		parts = append(parts, "instrumentation")
-	}
-	if summary.FailureLayer != "" {
-		parts = append(parts, strings.ReplaceAll(summary.FailureLayer, "-", " "))
-	}
-	if len(summary.NewHighFindings) > 0 {
-		parts = append(parts, "static high regression")
-	}
 	return strings.Join(parts, " ")
-}
-
-// failureLayerHint is the host-derived stage for the last offline cycle.
-func (e *evolver) failureLayerHint() string {
-	if e == nil || e.last == nil {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil || summary.FailureLayer == "" {
-		return ""
-	}
-	return "Failure layer: " + summary.FailureLayer + " — " + failureLayerAction(summary.FailureLayer)
-}
-
-// dynamicRegionHint is the host-derived attribution for the last cycle's
-// executable medium findings. It tells the planner whether a region belongs to
-// the loader's outer PICO or to the producer's inner PICO.
-func (e *evolver) dynamicRegionHint() string {
-	if e == nil || e.last == nil {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil || len(summary.DynamicRegions) == 0 {
-		return ""
-	}
-	return "Dynamic regions: " + strings.Join(summary.DynamicRegions, "; ") +
-		". A region matching the active shellcode is the loader's outer PICO; an unmatched executable region is inside the producer PICO. A loader-only edit cannot remove an unmatched producer region: plan one change per owner or a producer-swap that covers both."
-}
-
-// setRetainedBaseline records the payload whose source survives the execution
-// gate. A score rollback restores the best endpoint payload; a verified or
-// progress cycle keeps its own source. New-high detection and the planner's
-// history must use this payload, not the cycle that was just discarded.
-func (e *evolver) setRetainedBaseline(cycle *Cycle, gate executionGate) {
-	if e == nil {
-		return
-	}
-	switch gate {
-	case gateScoreRegressed:
-		e.retainedBaseline = e.bestEDR
-	case gateDetectionRegressed, gateRestore:
-		e.retainedBaseline = e.lastExecuting
-	default:
-		if cycle != nil {
-			e.retainedBaseline = cycle
-		}
-	}
-}
-
-// suppressProgressHighs removes a new-high annotation from a cycle whose
-// endpoint score improved. The annotation was computed before the score gate
-// and can name the restored baseline's own finding after a rollback; a score
-// improvement is not a static regression.
-func (e *evolver) suppressProgressHighs(ctx context.Context, cycle *Cycle, gate executionGate) {
-	if e == nil || cycle == nil || gate != gateScoreProgress {
-		return
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil || len(summary.NewHighFindings) == 0 {
-		return
-	}
-	summary.NewHighFindings = nil
-	encoded, err := json.Marshal(summary)
-	if err != nil {
-		return
-	}
-	cycle.Summary = string(encoded)
-	for i := range e.cycles {
-		if cycle.ID != 0 && e.cycles[i].ID == cycle.ID {
-			e.cycles[i].Summary = cycle.Summary
-		}
-	}
-	if e.db != nil && e.db.db != nil && cycle.ID != 0 {
-		if _, err := e.db.db.ExecContext(ctx,
-			`UPDATE loop_cycles SET summary = ? WHERE id = ?`, cycle.Summary, cycle.ID); err != nil {
-			e.logClass(logging.ClassWarning, "clear progress high findings: %v", err)
-		}
-	}
 }
 
 // retainedFindingBaseline returns the payload whose findings are the valid
@@ -1993,60 +1676,6 @@ func (e *evolver) retainedFindingBaseline() *Cycle {
 		return e.bestEDR
 	}
 	return e.lastComparison
-}
-
-// previousInstrumentationSummary returns the last cycle whose telemetry can be
-// used for an instrumentation comparison. A run that ended before dynamic
-// analysis is skipped; any other run, including an offline one, observed the
-// same guest and can confirm whether a delivered set is stable.
-func (e *evolver) previousInstrumentationSummary() *cycleSummary {
-	if e == nil {
-		return nil
-	}
-	for i := len(e.cycles) - 1; i >= 0; i-- {
-		var summary cycleSummary
-		if json.Unmarshal([]byte(e.cycles[i].Summary), &summary) != nil {
-			continue
-		}
-		if summary.Telemetry == nil || earlyTermination(summary.Telemetry) {
-			continue
-		}
-		return &summary
-	}
-	return nil
-}
-
-// instrumentationDelta compares the instrumentation features the sandbox
-// delivered for a cycle with the baseline. A change means an offline cycle is
-// not attributable to a source edit; the model must stabilize the guest first.
-func instrumentationDelta(baseline, current *cycleSummary) (bool, string) {
-	if baseline == nil || current == nil || baseline.Telemetry == nil || current.Telemetry == nil {
-		return false, ""
-	}
-	features := []string{"hook", "kernel", "etwti", "etw", "antimalware", "defender_trace"}
-	before := stringSet(baseline.Telemetry.Coverage.Delivered)
-	after := stringSet(current.Telemetry.Coverage.Delivered)
-	var added, removed []string
-	for _, feature := range features {
-		if after[feature] && !before[feature] {
-			added = append(added, feature)
-		}
-		if before[feature] && !after[feature] {
-			removed = append(removed, feature)
-		}
-	}
-	if len(added) == 0 && len(removed) == 0 {
-		return false, ""
-	}
-	note := "guest instrumentation changed since the previous verified cycle"
-	if len(added) > 0 {
-		note += "; added " + strings.Join(added, ", ")
-	}
-	if len(removed) > 0 {
-		note += "; removed " + strings.Join(removed, ", ")
-	}
-	note += ". Cycles across the change are not comparable"
-	return true, note
 }
 
 // instrumentationComparable reports whether two cycles were observed under the
@@ -2082,35 +1711,6 @@ func sameDelivered(a, b *cycleSummary) bool {
 	return true
 }
 
-// newHighFindings lists high top-findings that the baseline did not have.
-func newHighFindings(baseline, current []string) []string {
-	before := map[string]bool{}
-	for _, finding := range baseline {
-		if indicator := highIndicator(finding); indicator != "" {
-			before[indicator] = true
-		}
-	}
-	seen := map[string]bool{}
-	var added []string
-	for _, finding := range current {
-		indicator := highIndicator(finding)
-		if indicator == "" || before[indicator] || seen[indicator] {
-			continue
-		}
-		seen[indicator] = true
-		added = append(added, indicator)
-	}
-	return added
-}
-
-func highIndicator(finding string) string {
-	finding = strings.TrimSpace(finding)
-	if !strings.HasPrefix(finding, "high") {
-		return ""
-	}
-	return strings.TrimSpace(strings.TrimPrefix(finding, "high"))
-}
-
 func stringSet(values []string) map[string]bool {
 	set := make(map[string]bool, len(values))
 	for _, value := range values {
@@ -2119,44 +1719,7 @@ func stringSet(values []string) map[string]bool {
 	return set
 }
 
-// highRegressionHint names the high findings an edit added. A new high is
-// worse than the baseline even when the cycle did not execute.
-func (e *evolver) highRegressionHint() string {
-	if e == nil || e.last == nil {
-		return ""
-	}
-	// A cycle that set the best endpoint score is not a static regression.
-	// Its high findings can only be the restored baseline's own findings when
-	// the comparison baseline was stale; the score gate already accepted it.
-	if e.bestEDR != nil && sameCycle(e.last, e.bestEDR) {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil || len(summary.NewHighFindings) == 0 {
-		return ""
-	}
-	return "Static regression: the last cycle added high finding(s) " + strings.Join(summary.NewHighFindings, ", ") + ". Revert that change; a new high is worse than the baseline."
-}
-
 var dynamicRegionPattern = regexp.MustCompile(`(?i)Base:\s*(?:0x)?([0-9a-f]{4,16}).*?Size:\s*(?:0x)?([0-9a-f]{1,16})`)
-
-// earlyTermination reports that the sandbox stopped the payload before the
-// dynamic analyzers could attach. Missing providers in such a trace are a
-// consequence of the early exit, not evidence that the guest instrumentation
-// changed; treating them as a gate would block the source fix for the crash.
-func earlyTermination(stats *TelemetryStats) bool {
-	if stats == nil {
-		return false
-	}
-	for _, missing := range stats.Coverage.Missing {
-		lower := strings.ToLower(missing)
-		if strings.Contains(lower, "early termination") || strings.Contains(lower, "not started") {
-			return true
-		}
-	}
-	status := strings.ToLower(stats.Coverage.Analyzers["dynamic/analysis_metadata"])
-	return strings.Contains(status, "early termination") || strings.Contains(status, "not started")
-}
 
 // attributeFindingOwners labels memory-analyzer regions with the payload
 // component that owns them. Ownership is decided by the analyzer's own region
@@ -2245,292 +1808,6 @@ func activeShellcodeSize(path string) int64 {
 	return info.Size()
 }
 
-// dynamicRegionSummary attributes medium analyzer regions to the loader's
-// outer PICO or to the producer's inner PICO. Region size is the only stable
-// signal: the outer PICO is the active shellcode, while the masked DLL inside
-// Crystal Palace has a different size. This is host evidence for the planner;
-// it does not claim which source line created the region.
-func dynamicRegionSummary(feedback Feedback, shellcode string) []string {
-	shellcodeSize := activeShellcodeSize(shellcode)
-	seen := map[string]bool{}
-	var out []string
-	for _, finding := range feedback.Findings {
-		if !strings.EqualFold(strings.TrimSpace(finding.Severity), "medium") {
-			continue
-		}
-		base, size := finding.RegionBase, finding.RegionSize
-		if size == 0 {
-			match := dynamicRegionPattern.FindStringSubmatch(finding.Indicator + " " + finding.Detail)
-			if match == nil {
-				continue
-			}
-			base = strings.TrimPrefix(strings.ToLower(match[1]), "0x")
-			size = parseHexRegion(match[2])
-		}
-		if size <= 0 {
-			continue
-		}
-		owner := finding.Owner
-		if owner == "" {
-			if shellcodeSize > 0 && size >= shellcodeSize && size <= shellcodeSize+0x2000 {
-				owner = "loader outer PICO"
-			} else {
-				owner = "producer inner PICO"
-			}
-		}
-		key := finding.Rule + "|" + base + "|" + fmt.Sprintf("%x", size)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		rule := finding.Rule
-		if rule == "" {
-			rule = "unclassified analyzer finding"
-		}
-		out = append(out, fmt.Sprintf("0x%s size=0x%x (%d B) tool=%s rule=%s owner=%s",
-			sanitizeLine(base), size, size, sanitizeLine(finding.Tool), sanitizeLine(rule), owner))
-		if len(out) == 8 {
-			break
-		}
-	}
-	return out
-}
-
-// effectiveBuildOptions reads the loader's own build summary from its build
-// log. The values are the ones the build actually used: a requested option can
-// be inert on the selected loading path, and telling the planner the requested
-// value instead of the effective one sends it to fix an option that never
-// applied.
-func effectiveBuildOptions(buildLog string) map[string]string {
-	out := map[string]string{}
-	for _, line := range strings.Split(buildLog, "\n") {
-		trimmed := strings.TrimSpace(line)
-		key, value, ok := strings.Cut(trimmed, ":")
-		if !ok {
-			continue
-		}
-		key = strings.ToLower(strings.TrimSpace(key))
-		switch key {
-		case "format", "process", "inject", "stage", "smw", "verify":
-		default:
-			continue
-		}
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		out[key] = clipUTF8(sanitizeLine(value), 120)
-	}
-	return out
-}
-
-// effectiveBuildBrief reports what the last build actually used. A requested
-// option that the selected loading path ignores must be visible before the
-// editor plans a change around it.
-func (e *evolver) effectiveBuildBrief() string {
-	if e == nil || e.last == nil {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &summary) != nil || len(summary.EffectiveBuild) == 0 {
-		return ""
-	}
-	return formatBuildOptions(summary.EffectiveBuild)
-}
-
-// regionSummary collapses the memory analyzers' findings into address ranges.
-// Moneta, Patriot, pe-sieve, and HSB can all describe the same page, and one
-// source change affects that whole page: the planner needs one plan item per
-// range, with every analyzer's own rule attached as evidence.
-func regionSummary(findings []Finding) []string {
-	type region struct {
-		base, size uint64
-		owner      string
-		rules      []string
-		tools      []string
-	}
-	var regions []*region
-	find := func(base uint64) *region {
-		for _, existing := range regions {
-			if base >= existing.base && (existing.size == 0 || base < existing.base+existing.size) {
-				return existing
-			}
-		}
-		return nil
-	}
-	for _, finding := range findings {
-		if finding.RegionBase == "" {
-			continue
-		}
-		base, err := strconv.ParseUint(finding.RegionBase, 16, 64)
-		if err != nil {
-			continue
-		}
-		target := find(base)
-		if target == nil {
-			target = &region{base: base, size: uint64(finding.RegionSize), owner: finding.Owner}
-			regions = append(regions, target)
-		}
-		if target.size == 0 && finding.RegionSize > 0 {
-			target.size = uint64(finding.RegionSize)
-		}
-		if target.owner == "" && finding.Owner != "" {
-			target.owner = finding.Owner
-		}
-		target.rules = appendUnique(target.rules, finding.Rule)
-		target.tools = appendUnique(target.tools, finding.Tool)
-	}
-	sort.SliceStable(regions, func(i, j int) bool { return regions[i].base < regions[j].base })
-	var out []string
-	for _, r := range regions {
-		if len(out) >= 6 {
-			break
-		}
-		owner := r.owner
-		if owner == "" {
-			owner = "unattributed"
-		}
-		out = append(out, fmt.Sprintf("0x%x+0x%x owner=%s analyzers=%s rules=%s",
-			r.base, r.size, owner, strings.Join(r.tools, ","), strings.Join(r.rules, ",")))
-	}
-	return out
-}
-
-// evidenceLine is one finding rendered for the planner: severity, the
-// analyzer and its own rule, the owner the host attributed, the indicator,
-// and the top source file when the finding maps to module source. It never
-// invents a path or a rule the analyzer did not report.
-func evidenceLine(finding Finding) string {
-	rule := sanitizeLine(firstNonEmpty(finding.Rule, "unclassified"))
-	tool := sanitizeLine(firstNonEmpty(finding.Tool, "unknown"))
-	if !strings.HasPrefix(rule, tool+"/") {
-		rule = tool + "/" + rule
-	}
-	parts := []string{sanitizeLine(finding.Severity), rule}
-	if finding.Owner != "" {
-		parts = append(parts, "owner="+finding.Owner)
-	}
-	if finding.RegionBase != "" {
-		if finding.RegionSize > 0 {
-			parts = append(parts, fmt.Sprintf("region=0x%s+0x%x", finding.RegionBase, finding.RegionSize))
-		} else {
-			parts = append(parts, "region=0x"+finding.RegionBase)
-		}
-	}
-	parts = append(parts, "\""+sanitizeLine(clipUTF8(finding.Indicator, 160))+"\"")
-	if len(finding.Sources) > 0 {
-		source := finding.Sources[0]
-		parts = append(parts, fmt.Sprintf("source=%s:%d", source.File, source.Line))
-	}
-	if finding.Detail != "" {
-		parts = append(parts, "detail="+sanitizeLine(clipUTF8(finding.Detail, 240)))
-	}
-	return strings.Join(parts, " ")
-}
-
-// verdictFindings returns the sandbox's named verdicts. Windows uses Defender
-// threat verdicts; Linux uses high/critical Falco alerts.
-func verdictFindings(platform string, findings []Finding, limit int) []string {
-	var out []string
-	for _, finding := range findings {
-		match := finding.Rule == "defender/verdict"
-		if platform == platformLinux {
-			match = strings.HasPrefix(strings.ToLower(strings.TrimSpace(finding.Rule)), "falco/") &&
-				(finding.Severity == "critical" || finding.Severity == "high")
-		}
-		if !match {
-			continue
-		}
-		out = appendUnique(out, sanitizeLine(finding.Indicator))
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
-}
-
-func summarizeCycle(loopID string, iteration int, run Run, feedback Feedback, buildLog string, h hypothesis, shellcode, producer, execution string, online *bool, networkEvents int, shellcodeGenerated bool) cycleSummary {
-	summary := cycleSummary{
-		LoopID: loopID, Iteration: iteration, RunID: run.ID,
-		Mechanism: h.Mechanism, Technique: h.Technique,
-		SHA256: run.Plan.Artifact.SHA256, Score: feedback.Score, Level: sanitizeLine(feedback.Level),
-		Findings: len(feedback.Findings), SourceEdits: len(feedback.SourceEdits),
-		Shellcode: shellcode, Producer: producer, ShellcodeGenerated: shellcodeGenerated, Note: h.Note,
-		Executed: execution == executionVerified, Execution: execution,
-		AgentOnline: online, NetworkEvents: networkEvents,
-	}
-	counts := countFindings(feedback.Findings)
-	summary.HighFindings, summary.MediumFindings, summary.StaticFindings = counts.High, counts.Medium, counts.Static
-	summary.DetectionClassified = true
-	summary.DetectionHigh, summary.DetectionMedium = counts.DetectionHigh, counts.DetectionMedium
-	summary.HygieneHigh, summary.HygieneMedium = counts.HygieneHigh, counts.HygieneMedium
-	summary.HygieneStatic, summary.StableTotal = counts.HygieneStatic, counts.StableTotal
-	summary.Sources = findingSources(feedback.Findings)
-	summary.RegionKeys = renderedRegionKeys(counts.Keys)
-	if run.Telemetry != nil {
-		summary.PayloadKey = run.Telemetry.PayloadKey
-		summary.PayloadTable = run.Telemetry.PayloadTable
-		summary.TraceID = run.Telemetry.TraceID
-		summary.Events = run.Telemetry.Events
-		summary.Platform = run.Telemetry.Platform
-		summary.Telemetry = run.Telemetry.Stats
-		summary.CoverageMissing = coverageMissing(run.Telemetry.Coverage)
-		if summary.Telemetry == nil {
-			summary.Telemetry = &TelemetryStats{
-				TraceID: run.Telemetry.TraceID, Events: run.Telemetry.Events,
-				Findings: len(run.Telemetry.Findings), Coverage: run.Telemetry.Coverage,
-			}
-		}
-		summary.Verdicts = verdictFindings(run.Telemetry.Platform, run.Telemetry.Findings, 8)
-	}
-	if summary.Platform == "" && run.Plan.Platform != "" {
-		summary.Platform = run.Plan.Platform
-	}
-	if len(summary.Verdicts) < 8 {
-		for _, verdict := range verdictFindings(summary.Platform, feedback.Findings, 8) {
-			summary.Verdicts = appendUnique(summary.Verdicts, verdict)
-		}
-	}
-	for _, finding := range feedback.Findings {
-		if classifyFinding(finding) == findingContext {
-			continue
-		}
-		summary.TopFindings = append(summary.TopFindings,
-			clipUTF8(fmt.Sprintf("%s %s %s", sanitizeLine(finding.Severity), sanitizeLine(finding.Rule),
-				sanitizeLine(finding.Indicator)), 500))
-		if len(summary.TopFindings) >= 8 {
-			break
-		}
-	}
-	for _, finding := range feedback.Findings {
-		if len(summary.Evidence) >= 10 {
-			break
-		}
-		summary.Evidence = append(summary.Evidence, evidenceLine(finding))
-	}
-	for _, finding := range feedback.Findings {
-		if len(summary.ResidualFindings) >= 6 {
-			break
-		}
-		if actionableFinding(finding) || classifyFinding(finding) == findingContext {
-			continue
-		}
-		summary.ResidualFindings = append(summary.ResidualFindings,
-			clipUTF8(fmt.Sprintf("%s %s", sanitizeLine(finding.Rule), sanitizeLine(finding.Indicator)), 240))
-	}
-	summary.Regions = regionSummary(feedback.Findings)
-	summary.Hygiene = hygieneSummaryFor(feedback.Findings, counts.DetectionHigh == 0 && counts.DetectionMedium == 0)
-	summary.EffectiveBuild = effectiveBuildOptions(buildLog)
-	lines := strings.Split(strings.TrimSpace(buildLog), "\n")
-	if len(lines) > 15 {
-		lines = lines[len(lines)-15:]
-	}
-	for _, line := range lines {
-		summary.BuildTail = append(summary.BuildTail, clipUTF8(line, 500))
-	}
-	return summary
-}
-
 // hygieneSummary keeps the stable static findings and, after a clean
 // detection surface, the high/medium stringnalyzer rows. Low stringnalyzer
 // fragments are omitted as build-random noise.
@@ -2589,9 +1866,7 @@ func hygieneSummaryFor(findings []Finding, includeScanner bool) []hygieneFinding
 		if finding.Stage != StageStatic || !strings.EqualFold(finding.Tool, "stringnalyzer") {
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
-		case "critical", "high", "medium":
-		default:
+		if !actionableSeverity(finding.Severity) {
 			continue
 		}
 		if add(finding) {
@@ -2626,9 +1901,6 @@ func formatHygiene(item hygieneFinding) string {
 func (e *evolver) hygieneBacklog() []hygieneFinding {
 	cycle := e.lastExecuting
 	if cycle == nil {
-		cycle = e.last
-	}
-	if cycle == nil {
 		return nil
 	}
 	var summary cycleSummary
@@ -2646,28 +1918,6 @@ func (e *evolver) hygieneLines() []string {
 			break
 		}
 		out = append(out, formatHygiene(item))
-	}
-	return out
-}
-
-// coverageMissing bounds the analyzer failures carried into a cycle summary.
-// A missing analyzer means the cycle cannot be compared with a complete run.
-func coverageMissing(coverage TelemetryCoverage) []string {
-	out := make([]string, 0, len(coverage.Missing))
-	seen := map[string]struct{}{}
-	for _, item := range coverage.Missing {
-		item = clipUTF8(sanitizeLine(item), 300)
-		if item == "" {
-			continue
-		}
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-		out = append(out, item)
-		if len(out) >= 16 {
-			break
-		}
 	}
 	return out
 }
@@ -2761,10 +2011,7 @@ func sameCycle(a, b *Cycle) bool {
 }
 
 func (e *evolver) coverageHint() string {
-	cycle := e.last
-	if cycle == nil {
-		cycle = e.lastExecuting
-	}
+	cycle := e.lastExecuting
 	if cycle == nil {
 		return ""
 	}
@@ -2850,74 +2097,6 @@ func countFindings(findings []Finding) findingCounts {
 	return counts
 }
 
-// findingSources keeps the stage/tool split of one feedback set. The report
-// uses it to separate Elastic EDR results from LitterBox static scanner rows
-// that are build-random string matches, not detections.
-func findingSources(findings []Finding) []findingSourceCounts {
-	type sourceKey struct{ stage, tool, class string }
-	counts := map[sourceKey]*findingSourceCounts{}
-	rules := map[sourceKey]map[string]struct{}{}
-	for _, finding := range findings {
-		key := sourceKey{
-			stage: sanitizeLine(string(finding.Stage)),
-			tool:  sanitizeLine(finding.Tool),
-			class: findingClassLabel(classifyFinding(finding)),
-		}
-		item := counts[key]
-		if item == nil {
-			item = &findingSourceCounts{Stage: key.stage, Tool: key.tool, Class: key.class}
-			counts[key] = item
-			rules[key] = map[string]struct{}{}
-		}
-		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
-		case "critical", "high":
-			item.High++
-		case "medium":
-			item.Medium++
-		default:
-			item.Low++
-		}
-		if rule := sanitizeLine(finding.Rule); rule != "" {
-			rules[key][rule] = struct{}{}
-		}
-	}
-	out := make([]findingSourceCounts, 0, len(counts))
-	for key, item := range counts {
-		for rule := range rules[key] {
-			item.Rules = append(item.Rules, rule)
-		}
-		sort.Strings(item.Rules)
-		if len(item.Rules) > 6 {
-			item.Rules = item.Rules[:6]
-		}
-		out = append(out, *item)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Stage != out[j].Stage {
-			return out[i].Stage < out[j].Stage
-		}
-		if out[i].Tool != out[j].Tool {
-			return out[i].Tool < out[j].Tool
-		}
-		return out[i].Class < out[j].Class
-	})
-	if len(out) > 16 {
-		out = out[:16]
-	}
-	return out
-}
-
-func findingClassLabel(class findingClass) string {
-	switch class {
-	case findingHygiene:
-		return "hygiene"
-	case findingContext:
-		return "context"
-	default:
-		return "detection"
-	}
-}
-
 // findingNoiseBand is how far the sampled finding score may move between two
 // verified cycles without being treated as progress or as a regression. The
 // same source and build options do not produce the same finding set twice: a
@@ -2987,19 +2166,6 @@ func keySet(keys []string) map[string]struct{} {
 	return set
 }
 
-// renderedRegionKeys renders an identity set for the cycle summary.
-func renderedRegionKeys(keys map[string]struct{}) []string {
-	if len(keys) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(keys))
-	for key := range keys {
-		out = append(out, key)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // regionKeyDelta counts the identities current has that previous lacked and
 // the identities previous had that current lost.
 func regionKeyDelta(previous, current map[string]struct{}) (added, removed int) {
@@ -3030,11 +2196,6 @@ func deterministicFindingScore(previous, current findingCounts) float64 {
 // compared against findingNoiseBand rather than against zero.
 func sampledFindingScore(previous, current findingCounts) float64 {
 	return 2 * float64(previous.DetectionMedium-current.DetectionMedium)
-}
-
-// findingsImproved is the inverse comparison used by the mechanism gate.
-func findingsImproved(previous, current findingCounts) bool {
-	return findingRegression(current, previous)
 }
 
 func shortSHA(sha string) string {
@@ -3192,23 +2353,6 @@ const (
 // edrScoreEpsilon keeps floating-point noise from flipping the gate.
 const edrScoreEpsilon = 0.005
 
-// previousMLScore returns the most recent earlier cycle's EDR malware score so
-// the host can tell the planner whether a change moved toward or away from the
-// classifier threshold.
-func previousMLScore(cycles []Cycle, current *Cycle) (float64, bool) {
-	for i := len(cycles) - 1; i >= 0; i-- {
-		cycle := &cycles[i]
-		if current != nil && cycle.ID == current.ID && cycle.Iteration == current.Iteration {
-			continue
-		}
-		var summary cycleSummary
-		if json.Unmarshal([]byte(cycle.Summary), &summary) == nil && summary.MLScore > 0 {
-			return summary.MLScore, true
-		}
-	}
-	return 0, false
-}
-
 // cycleFindingCounts reads the comparable finding counts from a cycle
 // summary. Older rows without the fields count as zero; the total comes from
 // the cycle row so it is available even when the summary is absent.
@@ -3262,122 +2406,6 @@ func countsFromSummary(summary cycleSummary, total int) findingCounts {
 	return counts
 }
 
-// recordExecution updates the last-executing state without touching the
-// source. The coordinator can then run the debugger before deciding whether
-// to restore a non-executing cycle.
-func (e *evolver) recordExecution(cycle *Cycle, summary cycleSummary) executionGate {
-	switch summary.Execution {
-	case executionVerified:
-		// A verified cycle always becomes the restore target, even when the
-		// guest delivered a different instrumentation set. Findings are only
-		// compared against a baseline observed under the same set; a changed
-		// set starts a new comparison era instead of pinning the loop to its
-		// first cycle forever.
-		e.regressionBaseline = nil
-		previous := e.comparisonBaselineFor(cycle, &summary)
-		e.lastComparison = previous
-		if previous != nil && previous.ID != 0 && instrumentationComparable(previous, &summary) {
-			if findingRegression(cycleFindingCounts(previous), summaryFindingCounts(summary, cycle.Findings)) {
-				e.regressionBaseline = previous
-				return gateRegressed
-			}
-		}
-		e.lastExecuting = cycle
-		e.setPreservedShellcode(summary.Shellcode)
-		// A changed delivered set is one observation, not a new era. Keep the
-		// source and the executing state, but do not replace the comparison
-		// baseline until the next cycle confirms the same set; a one-off
-		// RedEdr source loss must not become the baseline, and a trade-off that
-		// removed real findings must not be reverted on that first sighting.
-		if summary.InstrumentationChanged || !coverageComplete(summary) {
-			return gateUnchanged
-		}
-		e.lastComparable = cycle
-		e.restoreErr = nil
-		return gateExecuting
-	case executionStatic, executionUnverified:
-		return gateUnchanged
-	case executionBlocked:
-		return e.recordBlockedScore(cycle, summary)
-	case executionOffline:
-		// Restore only when a payload has executed before. A loop whose
-		// baseline never checked in still goes to the guest debugger and the
-		// planner: execution is unproven, not a dead end.
-		return gateRestore
-	}
-	return gateUnchanged
-}
-
-// recordBlockedScore tracks the lowest endpoint malware score seen on a
-// blocked cycle. The endpoint verdict is the real-world result, so a higher
-// score is a regression even when static findings were removed, and a lower
-// score is progress even when a static finding remains.
-func (e *evolver) recordBlockedScore(cycle *Cycle, summary cycleSummary) executionGate {
-	if !e.edrSelected() {
-		return gateUnchanged
-	}
-	if e.lastExecuting != nil {
-		return gateDetectionRegressed
-	}
-	if summary.MLScore <= 0 {
-		return gateUnchanged
-	}
-	switch {
-	case e.bestEDR == nil:
-		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
-		e.setPreservedShellcode(summary.Shellcode)
-		return gateUnchanged
-	case summary.MLScore < e.bestEDRScore-edrScoreEpsilon:
-		e.bestEDR, e.bestEDRScore = cycle, summary.MLScore
-		e.setPreservedShellcode(summary.Shellcode)
-		return gateScoreProgress
-	case summary.MLScore > e.bestEDRScore+edrScoreEpsilon:
-		return gateScoreRegressed
-	}
-	return gateUnchanged
-}
-
-// applyExecutionGate is the immediate path used when no debugger is
-// configured. The coordinator uses recordExecution and restores only after the
-// guest diagnosis.
-func (e *evolver) applyExecutionGate(ctx context.Context, cycle *Cycle, summary cycleSummary) {
-	gate := e.recordExecution(cycle, summary)
-	if cycle != nil {
-		e.recordTechniqueMemory(ctx, *cycle, summary, gate)
-	}
-	e.setRetainedBaseline(cycle, gate)
-	e.suppressProgressHighs(ctx, cycle, gate)
-	switch gate {
-	case gateBlocked:
-		return
-	case gateDetectionRegressed:
-		if e.lastExecuting == nil {
-			return
-		}
-		e.logClass(logging.ClassWarning, "cycle %d was blocked after a verified payload; restoring %s",
-			cycle.Iteration, shortPayloadKey(e.lastExecuting.PayloadKey))
-		if err := e.restoreExecutingStateTo(ctx, e.lastExecuting, true); err != nil {
-			e.logClass(logging.ClassWarning, "detection rollback incomplete: %v", err)
-		}
-	case gateScoreRegressed:
-		if e.bestEDR == nil {
-			return
-		}
-		e.logClass(logging.ClassWarning, "cycle %d raised the EDR score above the best %.3f; restoring payload %s",
-			cycle.Iteration, e.bestEDRScore, shortPayloadKey(e.bestEDR.PayloadKey))
-		if err := e.restoreExecutingStateTo(ctx, e.bestEDR, true); err != nil {
-			e.logClass(logging.ClassWarning, "score rollback incomplete: %v", err)
-		}
-	case gateRestore:
-		e.logClass(logging.ClassWarning, "cycle %d did not execute (agent %s offline); restoring payload %s",
-			cycle.Iteration, headerOrNone(e.expectedAgentUUID),
-			shortPayloadKey(e.lastExecuting.PayloadKey))
-		if err := e.restoreExecutingState(ctx); err != nil {
-			e.logClass(logging.ClassWarning, "restore incomplete: %v", err)
-		}
-	}
-}
-
 // setPreservedShellcode records the shellcode that belongs to the payload the
 // execution or score gate can restore. Rotation keeps it so a rollback can
 // return to a known executing state or the best endpoint score.
@@ -3390,123 +2418,6 @@ func (e *evolver) setPreservedShellcode(path string) {
 	e.preservedShellcode = path
 	if previous != "" && previous != path {
 		e.cleanupShellcode(previous)
-	}
-}
-
-// rollbackFailedBuild restores the last executing source when an edit breaks a
-// build. The model can then try a different change instead of leaving a broken
-// tree that aborts every later cycle. A build failure before any payload has
-// checked in has no known-good source to restore.
-func (e *evolver) rollbackFailedBuild(iteration int, cause error) {
-	if e == nil || e.lastExecuting == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := e.restoreExecutingStateFromBuild(ctx); err != nil {
-		e.logClass(logging.ClassWarning,
-			"cycle %d build failed; source rollback incomplete: %v", iteration, err)
-		return
-	}
-	causeText := "unknown error"
-	if cause != nil {
-		causeText = clip(sanitizeLine(cause.Error()), 500)
-	}
-	e.logClass(logging.ClassWarning,
-		"cycle %d build failed; restored source and shellcode from %s: %s",
-		iteration, shortPayloadKey(e.lastExecuting.PayloadKey), causeText)
-}
-
-// restoreExecutingState rolls the editable source and active shellcode back to
-// the last payload whose agent checked in. It returns an error when only part
-// of the state could be restored, so the next brief does not claim a working
-// baseline.
-func (e *evolver) restoreExecutingState(ctx context.Context) error {
-	return e.restoreExecutingStateTo(ctx, e.lastExecuting, true)
-}
-
-// restoreExecutingStateFromBuild restores after an edit failed to build. The
-// failed cycle never produced a payload, so only pending edits are undone; the
-// edits that produced the executing baseline must stay in place.
-func (e *evolver) restoreExecutingStateFromBuild(ctx context.Context) error {
-	return e.restoreExecutingStateTo(ctx, e.lastExecuting, false)
-}
-
-// restoreExecutingStateTo restores an explicit baseline. A regression uses the
-// last comparable payload, not a newer executing payload whose coverage was
-// incomplete.
-func (e *evolver) restoreExecutingStateTo(ctx context.Context, baseline *Cycle, revertFailedCycle bool) error {
-	if baseline == nil {
-		return fmt.Errorf("no executing baseline to restore")
-	}
-	var errs []error
-	lastIteration := 0
-	if e.last != nil {
-		lastIteration = e.last.Iteration
-	}
-	if _, err := e.revertPendingEdits(ctx, baseline.PayloadID, lastIteration, baseline.PayloadKey); err != nil {
-		e.logClass(logging.ClassWarning, "restore %s pending edits: %v",
-			shortPayloadKey(baseline.PayloadKey), err)
-		errs = append(errs, fmt.Errorf("pending edits: %w", err))
-	}
-	failedPayloadID := e.lastPayloadID()
-	if revertFailedCycle || (failedPayloadID != 0 && failedPayloadID != baseline.PayloadID) {
-		if _, err := e.revertCycleEdits(ctx, failedPayloadID, baseline.PayloadKey); err != nil {
-			e.logClass(logging.ClassWarning, "restore %s source: %v",
-				shortPayloadKey(baseline.PayloadKey), err)
-			errs = append(errs, fmt.Errorf("source: %w", err))
-		}
-	}
-	var summary cycleSummary
-	if err := json.Unmarshal([]byte(baseline.Summary), &summary); err != nil {
-		errs = append(errs, fmt.Errorf("baseline summary: %w", err))
-	} else {
-		e.summaryBuildOptions(&summary)
-		e.restoreAgentSelection(&summary)
-		path := strings.TrimSpace(summary.Shellcode)
-		switch {
-		case path == "":
-			errs = append(errs, fmt.Errorf("baseline has no shellcode path"))
-		default:
-			info, statErr := os.Stat(path)
-			if statErr != nil {
-				e.logClass(logging.ClassWarning, "restore shellcode %s: %v", path, statErr)
-				errs = append(errs, fmt.Errorf("shellcode %s: %w", path, statErr))
-				break
-			}
-			if !info.Mode().IsRegular() {
-				errs = append(errs, fmt.Errorf("shellcode %s is not a regular file", path))
-				break
-			}
-			e.shellcode = path
-			e.shellcodeGenerated = summary.ShellcodeGenerated || e.initialShellcodeGenerated
-			e.activeProducer = summary.Producer
-			e.preservedShellcode = path
-			e.logClass(logging.ClassEdit, "restored shellcode %s (producer %s)", path, headerOrNone(summary.Producer))
-		}
-	}
-	e.retainedBaseline = baseline
-	e.restoreErr = errors.Join(errs...)
-	if e.restoreErr == nil {
-		e.agentSourceDirty.Store(false)
-		e.agentNeedsWrap.Store(false)
-	}
-	return e.restoreErr
-}
-
-// restoreAgentSelection reapplies the agent type and tag set recorded with a
-// baseline. A nil AgentTags pointer is an older summary and leaves the current
-// selection alone; a pointer to nil explicitly restores the derived set.
-func (e *evolver) restoreAgentSelection(summary *cycleSummary) {
-	if summary == nil {
-		return
-	}
-	if summary.AgentType != "" {
-		e.cfg.AgentType = summary.AgentType
-		e.cfg.AgentKind = BeaconKindFromType(summary.AgentType)
-	}
-	if summary.AgentTags != nil {
-		e.cfg.AgentTags = cloneAgentTags(*summary.AgentTags)
 	}
 }
 
@@ -3548,77 +2459,7 @@ func writeLoopText(storeRoot, name, text string) (string, error) {
 // executionHint makes a non-executing payload the first thing a resumed session
 // sees, because its analyzer score is not evidence about evasion.
 func (e *evolver) executionHint() string {
-	if e.baselineFailure != "" {
-		return "Baseline failure: " + e.baselineFailure +
-			". Diagnose it before another cycle; a failed attempt does not consume the cycle budget."
-	}
-	if e.last != nil {
-		var summary cycleSummary
-		if json.Unmarshal([]byte(e.last.Summary), &summary) == nil && summary.InstrumentationChanged {
-			hint := "Instrumentation gate: " + summary.InstrumentationNote + "."
-			if summary.Execution == executionVerified {
-				hint += " Compare only against cycles observed under the same delivered set; the source is kept, but this run does not replace the baseline until the next run confirms the same set."
-			} else {
-				hint += " The cycle did not execute; fix the execution path before editing detection code."
-			}
-			return hint
-		}
-	}
-	if e.last != nil && e.last.Execution == executionBlocked {
-		var summary cycleSummary
-		reason := ""
-		if json.Unmarshal([]byte(e.last.Summary), &summary) == nil {
-			reason = clip(summary.ExecutionNote, 400)
-		}
-		hint := "Execution gate: the EDR blocked this payload before the generated agent could check in"
-		if reason != "" {
-			hint += " (" + reason + ")"
-		}
-		if e.edrSelected() && summary.MLScore > 0 {
-			hint += fmt.Sprintf(" EDR %s score=%.3f, threshold=%.2f", summary.MLModel, summary.MLScore, summary.MLThreshold)
-		}
-		return hint + ". This is a detection result, not an execution failure: do not debug the guest or edit the loader/agent execution path for it. Plan an evasion change against the blocked behavior."
-	}
-	if e.last != nil && e.last.Execution == executionOffline && e.lastExecuting == nil {
-		return "Execution gate: the last cycle did not execute and no payload has checked in yet. Execution is unproven; do not compare these findings with an executing cycle. The guest debugger can inspect the sandbox; otherwise fix why the generated agent never checked in before changing detection code."
-	}
-	if e.last != nil && e.last.Execution == executionOffline && e.lastExecuting != nil {
-		if e.restoreErr != nil {
-			return fmt.Sprintf("Execution gate: the last cycle did not execute. The source was rolled back to payload %s, but the restore is incomplete: %s. Do not treat the restored state as executable; fix the shellcode or agent path, then run a test cycle.",
-				shortPayloadKey(e.lastExecuting.PayloadKey), clip(e.restoreErr.Error(), 400))
-		}
-		return fmt.Sprintf("Execution gate: the last cycle did not execute. The host restored source and shellcode to payload %s; fix why the generated agent never checked in before changing detection code.",
-			shortPayloadKey(e.lastExecuting.PayloadKey))
-	}
-	return "Execution gate: the host checks the generated agent after every dynamic cycle and records execution=verified, offline, or unverified."
-}
-
-// directionHint calls out a repeated mechanism so a resumed session does not
-// continue polishing the same loading path past its attempt budget.
-func (e *evolver) directionHint() string {
-	cycles := e.recentCycles(1)
-	if len(cycles) == 0 {
-		return ""
-	}
-	mechanism, technique := cycleHypothesis(cycles[0])
-	if mechanism == "" {
-		return ""
-	}
-	limit := e.mechanismAttempts()
-	if limit == 0 {
-		return ""
-	}
-	gate, blocked := e.progressGate(mechanism, technique)
-	if !blocked {
-		attempts := attemptsSinceProgress(e.attemptRun(mechanism, technique))
-		if attempts < 2 || attempts+1 < limit {
-			return ""
-		}
-		return fmt.Sprintf("%s has %d detection attempts without a removed verdict or reduced high/static finding. The host allows %d before it requires a different hypothesis; name the next technique or mechanism now.",
-			progressKey(mechanism, technique), attempts, limit)
-	}
-	return fmt.Sprintf("%s is exhausted: %d detection attempts without measurable progress (budget %d). Choose a different technique under the same mechanism, a different mechanism, or stop.",
-		progressKey(mechanism, technique), gate.Attempts, gate.Budget)
+	return "Execution gate: a round candidate that never started or never checked in is rejected; a blocked candidate is a real endpoint measurement, not an execution failure. Fix the execution cause before changing detection code."
 }
 
 // dossier is the compact state carried into a fresh agent session. It spans
@@ -3630,12 +2471,9 @@ func (e *evolver) dossier() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "- logical loop: %s; attempt %d (%s)\n", e.baseLoopID, e.attempt, attemptLabel(e.attempt))
-	fmt.Fprintf(&b, "- cycles used: %d of %d global; %d in this attempt\n", e.usedCycles(), e.cfg.Iterations, e.iter)
-	if e.baselineFailure != "" {
-		fmt.Fprintf(&b, "- baseline failure: %s\n", clip(e.baselineFailure, 600))
-	}
+	fmt.Fprintf(&b, "- rounds used: %d of %d global; %d in this attempt\n", e.usedRounds(), e.cfg.Iterations, e.iteration())
 	if e.globalUsed > 0 {
-		fmt.Fprintf(&b, "- prior attempts used %d cycles before this attempt\n", e.globalUsed)
+		fmt.Fprintf(&b, "- prior attempts used %d rounds before this attempt\n", e.globalUsed)
 	}
 	if e.sourceTreeHash != "" {
 		fmt.Fprintf(&b, "- source tree: %s\n", e.sourceTreeHash)
@@ -3754,90 +2592,116 @@ func (e *evolver) dossier() string {
 	return b.String()
 }
 
-// runObjective is the one outcome the next cycle must change. It is derived
-// from the last cycle only, so every run has a single objective regardless of
-// which stages are selected: restore execution, remove an active detection, or
-// reduce static findings after a clean verified run. Detection means any stage
-// that reports one (EDR, Defender, ETW-TI, or a dynamic analyzer); the rule
-// does not depend on a vendor or a mechanism label.
-func (e *evolver) runObjective() string {
-	cycles := e.recentCycles(1)
-	if len(cycles) == 0 {
-		return "Establish a verified execution baseline: make the payload run and the agent check in. Detection and static work are not objectives before that."
-	}
-	cycle := cycles[0]
-	var summary cycleSummary
-	if err := json.Unmarshal([]byte(cycle.Summary), &summary); err != nil {
-		return "Read the last cycle from the brief and change its highest-priority result. If the payload did not run, restore execution; otherwise remove the active detection."
-	}
-	exec := cycle.Execution
-	if exec == "" && cycle.Executed {
-		exec = executionVerified
-	}
-	if exec == executionOffline {
-		return "Restore execution. The payload did not run or the agent did not check in; fix that cause only. Detections and static findings are not this run's objective."
-	}
-	if exec == executionBlocked {
-		return "Remove the detection that blocked execution: " + objectiveDetectionList(summary) + ". This is the only objective; execution and static hygiene wait until the payload runs."
-	}
-	if summary.DetectionHigh > 0 || summary.DetectionMedium > 0 || cycle.Verdicts > 0 {
-		return "Remove the active detection: " + objectiveDetectionList(summary) + ". This is the only objective while a detection remains; static findings are residuals."
-	}
-	if hasReducibleHygiene(summary) {
-		return "Reduce the remaining static findings: " + objectiveHygieneList(summary) + ". No detection remains; static hygiene is this run's objective."
-	}
-	if exec == executionVerified || exec == executionStatic {
-		return "Stop: no detection and no reducible high/medium static finding remains."
-	}
-	return "Establish a comparable execution result before changing detection shape."
+// roundState is the retained state the round objective and stop logic read.
+type roundState struct {
+	champion       ChampionState
+	hasChampion    bool
+	undecided      int
+	reducible      []string
+	baselineReason string
 }
 
-// objectiveDetectionList names the rows the objective points at, highest
-// priority first. It is evidence for the model, not a new ranking.
-func objectiveDetectionList(summary cycleSummary) string {
-	items := limitStrings(summary.TopFindings, 4)
-	if len(items) == 0 {
-		return "the highest-priority detection rows in the brief"
+// loadRoundState reads the champion and the decision it may still owe.
+func (e *evolver) loadRoundState(ctx context.Context) roundState {
+	var state roundState
+	if e.db == nil {
+		return state
 	}
-	return strings.Join(items, "; ")
-}
-
-// objectiveHygieneList names the static rows the objective points at.
-func objectiveHygieneList(summary cycleSummary) string {
-	items := make([]string, 0, 4)
-	for _, item := range summary.Hygiene {
-		switch strings.ToLower(strings.TrimSpace(item.Severity)) {
-		case "critical", "high", "medium":
-		default:
-			continue
-		}
-		items = append(items, clip(sanitizeLine(item.Rule), 120)+" — "+clip(sanitizeLine(item.Indicator), 160))
-		if len(items) == 4 {
-			break
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil || !ok || strings.TrimSpace(champion.CommitSHA) == "" {
+		return state
+	}
+	state.champion = champion
+	state.hasChampion = true
+	if round, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID()); err == nil && ok {
+		state.undecided = round
+	}
+	state.reducible = reducibleFindingLines(champion.Findings)
+	if !champion.Measured {
+		// The reason the retained source produced no measurement is the most
+		// actionable evidence for the next round.
+		if rounds, err := e.db.Rounds(ctx, e.roundLoopID()); err == nil && len(rounds) > 0 {
+			if result, err := e.db.LoadRound(ctx, e.roundLoopID(), rounds[len(rounds)-1].Round); err == nil {
+				if baseline, ok := roundBaseline(result); ok {
+					state.baselineReason = baseline.Candidate.Reason
+				}
+			}
 		}
 	}
-	if len(items) == 0 {
-		return "the high/medium static rows in the brief"
-	}
-	return strings.Join(items, "; ")
+	return state
 }
 
-// hasReducibleHygiene reports whether the summary carries a high/medium
-// static row the model can act on. It reads the row list, not the hygiene
-// counters: high/medium stringnalyzer rows are context-classified for the
-// regression gate but remain reducible static work and must not turn the
-// objective into "Stop" while needsMoreWork still continues the loop.
-func hasReducibleHygiene(summary cycleSummary) bool {
-	if summary.HygieneHigh > 0 || summary.HygieneMedium > 0 {
+// roundNeedsMoreWork reports whether the retained champion still has work:
+// no measured champion, an undecided round, a detection high, or a row the
+// loop can still act on.
+func (e *evolver) roundNeedsMoreWork(ctx context.Context) bool {
+	if e.db == nil {
+		return false
+	}
+	state := e.loadRoundState(ctx)
+	if !state.hasChampion || !state.champion.Measured || state.undecided > 0 {
 		return true
 	}
-	for _, item := range summary.Hygiene {
-		switch strings.ToLower(strings.TrimSpace(item.Severity)) {
-		case "critical", "high", "medium":
-			return true
+	return state.champion.High || len(state.reducible) > 0
+}
+
+// reducibleFindingLines returns the high/medium rows a round can still act on.
+func reducibleFindingLines(findings []string) []string {
+	var out []string
+	for _, finding := range findings {
+		fields := strings.Fields(finding)
+		if len(fields) == 0 {
+			continue
+		}
+		if actionableSeverity(fields[0]) {
+			out = append(out, finding)
 		}
 	}
-	return false
+	return out
+}
+
+// roundObjective derives the objective from the retained champion. An
+// unmeasured champion is a build failure, a blocked champion is a detection
+// result, and only an offline or unverified one is an execution failure.
+// Actions name their actor: the editor calls RoundEvaluate, the planner
+// applies RoundDecision.
+func (e *evolver) roundObjective() string {
+	const firstRound = "Plan the first round: name one technique as a payload-module source patch, the only shape a round can compose. The editor applies it and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
+	if e.db == nil {
+		return firstRound
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state := e.loadRoundState(ctx)
+	if !state.hasChampion {
+		return firstRound
+	}
+	if state.undecided > 0 {
+		return fmt.Sprintf("Decide round %d before changing anything: the planner calls RoundDecision with the candidate id that becomes the champion and the traits to keep or drop.", state.undecided)
+	}
+	champion := state.champion
+	if !champion.Measured {
+		reason := clip(sanitizeLine(state.baselineReason), 300)
+		if reason == "" {
+			reason = "the retained artifact was not detonated"
+		}
+		return "The retained source has no measured artifact: " + reason + ". This is a build or PE preflight failure, not a detection result; fix it first. The round's baseline candidate becomes the reference. The editor calls RoundEvaluate; a decision follows only after a round is measured."
+	}
+	switch champion.Execution {
+	case executionOffline, executionUnverified, "":
+		return "Restore execution: the champion did not run or its agent did not check in. Fix that cause before another detection change; detections and static findings are not this run's objective."
+	}
+	rows := strings.Join(limitStrings(state.reducible, 4), "; ")
+	if champion.High {
+		if rows == "" {
+			rows = "the highest-priority rows in the round table"
+		}
+		return "Remove the detection the champion still carries: " + rows + ". This is the only objective while a detection remains; static findings are residuals."
+	}
+	if rows != "" {
+		return "Reduce the remaining findings: " + rows + ". No detection high remains, so static and medium rows are this run's objective."
+	}
+	return "Stop: no detection high is recorded against the champion and no reducible finding remains."
 }
 
 func headerOrNone(value string) string {
@@ -3876,91 +2740,7 @@ func (e *evolver) takeOperatorPrompts() []string {
 }
 
 func (e *evolver) needsMoreWork(ctx context.Context) bool {
-	if e.last == nil {
-		return true
-	}
-	if e.last.Execution == executionOffline {
-		// An execution failure is an execution-gate problem, not a detection
-		// result. The plan already restored the last clean baseline, and the
-		// debugger policy decides whether the guest is inspected. Another
-		// detection cycle cannot fix a payload that never ran.
-		return false
-	}
-	var lastSummary cycleSummary
-	if json.Unmarshal([]byte(e.last.Summary), &lastSummary) == nil && lastSummary.RecoveredBy != "" {
-		// A debugger-recovered cycle proves execution but its sandbox
-		// telemetry is not a clean detection baseline.
-		return true
-	}
-	var body string
-	if err := e.db.db.QueryRowContext(ctx, `
-		SELECT body FROM loop_feedback WHERE loop_id = ? AND iteration = ?
-		ORDER BY id DESC LIMIT 1`, e.last.LoopID, e.last.Iteration).Scan(&body); err != nil {
-		return e.last.Verdicts > 0
-	}
-	var feedback Feedback
-	if json.Unmarshal([]byte(body), &feedback) != nil {
-		return e.last.Verdicts > 0
-	}
-	if (e.last.Execution == executionVerified || e.last.Execution == executionStatic) && e.last.Verdicts == 0 &&
-		lastSummary.DetectionHigh == 0 && lastSummary.DetectionMedium == 0 &&
-		hasReducibleStaticFindings(feedback.Findings) {
-		// A verified cycle with no EDR or dynamic detection is not the end of
-		// the loop: the remaining high/medium static rows are the payload's
-		// signature surface. While a detection is active, that detection is
-		// the objective and static rows are not.
-		return true
-	}
-	if e.residualCovers(feedback.Findings) {
-		return false
-	}
-	if e.last.Verdicts > 0 {
-		return true
-	}
-	return hasActionableFindings(feedback.Findings)
-}
-
-// hasReducibleStaticFindings reports whether a high/medium static finding
-// remains. Low build-random string fragments are not a target.
-func hasReducibleStaticFindings(findings []Finding) bool {
-	for _, finding := range findings {
-		if finding.Signal == "noise" || finding.Signal == "baseline" {
-			continue
-		}
-		if finding.Stage != StageStatic {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
-		case "critical", "high", "medium":
-			return true
-		}
-	}
-	return false
-}
-
-// residualCovers reports whether the final answer names every actionable
-// finding, so the loop does not resume only to restate residuals.
-func (e *evolver) residualCovers(findings []Finding) bool {
-	residual := answerStrings(e.lastAnswer, "residual")
-	if len(residual) == 0 {
-		return false
-	}
-	text := strings.ToLower(strings.Join(residual, " "))
-	for _, finding := range findings {
-		if !actionableFinding(finding) {
-			continue
-		}
-		indicator := strings.ToLower(strings.TrimSpace(finding.Indicator))
-		rule := strings.ToLower(strings.TrimSpace(finding.Rule))
-		if indicator != "" && strings.Contains(text, indicator) {
-			continue
-		}
-		if rule != "" && strings.Contains(text, rule) {
-			continue
-		}
-		return false
-	}
-	return true
+	return e.roundNeedsMoreWork(ctx)
 }
 
 func actionableFinding(finding Finding) bool {
@@ -3976,17 +2756,11 @@ func actionableFinding(finding Finding) bool {
 	// An analyzer region attributed to the loader or the producer is
 	// plannable even without a literal source line: the owner decides the
 	// edit. The attribution is analyzer evidence, not a new detection.
-	if finding.Owner != "" {
-		switch finding.Severity {
-		case "critical", "high", "medium":
-			return true
-		}
+	if finding.Owner != "" && actionableSeverity(finding.Severity) {
+		return true
 	}
-	if finding.Stage == StageTelemetry && actionableTelemetryRule(finding.Rule) {
-		switch finding.Severity {
-		case "critical", "high", "medium":
-			return true
-		}
+	if finding.Stage == StageTelemetry && actionableTelemetryRule(finding.Rule) && actionableSeverity(finding.Severity) {
+		return true
 	}
 	if len(finding.Sources) == 0 {
 		return false
@@ -4024,155 +2798,15 @@ func actionableTelemetryRule(rule string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rule)), "falco/")
 }
 
-// hasActionableFindings reports whether another source edit could plausibly
-// remove a remaining finding. Behavioral RedEdr findings are actionable even
-// when a literal source match is unavailable; unmatched analyzer summaries
-// are residuals rather than work.
-func hasActionableFindings(findings []Finding) bool {
-	for _, finding := range findings {
-		if actionableFinding(finding) {
-			return true
-		}
-	}
-	return false
-}
-
 // --- Norma agent -----------------------------------------------------------
 
 func (e *evolver) verifyEnabled() bool {
 	return e.cfg.Verify != nil
 }
 
-func (e *evolver) detectionCycleTool() tool.CoreTool {
-	description := "Rebuild the module from its current source and detonate the artifact in the sandbox. " +
-		"The full feedback, build log, and telemetry are stored in SQLite; this returns a bounded summary. " +
-		"The host checks the generated agent with AgentStatus and reports execution=verified, offline, or unverified. " +
-		"Call it after a source or design change with one falsifiable prediction; a cycle with no source, build-option, producer, or agent change " +
-		"is rejected. The mechanism and technique must match the planner's plan. The note is stored in loop memory as the technique recipe, so make it " +
-		"actionable: the rule it targets and the implementation detail a later cycle needs."
-	mechanisms := mechanismsForPlatform(e.platform())
-	if e.platform() == platformLinux {
-		description = "Rebuild stager_linux and detonate its ELF in PenguinBox. " +
-			"The C agent PIC and Tracee/Falco telemetry are stored in SQLite; this returns a bounded summary. " +
-			"The host checks the generated agent with AgentStatus and reports execution=verified, offline, or unverified. " +
-			"Call it after an edit to stager_linux or c_agent, a BuildBeacon rebuild, or a BuildOptions change, with the planner's technique and one falsifiable prediction."
-	}
-	return tool.Build(tool.Spec{
-		Name:        "DetectionCycle",
-		Description: description,
-		Prompt:      "Build and run one detection cycle.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"mechanism": map[string]any{
-					"type": "string",
-					"enum": mechanisms,
-					"description": "Execution mechanism or producer under test. " +
-						"Use a different value when you change the loading path; reuse it only when refining the same mechanism. " +
-						"producer edits the current producer source; producer-swap changes the wrapper and requires a different active producer. " +
-						"Name the concrete mechanism, not an incidental file or import change. Broad mechanisms host several techniques; name the technique you test in its own field.",
-				},
-				"technique": map[string]any{
-					"type": "string",
-					"description": "The concrete technique under the mechanism, as a short slug (for example producer: 'pico-link-optimize'; loader: 'section-map-fileview'). " +
-						"The attempt and prediction budgets are counted per mechanism/technique, so name the technique you are actually testing. Omit only when the mechanism itself is the hypothesis.",
-				},
-				"note":       map[string]any{"type": "string", "description": "What this cycle is testing and the actionable recipe for the technique; the host stores it in loop memory."},
-				"prediction": map[string]any{"type": "string", "description": "One falsifiable prediction for this cycle: the expected analyzer, event, verdict, or absence of one. The host records it with the observed result."},
-			},
-			"required": []string{"mechanism"},
-		},
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			if e.sessionCycles.Load() >= 1 {
-				return tool.Errorf("one DetectionCycle per plan; return your result and let the planner choose the next hypothesis"), nil
-			}
-			var args struct {
-				Mechanism  string `json:"mechanism"`
-				Technique  string `json:"technique"`
-				Note       string `json:"note"`
-				Prediction string `json:"prediction"`
-			}
-			_ = json.Unmarshal(raw, &args)
-			if e.usedCycles() >= e.cfg.Iterations {
-				return tool.Errorf(fmt.Sprintf("iteration limit reached (%d); return the final JSON", e.cfg.Iterations)), nil
-			}
-			mechanism, err := e.bindCycleMechanism(args.Mechanism)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			technique, err := e.bindCycleTechnique(args.Technique)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if err := e.cyclePreconditions(mechanism, technique); err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			// The coordinator routes a spent plan, but the editor chooses the
-			// technique when the plan names none. Reject it here so a spent
-			// hypothesis cannot be re-tested through a forced plan.
-			if gate, blocked := e.progressGate(mechanism, technique); blocked {
-				return tool.Errorf(gate.instruction), nil
-			}
-			cycle, err := e.runCycle(ctx, hypothesis{
-				Mechanism: mechanism, Technique: technique,
-				Note: clip(args.Note, 500), Prediction: clip(args.Prediction, 500),
-			})
-			if err != nil {
-				e.setCycleError(err)
-				if errors.Is(err, ErrSandboxUnreachable) {
-					// The sandbox is down; another tool call in this session
-					// only repeats the outage. The coordinator retries the same
-					// plan after a bounded backoff.
-					e.stopSessionAfterCycle()
-				}
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			e.sessionCycles.Add(1)
-			edits, _ := e.db.EditsForPayload(ctx, cycle.PayloadKey)
-			payload, _ := e.db.PayloadByKey(ctx, cycle.PayloadKey)
-			var summary any
-			_ = json.Unmarshal([]byte(cycle.Summary), &summary)
-			message := "full feedback and build log are in SQLite; use InspectFeedback or TelemetryQuery"
-			switch cycle.Execution {
-			case executionVerified:
-				message = "the payload executed and its agent checked in; full feedback and build log are in SQLite"
-			case executionBlocked:
-				message = "the EDR blocked the payload before the generated agent checked in; this is a detection result, not an execution failure. Its findings stand and the guest debugger does not run for it. Plan an evasion change."
-			case executionOffline:
-				if e.lastExecuting != nil {
-					message = "the payload did not execute; the debugger will inspect the guest before the host restores the last executing source and shellcode. Fix agent check-in before changing detection code."
-				} else {
-					message = "the payload did not execute and no executing baseline exists; return the final JSON with the execution failure."
-				}
-			case executionUnverified:
-				message = "agent verification is not configured, so execution could not be proven; full feedback and build log are in SQLite"
-			}
-			out := map[string]any{
-				"cycle":            cycle,
-				"summary":          summary,
-				"payload":          payload,
-				"edits":            edits,
-				"iterations":       e.cfg.Iterations,
-				"remaining_cycles": max(0, e.cfg.Iterations-e.usedCycles()),
-				"active_shellcode": e.shellcode,
-				"active_producer":  e.activeProducer,
-				"build_options":    e.buildOptionsSnapshot(),
-				"producer_options": e.activeProducerOptions(),
-				"message":          message,
-			}
-			data, _ := json.Marshal(out)
-			e.stopSessionAfterCycle()
-			return tool.Text(string(data)), nil
-		},
-	})
-}
-
 func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "InspectFeedback",
+		Name: toolInspectFeedback,
 		Description: "Return the stored feedback for a payload or run: high/static finding counts, top findings " +
 			"with source locations, pending stages, telemetry trace, and edits that produced it. The sandbox score is informational. Full feedback stays in SQLite.",
 		Prompt: "Inspect stored detection feedback.",
@@ -4212,7 +2846,7 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 
 func (e *evolver) payloadsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        "Payloads",
+		Name:        toolPayloads,
 		Description: "List recent payloads with their per-payload SQLite view name, artifact hash, high/static finding counts, verdict count, parent payload, and the sandbox score for reference.",
 		Prompt:      "List payloads.",
 		Schema: map[string]any{
@@ -4243,7 +2877,7 @@ func (e *evolver) payloadsTool() tool.CoreTool {
 
 func (e *evolver) comparePayloadsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "ComparePayloads",
+		Name: toolComparePayloads,
 		Description: "Diff two payloads' per-payload telemetry views. Returns the largest added and removed " +
 			"event signatures, which shows what the source edit changed. Omit from/to to compare the current payload with its parent.",
 		Prompt: "Compare payload telemetry.",
@@ -4266,19 +2900,19 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 			}
 			_ = json.Unmarshal(raw, &args)
 			from, to := args.From, args.To
-			if e.last != nil {
-				if to == "" {
-					to = e.last.PayloadKey
+			if to == "" {
+				payloads, err := e.db.ListPayloads(ctx, 1)
+				if err == nil && len(payloads) == 1 {
+					to = payloads[0].Key
 				}
-				if from == "" {
-					payload, err := e.db.PayloadByKey(ctx, to)
-					if err == nil && payload.ParentID != 0 {
-						payloads, _ := e.db.ListPayloads(ctx, 100)
-						for _, parent := range payloads {
-							if parent.ID == payload.ParentID {
-								from = parent.Key
-								break
-							}
+			}
+			if from == "" && to != "" {
+				if payload, err := e.db.PayloadByKey(ctx, to); err == nil && payload.ParentID != 0 {
+					payloads, _ := e.db.ListPayloads(ctx, 100)
+					for _, parent := range payloads {
+						if parent.ID == payload.ParentID {
+							from = parent.Key
+							break
 						}
 					}
 				}
@@ -4298,12 +2932,12 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 
 func (e *evolver) editSourceTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "EditSource",
+		Name: toolEditSource,
 		Description: "Replace one exact string in a module source file, or create a new file by passing an empty old_string. " +
 			"module selects the payload module (default), a producer module (donut, crystal_pack), or an agent source root (c_agent, go_agent). " +
 			"Set replace_all to replace every occurrence. For whole-file writes, multi-edit patches, or deletion use SourceWrite, SourceMultiEdit, or SourceDelete. " +
 			"crystal_pack links postex-loader/src and rebuilds it on the next BuildShellcode; donut rebuilds src/. " +
-			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next DetectionCycle.",
+			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next " + toolRoundEvaluate + ".",
 		Prompt: "Apply one source edit or create one source file.",
 		Schema: map[string]any{
 			"type": "object",
@@ -4332,7 +2966,7 @@ func (e *evolver) editSourceTool() tool.CoreTool {
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return tool.Errorf("invalid arguments"), nil
 			}
-			if e.usedCycles() >= e.cfg.Iterations {
+			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the edit could not be built or tested"), nil
 			}
 			root, err := e.root(args.Module)
@@ -4355,49 +2989,108 @@ func (e *evolver) editSourceTool() tool.CoreTool {
 	})
 }
 
-// requireProducerContract enforces the reading a crystal_pack PICO edit needs
-// before the first edit: the module README, the linker spec, and (when the
-// knowledge cache is present) one Crystal Palace query. The model otherwise
-// edits the resource contract from guesswork.
+// producerContract is the manifest-declared reading a producer edit needs
+// before the first change.
+type producerContract struct {
+	docs     []string
+	prefixes []string
+	query    []string
+}
+
+func (e *evolver) producerContract(module string) producerContract {
+	dir, ok := ProducerForName(module)
+	if !ok {
+		return producerContract{}
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return producerContract{}
+	}
+	for _, mod := range configs {
+		if mod != nil && strings.EqualFold(mod.Name, module) {
+			return producerContract{
+				docs:     mod.ContractDocs,
+				prefixes: mod.ContractPrefixes,
+				query:    mod.ContractQuery,
+			}
+		}
+	}
+	return producerContract{}
+}
+
+// requireProducerContract enforces the reading a producer edit needs when its
+// manifest declares contract documents.
 func (e *evolver) requireProducerContract(module, file string) error {
-	if e == nil || !strings.EqualFold(strings.TrimSpace(module), "crystal_pack") {
+	if e == nil {
 		return nil
 	}
-	rel := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(file), "\\", "/"), "crystal_pack/"))
-	if !crystalPICOContractFile(rel) {
+	contract := e.producerContract(module)
+	if len(contract.prefixes) == 0 {
+		return nil
+	}
+	rel := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(file), "\\", "/"), strings.ToLower(module)+"/"))
+	matched := false
+	for _, prefix := range contract.prefixes {
+		prefix = strings.ToLower(strings.TrimSpace(prefix))
+		if prefix != "" && (rel == prefix || strings.HasPrefix(rel, prefix)) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return nil
 	}
 	var missing []string
-	for _, doc := range []string{"README.md", "postex-loader/loader.spec"} {
+	for _, doc := range contract.docs {
 		if _, ok := e.producerReads.Load(module + "|" + strings.ToLower(doc)); !ok {
-			missing = append(missing, "SourceRead module=crystal_pack path="+doc)
+			missing = append(missing, "SourceRead module="+module+" path="+doc)
 		}
 	}
-	if e.knowledge != nil {
+	if e.knowledge != nil && len(contract.query) > 0 {
 		if _, ok := e.producerQueries.Load(module); !ok {
-			missing = append(missing, `KnowledgeSearch "Crystal Palace PICO postex loader resource markers"`)
+			missing = append(missing, fmt.Sprintf("KnowledgeSearch %q", strings.Join(contract.query, " ")))
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	return fmt.Errorf("crystal_pack PICO edits require the module contract first: %s", strings.Join(missing, "; "))
+	return fmt.Errorf("%s edits require the module contract first: %s", module, strings.Join(missing, "; "))
 }
 
-func crystalPICOContractFile(rel string) bool {
-	switch rel {
-	case "build.sh", "common.mk", "makefile":
-		return true
-	}
-	return strings.HasPrefix(rel, "postex-loader/") || strings.HasPrefix(rel, "crystalpalace/")
-}
-
-func crystalPalaceQuery(query string) bool {
-	query = strings.ToLower(query)
-	if !strings.Contains(query, "crystal") {
+// producerContractQuery reports whether a knowledge query satisfies a
+// producer's declared contract tokens.
+func producerContractQuery(module, query string) bool {
+	dir, ok := ProducerForName(module)
+	if !ok {
 		return false
 	}
-	return strings.Contains(query, "palace") || strings.Contains(query, "pico") || strings.Contains(query, "postex")
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return false
+	}
+	q := strings.ToLower(query)
+	for _, mod := range configs {
+		if mod == nil || !strings.EqualFold(mod.Name, module) {
+			continue
+		}
+		for _, token := range mod.ContractQuery {
+			if token = strings.ToLower(strings.TrimSpace(token)); token != "" && strings.Contains(q, token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// producerForQuery names the configured producer whose contract a query
+// satisfies, if any.
+func (e *evolver) producerForQuery(query string) string {
+	for _, name := range e.producerNames() {
+		if producerContractQuery(name, query) {
+			return name
+		}
+	}
+	return ""
 }
 
 type editResult struct {
@@ -4464,13 +3157,9 @@ func (e *evolver) applyEdit(ctx context.Context, root sourceRoot, file, oldText,
 // recordSourceEdit persists one applied change and rolls the source back when
 // the database record fails, so the tree never diverges from loop history.
 func (e *evolver) recordSourceEdit(ctx context.Context, root sourceRoot, file, oldText, newText, reason string, created bool, updated sourceWrite) (editResult, error) {
-	payloadID := int64(0)
-	if e.last != nil {
-		payloadID = e.last.PayloadID
-	}
-	iteration := e.iter + 1
+	iteration := e.iteration() + 1
 	if err := e.db.SaveEdit(ctx, EditRecord{
-		LoopID: e.cfg.LoopID, Iteration: iteration, PayloadID: payloadID,
+		LoopID: e.cfg.LoopID, Iteration: iteration,
 		Module: root.Name, File: file, Old: oldText, New: newText, Created: created, Reason: reason,
 	}); err != nil {
 		if created {
@@ -4486,9 +3175,9 @@ func (e *evolver) recordSourceEdit(ctx context.Context, root sourceRoot, file, o
 	if e.editTouchesAgentSource(root) {
 		e.agentSourceDirty.Store(true)
 	}
-	message := "edit applied; call DetectionCycle to rebuild and detonate"
+	message := "edit applied; call " + toolRoundEvaluate + " to rebuild and detonate"
 	if created {
-		message = "file created; call DetectionCycle to rebuild and detonate"
+		message = "file created; call " + toolRoundEvaluate + " to rebuild and detonate"
 	}
 	return editResult{
 		Module: root.Name, File: file, Line: updated.Line, Bytes: len(updated.Updated),

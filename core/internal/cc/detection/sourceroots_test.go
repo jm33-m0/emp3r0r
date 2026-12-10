@@ -11,7 +11,7 @@ import (
 func TestParseProducerDirsResolvesBareInstalledName(t *testing.T) {
 	dir := t.TempDir()
 	previous, hadPrevious := def.Modules.Load("crystal_pack")
-	def.Modules.Store("crystal_pack", &def.ModuleConfig{Name: "crystal_pack", Path: dir})
+	def.Modules.Store("crystal_pack", &def.ModuleConfig{Name: "crystal_pack", Path: dir, Producer: true, IsLocal: true, Platform: "generic"})
 	t.Cleanup(func() {
 		if hadPrevious {
 			def.Modules.Store("crystal_pack", previous)
@@ -65,7 +65,8 @@ func TestLinuxProducerDirUsesSiblingWhenNotInstalled(t *testing.T) {
 	if err := os.MkdirAll(malasadaDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(malasadaDir, "config.json"), []byte("{}"), 0o600); err != nil {
+	manifest := `{"name":"malasada","is_local":true,"producer":true,"platform":"Linux"}`
+	if err := os.WriteFile(filepath.Join(malasadaDir, "config.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := LinuxProducerDir(moduleDir); got != malasadaDir {
@@ -73,8 +74,24 @@ func TestLinuxProducerDirUsesSiblingWhenNotInstalled(t *testing.T) {
 	}
 }
 
-func TestParseProducerDirsDoesNotResolveMalasada(t *testing.T) {
-	if _, err := ParseProducerDirs([]string{"malasada"}); err == nil {
-		t.Fatal("malasada was accepted as a selectable producer")
+func TestParseProducerDirsResolvesAnyManifestProducer(t *testing.T) {
+	dir := t.TempDir()
+	previous, hadPrevious := def.Modules.Load("custom_producer")
+	def.Modules.Store("custom_producer", &def.ModuleConfig{
+		Name: "custom_producer", Path: dir, Producer: true, IsLocal: true, Platform: "generic",
+	})
+	t.Cleanup(func() {
+		if hadPrevious {
+			def.Modules.Store("custom_producer", previous)
+			return
+		}
+		def.Modules.Delete("custom_producer")
+	})
+	got, err := ParseProducerDirs([]string{"custom_producer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["custom_producer"] != dir {
+		t.Fatalf("custom producer dir = %q, want %q", got["custom_producer"], dir)
 	}
 }

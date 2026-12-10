@@ -298,6 +298,95 @@ CREATE TABLE IF NOT EXISTS loop_workers (
 	created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS loop_workers_loop ON loop_workers(loop_id, id);
+
+CREATE TABLE IF NOT EXISTS loop_traits (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	loop_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	module TEXT NOT NULL DEFAULT '',
+	files TEXT NOT NULL DEFAULT '',
+	effect_class TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'proposed',
+	note TEXT NOT NULL DEFAULT '',
+	round INTEGER NOT NULL DEFAULT 0,
+	base_commit TEXT NOT NULL DEFAULT '',
+	commit_sha TEXT NOT NULL DEFAULT '',
+	branch TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(loop_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS loop_candidates (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	loop_id TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	round INTEGER NOT NULL DEFAULT 0,
+	base_commit TEXT NOT NULL,
+	trait_names TEXT NOT NULL DEFAULT '',
+	trait_ids TEXT NOT NULL DEFAULT '',
+	composition_commits TEXT NOT NULL DEFAULT '',
+	tree_sha TEXT NOT NULL DEFAULT '',
+	build_options TEXT NOT NULL DEFAULT '{}',
+	producer_options TEXT NOT NULL DEFAULT '{}',
+	agent_uuid TEXT NOT NULL DEFAULT '',
+	agent_type TEXT NOT NULL DEFAULT '',
+	shellcode_sha TEXT NOT NULL DEFAULT '',
+	pack_key TEXT NOT NULL DEFAULT '',
+	design_key TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS loop_candidates_round ON loop_candidates(loop_id, round);
+
+CREATE TABLE IF NOT EXISTS loop_evaluations (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	candidate_id INTEGER NOT NULL REFERENCES loop_candidates(id),
+	replicate INTEGER NOT NULL DEFAULT 0,
+	artifact_sha256 TEXT NOT NULL DEFAULT '',
+	trace_pk INTEGER NOT NULL DEFAULT 0,
+	ml_model TEXT NOT NULL DEFAULT '',
+	ml_score REAL NOT NULL DEFAULT 0,
+	ml_threshold REAL NOT NULL DEFAULT 0,
+	blocked INTEGER NOT NULL DEFAULT 0,
+	execution TEXT NOT NULL DEFAULT '',
+	detection_high INTEGER NOT NULL DEFAULT 0,
+	verified INTEGER NOT NULL DEFAULT 0,
+	findings TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS loop_evaluations_candidate ON loop_evaluations(candidate_id, replicate);
+
+CREATE TABLE IF NOT EXISTS loop_rounds (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	loop_id TEXT NOT NULL,
+	round INTEGER NOT NULL,
+	plan TEXT NOT NULL DEFAULT '',
+	decision TEXT NOT NULL DEFAULT '',
+	champion_before TEXT NOT NULL DEFAULT '',
+	champion_after TEXT NOT NULL DEFAULT '',
+	champion_candidate INTEGER NOT NULL DEFAULT 0,
+	verdict TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(loop_id, round)
+);
+
+CREATE TABLE IF NOT EXISTS loop_champion (
+	loop_id TEXT PRIMARY KEY,
+	commit_sha TEXT NOT NULL,
+	candidate_id INTEGER NOT NULL DEFAULT 0,
+	traits TEXT NOT NULL DEFAULT '',
+	carry TEXT NOT NULL DEFAULT '',
+	measured INTEGER NOT NULL DEFAULT 0,
+	score REAL NOT NULL DEFAULT 0,
+	detection_high INTEGER NOT NULL DEFAULT 0,
+	findings TEXT NOT NULL DEFAULT '',
+	execution TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // telemetryIndexesV2 is applied after ensureColumn because older databases do
@@ -419,6 +508,8 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
 			db.Close()
@@ -674,8 +765,8 @@ func (t *TelemetryDB) importParsed(ctx context.Context, parsed parsedTelemetry, 
 		return TelemetryTrace{}, fmt.Errorf("replace telemetry trace: %w", err)
 	}
 	platform := firstNonEmpty(strings.TrimSpace(opts.Platform), parsed.Platform)
-	if platform == "" && strings.EqualFold(opts.Module, "stager_linux") {
-		platform = platformLinux
+	if platform == "" {
+		platform = platformForModule(opts.Module)
 	}
 	if platform != "" {
 		meta["platform"] = platform

@@ -1,0 +1,116 @@
+package detection
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+// artifactObservation is one artifact's detonation: the run, its normalized
+// feedback, and the execution classification that the cycle summary and the
+// round gate both read.
+type artifactObservation struct {
+	Run             Run
+	Feedback        Feedback
+	Execution       string
+	Online          *bool
+	NetworkEvents   int
+	EDR             bool
+	EDRDetected     bool
+	DetectionReason string
+	TraceID         int64
+}
+
+// observeArtifact detonates one built artifact and classifies the result. The
+// cycle path and the round path share it, so a round candidate is measured
+// exactly like the payload the loop would have shipped.
+func (e *evolver) observeArtifact(ctx context.Context, artifact Artifact, iteration int, h hypothesis,
+	peValidation PEValidation, shellcode string,
+) (artifactObservation, error) {
+	observation := artifactObservation{}
+	plan, err := e.loop.CreatePlan(ctx, Request{
+		Module: e.cfg.Module, ModuleDir: e.cfg.ModuleDir,
+		AgentSourceDir: e.cfg.AgentSourceDir,
+		ArtifactPath:   artifact.Path,
+	})
+	if err != nil {
+		return observation, err
+	}
+	static, dynamic, edr, err := parseEvolveStages(e.cfg.Stages)
+	if err != nil {
+		return observation, err
+	}
+	observation.EDR = edr
+	parentKey := ""
+	if dynamic || edr {
+		// Record the attempt before detonation: even a failed run has spent
+		// this agent identity, so the next cycle must rotate it.
+		e.markActiveAgentUsed()
+	}
+	// Watch the C2 while the payload runs. A sandbox beacon can check in and
+	// die before the post-run AgentStatus poll; seeing it once is proof that
+	// the payload executed and must not be downgraded to offline afterwards.
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	seenOnline := e.watchAgentOnline(watchCtx, e.expectedAgentUUID)
+	runCtx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	run, runErr := e.loop.RunPlan(runCtx, plan, RunOptions{
+		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
+		Timeout: 10 * time.Minute, ParentKey: parentKey,
+	})
+	cancel()
+	stopWatch()
+	observation.Run = run
+	if runErr != nil {
+		return observation, fmt.Errorf("detection run %s: %w (%s)", headerOrNone(run.ID), runErr, runDiagnostics(run))
+	}
+	if run.Telemetry == nil {
+		return observation, fmt.Errorf("detection run %s produced no telemetry: %s", headerOrNone(run.ID), runDiagnostics(run))
+	}
+	// An unattributed trace is still usable evidence: the model sees the
+	// attribution finding and the run notes, and can query the stored events.
+	// Re-running the same payload without model feedback only repeats the
+	// failure, so the trace is kept and reported instead of retried here.
+	if run.Telemetry.Attribution == "unknown" {
+		if e.platform() == platformLinux {
+			e.logClass(logging.ClassWarning,
+				"run %s has no payload process; keeping trace %d (%d events) for the model",
+				headerOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
+		} else {
+			e.logClass(logging.ClassWarning,
+				"run %s has no payload PEB; keeping trace %d (%d events) for the model",
+				headerOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
+		}
+	}
+	feedback := BuildFeedback(run)
+	feedback.Findings = append(feedback.Findings, peValidation.Findings()...)
+	attributeFindingOwners(feedback.Findings, shellcode)
+	sortFindings(feedback.Findings)
+	observation.Feedback = feedback
+	if (dynamic || edr) && !run.Executed {
+		return observation, fmt.Errorf("dynamic or EDR stages were selected but the sandbox did not execute the artifact: %s",
+			runDiagnostics(run))
+	}
+	if run.Telemetry != nil {
+		observation.TraceID = run.Telemetry.TraceID
+	}
+	if edr {
+		edrBlocked, blockReason := edrBlockedExecution(run.Stages)
+		edrAlerted, alertReason := edrDetection(run.Stages)
+		observation.EDRDetected = edrBlocked || edrAlerted
+		observation.DetectionReason = firstNonEmpty(blockReason, alertReason)
+	}
+	if observation.EDRDetected {
+		e.logClass(logging.ClassWarning, "cycle %d: EDR detected the payload: %s",
+			iteration, clip(observation.DetectionReason, 300))
+	}
+	execution, online, networkEvents := e.checkExecution(ctx, observation.TraceID, dynamic || edr, seenOnline, observation.EDRDetected)
+	observation.Execution = execution
+	observation.Online = online
+	observation.NetworkEvents = networkEvents
+	if err := e.linkEdits(ctx, iteration, run.Telemetry.PayloadID); err != nil {
+		e.logClass(logging.ClassError, "link edits: %v", err)
+	}
+	return observation, nil
+}

@@ -380,7 +380,7 @@ json_extract(attrs,'$.field') reads raw ETW fields that have no column.`
 
 func analystTelemetryTool(db *TelemetryDB) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "TelemetryQuery",
+		Name: toolTelemetryQuery,
 		Description: "Run one read-only SQL SELECT against the detection telemetry database. " +
 			telemetrySchemaHint + `
 Examples:

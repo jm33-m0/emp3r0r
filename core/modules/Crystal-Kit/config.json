@@ -74,6 +74,14 @@
         "type": "string",
         "required": false
       }
-    ]
+    ],
+    "producer": true,
+    "beacon_kinds": ["dll"],
+    "shellcode_ext": "pico.bin",
+    "contract_docs": ["README.md", "postex-loader/loader.spec"],
+    "contract_prefixes": ["build.sh", "common.mk", "makefile", "postex-loader/", "crystalpalace/"],
+    "contract_query": ["crystal palace", "crystal_pack", "pico", "postex"],
+    "requires_files": ["crystalpalace/crystalpalace.jar", "postex-loader/loader.spec", "libtcg.x64.zip"],
+    "requires_tools": ["java", "nasm"]
   }
 ]

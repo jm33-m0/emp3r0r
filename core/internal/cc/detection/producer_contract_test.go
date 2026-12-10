@@ -74,12 +74,12 @@ func TestCrystalPalaceQuery(t *testing.T) {
 		"Crystal Palace PICO postex loader resource markers",
 		"crystal_pack pico resources",
 	} {
-		if !crystalPalaceQuery(query) {
+		if !producerContractQuery("crystal_pack", query) {
 			t.Fatalf("query %q was not recognised", query)
 		}
 	}
 	for _, query := range []string{"module stomping pe-sieve", "crystal clear EDR"} {
-		if crystalPalaceQuery(query) {
+		if producerContractQuery("crystal_pack", query) {
 			t.Fatalf("query %q was wrongly recognised", query)
 		}
 	}

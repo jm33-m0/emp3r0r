@@ -217,6 +217,65 @@ type ModuleConfig struct {
 	// Detection marks a local payload module whose builds the detection lab
 	// may detonate. It replaces a hardcoded module-name allowlist.
 	Detection bool `cbor:"19,keyasint"`
+	// Preflight declares the host checks a local build must pass before the
+	// detection loop detonates it. A nil or zero policy disables the check, so
+	// a custom loader opts in through its own config.json.
+	Preflight *ModulePreflight `cbor:"20,keyasint,omitempty"`
+	// ShellcodeExt is the artifact suffix a producer module writes. The
+	// detection loop appends it to the wrapped shellcode path.
+	ShellcodeExt string `cbor:"21,keyasint,omitempty" json:"shellcode_ext,omitempty"`
+	// Producer marks a local module that wraps a beacon into shellcode. The
+	// detection loop discovers producers from this flag, not from a name.
+	Producer bool `cbor:"22,keyasint,omitempty" json:"producer,omitempty"`
+	// BeaconKinds lists the beacon kinds a producer accepts, for example
+	// "dll" or "so". Empty means the producer accepts any input.
+	BeaconKinds []string `cbor:"23,keyasint,omitempty" json:"beacon_kinds,omitempty"`
+	// ContractDocs lists documents a worker must read before editing a file
+	// that matches ContractPrefixes.
+	ContractDocs []string `cbor:"24,keyasint,omitempty" json:"contract_docs,omitempty"`
+	// ContractPrefixes lists files or path prefixes that require the contract
+	// docs to be read first.
+	ContractPrefixes []string `cbor:"25,keyasint,omitempty" json:"contract_prefixes,omitempty"`
+	// ContractQuery lists tokens that mark a knowledge query as satisfying the
+	// contract.
+	ContractQuery []string `cbor:"26,keyasint,omitempty" json:"contract_query,omitempty"`
+	// RequiresFiles lists files, relative to the module directory, that must
+	// exist before the module can build.
+	RequiresFiles []string `cbor:"27,keyasint,omitempty" json:"requires_files,omitempty"`
+	// RequiresTools lists executables that must resolve on PATH before the
+	// module can build.
+	RequiresTools []string `cbor:"28,keyasint,omitempty" json:"requires_tools,omitempty"`
+}
+
+// ModulePreflight is the optional build-preflight contract a module declares
+// in config.json. It is metadata: the C2 reads it, the build script does not.
+type ModulePreflight struct {
+	PE *PEPreflight `cbor:"1,keyasint,omitempty" json:"pe,omitempty"`
+}
+
+// PEPreflight describes the benign-identity properties a PE build must carry.
+// Every field is opt-in; the zero value checks only structural soundness.
+type PEPreflight struct {
+	// RequireTimestamp rejects a zero or pre-1970 COFF TimeDateStamp.
+	RequireTimestamp bool `cbor:"1,keyasint,omitempty" json:"require_timestamp,omitempty"`
+	// RequireChecksum rejects a zero or mismatched PE checksum.
+	RequireChecksum bool `cbor:"2,keyasint,omitempty" json:"require_checksum,omitempty"`
+	// RequireResources rejects an image with no resource directory.
+	RequireResources bool `cbor:"3,keyasint,omitempty" json:"require_resources,omitempty"`
+	// RequireVersionInfo requires RT_VERSION with a non-empty StringFileInfo
+	// identity value.
+	RequireVersionInfo bool `cbor:"4,keyasint,omitempty" json:"require_version_info,omitempty"`
+	// RequireManifest requires RT_MANIFEST.
+	RequireManifest bool `cbor:"5,keyasint,omitempty" json:"require_manifest,omitempty"`
+	// ManifestLevel is the requestedExecutionLevel value the manifest must
+	// declare. Empty accepts any non-elevated level.
+	ManifestLevel string `cbor:"6,keyasint,omitempty" json:"manifest_level,omitempty"`
+	// MaxBase64Run reports an uninterrupted base64 run longer than this many
+	// bytes. Zero disables the layout check.
+	MaxBase64Run int `cbor:"7,keyasint,omitempty" json:"max_base64_run,omitempty"`
+	// Subsystem requires one PE subsystem value. Accepts "console"/"cui" (3),
+	// "gui"/"windows" (2), or the numeric value. Empty accepts any subsystem.
+	Subsystem string `cbor:"8,keyasint,omitempty" json:"subsystem,omitempty"`
 }
 
 // Module help info and options

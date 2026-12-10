@@ -15,6 +15,17 @@
     ],
     "is_local": true,
     "detection": true,
+    "preflight": {
+      "pe": {
+        "require_timestamp": true,
+        "require_checksum": true,
+        "require_resources": true,
+        "require_version_info": true,
+        "require_manifest": true,
+        "manifest_level": "asInvoker",
+        "max_base64_run": 4096
+      }
+    },
     "platform": "Windows",
     "path": "",
     "parameters": [

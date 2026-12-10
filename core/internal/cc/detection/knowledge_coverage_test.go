@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 func openKnowledgeFixture(t *testing.T) *KnowledgeDB {
@@ -90,27 +88,5 @@ func TestKnowledgeStatsAndList(t *testing.T) {
 	}
 	if len(docs) != 1 || docs[0].DocRef != "maldev/stomp" || !docs[0].Summary || docs[0].Content {
 		t.Fatalf("documents = %+v", docs)
-	}
-}
-
-func TestAttachKnowledgeRecordsFindingRefsOnce(t *testing.T) {
-	db := openKnowledgeFixture(t)
-	addKnowledgeDoc(t, db, "maldev/createprocess", "maldev", "CreateProcessW detection",
-		"https://example/createprocess", "telemetry child process CreateProcessW behavior", "")
-	e := &evolver{
-		knowledge: db,
-		logf:      func(logging.Class, string, ...any) {},
-	}
-	feedback := Feedback{Findings: []Finding{{
-		Stage: StageTelemetry, Severity: "high", Rule: "telemetry/child-process", Indicator: "CreateProcessW",
-	}}}
-	var summary cycleSummary
-	e.attachKnowledge(context.Background(), &summary, feedback)
-	if len(summary.KBRefs) != 1 || !strings.Contains(summary.KBRefs[0], "kb=maldev/createprocess") {
-		t.Fatalf("refs = %+v, hits = %+v", summary.KBRefs, summary.Knowledge)
-	}
-	e.attachKnowledge(context.Background(), &summary, feedback)
-	if len(summary.KBRefs) != 1 {
-		t.Fatalf("duplicate refs = %+v", summary.KBRefs)
 	}
 }

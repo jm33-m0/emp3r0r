@@ -678,21 +678,28 @@ func traceeArgInt(object map[string]any, names ...string) int64 {
 	return 0
 }
 
+// traceePort parses a TCP port without accepting values outside 1-65535.
+func traceePort(value string) int64 {
+	parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+	if err != nil || parsed == 0 {
+		return 0
+	}
+	return int64(parsed)
+}
+
 func traceeEndpoint(value string) (string, int64) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", 0
 	}
 	if host, port, err := net.SplitHostPort(value); err == nil {
-		parsed, _ := strconv.ParseInt(strings.TrimSpace(port), 10, 64)
-		return host, parsed
+		return host, traceePort(port)
 	}
 	if strings.Count(value, ":") > 1 {
 		return strings.Trim(value, "[]"), 0
 	}
 	if host, port, ok := strings.Cut(value, ":"); ok {
-		parsed, _ := strconv.ParseInt(strings.TrimSpace(port), 10, 64)
-		return strings.Trim(host, "[]"), parsed
+		return strings.Trim(host, "[]"), traceePort(port)
 	}
 	return value, 0
 }

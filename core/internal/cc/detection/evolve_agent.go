@@ -76,7 +76,7 @@ func (e *evolver) cleanupShellcode(path string) {
 	if path == strings.TrimSpace(e.preservedShellcode) {
 		return
 	}
-	for _, baseline := range []*Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison, e.regressionBaseline} {
+	for _, baseline := range []*Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison} {
 		if cycleShellcode(baseline) == path {
 			return
 		}
@@ -110,14 +110,18 @@ func (e *evolver) markActiveAgentUsed() {
 // already been detonated. The C2 pins the first key per UUID (TOFU), so a
 // reused agent is rejected before it can check in.
 func (e *evolver) ensureFreshAgent(ctx context.Context) error {
-	if e.cfg.BuildAgent == nil {
-		return nil
-	}
 	shellcode := strings.TrimSpace(e.activeShellcode())
 	uuid := strings.TrimSpace(e.expectedAgentUUID)
 	_, shellUsed := e.testedShellcodes.Load(shellcode)
 	_, uuidUsed := e.testedAgentUUIDs.Load(uuid)
-	if shellcode != "" && !shellUsed && !uuidUsed && !e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load() {
+	fresh := shellcode != "" && !shellUsed && !uuidUsed && !e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load()
+	if e.cfg.BuildAgent == nil {
+		if fresh {
+			return nil
+		}
+		return fmt.Errorf("agent identity %s was already detonated and no agent builder is configured to rotate it", headerOrNone(uuid))
+	}
+	if fresh {
 		return nil
 	}
 	return e.rotateAgent(ctx)
@@ -142,8 +146,8 @@ func (e *evolver) rotationAgentType() string {
 
 func (e *evolver) rotationProducer(agentType string) string {
 	if e.platform() == platformLinux {
-		if _, ok := e.cfg.ProducerDirs["malasada"]; ok {
-			return "malasada"
+		if names := e.producerNames(); len(names) > 0 {
+			return names[0]
 		}
 		return ""
 	}

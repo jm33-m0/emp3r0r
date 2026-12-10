@@ -46,7 +46,7 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 		"Call BuildShellcode next; it consumes this artifact without an input argument."
 	prompt := "Build a fresh beacon (dll/exe/so) from the editable agent source."
 	return tool.Build(tool.Spec{
-		Name:        "BuildBeacon",
+		Name:        toolBuildBeacon,
 		Description: description,
 		Prompt:      prompt,
 		Schema: map[string]any{
@@ -261,7 +261,7 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 				"sha256":        inspect.SHA256,
 				"size":          inspect.Size,
 				"message":       "the beacon is built but not wrapped; call BuildShellcode without an input argument. The new shellcode becomes active.",
-				"next":          map[string]any{"tool": "BuildShellcode", "reason": "wrap the active beacon"},
+				"next":          map[string]any{"tool": toolBuildShellcode, "reason": "wrap the active beacon"},
 			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil

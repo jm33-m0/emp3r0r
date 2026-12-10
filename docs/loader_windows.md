@@ -59,7 +59,7 @@ container runs the payload from another process.
 `nasm` is required whenever `smw=on` on x64, on every inject path. `smw=off`
 must remain a build without that dependency.
 
-Release images carry no `.buildid` or `.comment` section, no debug-directory entry, and a zero COFF timestamp. Both DLL forms export only `Run`. Host executables and the stage DLL have an empty import table: kernel32 and advapi32 entry points are resolved by DJB2 hash from the PEB export tables, while memory, sleep, wait, thread, and injection operations use `core/c_agent`'s indirect-syscall backend. SilentMoonwalk resolves KernelBase, kernel32, and ntdll through the same resolver. After the embedded blob is decrypted, the host wipes the ciphertext and RC4 key; the reflectively mapped stage likewise drops its PE headers, import names, and export directory once `Run` has been resolved.
+Release images carry no `.buildid` or `.comment` section, no debug-directory entry, a real build-epoch COFF timestamp, and a VERSIONINFO/asInvoker-manifest resource tree. Both DLL forms export only `Run`. Host executables and the stage DLL have an empty import table: kernel32 and advapi32 entry points are resolved by DJB2 hash from the PEB export tables, while memory, sleep, wait, thread, and injection operations use `core/c_agent`'s indirect-syscall backend. SilentMoonwalk resolves KernelBase, kernel32, and ntdll through the same resolver. After the embedded blob is decrypted, the host wipes the ciphertext and RC4 key; the reflectively mapped stage likewise drops its PE headers, import names, and export directory once `Run` has been resolved.
 
 ## Extending
 

@@ -46,7 +46,6 @@ type plannerPlan struct {
 	Technique   string         `json:"technique,omitempty"`
 	Prediction  string         `json:"prediction,omitempty"`
 	EditorBrief string         `json:"editor_brief,omitempty"`
-	DebugFocus  string         `json:"debug_focus,omitempty"`
 	Final       map[string]any `json:"final,omitempty"`
 }
 
@@ -117,9 +116,11 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 		if e.verifyEnabled() {
 			tools = append(tools, e.agentStatusTool())
 		}
+		tools = append(tools, e.roundDecisionTool())
 	case roleEditor:
 		tools = append(tools, e.editSourceTool(), e.sourceWriteTool(), e.sourceMultiEditTool(), e.sourceDeleteTool(), e.sourceMoveTool(),
-			e.buildOptionsTool(), e.buildShellcodeTool(), e.buildLoaderTool(), e.revertPayloadTool(), e.detectionCycleTool())
+			e.buildOptionsTool(), e.buildShellcodeTool(), e.buildLoaderTool(), e.revertPayloadTool())
+		tools = append(tools, e.roundEvaluateTool())
 		if e.cfg.BuildAgent != nil {
 			tools = append(tools, e.buildBeaconTool())
 		}
@@ -199,9 +200,10 @@ func readOnlyToolName(name string) bool {
 // guest. A call to one of these ends the read-only streak.
 func mutatingToolName(name string) bool {
 	switch name {
-	case "EditSource", "SourceWrite", "SourceMultiEdit", "SourceDelete", "SourceMove",
-		"BuildOptions", "BuildShellcode", "BuildLoader", "RevertToPayload", "DetectionCycle",
-		"BuildBeacon", "RunModule", "CleanupAgent":
+	case toolEditSource, toolSourceWrite, toolSourceMultiEdit, toolSourceDelete, toolSourceMove,
+		toolBuildOptions, toolBuildShellcode, toolBuildLoader, toolRevertPayload,
+		toolRoundEvaluate, toolRoundDecision,
+		toolBuildBeacon, toolRunModule, toolCleanupAgent:
 		return true
 	}
 	return false
@@ -251,7 +253,7 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 			}
 		case roleEditor:
 			if editorRead > 0 && readOnlyToolName(event.ToolName) && readOnlyCalls.Load() >= int32(editorRead) {
-				return e.blockTool(role, event.ToolName, "the editor read budget is exhausted; apply the edit with EditSource and call DetectionCycle now")
+				return e.blockTool(role, event.ToolName, "the editor read budget is exhausted; apply the edit with EditSource and call "+toolRoundEvaluate+" now")
 			}
 		case roleDebugger:
 			if debuggerTools > 0 && totalCalls.Load() >= int32(debuggerTools) {
@@ -310,13 +312,13 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 		switch role {
 		case roleEditor:
 			if e.sessionCycles.Load() == 0 {
-				required = "You have not called DetectionCycle. Apply the remaining source edit with EditSource now, " +
-					"then call DetectionCycle exactly once. Do not end this session without it."
+				required = "You have not called " + toolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
+					"then call " + toolRoundEvaluate + " exactly once. Do not end this session without it."
 			}
 		case rolePlanner:
 			if _, err := parsePlannerPlan(text); err != nil {
 				required = "Your answer is not the required planner JSON object (" + err.Error() + "). " +
-					"Return exactly one JSON object now: action=test, action=debug only when the brief says the debugger is available, or action=stop. Do not call tools."
+					"Return exactly one JSON object now: action=test or action=stop. Do not call tools."
 			}
 		case roleDebugger:
 			if _, err := parseDebugDiagnosis(text); err != nil {
@@ -379,22 +381,19 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 		plan.Action = strings.ToLower(strings.TrimSpace(value))
 	}
 	if value, ok := obj["reason"].(string); ok {
-		plan.Reason = value
+		plan.Reason = clip(value, 2000)
 	}
 	if value, ok := obj["mechanism"].(string); ok {
-		plan.Mechanism = value
+		plan.Mechanism = clip(strings.ToLower(strings.TrimSpace(value)), 80)
 	}
 	if value, ok := obj["technique"].(string); ok {
 		plan.Technique = normalizeTechnique(value)
 	}
 	if value, ok := obj["prediction"].(string); ok {
-		plan.Prediction = value
+		plan.Prediction = clip(value, 2000)
 	}
 	if value, ok := obj["editor_brief"].(string); ok {
-		plan.EditorBrief = value
-	}
-	if value, ok := obj["debug_focus"].(string); ok {
-		plan.DebugFocus = value
+		plan.EditorBrief = clip(value, 8000)
 	}
 	if value, ok := obj["final"].(map[string]any); ok {
 		plan.Final = value
@@ -405,12 +404,21 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 		plan.Action = "stop"
 	}
 	switch plan.Action {
-	case "test", "debug", "stop":
+	case "test", "stop":
 	default:
-		return plannerPlan{}, fmt.Errorf("unknown planner action %q; use test, debug, or stop", plan.Action)
+		return plannerPlan{}, fmt.Errorf("unknown planner action %q; use test or stop", plan.Action)
 	}
 	if plan.Action == "stop" && plan.Final == nil {
 		plan.Final = obj
+	}
+	if plan.Final != nil {
+		encoded, err := json.Marshal(plan.Final)
+		if err != nil {
+			return plannerPlan{}, fmt.Errorf("encode final answer: %w", err)
+		}
+		if len(encoded) > maxPlannerFinalBytes {
+			return plannerPlan{}, fmt.Errorf("final answer is %d bytes; the maximum is %d", len(encoded), maxPlannerFinalBytes)
+		}
 	}
 	if plan.Action == "test" {
 		plan.Mechanism = strings.ToLower(strings.TrimSpace(plan.Mechanism))

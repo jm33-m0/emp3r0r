@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	peSectionExecute  = 0x20000000
-	peFileDLL         = 0x2000
-	peResourceVersion = 16
+	peSectionExecute   = 0x20000000
+	peFileDLL          = 0x2000
+	peResourceVersion  = 16
+	peResourceManifest = 24
 )
 
 // PEIssue is one host-side PE soundness result. Fatal issues stop a cycle
@@ -83,13 +84,43 @@ type peOptional struct {
 	entryPoint       uint32
 	checksum         uint32
 	dataDirs         []pe.DataDirectory
+	subsystem        uint16
 	dll              bool
+}
+
+// PEValidationPolicy is the per-module preflight contract. A zero policy
+// checks only structural soundness; a module opts into identity checks in its
+// own config.json preflight.pe block.
+type PEValidationPolicy struct {
+	RequireTimestamp   bool
+	RequireChecksum    bool
+	RequireResources   bool
+	RequireVersionInfo bool
+	RequireManifest    bool
+	ManifestLevel      string
+	MaxBase64Run       int
+	// Subsystem requires a specific PE subsystem value; zero accepts any.
+	// SubsystemRaw keeps the manifest spelling so a typo fails the preflight
+	// instead of silently disabling the check.
+	Subsystem    uint16
+	SubsystemRaw string
 }
 
 // ValidatePE checks the structural PE properties the loop's build can break.
 // It is deliberately a preflight: malformed headers, sections, or resources
 // block detonation, while metadata hygiene is reported as findings.
 func ValidatePE(path string) (PEValidation, error) {
+	return validatePE(path, PEValidationPolicy{})
+}
+
+// ValidatePEWithPolicy applies the module-declared preflight checks. Missing
+// or malformed identity is fatal: the artifact must be fixed before
+// detonation, not discovered by the EDR.
+func ValidatePEWithPolicy(path string, policy PEValidationPolicy) (PEValidation, error) {
+	return validatePE(path, policy)
+}
+
+func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 	v := PEValidation{Path: path}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -113,8 +144,13 @@ func ValidatePE(path string) (PEValidation, error) {
 		return v, nil
 	}
 	if f.FileHeader.TimeDateStamp == 0 || f.FileHeader.TimeDateStamp < 86400 {
-		v.add("pe/timestamp", "low",
-			fmt.Sprintf("COFF TimeDateStamp is %d (zero/1970 is a packer tell)", f.FileHeader.TimeDateStamp), false)
+		severity, fatal := "low", false
+		detail := fmt.Sprintf("COFF TimeDateStamp is %d (zero/1970 is a packer tell)", f.FileHeader.TimeDateStamp)
+		if policy.RequireTimestamp {
+			severity, fatal = "high", true
+			detail = fmt.Sprintf("COFF TimeDateStamp is %d; the module preflight requires a real build epoch", f.FileHeader.TimeDateStamp)
+		}
+		v.add("pe/timestamp", severity, detail, fatal)
 	}
 	if opt.fileAlignment == 0 || opt.sectionAlignment == 0 {
 		v.add("pe/header", "critical", "FileAlignment or SectionAlignment is zero", true)
@@ -194,17 +230,37 @@ func ValidatePE(path string) (PEValidation, error) {
 	if sum, err := peChecksum(data); err != nil {
 		v.add("pe/checksum", "critical", err.Error(), true)
 	} else if opt.checksum == 0 {
-		v.add("pe/checksum", "low",
-			fmt.Sprintf("PE checksum is zero (computed %#x)", sum), false)
+		if policy.RequireChecksum {
+			v.add("pe/checksum", "high",
+				fmt.Sprintf("PE checksum is zero (computed %#x); the module preflight requires the computed checksum", sum), true)
+		} else {
+			v.add("pe/checksum", "low",
+				fmt.Sprintf("PE checksum is zero (computed %#x)", sum), false)
+		}
 	} else if sum != opt.checksum {
 		v.add("pe/checksum", "critical",
 			fmt.Sprintf("PE checksum mismatch: stored %#x, computed %#x", opt.checksum, sum), true)
 	}
-	if len(opt.dataDirs) <= 1 || opt.dataDirs[1].VirtualAddress == 0 || opt.dataDirs[1].Size == 0 {
-		v.add("pe/imports", "low", "import directory is empty", false)
-	}
 	if len(opt.dataDirs) > 2 && opt.dataDirs[2].VirtualAddress != 0 && opt.dataDirs[2].Size != 0 {
-		validatePEResources(data, f.Sections, opt, opt.dataDirs[2], &v)
+		validatePEResources(data, f.Sections, opt, opt.dataDirs[2], policy, &v)
+	} else if policy.RequireResources {
+		v.add("pe/resource", "critical",
+			"no resource directory; the module preflight requires an application resource tree", true)
+	}
+	if policy.SubsystemRaw != "" && policy.Subsystem == 0 {
+		v.add("pe/subsystem", "critical",
+			fmt.Sprintf("preflight.pe.subsystem %q is not a known subsystem", policy.SubsystemRaw), true)
+	}
+	if policy.Subsystem != 0 && opt.subsystem != policy.Subsystem {
+		v.add("pe/subsystem", "high",
+			fmt.Sprintf("PE subsystem is %d (%s); the module preflight requires %d (%s)",
+				opt.subsystem, peSubsystemName(opt.subsystem), policy.Subsystem, peSubsystemName(policy.Subsystem)), true)
+	}
+	if policy.MaxBase64Run > 0 {
+		if start, length := unwrappedBase64Run(data); length > policy.MaxBase64Run {
+			v.add("pe/encoded-layout", "medium",
+				fmt.Sprintf("base64 run of %d bytes without line breaks at %#x; break the encoded text into lines or interleave zero bytes", length, start), false)
+		}
 	}
 	return v, nil
 }
@@ -224,6 +280,7 @@ func readPEOptional(f *pe.File) (peOptional, error) {
 		out.sizeOfHeaders = h.SizeOfHeaders
 		out.entryPoint = h.AddressOfEntryPoint
 		out.checksum = h.CheckSum
+		out.subsystem = h.Subsystem
 		out.dataDirs = h.DataDirectory[:]
 	case *pe.OptionalHeader64:
 		out.sectionAlignment = h.SectionAlignment
@@ -232,12 +289,30 @@ func readPEOptional(f *pe.File) (peOptional, error) {
 		out.sizeOfHeaders = h.SizeOfHeaders
 		out.entryPoint = h.AddressOfEntryPoint
 		out.checksum = h.CheckSum
+		out.subsystem = h.Subsystem
 		out.dataDirs = h.DataDirectory[:]
 	default:
 		return out, fmt.Errorf("PE has no optional header")
 	}
 	return out, nil
 }
+
+// peSubsystemName renders the two subsystems a Windows user-mode loader uses.
+func peSubsystemName(value uint16) string {
+	switch value {
+	case peSubsystemGUI:
+		return "windows gui"
+	case peSubsystemConsole:
+		return "windows console"
+	default:
+		return fmt.Sprintf("subsystem %d", value)
+	}
+}
+
+const (
+	peSubsystemGUI     = 2
+	peSubsystemConsole = 3
+)
 
 type peRange struct {
 	start uint64
@@ -286,16 +361,21 @@ func peChecksum(data []byte) (uint32, error) {
 }
 
 type peResourceValidator struct {
-	data     []byte
-	sections []*pe.Section
-	opt      peOptional
-	issues   *PEValidation
-	base     int
-	size     int
-	visited  map[uint32]bool
+	data          []byte
+	sections      []*pe.Section
+	opt           peOptional
+	issues        *PEValidation
+	policy        PEValidationPolicy
+	base          int
+	size          int
+	visited       map[uint32]bool
+	hasVersion    bool
+	hasManifest   bool
+	manifest      []byte
+	versionValues map[string]string
 }
 
-func validatePEResources(data []byte, sections []*pe.Section, opt peOptional, dir pe.DataDirectory, v *PEValidation) {
+func validatePEResources(data []byte, sections []*pe.Section, opt peOptional, dir pe.DataDirectory, policy PEValidationPolicy, v *PEValidation) {
 	base, ok := peRVAOffset(data, sections, opt.sizeOfHeaders, dir.VirtualAddress, dir.Size)
 	if !ok {
 		v.add("pe/resource", "critical",
@@ -303,10 +383,31 @@ func validatePEResources(data []byte, sections []*pe.Section, opt peOptional, di
 		return
 	}
 	r := peResourceValidator{
-		data: data, sections: sections, opt: opt, issues: v,
+		data: data, sections: sections, opt: opt, issues: v, policy: policy,
 		base: base, size: int(dir.Size), visited: make(map[uint32]bool),
+		versionValues: make(map[string]string),
 	}
-	r.parseDir(0, 0, 0)
+	parsed := r.parseDir(0, 0, 0)
+	if !parsed {
+		return
+	}
+	if policy.RequireVersionInfo {
+		if !r.hasVersion {
+			v.add("pe/versioninfo", "high",
+				"resource directory has no RT_VERSION; the module preflight requires a version resource", true)
+		} else if len(r.versionValues) == 0 {
+			v.add("pe/versioninfo", "high",
+				"VS_VERSIONINFO has no non-empty StringFileInfo identity value", true)
+		}
+	}
+	if policy.RequireManifest {
+		if !r.hasManifest {
+			v.add("pe/manifest", "high",
+				"resource directory has no RT_MANIFEST; the module preflight requires an application manifest", true)
+		} else {
+			validateManifest(r.manifest, policy.ManifestLevel, v)
+		}
+	}
 }
 
 func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
@@ -396,8 +497,13 @@ func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
 				fmt.Sprintf("resource data %#x+%#x is outside the mapped image", dataRVA, dataSize), true)
 			return false
 		}
-		if entryType == peResourceVersion {
-			validateVersionInfo(r.data[dataOffFile:dataOffFile+int(dataSize)], r.issues)
+		switch entryType {
+		case peResourceVersion:
+			r.hasVersion = true
+			validateVersionInfoCollect(r.data[dataOffFile:dataOffFile+int(dataSize)], r.issues, r.versionValues)
+		case peResourceManifest:
+			r.hasManifest = true
+			r.manifest = r.data[dataOffFile : dataOffFile+int(dataSize)]
 		}
 	}
 	return true
@@ -439,13 +545,61 @@ func peRVAOffset(data []byte, sections []*pe.Section, sizeOfHeaders, rva, size u
 // forged .rsrc whose child blocks omit StringFileInfo/StringTable keys; that
 // parses as a malformed PE even when the checksum is valid.
 func validateVersionInfo(data []byte, v *PEValidation) {
+	validateVersionInfoCollect(data, v, nil)
+}
+
+// validateVersionInfoCollect walks the tree and records non-empty string
+// values keyed by their StringFileInfo name (CompanyName, ProductName, ...).
+func validateVersionInfoCollect(data []byte, v *PEValidation, values map[string]string) {
 	if len(data) < 6 {
 		v.add("pe/resource", "critical", "VS_VERSIONINFO is empty", true)
 		return
 	}
-	if _, ok := parseVersionBlock(data, 0, len(data), 0, "", v); !ok {
+	if _, ok := parseVersionBlock(data, 0, len(data), 0, "", false, v, values); !ok {
 		return
 	}
+}
+
+// validateManifest checks the declared execution level. An empty level only
+// requires a requestedExecutionLevel; a configured level must match exactly.
+func validateManifest(data []byte, level string, v *PEValidation) {
+	text := strings.ToLower(manifestText(data))
+	if !strings.Contains(text, "<assembly") {
+		v.add("pe/manifest", "high", "RT_MANIFEST has no assembly root", true)
+		return
+	}
+	if !strings.Contains(text, "requestedexecutionlevel") {
+		v.add("pe/manifest", "high", "manifest has no requestedExecutionLevel", true)
+		return
+	}
+	level = strings.ToLower(strings.TrimSpace(level))
+	if level == "" {
+		return
+	}
+	if !strings.Contains(text, "level=\""+level+"\"") {
+		v.add("pe/manifest", "high",
+			fmt.Sprintf("manifest requestedExecutionLevel does not declare %q", level), true)
+	}
+}
+
+// manifestText decodes the common manifest encodings: UTF-8 (with or without
+// a BOM) and UTF-16LE with a BOM or the tell-tale alternating NUL bytes.
+func manifestText(data []byte) string {
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		return decodePEUTF16(data[2:])
+	}
+	if len(data) > 8 && data[1] == 0 && data[3] == 0 && data[5] == 0 {
+		return decodePEUTF16(data)
+	}
+	return strings.TrimPrefix(string(data), "\ufeff")
+}
+
+func decodePEUTF16(data []byte) string {
+	units := make([]uint16, 0, len(data)/2)
+	for i := 0; i+1 < len(data); i += 2 {
+		units = append(units, binary.LittleEndian.Uint16(data[i:]))
+	}
+	return strings.TrimRight(string(utf16.Decode(units)), "\x00")
 }
 
 // versionBlockTypeOK accepts the container types Windows resource compilers
@@ -458,7 +612,7 @@ func versionBlockTypeOK(blockType uint16, valueLength int) bool {
 	return blockType == 0 && valueLength == 0
 }
 
-func parseVersionBlock(data []byte, off, end, depth int, parent string, v *PEValidation) (int, bool) {
+func parseVersionBlock(data []byte, off, end, depth int, parent string, inStringFile bool, v *PEValidation, values map[string]string) (int, bool) {
 	if depth > 8 {
 		v.add("pe/resource", "critical", "VS_VERSIONINFO nesting exceeds 8 levels", true)
 		return end, false
@@ -510,6 +664,12 @@ func parseVersionBlock(data []byte, off, end, depth int, parent string, v *PEVal
 			fmt.Sprintf("VS_VERSIONINFO %q value exceeds its block", key), true)
 		return blockEnd, false
 	}
+	if depth == 3 && inStringFile && blockType == 1 && valueLength > 0 && values != nil {
+		value := strings.TrimSpace(decodePEUTF16(data[valueStart : valueStart+valueBytes]))
+		if value != "" {
+			values[key] = value
+		}
+	}
 	child := align4(valueStart + valueBytes)
 	for child < blockEnd {
 		if child+6 > blockEnd {
@@ -521,7 +681,8 @@ func parseVersionBlock(data []byte, off, end, depth int, parent string, v *PEVal
 		if childLength == 0 {
 			break
 		}
-		next, ok := parseVersionBlock(data, child, blockEnd, depth+1, key, v)
+		next, ok := parseVersionBlock(data, child, blockEnd, depth+1, key,
+			inStringFile || (depth == 1 && key == "StringFileInfo"), v, values)
 		if !ok {
 			return blockEnd, false
 		}
@@ -567,4 +728,32 @@ func isHex8(value string) bool {
 		}
 	}
 	return true
+}
+
+// unwrappedBase64Run returns the longest uninterrupted base64-alphabet run.
+// A wrapped container breaks the run at each line ending; random zero-byte
+// interleaving breaks it at each NUL. A whole-blob single line leaves one run
+// the length of the payload.
+func unwrappedBase64Run(data []byte) (int, int) {
+	bestStart, bestLen := 0, 0
+	start, run := 0, 0
+	for i, b := range data {
+		if isBase64Byte(b) {
+			if run == 0 {
+				start = i
+			}
+			run++
+			if run > bestLen {
+				bestStart, bestLen = start, run
+			}
+			continue
+		}
+		run = 0
+	}
+	return bestStart, bestLen
+}
+
+func isBase64Byte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
 }

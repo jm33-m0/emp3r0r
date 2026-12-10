@@ -41,6 +41,8 @@
         "choices": ["on", "off"],
         "type": "cstr"
       }
-    ]
+    ],
+    "producer": true,
+    "beacon_kinds": ["so"]
   }
 ]

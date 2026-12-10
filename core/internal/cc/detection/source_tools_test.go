@@ -142,7 +142,7 @@ func TestSourceWriteCreatesDirsAndReverts(t *testing.T) {
 	}
 	if _, err := e.applyRevertEdits(context.Background(), []revertEdit{{
 		id: 1, module: "module", file: "internal/newpkg/agent.go", old: "", new: content, created: true,
-	}}, 1, "test"); err != nil {
+	}}, "test"); err != nil {
 		t.Fatalf("revert create: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -171,7 +171,7 @@ func TestSourceWriteOverwritesAndReverts(t *testing.T) {
 	}
 	if _, err := e.applyRevertEdits(context.Background(), []revertEdit{{
 		id: id, module: "module", file: "agent.go", old: "old\n", new: "new\n",
-	}}, 1, "test"); err != nil {
+	}}, "test"); err != nil {
 		t.Fatalf("revert overwrite: %v", err)
 	}
 	if data, _ := os.ReadFile(path); string(data) != "old\n" {
@@ -233,7 +233,7 @@ func TestSourceDeleteReverts(t *testing.T) {
 	}
 	if _, err := e.applyRevertEdits(context.Background(), []revertEdit{{
 		id: id, module: "module", file: "obsolete.go", old: content, new: "",
-	}}, 1, "test"); err != nil {
+	}}, "test"); err != nil {
 		t.Fatalf("revert delete: %v", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != content {
@@ -268,7 +268,7 @@ func TestSourceMoveReverts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.applyRevertEdits(context.Background(), edits, 1, "test"); err != nil {
+	if _, err := e.applyRevertEdits(context.Background(), edits, "test"); err != nil {
 		t.Fatalf("revert move: %v", err)
 	}
 	if data, err := os.ReadFile(from); err != nil || string(data) != content {

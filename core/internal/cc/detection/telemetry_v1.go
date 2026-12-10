@@ -66,7 +66,7 @@ type labEnvelopeEvent struct {
 }
 
 // parseLabTelemetryV1 accepts the standardized sensor envelope before any
-// legacy LitterBox/PenguinBox adapter runs. The envelope is intentionally
+// LitterBox/PenguinBox adapters run. The envelope is intentionally
 // platform-neutral: sensors normalize their native events in the box.
 func parseLabTelemetryV1(data []byte) (parsedTelemetry, bool, error) {
 	var header struct {

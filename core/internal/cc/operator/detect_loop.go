@@ -51,7 +51,8 @@ func detectLoopCmd() *cobra.Command {
 		Use:     "detect_loop",
 		GroupID: "agent",
 		Short:   "Autonomously build, detonate, edit, and re-test a payload with Norma",
-		Long: `Start the autonomous detection loop for loader_windows or stager_linux.
+		Long: `Start the autonomous detection loop for a local payload module whose
+config.json declares "detection": true.
 
 The command generates a real agent when --shellcode is omitted, then starts the
 loop. For loader_windows it builds a Go Windows agent and wraps it with a
@@ -61,7 +62,7 @@ from --module-dir, detonates it in LitterBox (Windows) or PenguinBox (Linux), an
 runs three Norma workers: a planner that chooses one mechanism, its technique, and
 one prediction,
 an editor that applies every source or producer edit the change needs and
-detonates one cycle, and a debugger that inspects the sandbox when the payload
+detonates one round, and a debugger that inspects the sandbox when the payload
 did not execute. Agent generation and C2 verification use the console's
 existing connection.
 
@@ -102,26 +103,20 @@ verifies or adds the Defender exclusion for --guest-ssh-exclude (default
 C:\\LitterBox\\emp-debug), and may launch an uploaded artifact, read logs and
 dumps, and test C2 reachability. It cannot edit module source. The guest is the
 sandbox: the debugger may change its detection settings when they block
-execution and records every change; such a cycle is debug-assisted.
+execution and records every change; such a session is debug-assisted.
 
---debugger-policy selects when it runs. final (default) reserves one pass for
-the stop decision, after the last payload has been rolled back; cycle restores
-the older behaviour of one pass after every non-executing cycle; off disables
-the debugger. A payload relaunched manually by the debugger does not become a
-verified baseline: the cycle stays offline and is not used for score
-comparisons or source restore.
+--debugger-policy selects whether the guest debugger runs: final (default)
+reserves the pass for a failed final payload verification, candidate runs one
+pass after a round whose candidates never checked in, and off disables it. A
+payload relaunched manually by the debugger does not become a verified
+baseline.
 
 Each plan names a mechanism and, for a broad mechanism such as producer or
-agent, the concrete technique under it. --mechanism-attempts (default 4) bounds
-the verified cycles one hypothesis may run without a real verdict, high-finding,
-or static-finding improvement; an offline or coverage-gapped cycle is an
-execution repair and does not spend it. A spent budget routes the loop: the
-planner is asked for another hypothesis and, if it repeats the spent one, the
-host synthesizes the switch. --prediction-attempts (default 3) is a separate
-gate over the same verified cycles; negative disables either cap.
+agent, the concrete technique under it. The measured candidate table, not an
+attempt count, decides which traits survive a round.
 
 The loop records source history in a shadow go-git repository under the
-detection store; no git binary is required. Pass --git=false to disable it.
+detection store; no git binary is required.
 
 The workers can edit module and producer source, and the build scripts and
 generators they edit run on this host with operator privileges. Treat the loop
@@ -154,6 +149,7 @@ Set the model through the environment:
 		ElasticRulesSyncCmd(),
 		detectLoopStartCmd(),
 		detectLoopListCmd(),
+		detectLoopMemoryBackfillCmd(),
 		detectLoopResumeCmd(),
 		detectLoopStopCmd(),
 		detectLoopPromptCmd(),
@@ -164,7 +160,7 @@ Set the model through the environment:
 // addDetectLoopFlags registers the build/detonation options shared by
 // `detect_loop` and its explicit `start` alias.
 func addDetectLoopFlags(cmd *cobra.Command) {
-	cmd.Flags().String("module", "", "Payload module: loader_windows or stager_linux (default: derived from --module-dir, else loader_windows)")
+	cmd.Flags().String("module", "", "Payload module; default: derived from --module-dir or the sole installed detection module")
 	cmd.Flags().String("module-dir", "", "Module source directory (default: the installed module path)")
 	cmd.Flags().String("agent-source-dir", "", "Editable agent source: c_agent for stager_linux, go_agent for loader_windows (default: the platform sibling)")
 	cmd.Flags().String("shellcode", "", "Windows x64 PIC shellcode or the Linux C agent PIC; generated when omitted")
@@ -177,9 +173,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSlice("agent-tags", nil, "Exact Windows Go agent feature-tag set; omit to derive from the operator transport, empty for the slim agent")
 	cmd.Flags().String("cc", "", "C2 address for the generated agent; defaults to the configured address and is used verbatim")
 	cmd.Flags().String("sandbox", "", "LitterBox-compatible lab URL; defaults to the platform entry in labs.json")
-	cmd.Flags().Int("iterations", 3, "Maximum detection cycles across attempts, including each baseline")
-	cmd.Flags().Int("mechanism-attempts", 4, "Verified cycles allowed on one mechanism/technique without measurable progress before the host requires a different hypothesis; negative disables the cap")
-	cmd.Flags().Int("prediction-attempts", 3, "Consecutive verified cycles allowed on one mechanism/technique whose prediction was not observed; negative disables the cap")
+	cmd.Flags().Int("iterations", 3, "Maximum detection rounds across attempts")
 	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr")
 	cmd.Flags().String("process", "", "Override the sacrificial process; empty uses the module default")
 	cmd.Flags().String("format", "exe", "Windows loader host format: exe, dll, or service; stager_linux always builds an executable")
@@ -194,11 +188,11 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("planner-read-budget", 12, "Read-only calls before the planner must return a plan; negative disables the cap")
 	cmd.Flags().Int("editor-read-budget", 24, "Read-only calls without an edit before the editor loses read tools; negative disables the cap")
 	cmd.Flags().Int("debugger-tool-budget", 0, "Total tool calls per debugger pass; 0 means no cap (turn and time limits still apply)")
-	cmd.Flags().Duration("editor-timeout", 15*time.Minute, "Decision window for one editor session; the editor is forced to apply the edit and call DetectionCycle when it expires")
+	cmd.Flags().Duration("editor-timeout", 15*time.Minute, "Decision window for one editor session; the editor is forced to apply the edit and call RoundEvaluate when it expires")
 	cmd.Flags().Int("editor-turns", 60, "Maximum editor turns per session")
 	cmd.Flags().Int("debugger-turns", 24, "Maximum debugger turns per session")
 	cmd.Flags().Duration("debugger-timeout", 15*time.Minute, "Wall-clock limit for one debugger pass")
-	cmd.Flags().String("debugger-policy", "final", "When the guest debugger runs: final (one pass at the stop), cycle (after every non-executing cycle), or off")
+	cmd.Flags().String("debugger-policy", "final", "When the guest debugger runs: final (one pass for a failed final payload verification), candidate (one pass after a round with offline or unverified candidates), or off")
 	cmd.Flags().Float64("input-price", 0, "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset")
 	cmd.Flags().Float64("output-price", 0, "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset")
 	cmd.Flags().Float64("cache-read-price", 0, "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset")
@@ -211,9 +205,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("guest-ssh-fingerprint", "", "Pin the guest host key as SHA256:...")
 	cmd.Flags().Bool("guest-ssh-insecure", false, "Disable guest host-key verification (not recommended)")
 	cmd.Flags().Duration("guest-ssh-timeout", 60*time.Second, "Guest command timeout")
-	cmd.Flags().Bool("git", true, "Record source edits in a shadow git repository under the detection store")
 	cmd.Flags().Duration("timeout", 0, "Loop deadline; 0 means no deadline")
-	cmd.Flags().Duration("cycle-timeout", 60*time.Minute, "Deadline for one build, detonation, and verification cycle")
 	cmd.Flags().Duration("session-timeout", 2*time.Hour, "Wall-clock deadline for one model session")
 	cmd.Flags().Duration("tool-idle-timeout", 30*time.Minute, "Continue a model session that makes no tool call for this long")
 	cmd.Flags().Bool("tmux", true, "Open a separate tmux window tailing the loop log")
@@ -227,10 +219,15 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("arch", completeFlagValues("amd64"))
 	_ = cmd.RegisterFlagCompletionFunc("smw", completeFlagValues("on", "off"))
 	_ = cmd.RegisterFlagCompletionFunc("stages", completeFlagValues("static", "dynamic", "edr"))
-	_ = cmd.RegisterFlagCompletionFunc("debugger-policy", completeFlagValues("final", "cycle", "off"))
+	_ = cmd.RegisterFlagCompletionFunc("debugger-policy", completeFlagValues("final", "candidate", "off"))
 	_ = cmd.RegisterFlagCompletionFunc("process", completeFlagValues("dllhost.exe", "notepad.exe", "svchost.exe", "explorer.exe", "rundll32.exe"))
-	_ = cmd.RegisterFlagCompletionFunc("producer", completeFlagValues("donut", "crystal_pack"))
-	_ = cmd.RegisterFlagCompletionFunc("module", completeFlagValues("loader_windows", "stager_linux"))
+	if names := detection.ProducerNames(detection.DefaultProducerDirs("windows")); len(names) > 0 {
+		_ = cmd.RegisterFlagCompletionFunc("producer", completeFlagValues(names...))
+	}
+	detectionModules := detection.DetectionModules()
+	if len(detectionModules) > 0 {
+		_ = cmd.RegisterFlagCompletionFunc("module", completeFlagValues(detectionModules...))
+	}
 	_ = cmd.RegisterFlagCompletionFunc("agent-source-dir", completeFlagDirs)
 	_ = cmd.RegisterFlagCompletionFunc("module-dir", completeFlagDirs)
 	_ = cmd.RegisterFlagCompletionFunc("read-root", completeFlagDirs)
@@ -278,6 +275,55 @@ func detectLoopListCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().Bool("json", false, "Print the loop registry as JSON")
+	return cmd
+}
+
+// detectLoopMemoryBackfillCmd rebuilds loop memory for historical cycles.
+// Cycles recorded before blocked outcomes and verified wins were stored have
+// no evidence row, so a planner cannot query their recipe. The backfill
+// replays each loop through the execution-gate state machine and records the
+// observations it would have stored. It is idempotent; --dry-run reports the
+// scope without writing.
+func detectLoopMemoryBackfillCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "memory-backfill [loop-id...]",
+		Aliases: []string{"backfill-memory"},
+		Short:   "Reconstruct loop memory for historical cycles that were never recorded",
+		Long: `Reconstruct loop memory for historical cycles that were never recorded.
+
+Cycles from older builds stored no technique memory: a blocked cycle that
+lowered the endpoint malware score and a verified cycle whose baseline was
+blocked were both discarded. This command replays every cycle in iteration
+order through the same execution gate the detection loop uses and stores the
+observation, including the exact source edits, so a planner can query the
+proven recipe instead of rediscovering it. With no arguments it scans every
+loop in the telemetry database. The pass is idempotent: a cycle that already
+has memory evidence is never recorded twice.`,
+		Example: "detect_loop memory-backfill\ndetect_loop memory-backfill loop-20261209-024135\ndetect_loop memory-backfill --dry-run",
+		Args:    cobra.ArbitraryArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			db, err := detection.OpenTelemetryDB(filepath.Join(live.EmpWorkSpace, "detection", "telemetry.db"))
+			if err != nil {
+				logging.Errorf("detect_loop memory-backfill: %v", err)
+				return
+			}
+			defer func() { _ = db.Close() }()
+			dryRun, _ := cmd.Flags().GetBool("dry-run")
+			stats, err := detection.BackfillLoopMemory(context.Background(), db, args, dryRun)
+			if err != nil {
+				logging.Errorf("detect_loop memory-backfill: %v", err)
+				return
+			}
+			if dryRun {
+				cmd.Printf("dry run: %d loop(s), %d cycle(s), %d eligible, %d already recorded\n",
+					stats.Loops, stats.Cycles, stats.Eligible, stats.AlreadyIn)
+				return
+			}
+			cmd.Printf("backfilled %d observation(s) from %d cycle(s) across %d loop(s); %d already recorded, %d not recordable\n",
+				stats.Recorded, stats.Cycles, stats.Loops, stats.AlreadyIn, stats.Skipped)
+		},
+	}
+	cmd.Flags().Bool("dry-run", false, "Report what would be recorded without writing")
 	return cmd
 }
 
@@ -337,10 +383,13 @@ func detectLoopResumeCmd() *cobra.Command {
 				opts.Iterations = 3
 			}
 			if opts.Module == "" {
+				opts.Module = detection.ModuleNameForDir(opts.ModuleDir)
+			}
+			if opts.Module == "" {
 				opts.Module = filepath.Base(filepath.Clean(opts.ModuleDir))
 			}
 			opts.Module = strings.ToLower(strings.TrimSpace(opts.Module))
-			opts.Platform = detection.PlatformForModule(opts.Module)
+			opts.Platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
 			plan, planErr := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
 				detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
 			if planErr != nil {
@@ -368,8 +417,8 @@ func detectLoopResumeCmd() *cobra.Command {
 				return
 			}
 			currentID := fmt.Sprintf("%s-r%d", baseID, nextAttempt)
-			if resumeCycleBudgetExhausted(baseID, currentID, nextAttempt, opts.Iterations) {
-				logging.Errorf("detect_loop resume: loop %s has used its cycle budget (%d); start a new loop", baseID, opts.Iterations)
+			if resumeRoundBudgetExhausted(baseID, currentID, nextAttempt, opts.Iterations) {
+				logging.Errorf("detect_loop resume: loop %s has used its round budget (%d); start a new loop", baseID, opts.Iterations)
 				return
 			}
 			logPath := detectLoopLogPath(manifest.LogPath)
@@ -437,10 +486,10 @@ func detectLoopResumeCmd() *cobra.Command {
 	}
 }
 
-// resumeCycleBudgetExhausted checks the saved cycle budget before generating a
+// resumeRoundBudgetExhausted checks the saved round budget before generating a
 // new agent and shellcode. RunEvolve performs the same check later; doing it
 // here avoids touching the builder and C2 for a resumed loop that cannot run.
-func resumeCycleBudgetExhausted(baseID, currentID string, attempt, total int) bool {
+func resumeRoundBudgetExhausted(baseID, currentID string, attempt, total int) bool {
 	if total <= 0 || strings.TrimSpace(baseID) == "" {
 		return false
 	}
@@ -565,8 +614,6 @@ type detectLoopOptions struct {
 	CC                  string
 	Sandbox             string
 	Iterations          int
-	MechanismAttempts   int
-	PredictionAttempts  int
 	Stages              []string
 	Process             string
 	Format              string
@@ -576,7 +623,6 @@ type detectLoopOptions struct {
 	ReadRoots           []string
 	Knowledge           string
 	Turns               int
-	Git                 bool
 	PlannerTurns        int
 	PlannerTimeout      time.Duration
 	PlannerReadBudget   int
@@ -597,7 +643,6 @@ type detectLoopOptions struct {
 	GuestSSHInsecure    bool
 	GuestSSHTimeout     time.Duration
 	Timeout             time.Duration
-	CycleTimeout        time.Duration
 	SessionTimeout      time.Duration
 	ToolIdleTimeout     time.Duration
 	Tmux                bool
@@ -695,8 +740,6 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.CC, _ = cmd.Flags().GetString("cc")
 	opts.Sandbox, _ = cmd.Flags().GetString("sandbox")
 	opts.Iterations, _ = cmd.Flags().GetInt("iterations")
-	opts.MechanismAttempts, _ = cmd.Flags().GetInt("mechanism-attempts")
-	opts.PredictionAttempts, _ = cmd.Flags().GetInt("prediction-attempts")
 	opts.Stages, _ = cmd.Flags().GetStringSlice("stages")
 	opts.Process, _ = cmd.Flags().GetString("process")
 	opts.Format, _ = cmd.Flags().GetString("format")
@@ -706,7 +749,6 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.ReadRoots, _ = cmd.Flags().GetStringSlice("read-root")
 	opts.Knowledge, _ = cmd.Flags().GetString("knowledge")
 	opts.Turns, _ = cmd.Flags().GetInt("turns")
-	opts.Git, _ = cmd.Flags().GetBool("git")
 	opts.PlannerTurns, _ = cmd.Flags().GetInt("planner-turns")
 	opts.PlannerTimeout, _ = cmd.Flags().GetDuration("planner-timeout")
 	opts.PlannerReadBudget, _ = cmd.Flags().GetInt("planner-read-budget")
@@ -730,7 +772,6 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.GuestSSHInsecure, _ = cmd.Flags().GetBool("guest-ssh-insecure")
 	opts.GuestSSHTimeout, _ = cmd.Flags().GetDuration("guest-ssh-timeout")
 	opts.Timeout, _ = cmd.Flags().GetDuration("timeout")
-	opts.CycleTimeout, _ = cmd.Flags().GetDuration("cycle-timeout")
 	opts.SessionTimeout, _ = cmd.Flags().GetDuration("session-timeout")
 	opts.ToolIdleTimeout, _ = cmd.Flags().GetDuration("tool-idle-timeout")
 	opts.Tmux, _ = cmd.Flags().GetBool("tmux")
@@ -739,27 +780,29 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		opts.CC = strings.TrimSpace(live.GetRuntimeConfig().CCAddress)
 	}
 
-	if opts.ModuleDir == "" {
-		module := strings.TrimSpace(opts.Module)
-		if module == "" {
-			module = "loader_windows"
-		}
-		if mod, ok := def.GetModule(module); ok && mod != nil {
-			opts.ModuleDir = mod.Path
-		}
-	}
 	if opts.Module == "" && opts.ModuleDir != "" {
-		opts.Module = filepath.Base(filepath.Clean(opts.ModuleDir))
+		opts.Module = detection.ModuleNameForDir(opts.ModuleDir)
 	}
 	opts.Module = strings.ToLower(strings.TrimSpace(opts.Module))
 	if opts.Module == "" {
-		opts.Module = "loader_windows"
+		if modules := detection.DetectionModules(); len(modules) == 1 {
+			opts.Module = modules[0]
+		}
 	}
-	if !detection.Covered(opts.Module) {
-		logging.Errorf("detect_loop: module must be loader_windows or stager_linux")
+	if opts.Module == "" {
+		logging.Errorf("detect_loop: pass --module or a module directory whose manifest declares a detection module")
 		return
 	}
-	opts.Platform = detection.PlatformForModule(opts.Module)
+	if !detection.ModuleCovered(opts.Module, opts.ModuleDir) {
+		logging.Errorf("detect_loop: module %q is not covered by the detection loop", opts.Module)
+		return
+	}
+	if opts.ModuleDir == "" {
+		if mod, ok := def.GetModule(opts.Module); ok && mod != nil {
+			opts.ModuleDir = mod.Path
+		}
+	}
+	opts.Platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
 	if err := applyDetectLoopLabs(&opts); err != nil {
 		logging.Errorf("detect_loop: load labs: %v", err)
 		return
@@ -775,10 +818,10 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	switch policy := strings.ToLower(strings.TrimSpace(opts.DebuggerPolicy)); policy {
 	case "", "final":
 		opts.DebuggerPolicy = "final"
-	case "cycle", "off":
+	case "candidate", "off":
 		opts.DebuggerPolicy = policy
 	default:
-		logging.Errorf("detect_loop: debugger policy must be final, cycle, or off")
+		logging.Errorf("detect_loop: debugger policy must be final, candidate, or off")
 		return
 	}
 	if opts.ModuleDir == "" {
@@ -806,18 +849,18 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 
 	if opts.Platform == "linux" {
 		if len(opts.Producers) > 0 {
-			logging.Errorf("detect_loop: stager_linux always uses the shipped malasada producer; remove --producer")
+			logging.Errorf("detect_loop: the Linux producer is installed, not selected; remove --producer")
 			return
 		}
-		malasadaDir := detection.LinuxProducerDir(opts.ModuleDir)
-		if malasadaDir == "" {
-			logging.Errorf("detect_loop: the shipped malasada producer was not found; install the operator kit")
+		producer, producerDir := detection.SoleProducer(opts.Platform)
+		if producerDir == "" {
+			logging.Errorf("detect_loop: no Linux shellcode producer is installed")
 			return
 		}
-		opts.Producers = []string{"malasada=" + malasadaDir}
+		opts.Producers = []string{producer + "=" + producerDir}
 	} else {
 		if len(opts.Producers) == 0 {
-			for name, dir := range detection.DefaultProducerDirs() {
+			for name, dir := range detection.DefaultProducerDirs(opts.Platform) {
 				opts.Producers = append(opts.Producers, name+"="+dir)
 			}
 		}
@@ -973,7 +1016,8 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 		if err != nil {
 			return "", "", "", "", "", err
 		}
-		return pic, result.ArtifactPath, "malasada", plan.AgentType(), result.AgentUUID, nil
+		producer, _ := detection.SoleProducer(opts.Platform)
+		return pic, result.ArtifactPath, producer, plan.AgentType(), result.AgentUUID, nil
 	}
 
 	producers, err := detection.ParseProducerDirs(opts.Producers)
@@ -982,10 +1026,8 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 	}
 	producer, producerDir, agentType := chooseShellcodeProducer(producers, plan.AgentType())
 	if producer == "" {
-		if _, ok := producers["crystal_pack"]; ok {
-			return "", "", "", "", "", fmt.Errorf("crystal_pack wraps only a windows_dll beacon; pass --agent-type windows_dll or install donut for %s", plan.AgentType())
-		}
-		return "", "", "", "", "", fmt.Errorf("no shellcode producer configured for beacon type %s; pass --shellcode or add a matching --producer entry", plan.AgentType())
+		return "", "", "", "", "", fmt.Errorf("no configured producer accepts beacon type %s (configured: %s); pass --shellcode or add a matching --producer entry",
+			plan.AgentType(), strings.Join(detection.ProducerNames(producers), ", "))
 	}
 	if err := detection.ValidateProducerInput(producer, result.ArtifactPath); err != nil {
 		return "", "", "", "", "", err
@@ -995,7 +1037,7 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 	if err != nil {
 		return "", "", "", "", "", err
 	}
-	output := result.ArtifactPath + "." + detection.ProducerShellcodeExt(producer)
+	output := result.ArtifactPath + "." + detection.ProducerShellcodeExt(producerDir)
 	flags := wrap.WrapFlags(result.ArtifactPath, output, nil)
 	buildLog, err := modules.BuildLocalModuleAt(producerDir, producer, flags)
 	if err != nil {
@@ -1012,30 +1054,22 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 // shared object. The module builds from its editable source, so a source edit
 // changes the next blob.
 func buildMalasadaShellcode(opts detectLoopOptions, soPath, agentUUID string, logf func(string, ...any)) (string, error) {
-	dir := detection.LinuxProducerDir(opts.ModuleDir)
+	producer, dir := detection.SoleProducer(opts.Platform)
 	if dir == "" {
-		return "", fmt.Errorf("the shipped malasada producer was not found; install the operator kit")
+		return "", fmt.Errorf("no Linux shellcode producer is installed")
 	}
 	outDir := filepath.Join(live.EmpWorkSpace, "detection", "shellcode")
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return "", fmt.Errorf("create shellcode directory: %w", err)
 	}
-	wrap, err := detection.LoadProducer(map[string]string{"malasada": dir}, "malasada")
+	output := filepath.Join(outDir, producer+"-"+strings.TrimSpace(agentUUID)+".bin")
+	logf("%s producer: %s -> %s", producer, soPath, output)
+	artifact, buildLog, err := detection.WrapWithProducer(
+		map[string]string{producer: dir}, producer, soPath, output, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s producer: %w\n%s", producer, err, lastLogLines(buildLog, 20))
 	}
-	output := filepath.Join(outDir, "malasada-"+strings.TrimSpace(agentUUID)+".bin")
-	logf("malasada producer: %s -> %s", soPath, output)
-	flags := wrap.WrapFlags(soPath, output, map[string]string{"call-export": "main", "compress": "on"})
-	buildLog, err := modules.BuildLocalModuleAt(dir, "malasada", flags)
-	if err != nil {
-		return "", fmt.Errorf("malasada producer: %w\n%s", err, lastLogLines(buildLog, 20))
-	}
-	payloads := detection.ParseGeneratedPayloads(buildLog)
-	if len(payloads) == 0 {
-		return "", fmt.Errorf("malasada producer did not report a generated payload")
-	}
-	return payloads[len(payloads)-1].Path, nil
+	return artifact, nil
 }
 
 // chooseShellcodeProducer maps an agent type to a producer: donut wraps a
@@ -1043,27 +1077,22 @@ func buildMalasadaShellcode(opts detectLoopOptions, soPath, agentUUID string, lo
 // that module can link on this host. The producer also fixes the agent type
 // because crystal_pack only accepts a DLL.
 func chooseShellcodeProducer(producers map[string]string, requested string) (producer, dir, agentType string) {
-	requested = strings.ToLower(strings.TrimSpace(requested))
-	switch requested {
+	kind := "dll"
+	agentType = builder.PayloadTypeWindowsDLL
+	switch strings.ToLower(strings.TrimSpace(requested)) {
 	case builder.PayloadTypeWindowsExecutable:
-		if dir := strings.TrimSpace(producers["donut"]); dir != "" {
-			return "donut", dir, builder.PayloadTypeWindowsExecutable
-		}
-		return "", "", ""
+		kind, agentType = "exe", builder.PayloadTypeWindowsExecutable
 	case builder.PayloadTypeWindowsDLL:
-		if dir := strings.TrimSpace(producers["crystal_pack"]); dir != "" && modules.CrystalPackAvailable(dir) {
-			return "crystal_pack", dir, builder.PayloadTypeWindowsDLL
-		}
-		if dir := strings.TrimSpace(producers["donut"]); dir != "" {
-			return "donut", dir, builder.PayloadTypeWindowsDLL
-		}
-		return "", "", ""
+		kind, agentType = "dll", builder.PayloadTypeWindowsDLL
+	case builder.PayloadTypeLinuxSO:
+		kind, agentType = "so", builder.PayloadTypeLinuxSO
 	}
-	if dir := strings.TrimSpace(producers["crystal_pack"]); dir != "" && modules.CrystalPackAvailable(dir) {
-		return "crystal_pack", dir, builder.PayloadTypeWindowsDLL
-	}
-	if dir := strings.TrimSpace(producers["donut"]); dir != "" {
-		return "donut", dir, builder.PayloadTypeWindowsDLL
+	for _, name := range detection.ProducerNames(producers) {
+		dir := strings.TrimSpace(producers[name])
+		if dir == "" || !detection.ProducerAvailable(dir) || !detection.ProducerAccepts(producers, name, kind) {
+			continue
+		}
+		return name, dir, agentType
 	}
 	return "", "", ""
 }

@@ -22,7 +22,7 @@ const maxMultiEditText = 16 << 10
 // multi-file refactors.
 func (e *evolver) sourceWriteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceWrite",
+		Name: toolSourceWrite,
 		Description: "Write a complete source file, creating missing parent directories. Existing files are overwritten atomically; " +
 			"the previous content is recorded so a failed or offline cycle can restore it. Use EditSource for a small targeted change, " +
 			"SourceMultiEdit for several replacements in one file, and SourceDelete to remove a file.",
@@ -50,7 +50,7 @@ func (e *evolver) sourceWriteTool() tool.CoreTool {
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return tool.Errorf("invalid arguments"), nil
 			}
-			if e.usedCycles() >= e.cfg.Iterations {
+			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the write could not be built or tested"), nil
 			}
 			root, err := e.root(args.Module)
@@ -128,7 +128,7 @@ func (e *evolver) applySourceWrite(ctx context.Context, root sourceRoot, file, c
 // atomically, mirroring the MultiEdit tool in Norma's generic harness.
 func (e *evolver) sourceMultiEditTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceMultiEdit",
+		Name: toolSourceMultiEdit,
 		Description: "Apply several exact string replacements to one source file in one atomic operation. " +
 			"Edits run in order against the in-memory content; if any old_string is missing or not unique without replace_all, nothing is written. " +
 			"Use this instead of several EditSource calls on the same file.",
@@ -171,7 +171,7 @@ func (e *evolver) sourceMultiEditTool() tool.CoreTool {
 			if len(args.Edits) == 0 {
 				return tool.Errorf("edits must contain at least one replacement"), nil
 			}
-			if e.usedCycles() >= e.cfg.Iterations {
+			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the edits could not be built or tested"), nil
 			}
 			root, err := e.root(args.Module)
@@ -264,7 +264,7 @@ func (e *evolver) applyMultiEdit(ctx context.Context, root sourceRoot, file stri
 // restore can recreate it.
 func (e *evolver) sourceDeleteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceDelete",
+		Name: toolSourceDelete,
 		Description: "Delete one source file. The full previous content is recorded so a failed or offline cycle can restore it. " +
 			"An empty file cannot be deleted; there is nothing to restore.",
 		Prompt: "Delete a file that is no longer part of the design.",
@@ -289,7 +289,7 @@ func (e *evolver) sourceDeleteTool() tool.CoreTool {
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return tool.Errorf("invalid arguments"), nil
 			}
-			if e.usedCycles() >= e.cfg.Iterations {
+			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the delete could not be built or tested"), nil
 			}
 			root, err := e.root(args.Module)
@@ -338,12 +338,8 @@ func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, 
 	if err := os.Remove(path); err != nil {
 		return editResult{}, fmt.Errorf("delete %s: %w", file, err)
 	}
-	payloadID := int64(0)
-	if e.last != nil {
-		payloadID = e.last.PayloadID
-	}
 	if err := e.db.SaveEdit(ctx, EditRecord{
-		LoopID: e.cfg.LoopID, Iteration: e.iter + 1, PayloadID: payloadID,
+		LoopID: e.cfg.LoopID, Iteration: e.iteration() + 1,
 		Module: root.Name, File: file, Old: string(data), New: "", Created: false, Reason: reason,
 	}); err != nil {
 		if restoreErr := os.WriteFile(path, data, info.Mode().Perm()); restoreErr != nil {
@@ -357,7 +353,7 @@ func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, 
 	}
 	return editResult{
 		Module: root.Name, File: file, Line: 1, Bytes: 0, Reason: reason,
-		Message: "file deleted; call DetectionCycle to rebuild and detonate",
+		Message: "file deleted; call " + toolRoundEvaluate + " to rebuild and detonate",
 	}, nil
 }
 
@@ -456,7 +452,7 @@ func newSourcePathWithDirs(root sourceRoot, file string) (string, error) {
 // atomic pair, so a revert cannot leave a half-moved tree.
 func (e *evolver) sourceMoveTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceMove",
+		Name: toolSourceMove,
 		Description: "Move or rename one source file. Parent directories for the destination are created; the old path must exist and the new path must not. " +
 			"The create and delete are recorded atomically for rollback. Empty files cannot be moved.",
 		Prompt: "Move a file when a rename or package split is the change.",
@@ -483,7 +479,7 @@ func (e *evolver) sourceMoveTool() tool.CoreTool {
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return tool.Errorf("invalid arguments"), nil
 			}
-			if e.usedCycles() >= e.cfg.Iterations {
+			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the move could not be built or tested"), nil
 			}
 			root, err := e.root(args.Module)
@@ -550,17 +546,13 @@ func (e *evolver) applySourceMove(ctx context.Context, root sourceRoot, from, to
 		_ = os.Remove(updated.Path)
 		return editResult{}, fmt.Errorf("remove %s: %w", from, err)
 	}
-	payloadID := int64(0)
-	if e.last != nil {
-		payloadID = e.last.PayloadID
-	}
-	iteration := e.iter + 1
+	iteration := e.iteration() + 1
 	create := EditRecord{
-		LoopID: e.cfg.LoopID, Iteration: iteration, PayloadID: payloadID,
+		LoopID: e.cfg.LoopID, Iteration: iteration,
 		Module: root.Name, File: to, Old: "", New: content, Created: true, Reason: reason,
 	}
 	remove := EditRecord{
-		LoopID: e.cfg.LoopID, Iteration: iteration, PayloadID: payloadID,
+		LoopID: e.cfg.LoopID, Iteration: iteration,
 		Module: root.Name, File: from, Old: content, New: "", Reason: reason,
 	}
 	if err := e.db.SaveEditPair(ctx, create, remove); err != nil {
@@ -574,6 +566,6 @@ func (e *evolver) applySourceMove(ctx context.Context, root sourceRoot, from, to
 	}
 	return editResult{
 		Module: root.Name, File: to, From: from, Line: 1, Bytes: len(content), Reason: reason,
-		Message: "file moved; call DetectionCycle to rebuild and detonate",
+		Message: "file moved; call " + toolRoundEvaluate + " to rebuild and detonate",
 	}, nil
 }

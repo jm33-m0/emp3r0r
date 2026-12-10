@@ -161,24 +161,21 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_tags":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": builder.AllAgentTags()}, "description": "Exact Go agent feature-tag set for rotation. Omit to derive from the operator transport; [] builds the slim agent."},
 						"planner_timeout":      IntegerProp("Planner decision window in seconds. Default 600."),
 						"editor_timeout":       IntegerProp("Editor decision window in seconds. Default 900."),
-						"cycle_timeout":        IntegerProp("Build/detonate/verify deadline in seconds. Default 3600."),
 						"planner_read_budget":  IntegerProp("Read-only calls before the planner must return a plan. Default 12; negative disables."),
 						"editor_read_budget":   IntegerProp("Read-only calls without an edit before the editor loses read tools. Default 24; negative disables."),
 						"debugger_tool_budget": IntegerProp("Total calls per debugger pass. 0 means no cap; turn and time limits still apply."),
-						"debugger_policy":      map[string]any{"type": "string", "enum": []string{"final", "cycle", "off"}, "description": "When the guest debugger runs: final (one pass at the stop, default), cycle (after every non-executing cycle), or off."},
+						"debugger_policy":      map[string]any{"type": "string", "enum": []string{"final", "candidate", "off"}, "description": "When the guest debugger runs: final (one pass for a failed final payload verification, default), candidate (one pass after a round with offline or unverified candidates), or off."},
 						"input_price":          map[string]any{"type": "number", "description": "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset."},
 						"output_price":         map[string]any{"type": "number", "description": "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_read_price":     map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_write_price":    map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
 						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
-						"mechanism_attempts":   IntegerProp("Verified cycles allowed on one mechanism/technique without measurable progress before the host requires a different hypothesis. Default 4; negative disables the cap."),
-						"prediction_attempts":  IntegerProp("Consecutive verified cycles allowed on one mechanism/technique whose prediction was not observed. Default 3; negative disables the cap."),
 						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; dynamic or edr is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
 						"format":               StringProp("Windows loader host format: exe, dll, or service. stager_linux always builds an executable."),
 						"inject":               StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),
 						"smw":                  StringProp("on or off."),
-						"producers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed Windows shellcode producer names. stager_linux always uses the shipped malasada module and rejects this field."},
+						"producers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed shellcode producer names. The Linux producer is discovered from the module manifests and rejects this field."},
 						"turns":                IntegerProp("Maximum Norma turns per session. Default 60."),
 						"approve_execution":    BooleanProp("Allow the loop to detonate the payload and edit module source."),
 					}, "shellcode", "approve_execution"),
@@ -263,7 +260,6 @@ type detectionArgs struct {
 	GuestSSHExclude    string    `json:"guest_ssh_exclude"`
 	PlannerTimeout     int       `json:"planner_timeout"`
 	EditorTimeout      int       `json:"editor_timeout"`
-	CycleTimeout       int       `json:"cycle_timeout"`
 	PlannerReadBudget  int       `json:"planner_read_budget"`
 	EditorReadBudget   int       `json:"editor_read_budget"`
 	DebuggerToolBudget int       `json:"debugger_tool_budget"`
@@ -273,8 +269,6 @@ type detectionArgs struct {
 	CacheReadPrice     float64   `json:"cache_read_price"`
 	CacheWritePrice    float64   `json:"cache_write_price"`
 	Iterations         int       `json:"iterations"`
-	MechanismAttempts  int       `json:"mechanism_attempts"`
-	PredictionAttempts int       `json:"prediction_attempts"`
 	Process            string    `json:"process"`
 	Format             string    `json:"format"`
 	Inject             string    `json:"inject"`
@@ -571,7 +565,7 @@ func (a *Actions) detectionRuns(_ context.Context, raw json.RawMessage) (any, er
 // attachDetection plans and passively tests a fresh build. It never fails the
 // build result: every error is reported inside the detection block.
 func (a *Actions) attachDetection(ctx context.Context, mod *def.ModuleConfig, buildLog string) map[string]any {
-	if a.Detection == nil || mod == nil || !detection.Covered(mod.Name) {
+	if a.Detection == nil || mod == nil || (!mod.Detection && !detection.Covered(mod.Name)) {
 		return nil
 	}
 	payloads := detection.ParseGeneratedPayloads(buildLog)
@@ -653,8 +647,8 @@ func (a *Actions) resolveDetectionArtifact(module, artifact string) (*def.Module
 	if !ok || mod == nil {
 		return nil, detection.Artifact{}, fmt.Errorf("module %q is not installed", name)
 	}
-	if !detection.Covered(mod.Name) {
-		return nil, detection.Artifact{}, fmt.Errorf("module %q has no detection plan; supported: loader_windows, stager_linux", mod.Name)
+	if !mod.Detection && !detection.Covered(mod.Name) {
+		return nil, detection.Artifact{}, fmt.Errorf("module %q has no detection plan; detection modules: %s", mod.Name, strings.Join(detection.DetectionModules(), ", "))
 	}
 	if a.Detection == nil {
 		return nil, detection.Artifact{}, fmt.Errorf("detection loop is not configured")
@@ -992,11 +986,20 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	shellcode = resolvedShellcode
 	module := strings.ToLower(strings.TrimSpace(args.Module))
-	if module == "" {
-		module = "loader_windows"
+	if module == "" && strings.TrimSpace(moduleDir) != "" {
+		module = detection.ModuleNameForDir(moduleDir)
 	}
-	if !detection.Covered(module) {
-		return nil, fmt.Errorf("module %q has no detection loop; use loader_windows or stager_linux", module)
+	if module == "" {
+		if modules := detection.DetectionModules(); len(modules) == 1 {
+			module = modules[0]
+		}
+	}
+	if module == "" {
+		return nil, fmt.Errorf("module is required: pass module or a module_dir whose manifest declares a detection module")
+	}
+	if !detection.ModuleCovered(module, moduleDir) {
+		return nil, fmt.Errorf("module %q has no detection loop; detection modules: %s",
+			module, strings.Join(detection.DetectionModules(), ", "))
 	}
 	moduleDir, err = resolveMCPModuleDir(module, moduleDir)
 	if err != nil {
@@ -1027,13 +1030,13 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	var producers map[string]string
 	if platform == "linux" {
 		if len(args.Producers) > 0 {
-			return nil, fmt.Errorf("stager_linux always uses the shipped malasada producer; remove producers")
+			return nil, fmt.Errorf("the Linux producer is installed, not selected; remove producers")
 		}
-		malasadaDir := detection.LinuxProducerDir(moduleDir)
-		if malasadaDir == "" {
-			return nil, fmt.Errorf("the shipped malasada producer was not found; install the operator kit")
+		producer, producerDir := detection.SoleProducer(platform)
+		if producerDir == "" {
+			return nil, fmt.Errorf("no Linux shellcode producer is installed")
 		}
-		producers = map[string]string{"malasada": malasadaDir}
+		producers = map[string]string{producer: producerDir}
 	} else {
 		for _, entry := range args.Producers {
 			if strings.Contains(entry, "=") {
@@ -1045,7 +1048,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 			return nil, err
 		}
 		if len(producers) == 0 {
-			producers = detection.DefaultProducerDirs()
+			producers = detection.DefaultProducerDirs(platform)
 		}
 	}
 	if len(args.ReadRoots) > 0 {
@@ -1093,8 +1096,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		SandboxURL: a.Detection.ClientFor(platform).URL(), StoreRoot: a.Detection.Store.Root,
 		Process: args.Process, Format: args.Format, Inject: args.Inject, SMW: args.SMW,
 		ProducerDirs: producers, ReadRoots: readRoots,
-		Stages: args.Stages, Iterations: args.Iterations, Turns: args.Turns, Git: true,
-		MechanismAttempts: args.MechanismAttempts, PredictionAttempts: args.PredictionAttempts,
+		Stages: args.Stages, Iterations: args.Iterations, Turns: args.Turns,
 		ExpectedAgentUUID: strings.TrimSpace(args.AgentUUID),
 		AgentType:         agentType, AgentRuntime: strings.TrimSpace(args.AgentRuntime),
 		AgentKind: detection.BeaconKindFromType(agentType),
@@ -1135,13 +1137,10 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		}
 	}
 	if args.PlannerTimeout > 0 {
-		cfg.PlannerTimeout = time.Duration(args.PlannerTimeout) * time.Second
+		cfg.PlannerTimeout = secondsTimeout(args.PlannerTimeout)
 	}
 	if args.EditorTimeout > 0 {
-		cfg.EditorTimeout = time.Duration(args.EditorTimeout) * time.Second
-	}
-	if args.CycleTimeout > 0 {
-		cfg.CycleTimeout = time.Duration(args.CycleTimeout) * time.Second
+		cfg.EditorTimeout = secondsTimeout(args.EditorTimeout)
 	}
 	if args.PlannerReadBudget != 0 {
 		cfg.PlannerReadBudget = args.PlannerReadBudget
@@ -1165,7 +1164,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	_ = json.Unmarshal(result.Answer, &answer)
 	return map[string]any{
 		"loop_id": result.LoopID, "answer": answer, "report": result.Report,
-		"cycles": result.Cycles, "last": result.Last, "executed": true, "log_path": logPath,
+		"cycles": result.Cycles, "executed": true, "log_path": logPath,
 		"note": "full feedback and per-payload telemetry are in SQLite; use detection_payloads, detection_compare, or detection_query",
 	}, nil
 }
@@ -1369,4 +1368,18 @@ func (a *Actions) detectionReport(ctx context.Context, raw json.RawMessage) (any
 		return nil, err
 	}
 	return map[string]any{"loop_id": loopID, "report": report}, nil
+}
+
+// secondsTimeout converts a model-supplied second count without overflowing
+// time.Duration.
+func secondsTimeout(seconds int) time.Duration {
+	const maxSeconds = int64(7 * 24 * time.Hour / time.Second)
+	switch {
+	case seconds <= 0:
+		return 0
+	case int64(seconds) > maxSeconds:
+		return time.Duration(maxSeconds) * time.Second
+	default:
+		return time.Duration(seconds) * time.Second
+	}
 }

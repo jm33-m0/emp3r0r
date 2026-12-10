@@ -1,0 +1,840 @@
+package detection
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Round engine: compose planned trait sets into candidate trees, build and
+// detonate each one, classify the results against the champion with a measured
+// band, and apply the planner's keep/drop decision as a champion move.
+
+// roundStore is the persistence a round needs. *TelemetryDB implements it.
+type roundStore interface {
+	SaveCandidate(context.Context, Candidate) (int64, error)
+	SaveEvaluation(context.Context, CandidateEvaluation) error
+	SaveRound(context.Context, RoundRecord) error
+	Champion(context.Context, string) (ChampionState, bool, error)
+	SetChampion(context.Context, ChampionState) error
+	TraitByName(context.Context, string, string) (Trait, bool, error)
+	SetTraitStatus(context.Context, string, string, string) error
+}
+
+// candidateDirName is the worktree name of one candidate: the champion's own
+// measurement, or the planned candidate at an index.
+func candidateDirName(round, index int) string {
+	if index < 0 {
+		return baselineCandidateName
+	}
+	return fmt.Sprintf("r%d-c%d", round, index)
+}
+
+// plannedCandidate is one candidate a planner proposes for a round.
+type plannedCandidate struct {
+	Name            string
+	Traits          []string
+	BuildOptions    map[string]string
+	ProducerOptions map[string]string
+	AgentType       string
+	AgentUUID       string
+	ShellcodeSHA    string
+	PackKey         string
+}
+
+// CandidateResult is one measured candidate in a round.
+type CandidateResult struct {
+	Candidate        Candidate
+	Summary          replicateSummary
+	Verdict          CandidateVerdict
+	Verified         bool
+	DetectionHigh    bool
+	NewDetectionHigh bool
+	Execution        string
+	Findings         []string
+	Conflicts        []traitConflict
+	// Artifact, ArtifactSHA, TracePK, and PayloadKey identify the last
+	// detonation of a candidate that produced no verified check-in, so the
+	// candidate debugger inspects the failure instead of guessing.
+	Artifact    string
+	ArtifactSHA string
+	TracePK     int64
+	PayloadKey  string
+}
+
+// debugTarget names one round candidate that never checked in. The debugger
+// brief carries these fields so the model reads the sandbox trace and the
+// guest staging instead of re-deriving the artifact from the source.
+type debugTarget struct {
+	CandidateID int64
+	Name        string
+	Traits      []string
+	Execution   string
+	Verdict     string
+	TracePK     int64
+	Artifact    string
+	ArtifactSHA string
+	PayloadKey  string
+}
+
+// maxDebugTargets bounds one debugger pass to the first few offline
+// candidates; a round with more failures needs a fix, not more sessions.
+const maxDebugTargets = 4
+
+// setDebugTargets publishes the offline candidates of the newest round for
+// the coordinator's candidate debugger. The editor tool runs on its own
+// goroutine, so the hand-off is an atomic pointer.
+func (e *evolver) setDebugTargets(targets []debugTarget) {
+	if len(targets) == 0 {
+		e.debugTargets.Store(nil)
+		return
+	}
+	e.debugTargets.Store(&targets)
+}
+
+// takeDebugTargets clears and returns the pending offline candidates, so one
+// round triggers at most one debugger pass.
+func (e *evolver) takeDebugTargets() []debugTarget {
+	pending := e.debugTargets.Swap(nil)
+	if pending == nil {
+		return nil
+	}
+	return *pending
+}
+
+// offlineDebugTargets selects the candidates the candidate debugger can
+// inspect: they built an artifact and the detonation did not produce a
+// verified check-in. Blocked and static candidates already carry a detection
+// result, and invalid ones never ran.
+func offlineDebugTargets(result RoundResult) []debugTarget {
+	targets := make([]debugTarget, 0, maxDebugTargets)
+	for _, candidate := range result.Candidates {
+		if len(targets) >= maxDebugTargets {
+			break
+		}
+		switch candidate.Execution {
+		case executionOffline, executionUnverified:
+		default:
+			continue
+		}
+		if strings.TrimSpace(candidate.Artifact) == "" {
+			continue
+		}
+		targets = append(targets, debugTarget{
+			CandidateID: candidate.Candidate.ID,
+			Name:        candidate.Candidate.Name,
+			Traits:      append([]string(nil), candidate.Candidate.TraitNames...),
+			Execution:   candidate.Execution,
+			Verdict:     string(candidate.Verdict),
+			TracePK:     candidate.TracePK,
+			Artifact:    candidate.Artifact,
+			ArtifactSHA: candidate.ArtifactSHA,
+			PayloadKey:  candidate.PayloadKey,
+		})
+	}
+	return targets
+}
+
+// RoundResult is the table the planner decides from.
+type RoundResult struct {
+	Round      int
+	Sigma      float64
+	Band       float64
+	Champion   ChampionState
+	Candidates []CandidateResult
+}
+
+// CandidateIdentity is the agent identity one detonation runs under. A fresh
+// identity is required for every run because the C2 pins the first key per
+// UUID.
+type CandidateIdentity struct {
+	AgentUUID    string
+	ShellcodeSHA string
+}
+
+type (
+	candidateBuildFunc    func(ctx context.Context, candidate Candidate, dir string) (string, error)
+	candidateDetonateFunc func(ctx context.Context, candidate Candidate, artifact string) (CandidateEvaluation, error)
+	candidatePrepareFunc  func(ctx context.Context) (CandidateIdentity, error)
+)
+
+type roundEngine struct {
+	loopID     string
+	round      int
+	rec        *gitRecorder
+	root       sourceRoot
+	store      roundStore
+	storeRoot  string
+	replicates int
+	// note is the round's prediction, stored with the round record.
+	note string
+	// requireUsableExecution rejects a candidate with no usable execution
+	// signal when the loop runs dynamic or EDR stages. A blocked candidate is a
+	// measured detection result and keeps its score; only an offline or
+	// unverified run is rejected, because a lower score from a payload that
+	// never ran is not progress.
+	requireUsableExecution bool
+	build                  candidateBuildFunc
+	detonate               candidateDetonateFunc
+	// prepare rotates the agent before each build so a run never reuses an
+	// identity the C2 has already pinned.
+	prepare candidatePrepareFunc
+}
+
+// Blocked reports whether the endpoint stopped the candidate before it ran.
+func (c CandidateResult) Blocked() bool {
+	return c.Execution == executionBlocked
+}
+
+// referenceMeasured reports whether a baseline candidate is a score reference:
+// it built, it was measured, and (in a dynamic loop) it produced a real
+// detection result rather than an execution failure.
+func referenceMeasured(candidate CandidateResult, requireUsableExecution bool) bool {
+	if candidate.Candidate.State == CandidateStateInvalid || candidate.Summary.N == 0 {
+		return false
+	}
+	if !requireUsableExecution {
+		return true
+	}
+	switch candidate.Execution {
+	case executionVerified, executionBlocked, executionStatic:
+		return true
+	}
+	return false
+}
+
+// classifyUnreferenced handles the first round of a loop whose champion has no
+// measured score. The first candidate that builds and yields a real detection
+// result establishes the reference; an execution failure does not.
+func classifyUnreferenced(candidate CandidateResult) CandidateVerdict {
+	if candidate.Summary.N == 0 {
+		// A real execution without an endpoint classifier score cannot
+		// establish a numeric reference. Keep it eligible but neutral.
+		return CandidateVerdictNeutral
+	}
+	switch candidate.Execution {
+	case executionVerified, executionBlocked, executionStatic:
+		return CandidateVerdictAccepted
+	}
+	return CandidateVerdictRejected
+}
+
+// classifyUnscored handles a candidate whose run produced no endpoint
+// classifier score. A verified execution still wins; a fresh detection high
+// still rejects; otherwise there is no comparable number, so the candidate is
+// neutral rather than a fabricated zero or risk score.
+func classifyUnscored(verified, newDetectionHigh bool) CandidateVerdict {
+	switch {
+	case verified:
+		return CandidateVerdictAccepted
+	case newDetectionHigh:
+		return CandidateVerdictRejected
+	default:
+		return CandidateVerdictNeutral
+	}
+}
+
+// Run composes and evaluates every planned candidate against the champion.
+// When the champion has no measured score yet, a baseline candidate (no
+// traits) is measured first so the round has a reference point.
+func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []plannedCandidate) (RoundResult, error) {
+	var result RoundResult
+	if r == nil || r.rec == nil || r.store == nil {
+		return result, fmt.Errorf("round engine is not configured")
+	}
+	if r.round <= 0 {
+		return result, fmt.Errorf("round must be positive")
+	}
+	if r.build == nil || r.detonate == nil {
+		return result, fmt.Errorf("round engine needs a build and a detonate function")
+	}
+	if r.replicates <= 0 {
+		r.replicates = DefaultReplicates
+	}
+	base, err := r.ensureChampion(ctx, base)
+	if err != nil {
+		return result, err
+	}
+	result = RoundResult{Round: r.round, Champion: base}
+	baselineHigh := base.High
+	if !base.Measured {
+		baseline, err := r.evaluate(ctx, base, plannedCandidate{Name: baselineCandidateName}, candidateDirName(r.round, -1), true)
+		if err != nil {
+			return result, err
+		}
+		result.Candidates = append(result.Candidates, baseline)
+		if referenceMeasured(baseline, r.requireUsableExecution) {
+			// The retained source produced a real measurement; it is now the
+			// score reference for this round.
+			base.Measured = true
+			base.Score = baseline.Summary.Median
+			base.Execution = baseline.Execution
+			base.Findings = baseline.Findings
+			base.High = baseline.DetectionHigh
+			result.Champion = base
+			baselineHigh = baseline.DetectionHigh
+		}
+	}
+	for i, plan := range planned {
+		if err := validateTraitSet(plan.Traits); err != nil {
+			return result, fmt.Errorf("candidate %d: %w", i, err)
+		}
+		candidate, err := r.evaluate(ctx, base, plan, candidateDirName(r.round, i), false)
+		if err != nil {
+			return result, err
+		}
+		result.Candidates = append(result.Candidates, candidate)
+	}
+	result.Sigma = estimateSigma(result.Candidates)
+	result.Band = acceptanceBand(result.Sigma, r.replicates)
+	for i := range result.Candidates {
+		candidate := &result.Candidates[i]
+		if len(candidate.Candidate.TraitNames) == 0 {
+			if candidate.Candidate.State == CandidateStateInvalid {
+				candidate.Verdict = CandidateVerdictInvalid
+			} else {
+				candidate.Verdict = CandidateVerdictBaseline
+			}
+			candidate.Candidate.Verdict = string(candidate.Verdict)
+			if _, err := r.store.SaveCandidate(ctx, candidate.Candidate); err != nil {
+				return result, err
+			}
+			continue
+		}
+		if baselineHigh {
+			candidate.NewDetectionHigh = false
+		}
+		switch {
+		case candidate.Candidate.State == CandidateStateInvalid:
+			candidate.Verdict = CandidateVerdictRejected
+		case !base.Measured:
+			// There is no score reference: the first candidate that yields a
+			// real detection result establishes it. A blocked candidate is a
+			// measured EDR result; an offline or unverified run is not.
+			candidate.Verdict = classifyUnreferenced(*candidate)
+		case r.requireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != executionStatic:
+			candidate.Verdict = CandidateVerdictRejected
+		case candidate.Summary.N == 0:
+			// The run produced no endpoint classifier score. It cannot be
+			// compared with the champion's score; record it as neutral unless
+			// execution or a fresh detection decides otherwise.
+			candidate.Verdict = classifyUnscored(candidate.Verified, candidate.NewDetectionHigh)
+		default:
+			candidate.Verdict = classifyCandidate(base.Score, candidate.Summary.Median, result.Band,
+				candidate.NewDetectionHigh, candidate.Verified)
+		}
+		candidate.Candidate.Verdict = string(candidate.Verdict)
+		if _, err := r.store.SaveCandidate(ctx, candidate.Candidate); err != nil {
+			return result, err
+		}
+	}
+	if err := r.store.SaveRound(ctx, RoundRecord{
+		LoopID: r.loopID, Round: r.round, Plan: r.note, Verdict: RoundVerdictEvaluated,
+	}); err != nil {
+		return result, err
+	}
+	if err := r.rec.TagRound(r.root, r.round, base.CommitSHA); err != nil {
+		return result, fmt.Errorf("tag round %d: %w", r.round, err)
+	}
+	return result, nil
+}
+
+// evaluate composes, builds, and detonates one candidate.
+func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan plannedCandidate, dirName string, baseline bool) (CandidateResult, error) {
+	result := CandidateResult{}
+	candidate := Candidate{
+		LoopID:          r.loopID,
+		Name:            plan.Name,
+		Round:           r.round,
+		BaseCommit:      base.CommitSHA,
+		TraitNames:      append([]string(nil), plan.Traits...),
+		BuildOptions:    plan.BuildOptions,
+		ProducerOptions: plan.ProducerOptions,
+		AgentType:       plan.AgentType,
+		AgentUUID:       plan.AgentUUID,
+		ShellcodeSHA:    plan.ShellcodeSHA,
+		PackKey:         plan.PackKey,
+		State:           CandidateStateBuilt,
+	}
+	traits := make([]composedTrait, 0, len(plan.Traits))
+	for _, name := range plan.Traits {
+		trait, ok, err := r.store.TraitByName(ctx, r.loopID, name)
+		if err != nil {
+			return result, err
+		}
+		if !ok {
+			return result, fmt.Errorf("trait %q is not committed; commit it before evaluating it", name)
+		}
+		if strings.TrimSpace(trait.CommitSHA) == "" {
+			return result, fmt.Errorf("trait %q has no commit", name)
+		}
+		traits = append(traits, composedTrait{Name: trait.Name, Commit: trait.CommitSHA})
+		candidate.TraitIDs = append(candidate.TraitIDs, trait.ID)
+		candidate.CompositionCommits = append(candidate.CompositionCommits, trait.CommitSHA)
+	}
+	dir := r.candidateDir(dirName)
+	conflicts, err := r.rec.ComposeCandidate(ctx, r.root, base.CommitSHA, traits, dir)
+	if err != nil {
+		return result, err
+	}
+	if len(conflicts) > 0 {
+		reasons := make([]string, 0, len(conflicts))
+		for _, conflict := range conflicts {
+			reasons = append(reasons, conflict.String())
+		}
+		return r.invalidCandidate(ctx, result, candidate, conflicts, strings.Join(reasons, "; "))
+	}
+	treeSHA, err := hashSourceDir(dir)
+	if err != nil {
+		return result, fmt.Errorf("hash candidate %s: %w", plan.Name, err)
+	}
+	candidate.TreeSHA = treeSHA
+	var scores []float64
+	noScore := 0
+	var findings []string
+	verified := false
+	newHigh := false
+	execution := ""
+	var lastArtifact, lastArtifactSHA, lastPayloadKey string
+	var lastTrace int64
+	persisted := false
+	for replicate := 0; replicate < r.replicates; replicate++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if r.prepare != nil {
+			identity, err := r.prepare(ctx)
+			if err != nil {
+				if len(scores) > 0 {
+					break
+				}
+				return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
+			}
+			candidate.AgentUUID = identity.AgentUUID
+			candidate.ShellcodeSHA = identity.ShellcodeSHA
+		}
+		candidate.DesignKey = candidateDesignKey(candidate.TreeSHA, candidate.BuildOptions,
+			candidate.ProducerOptions, candidate.AgentType, candidate.ShellcodeSHA, candidate.PackKey)
+		artifact, err := r.build(ctx, candidate, dir)
+		if err != nil {
+			if len(scores) > 0 {
+				break
+			}
+			return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
+		}
+		if !persisted {
+			// Each replicate rotates the agent, so the candidate row records
+			// the first replicate's identity. Every artifact is recorded on
+			// its own evaluation row.
+			candidate.State = CandidateStateEvaluated
+			if err := r.persist(ctx, &candidate); err != nil {
+				return result, err
+			}
+			persisted = true
+		}
+		evaluation, err := r.detonate(ctx, candidate, artifact)
+		if err != nil {
+			if ctx.Err() != nil {
+				return result, err
+			}
+			if len(scores) > 0 {
+				// A later replicate failed in the sandbox or its analyzer
+				// fetch. Keep the scans that produced a classifier verdict;
+				// discarding them would lose the candidate and the round.
+				break
+			}
+			return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
+		}
+		evaluation.CandidateID = candidate.ID
+		evaluation.Replicate = replicate
+		if evaluation.ArtifactSHA == "" {
+			evaluation.ArtifactSHA = fileSHA256(artifact)
+		}
+		if err := r.store.SaveEvaluation(ctx, evaluation); err != nil {
+			return result, err
+		}
+		if evaluation.Model != "" {
+			scores = append(scores, evaluation.Score)
+		} else {
+			noScore++
+		}
+		execution = evaluation.Execution
+		lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
+		lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
+		for _, finding := range evaluation.Findings {
+			findings = appendUnique(findings, finding)
+		}
+		verified = verified || evaluation.Verified
+		newHigh = newHigh || evaluation.DetectionHigh
+		if evaluation.Verified {
+			break
+		}
+	}
+	if !persisted {
+		return r.invalidCandidate(ctx, result, candidate, nil, "candidate produced no build")
+	}
+	result.Candidate = candidate
+	result.Summary = summarizeReplicates(scores)
+	result.Summary.NoScore = noScore
+	result.Execution = execution
+	result.Findings = findings
+	result.Verified = verified
+	result.DetectionHigh = newHigh
+	result.NewDetectionHigh = newHigh && !verified
+	result.Artifact = lastArtifact
+	result.ArtifactSHA = lastArtifactSHA
+	result.TracePK = lastTrace
+	result.PayloadKey = lastPayloadKey
+	return result, nil
+}
+
+// invalidCandidate records a candidate that cannot be measured and returns it
+// as rejected without spending a detonation.
+func (r *roundEngine) invalidCandidate(ctx context.Context, result CandidateResult, candidate Candidate, conflicts []traitConflict, reason string) (CandidateResult, error) {
+	candidate.State = CandidateStateInvalid
+	candidate.Verdict = string(CandidateVerdictRejected)
+	candidate.Reason = clipUTF8(sanitizeLine(reason), 800)
+	if err := r.persist(ctx, &candidate); err != nil {
+		return result, err
+	}
+	result.Candidate = candidate
+	result.Conflicts = conflicts
+	return result, nil
+}
+
+// keepChampion applies a decision that retains the current champion. It still
+// records a valid baseline measurement and the fate of every round trait, so a
+// "keep" cannot silently discard the round's evidence.
+func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, result RoundResult, decision RoundDecision) (ChampionState, error) {
+	known := make(map[string]struct{})
+	verdicts := make(map[string]CandidateVerdict)
+	for _, candidate := range result.Candidates {
+		for _, name := range candidate.Candidate.TraitNames {
+			known[name] = struct{}{}
+			verdicts[name] = candidate.Verdict
+		}
+	}
+	// The retained champion's own traits are valid keep names: the planner
+	// sees them in the brief and lists them even when this round re-measured
+	// none of them.
+	retained := make(map[string]struct{}, len(base.Traits))
+	for _, name := range base.Traits {
+		retained[name] = struct{}{}
+		known[name] = struct{}{}
+	}
+	for _, name := range decision.Keep {
+		if _, ok := retained[name]; ok {
+			// Keeping a trait the champion already carries is a no-op.
+			continue
+		}
+		if _, ok := known[name]; !ok {
+			return base, fmt.Errorf("keep names unknown trait %q", name)
+		}
+		return base, fmt.Errorf("keep names %q, but no candidate was chosen; pass that candidate's id instead", name)
+	}
+	dropped := make(map[string]struct{}, len(decision.Drop))
+	for _, name := range decision.Drop {
+		if _, ok := known[name]; !ok {
+			return base, fmt.Errorf("drop names unknown trait %q", name)
+		}
+		dropped[name] = struct{}{}
+	}
+	state := base
+	if baseline, ok := roundBaseline(result); ok && referenceMeasured(baseline, r.requireUsableExecution) {
+		state.Measured = true
+		state.Score = baseline.Summary.Median
+		state.Execution = baseline.Execution
+		state.Findings = baseline.Findings
+		state.High = baseline.DetectionHigh
+	}
+	for name := range known {
+		status := TraitStatusDropped
+		switch {
+		case slices.Contains(state.Traits, name):
+			status = TraitStatusAccepted
+		case verdicts[name] == CandidateVerdictNeutral:
+			status = TraitStatusNeutral
+		}
+		if _, drop := dropped[name]; drop && status != TraitStatusAccepted {
+			status = TraitStatusDropped
+		}
+		if err := r.store.SetTraitStatus(ctx, r.loopID, name, status); err != nil {
+			return base, err
+		}
+	}
+	if err := r.store.SetChampion(ctx, state); err != nil {
+		return base, err
+	}
+	return state, nil
+}
+
+// roundBaseline returns the champion's own measurement candidate. It is the
+// only candidate with no traits.
+func roundBaseline(result RoundResult) (CandidateResult, bool) {
+	for _, candidate := range result.Candidates {
+		if len(candidate.Candidate.TraitNames) == 0 {
+			return candidate, true
+		}
+	}
+	return CandidateResult{}, false
+}
+
+// ApplyDecision moves the champion to the chosen measured candidate. It never
+// merges a candidate that the round did not measure, and it never moves the
+// champion to a candidate that was rejected.
+func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, decision RoundDecision) (ChampionState, error) {
+	base := result.Champion
+	record := RoundRecord{
+		LoopID:         r.loopID,
+		Round:          result.Round,
+		Decision:       decision.Rationale,
+		ChampionBefore: base.CommitSHA,
+	}
+	if decision.Champion == 0 {
+		state, err := r.keepChampion(ctx, base, result, decision)
+		if err != nil {
+			return base, err
+		}
+		record.Verdict = RoundVerdictUnchanged
+		record.ChampionAfter = state.CommitSHA
+		if err := r.store.SaveRound(ctx, record); err != nil {
+			return base, err
+		}
+		return state, nil
+	}
+	chosen, ok := findCandidate(result, decision.Champion)
+	if !ok {
+		return base, fmt.Errorf("candidate %d is not part of round %d", decision.Champion, result.Round)
+	}
+	if chosen.Candidate.State == CandidateStateInvalid {
+		return base, fmt.Errorf("candidate %d is invalid and cannot become the champion", decision.Champion)
+	}
+	if chosen.Verdict == CandidateVerdictRejected {
+		return base, fmt.Errorf("candidate %d was rejected; it cannot become the champion", decision.Champion)
+	}
+	if len(chosen.Candidate.TraitNames) == 0 {
+		// The round only measured the champion; record its score and keep the
+		// commit, so the next round has a reference point. A baseline that
+		// produced no scan cannot clear a reference the champion already has.
+		state := base
+		if chosen.Summary.N > 0 {
+			state.Measured = true
+			state.Score = chosen.Summary.Median
+			state.Findings = chosen.Findings
+			state.Execution = chosen.Execution
+			state.High = chosen.DetectionHigh
+		}
+		if err := r.store.SetChampion(ctx, state); err != nil {
+			return base, err
+		}
+		record.Verdict = RoundVerdictBaseline
+		record.ChampionAfter = state.CommitSHA
+		return state, r.store.SaveRound(ctx, record)
+	}
+	if err := checkDecisionTraits(result, chosen, decision); err != nil {
+		return base, err
+	}
+	dir := r.candidateDir(fmt.Sprintf("r%d-decision", result.Round))
+	traits := make([]composedTrait, 0, len(chosen.Candidate.TraitNames))
+	for i, name := range chosen.Candidate.TraitNames {
+		commit := ""
+		if i < len(chosen.Candidate.CompositionCommits) {
+			commit = chosen.Candidate.CompositionCommits[i]
+		}
+		traits = append(traits, composedTrait{Name: name, Commit: commit})
+	}
+	conflicts, err := r.rec.ComposeCandidate(ctx, r.root, base.CommitSHA, traits, dir)
+	if err != nil {
+		return base, err
+	}
+	if len(conflicts) > 0 {
+		return base, fmt.Errorf("chosen candidate does not compose cleanly: %v", conflicts)
+	}
+	parents := append([]string{base.CommitSHA}, chosen.Candidate.CompositionCommits...)
+	message := fmt.Sprintf("round %d: %s", result.Round, strings.Join(chosen.Candidate.TraitNames, "+"))
+	commit, err := r.rec.CommitComposition(ctx, r.root, dir, message, parents)
+	if err != nil {
+		return base, err
+	}
+	if err := r.rec.MoveRef(r.root, championBranch, commit); err != nil {
+		return base, err
+	}
+	state := ChampionState{
+		LoopID:    r.loopID,
+		CommitSHA: commit,
+		Candidate: chosen.Candidate.ID,
+		Traits:    append([]string(nil), chosen.Candidate.TraitNames...),
+		Measured:  chosen.Summary.N > 0,
+		Score:     chosen.Summary.Median,
+		Findings:  chosen.Findings,
+		Execution: chosen.Execution,
+		High:      chosen.DetectionHigh,
+	}
+	for _, candidate := range result.Candidates {
+		for _, name := range candidate.Candidate.TraitNames {
+			switch {
+			case slices.Contains(state.Traits, name):
+				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusAccepted); err != nil {
+					return base, err
+				}
+			case candidate.Verdict == CandidateVerdictNeutral:
+				state.Carry = appendUnique(state.Carry, name)
+				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusNeutral); err != nil {
+					return base, err
+				}
+			default:
+				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusDropped); err != nil {
+					return base, err
+				}
+			}
+		}
+	}
+	if err := r.store.SetChampion(ctx, state); err != nil {
+		return base, err
+	}
+	if err := r.rec.TagRound(r.root, result.Round, commit); err != nil {
+		return base, err
+	}
+	record.Verdict = string(chosen.Verdict)
+	record.ChampionAfter = commit
+	record.ChampionCandidate = chosen.Candidate.ID
+	if err := r.store.SaveRound(ctx, record); err != nil {
+		return base, err
+	}
+	return state, nil
+}
+
+// checkDecisionTraits enforces that keep/drop name traits that exist in this
+// round and that keep names only traits of the chosen candidate.
+func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision RoundDecision) error {
+	known := map[string]struct{}{}
+	for _, candidate := range result.Candidates {
+		for _, name := range candidate.Candidate.TraitNames {
+			known[name] = struct{}{}
+		}
+	}
+	for _, name := range decision.Keep {
+		if _, ok := known[name]; !ok {
+			return fmt.Errorf("keep names unknown trait %q", name)
+		}
+		if !slices.Contains(chosen.Candidate.TraitNames, name) {
+			return fmt.Errorf("keep names %q, which is not part of the chosen candidate", name)
+		}
+	}
+	for _, name := range decision.Drop {
+		if _, ok := known[name]; !ok {
+			return fmt.Errorf("drop names unknown trait %q", name)
+		}
+		if slices.Contains(chosen.Candidate.TraitNames, name) {
+			return fmt.Errorf("drop names %q, which is part of the chosen candidate", name)
+		}
+	}
+	return nil
+}
+
+func (r *roundEngine) persist(ctx context.Context, candidate *Candidate) error {
+	id, err := r.store.SaveCandidate(ctx, *candidate)
+	if err != nil {
+		return err
+	}
+	candidate.ID = id
+	return nil
+}
+
+func (r *roundEngine) candidateDir(name string) string {
+	return filepath.Join(r.storeRoot, "worktrees", sanitizeName(r.loopID), "candidates", sanitizeName(name), r.root.Name)
+}
+
+// ensureChampion resolves the retained commit, recording the baseline as the
+// champion on a fresh loop.
+func (r *roundEngine) ensureChampion(ctx context.Context, base ChampionState) (ChampionState, error) {
+	if strings.TrimSpace(base.CommitSHA) != "" {
+		return base, nil
+	}
+	if stored, ok, err := r.store.Champion(ctx, r.loopID); err != nil {
+		return base, err
+	} else if ok && strings.TrimSpace(stored.CommitSHA) != "" {
+		return stored, nil
+	}
+	head, err := r.rec.resolveCommit(r.root, "HEAD")
+	if err != nil {
+		return base, err
+	}
+	if err := r.rec.MoveRef(r.root, championBranch, head.String()); err != nil {
+		return base, err
+	}
+	state := ChampionState{LoopID: r.loopID, CommitSHA: head.String()}
+	if err := r.store.SetChampion(ctx, state); err != nil {
+		return base, err
+	}
+	return state, nil
+}
+
+func findCandidate(result RoundResult, id int64) (CandidateResult, bool) {
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.ID == id {
+			return candidate, true
+		}
+	}
+	return CandidateResult{}, false
+}
+
+// estimateSigma is half the observed range of the widest candidate, the
+// simplest robust estimate of the endpoint's own spread for one round.
+func estimateSigma(candidates []CandidateResult) float64 {
+	var sigma float64
+	for _, candidate := range candidates {
+		if candidate.Summary.N < 2 {
+			continue
+		}
+		spread := (candidate.Summary.Max - candidate.Summary.Min) / 2
+		if spread > sigma {
+			sigma = spread
+		}
+	}
+	return sigma
+}
+
+// hashSourceDir hashes a composed candidate tree so the design key names the
+// exact source the build read.
+func hashSourceDir(dir string) (string, error) {
+	hash := sha256.New()
+	files := 0
+	err := walkSourceFiles(dir, func(rel, path string) error {
+		body, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		fmt.Fprintf(hash, "%s\x00", rel)
+		if _, err := io.Copy(hash, body); err != nil {
+			return err
+		}
+		_, err = hash.Write([]byte{0})
+		files++
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	if files == 0 {
+		return "", nil
+	}
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// fileSHA256 streams a file into a sha256 digest, returning an empty string
+// when it cannot be read.
+func fileSHA256(path string) string {
+	digest, err := fileDigest(path)
+	if err != nil {
+		return ""
+	}
+	return "sha256:" + digest
+}

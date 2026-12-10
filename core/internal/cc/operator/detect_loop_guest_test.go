@@ -7,16 +7,21 @@ import (
 	"time"
 )
 
-func TestDetectLoopRegistersWorkerGuestAndGitFlags(t *testing.T) {
+func TestDetectLoopRegistersWorkerAndGuestFlags(t *testing.T) {
 	cmd := detectLoopCmd()
 	for _, name := range []string{
 		"guest-ssh", "guest-ssh-key", "guest-ssh-exclude", "guest-ssh-known-hosts",
 		"guest-ssh-fingerprint", "guest-ssh-insecure", "guest-ssh-timeout",
 		"planner-turns", "planner-timeout", "editor-timeout", "editor-turns",
-		"debugger-turns", "debugger-timeout", "worker-model", "git",
+		"debugger-turns", "debugger-timeout", "worker-model",
 	} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Fatalf("detect_loop is missing --%s", name)
+		}
+	}
+	for _, name := range []string{"git", "round-protocol"} {
+		if cmd.Flags().Lookup(name) != nil {
+			t.Fatalf("detect_loop still registers the removed --%s option", name)
 		}
 	}
 }

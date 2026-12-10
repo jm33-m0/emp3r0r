@@ -711,23 +711,25 @@ func intOrDefault(value *int, fallback int) int {
 	return *value
 }
 
-// mcpWrapMalasada runs the installed malasada producer on a C agent shared
+// mcpWrapLinuxShellcode runs the installed Linux producer on a C agent shared
 // object. The PIC wrapper is a module step, not part of the agent builder.
 func mcpWrapMalasada(soPath string) (string, error) {
-	dir := strings.TrimSpace(detection.DefaultLinuxProducerDirs()["malasada"])
+	producer, dir := detection.SoleProducer("linux")
 	if dir == "" {
-		return "", fmt.Errorf("the malasada producer is not installed")
+		return "", fmt.Errorf("a Linux producer is not installed")
+	}
+	config, err := detection.LoadProducer(map[string]string{producer: dir}, producer)
+	if err != nil {
+		return "", err
 	}
 	output := strings.TrimSuffix(soPath, ".so") + ".bin"
-	buildLog, err := modules.BuildLocalModuleAt(dir, "malasada", map[string]string{
-		"input": soPath, "output": output, "call-export": "main", "compress": "on",
-	})
+	buildLog, err := modules.BuildLocalModuleAt(dir, producer, config.WrapFlags(soPath, output, nil))
 	if err != nil {
-		return "", fmt.Errorf("malasada build: %w", err)
+		return "", fmt.Errorf("%s build: %w", producer, err)
 	}
 	payloads := detection.ParseGeneratedPayloads(buildLog)
 	if len(payloads) == 0 {
-		return "", fmt.Errorf("malasada did not report a generated payload")
+		return "", fmt.Errorf("%s did not report a generated payload", producer)
 	}
 	return payloads[len(payloads)-1].Path, nil
 }

@@ -13,7 +13,7 @@ func TestProducerInputKindEnforcesCrystalDLL(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := producerInputKind("crystal_pack", exe)
-	if err == nil || !strings.Contains(err.Error(), "kind=dll") {
+	if err == nil || !strings.Contains(err.Error(), "dll") {
 		t.Fatalf("crystal_pack accepted a non-DLL input: %v", err)
 	}
 }
@@ -34,7 +34,7 @@ func TestProducerInputKindEnforcesMalasadaELF(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := producerInputKind("malasada", blob)
-	if err == nil || !strings.Contains(err.Error(), "kind=so") {
+	if err == nil || !strings.Contains(err.Error(), "so") {
 		t.Fatalf("malasada accepted a non-ELF input: %v", err)
 	}
 }

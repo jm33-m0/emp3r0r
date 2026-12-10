@@ -28,23 +28,15 @@ func (e *evolver) progressLoop(ctx context.Context, done <-chan struct{}) {
 // progressSummary renders the heartbeat fields, including the token-cost
 // estimate. It is separate so the display can be tested without a ticker.
 func (e *evolver) progressSummary() string {
-	execution := "pending"
-	if value := e.lastExecution.Load(); value != nil {
-		execution = headerOrNone(value.(string))
-	}
-	agent := "none"
-	if value := e.lastAgent.Load(); value != nil {
-		agent = headerOrNone(value.(string))
-	}
 	reason := "none"
 	if value := e.lastReason.Load(); value != nil {
 		reason = headerOrNone(value.(string))
 	}
 	usage := e.usage.snapshot(e.cfg.Pricing)
 	return fmt.Sprintf(
-		"[progress] elapsed=%s cycles=%d/%d tools=%d sessions=%d in=%d out=%d cache_read=%d cache_write=%d cost=%s reason=%s last_execution=%s agent=%s",
-		time.Since(e.started).Round(time.Second), e.cyclesDone.Load(), e.cfg.Iterations,
+		"[progress] elapsed=%s rounds=%d/%d tools=%d sessions=%d in=%d out=%d cache_read=%d cache_write=%d cost=%s reason=%s",
+		time.Since(e.started).Round(time.Second), e.usedRounds(), e.cfg.Iterations,
 		e.toolCalls.Load(), e.sessions.Load(), usage.Input, usage.Output,
 		usage.CacheRead, usage.CacheWrite, costLabel(usage),
-		reason, execution, agent)
+		reason)
 }

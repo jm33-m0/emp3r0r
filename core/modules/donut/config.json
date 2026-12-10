@@ -86,6 +86,8 @@
         "type": "string",
         "choices": ["1", "2", "3"]
       }
-    ]
+    ],
+    "producer": true,
+    "beacon_kinds": ["exe", "dll", "bin"]
   }
 ]

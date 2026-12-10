@@ -1342,8 +1342,14 @@ func normalizeSeverity(value string) string {
 	return "medium"
 }
 
+// actionableSeverity reports the critical, high, and medium rows: the
+// severities the loop treats as reducible. Unknown values are not actionable.
+func actionableSeverity(value string) bool {
+	return severityRank(value) <= severityRank("medium")
+}
+
 func severityRank(value string) int {
-	switch strings.ToLower(value) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "critical":
 		return 0
 	case "high":
