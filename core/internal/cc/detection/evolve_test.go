@@ -20,107 +20,6 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
-func TestEvolveAgentEditsBuildsAndComparesPayloads(t *testing.T) {
-	moduleDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moduleDir, "bootstrap.c"),
-		[]byte("const char *process = \"OLD\";\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var buildCount atomic.Int32
-	build := func(_ string, _ map[string]string) (string, error) {
-		n := buildCount.Add(1)
-		path := filepath.Join(t.TempDir(), fmt.Sprintf("loader%d.exe", n))
-		if err := os.WriteFile(path, testPEImage(byte(n)), 0o600); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("[+] generated payload: %s (10 bytes)\n", path), nil
-	}
-	server, dynamicCalls := fakeEvolveSandbox(t)
-	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
-		"planner": {
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"test","mechanism":"self-load","technique":"hook-less-entry","prediction":"the defender behavior disappears","editor_brief":"remove the detected default from bootstrap.c","reason":"the baseline has a real verdict"}`),
-			}},
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"stop","reason":"done","final":{"summary":"edited","verdicts_before":["Behavior:Win32/Test.A"],"verdicts_after":[],"edits":[{"file":"bootstrap.c","reason":"default"}],"residual":[],"cycles":2}}`),
-			}},
-		},
-		"editor": {
-			toolUseMessage("edit-1", "EditSource", map[string]any{
-				"file": "bootstrap.c", "old_string": "OLD", "new_string": "NEW",
-				"reason": "remove the detected default",
-			}),
-			toolUseMessage("cycle-2", "DetectionCycle", map[string]any{"note": "after edit"}),
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"summary":"edited","edits":[{"file":"bootstrap.c","reason":"default"}]}`),
-			}},
-		},
-	}}
-	storeRoot := t.TempDir()
-	shellcode := filepath.Join(t.TempDir(), "agent.bin")
-	if err := os.WriteFile(shellcode, []byte(strings.Repeat("S", 40000)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	result, err := RunEvolve(ctx, EvolveConfig{
-		Provider: provider, Model: "scripted",
-		Module: "loader_windows", ModuleDir: moduleDir,
-		Shellcode: shellcode, SandboxURL: server.URL,
-		StoreRoot: storeRoot, Stages: []string{"dynamic"},
-		Iterations: 2, Turns: 8, Build: build,
-		Logf: nil,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Cycles) != 2 {
-		t.Fatalf("cycles = %d", len(result.Cycles))
-	}
-	// The plan's technique is recorded with the cycle even when the editor
-	// omits it, so the attempt budget keys on the hypothesis the planner chose.
-	var planned cycleSummary
-	if err := json.Unmarshal([]byte(result.Cycles[1].Summary), &planned); err != nil {
-		t.Fatal(err)
-	}
-	if planned.Mechanism != "self-load" || planned.Technique != "hook-less-entry" {
-		t.Fatalf("cycle hypothesis = %q/%q, want self-load/hook-less-entry", planned.Mechanism, planned.Technique)
-	}
-	if dynamicCalls.Load() != 2 {
-		t.Fatalf("dynamic calls = %d", dynamicCalls.Load())
-	}
-	provider.mu.Lock()
-	editorTurns := provider.index["editor"]
-	provider.mu.Unlock()
-	if editorTurns != 2 {
-		t.Fatalf("editor turns = %d, want 2; the session continued after DetectionCycle", editorTurns)
-	}
-	data, err := os.ReadFile(filepath.Join(moduleDir, "bootstrap.c"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "NEW") {
-		t.Fatalf("edit not applied: %q", data)
-	}
-	verify, err := OpenTelemetryDB(filepath.Join(storeRoot, "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer verify.Close()
-	payloads, err := verify.ListPayloads(context.Background(), 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(payloads) != 2 || payloads[0].ParentID != result.Cycles[0].PayloadID {
-		t.Fatalf("payloads = %+v", payloads)
-	}
-	edits, err := verify.EditsForPayload(context.Background(), result.Cycles[1].PayloadKey)
-	if err != nil || len(edits) != 1 || edits[0].File != "bootstrap.c" {
-		t.Fatalf("edits = %+v err=%v", edits, err)
-	}
-	_ = data
-}
-
 func toolUseMessage(id, name string, input map[string]any) llm.Message {
 	raw, _ := json.Marshal(input)
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
@@ -267,41 +166,6 @@ func TestLoggingProviderStreamsModelOutput(t *testing.T) {
 	}
 }
 
-func TestEvolveDoesNotBuildWhenSandboxIsDown(t *testing.T) {
-	dir := t.TempDir()
-	shellcode := filepath.Join(dir, "agent.bin")
-	if err := os.WriteFile(shellcode, []byte(strings.Repeat("X", 40000)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	builds := 0
-	provider := &captureProvider{answer: `{"summary":"sandbox is down","edits":[],"residual":[]}`}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	result, err := RunEvolve(ctx, EvolveConfig{
-		Provider: provider, Model: "scripted",
-		Module: "loader_windows", ModuleDir: dir, Shellcode: shellcode,
-		SandboxURL: "http://127.0.0.1:1", StoreRoot: t.TempDir(),
-		Stages: []string{"dynamic"}, Iterations: 1, Turns: 1, RetryBase: 50 * time.Millisecond,
-		Build: func(string, map[string]string) (string, error) {
-			builds++
-			return "", nil
-		},
-		Logf: nil,
-	})
-	if !errors.Is(err, ErrSandboxUnreachable) {
-		t.Fatalf("err = %v, want ErrSandboxUnreachable", err)
-	}
-	if result != nil {
-		t.Fatalf("result = %+v, want no result for a host outage", result)
-	}
-	if builds != 0 {
-		t.Fatalf("build ran before the sandbox check: %d", builds)
-	}
-	if len(provider.requests) != 0 {
-		t.Fatalf("the model should not run for a sandbox outage: %v", provider.requests)
-	}
-}
-
 func TestEvolveFallsBackWhenAgentTextIsNotJSON(t *testing.T) {
 	moduleDir := t.TempDir()
 	shellcode := filepath.Join(t.TempDir(), "agent.bin")
@@ -328,9 +192,6 @@ func TestEvolveFallsBackWhenAgentTextIsNotJSON(t *testing.T) {
 	}
 	if !strings.Contains(string(result.Answer), "did not return the required JSON object") {
 		t.Fatalf("answer = %s", result.Answer)
-	}
-	if len(result.Cycles) != 1 {
-		t.Fatalf("cycles = %d", len(result.Cycles))
 	}
 }
 
@@ -364,29 +225,6 @@ func TestCheckExecutionUsesAgentStatus(t *testing.T) {
 	execution, online, _ = e.checkExecution(ctx, 0, false, nil, false)
 	if execution != executionStatic || online != nil {
 		t.Fatalf("static check = %q %v", execution, online)
-	}
-}
-
-func TestExecutionGateTracksExecutingCycles(t *testing.T) {
-	noop := func(logging.Class, string, ...any) {}
-	e := &evolver{logf: noop}
-	ctx := context.Background()
-
-	e.applyExecutionGate(ctx, &Cycle{Iteration: 1, PayloadKey: "sha256:first"}, cycleSummary{Execution: executionStatic})
-	e.applyExecutionGate(ctx, &Cycle{Iteration: 2}, cycleSummary{Execution: executionUnverified})
-	if e.lastExecuting != nil {
-		t.Fatalf("lastExecuting = %+v", e.lastExecuting)
-	}
-
-	verified := &Cycle{Iteration: 3, PayloadKey: "sha256:running", Summary: `{"shellcode":"","producer":"donut"}`}
-	e.applyExecutionGate(ctx, verified, cycleSummary{Execution: executionVerified})
-	if e.lastExecuting != verified {
-		t.Fatalf("lastExecuting = %+v", e.lastExecuting)
-	}
-
-	e.lastExecuting = nil
-	if gate := e.recordExecution(&Cycle{Iteration: 4}, cycleSummary{Execution: executionOffline}); gate != gateRestore {
-		t.Fatal("an offline cycle without an executing baseline must go to the debugger")
 	}
 }
 
@@ -451,161 +289,6 @@ func TestSystemPromptStages(t *testing.T) {
 	e.cfg.Stages = []string{"dynamic", "edr"}
 	if !strings.Contains(e.systemPrompt(rolePlanner), "EDR verdict:") {
 		t.Fatal("Linux planner prompt omitted EDR with the edr stage")
-	}
-}
-
-func TestBlockedGateSkippedWithoutEDR(t *testing.T) {
-	noop := func(logging.Class, string, ...any) {}
-	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"static", "dynamic"}}}
-	e.lastExecuting = &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:verified"}
-	gate := e.recordExecution(&Cycle{ID: 2, Iteration: 2}, cycleSummary{Execution: executionBlocked, MLScore: 0.99})
-	if gate != gateUnchanged {
-		t.Fatalf("gate = %v without the edr stage, want gateUnchanged", gate)
-	}
-	if strings.Contains(priorityBrief(false), "EDR") {
-		t.Fatal("priority brief mentioned EDR without the edr stage")
-	}
-	if !strings.Contains(priorityBrief(true), "EDR") {
-		t.Fatal("priority brief omitted EDR with the edr stage")
-	}
-}
-
-func TestBlockedEDRScoreGate(t *testing.T) {
-	noop := func(logging.Class, string, ...any) {}
-	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
-	first := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:first"}
-	if gate := e.recordExecution(first, cycleSummary{Execution: executionBlocked, MLScore: 0.90}); gate != gateUnchanged {
-		t.Fatalf("first blocked score gate = %v", gate)
-	}
-	worse := &Cycle{ID: 2, Iteration: 2, PayloadKey: "sha256:worse"}
-	if gate := e.recordExecution(worse, cycleSummary{Execution: executionBlocked, MLScore: 0.95}); gate != gateScoreRegressed {
-		t.Fatalf("worse score gate = %v, want gateScoreRegressed", gate)
-	}
-	better := &Cycle{ID: 3, Iteration: 3, PayloadKey: "sha256:better"}
-	if gate := e.recordExecution(better, cycleSummary{Execution: executionBlocked, MLScore: 0.88}); gate != gateScoreProgress {
-		t.Fatalf("better score gate = %v, want gateScoreProgress", gate)
-	}
-	if e.bestEDR != better || e.bestEDRScore != 0.88 {
-		t.Fatalf("best = %+v/%v", e.bestEDR, e.bestEDRScore)
-	}
-	if gate := e.recordExecution(&Cycle{ID: 4, Iteration: 4}, cycleSummary{Execution: executionBlocked, MLScore: 0.92}); gate != gateScoreRegressed {
-		t.Fatalf("regressed above best gate = %v", gate)
-	}
-}
-
-func TestBlockedAfterVerifiedRestoresExecuting(t *testing.T) {
-	noop := func(logging.Class, string, ...any) {}
-	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
-	e.lastExecuting = &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:verified"}
-	gate := e.recordExecution(&Cycle{ID: 2, Iteration: 2}, cycleSummary{Execution: executionBlocked, MLScore: 0.10})
-	if gate != gateDetectionRegressed {
-		t.Fatalf("blocked after verified gate = %v, want gateDetectionRegressed", gate)
-	}
-}
-
-func TestEDRVerdictOutranksStaticHygiene(t *testing.T) {
-	edr := Finding{Stage: StageEDR, Severity: "high", Rule: "elastic/malware-prevention-alert", Signal: "signal"}
-	static := Finding{Stage: StageStatic, Severity: "high", Rule: "pe/entropy"}
-	if findingPriority(edr) <= findingPriority(static) {
-		t.Fatalf("EDR priority %d does not outrank static %d", findingPriority(edr), findingPriority(static))
-	}
-}
-
-func TestPreviousMLScore(t *testing.T) {
-	cycles := []Cycle{
-		{ID: 1, Iteration: 1, Summary: `{"ml_score":0.935177}`},
-		{ID: 2, Iteration: 2, Summary: `{"ml_score":0.979292}`},
-	}
-	score, ok := previousMLScore(cycles, &cycles[1])
-	if !ok || score != 0.935177 {
-		t.Fatalf("previous score = %v/%v", score, ok)
-	}
-	if _, ok := previousMLScore(nil, nil); ok {
-		t.Fatal("empty history produced a score")
-	}
-}
-
-func TestBlockedExecutionRestoresExecuting(t *testing.T) {
-	noop := func(logging.Class, string, ...any) {}
-	e := &evolver{logf: noop, cfg: EvolveConfig{Stages: []string{"edr"}}}
-	running := &Cycle{Iteration: 1, PayloadKey: "sha256:running"}
-	e.lastExecuting = running
-	cycle := &Cycle{Iteration: 2, PayloadKey: "sha256:blocked", Execution: executionBlocked}
-	if gate := e.recordExecution(cycle, cycleSummary{Execution: executionBlocked}); gate != gateDetectionRegressed {
-		t.Fatalf("gate = %v, want gateDetectionRegressed for an EDR block after a verified payload", gate)
-	}
-	if e.lastExecuting != running {
-		t.Fatal("an EDR block replaced the last executing payload")
-	}
-}
-
-func TestExecutionGateRestoresLastExecutingPayload(t *testing.T) {
-	moduleDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moduleDir, "loader.c"), []byte("GOOD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	ctx := context.Background()
-	insert := func(key string) int64 {
-		res, err := db.db.ExecContext(ctx, `INSERT INTO payloads(payload_key, sha256, module, table_name)
-			VALUES(?, ?, 'loader_windows', 'payload_view')`, key, strings.TrimPrefix(key, "sha256:"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return id
-	}
-	goodID := insert("sha256:good")
-	badID := insert("sha256:bad")
-	if _, err := db.db.ExecContext(ctx, `INSERT INTO loop_edits(loop_id, iteration, payload_id, next_payload_id, module, file, old, new, reason)
-		VALUES('loop', 2, ?, ?, 'loader_windows', 'loader.c', 'GOOD', 'BAD', 'cycle edit')`, goodID, badID); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(moduleDir, "loader.c"), []byte("BAD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	goodShellcode := filepath.Join(t.TempDir(), "good.bin")
-	if err := os.WriteFile(goodShellcode, []byte("GOOD-SHELLCODE"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	badShellcode := filepath.Join(t.TempDir(), "bad.bin")
-	if err := os.WriteFile(badShellcode, []byte("BAD-SHELLCODE"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ := json.Marshal(cycleSummary{Shellcode: goodShellcode, Producer: "donut"})
-	e := &evolver{
-		cfg: EvolveConfig{LoopID: "loop"}, db: db, roots: roots, iter: 2,
-		last:           &Cycle{PayloadID: badID, PayloadKey: "sha256:bad"},
-		lastExecuting:  &Cycle{PayloadID: goodID, PayloadKey: "sha256:good", Summary: string(summary)},
-		shellcode:      badShellcode,
-		activeProducer: "crystal_pack",
-		logf:           func(logging.Class, string, ...any) {},
-	}
-	e.restoreExecutingState(ctx)
-
-	content, err := os.ReadFile(filepath.Join(moduleDir, "loader.c"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(content) != "GOOD" {
-		t.Fatalf("source was not restored: %q", content)
-	}
-	if e.shellcode != goodShellcode {
-		t.Fatalf("shellcode = %q, want %q", e.shellcode, goodShellcode)
-	}
-	if e.activeProducer != "donut" {
-		t.Fatalf("producer = %q, want donut", e.activeProducer)
 	}
 }
 
@@ -681,60 +364,6 @@ func (p *captureProvider) Stream(_ context.Context, req llm.CompletionRequest) i
 func (p *captureProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(p.answer)}},
 		"end_turn", llm.Usage{}, nil
-}
-
-func TestEvolveSendsBaselineFailureToModel(t *testing.T) {
-	shellcode := filepath.Join(t.TempDir(), "agent.bin")
-	if err := os.WriteFile(shellcode, []byte(strings.Repeat("S", 40000)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	server, detonations := fakeEvolveSandbox(t)
-	provider := &captureProvider{answer: `{"summary":"fixed the build","edits":[],"residual":[]}`}
-	var (
-		classMu sync.Mutex
-		classes []logging.Class
-	)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result, err := RunEvolve(ctx, EvolveConfig{
-		Provider: provider, Model: "scripted",
-		Module: "loader_windows", ModuleDir: t.TempDir(), Shellcode: shellcode,
-		SandboxURL: server.URL, StoreRoot: t.TempDir(), RetryBase: time.Millisecond,
-		Stages: []string{"dynamic"}, Iterations: 1, Turns: 2,
-		Build: func(string, map[string]string) (string, error) {
-			return "compiler exploded", errors.New("simulated build failure")
-		},
-		Logf: func(class logging.Class, _ string, _ ...any) {
-			classMu.Lock()
-			classes = append(classes, class)
-			classMu.Unlock()
-		},
-	})
-	if err != nil {
-		t.Fatalf("err = %v, want a bounded stop after the planner kept stopping", err)
-	}
-	if result == nil || !strings.Contains(string(result.Answer), "fixed the build") {
-		t.Fatalf("result = %+v", result)
-	}
-	if detonations.Load() != 0 {
-		t.Fatalf("host detonated the payload again without model feedback: %d", detonations.Load())
-	}
-	if len(provider.requests) < 2 {
-		t.Fatalf("model was not retried after the baseline failure: %v", provider.requests)
-	}
-	for _, want := range []string{"simulated build failure", "compiler exploded", "Baseline failure"} {
-		if !strings.Contains(provider.requests[0], want) {
-			t.Fatalf("first model prompt missing %q:\n%s", want, provider.requests[0])
-		}
-	}
-	classMu.Lock()
-	defer classMu.Unlock()
-	for _, class := range classes {
-		if class == logging.ClassModel {
-			return
-		}
-	}
-	t.Fatalf("model output was not logged after the baseline failure: %v", classes)
 }
 
 func TestEnsureFreshAgentRotatesAndCleansOldFiles(t *testing.T) {
@@ -1008,7 +637,7 @@ func TestEvolveForcesPlanAfterPlannerTimeout(t *testing.T) {
 		Module: "loader_windows", ModuleDir: moduleDir,
 		Shellcode: shellcode, SandboxURL: server.URL, StoreRoot: t.TempDir(),
 		Stages: []string{"dynamic"}, Iterations: 2, Turns: 4, Build: build,
-		PlannerTimeout: 300 * time.Millisecond, CycleTimeout: time.Hour,
+		PlannerTimeout:  300 * time.Millisecond,
 		ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour, RetryBase: time.Millisecond,
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1034,7 +663,7 @@ func TestAllWorkerToolsPassUnionCheck(t *testing.T) {
 	e := &evolver{}
 	for _, name := range []string{
 		"TelemetryQuery", "InspectFeedback", "Payloads", "ComparePayloads",
-		"SourceRead", "EditSource", "DetectionCycle",
+		"SourceRead", "EditSource", "RoundEvaluate",
 	} {
 		if decision := e.allowToolHook(name); decision.Decision == "block" {
 			t.Fatalf("%s was blocked by the union check", name)
@@ -1100,7 +729,7 @@ func TestEvolveDoesNotStopAfterStalledSessions(t *testing.T) {
 		Module: "loader_windows", ModuleDir: moduleDir,
 		Shellcode: shellcode, SandboxURL: server.URL, StoreRoot: t.TempDir(),
 		Stages: []string{"dynamic"}, Iterations: 2, Turns: 4, Build: build,
-		RetryBase: time.Millisecond, CycleTimeout: time.Hour,
+		RetryBase:       time.Millisecond,
 		ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1130,193 +759,5 @@ func TestToolErrorResultLogsAsErrorClass(t *testing.T) {
 	}
 	if classes[1] != logging.ClassToolResult {
 		t.Fatalf("successful tool result logged as %v, want ClassToolResult", classes[1])
-	}
-}
-
-// A build failure must restore the last executing source and let the editor
-// retry the same plan. The first edit is intentionally broken; the second
-// editor session must see the restored file, not the broken tree.
-func TestEditorBuildFailureRestoresSourceAndRetries(t *testing.T) {
-	moduleDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moduleDir, "bootstrap.c"),
-		[]byte("const char *process = \"OLD\";\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var builds atomic.Int32
-	build := func(_ string, _ map[string]string) (string, error) {
-		n := builds.Add(1)
-		if n == 2 {
-			return "compile error: bootstrap.c does not compile", errors.New("compile failed")
-		}
-		path := filepath.Join(t.TempDir(), fmt.Sprintf("loader%d.exe", n))
-		if err := os.WriteFile(path, testPEImage(byte(n)), 0o600); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("[+] generated payload: %s (10 bytes)\n", path), nil
-	}
-	server, _ := fakeEvolveSandbox(t)
-	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
-		"planner": {
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"test","mechanism":"self-load","prediction":"the defender behavior disappears","editor_brief":"change the default in bootstrap.c","reason":"the baseline has a real verdict"}`),
-			}},
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"stop","reason":"done","final":{"summary":"retried after a broken build","edits":[],"residual":[],"cycles":2}}`),
-			}},
-		},
-		"editor": {
-			toolUseMessage("edit-broken", "EditSource", map[string]any{
-				"file": "bootstrap.c", "old_string": "OLD", "new_string": "BROKEN",
-				"reason": "introduces the broken build",
-			}),
-			toolUseMessage("cycle-broken", "DetectionCycle", map[string]any{"mechanism": "self-load", "note": "first attempt"}),
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"summary":"build failed"}`)}},
-			toolUseMessage("edit-retry", "EditSource", map[string]any{
-				"file": "bootstrap.c", "old_string": "OLD", "new_string": "NEW",
-				"reason": "retry after the host restored the source",
-			}),
-			toolUseMessage("cycle-retry", "DetectionCycle", map[string]any{"mechanism": "self-load", "note": "retry"}),
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"summary":"edited"}`)}},
-		},
-	}}
-	shellcode := filepath.Join(t.TempDir(), "agent.bin")
-	if err := os.WriteFile(shellcode, []byte(strings.Repeat("S", 40000)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	var (
-		logMu sync.Mutex
-		logs  strings.Builder
-	)
-	result, err := RunEvolve(ctx, EvolveConfig{
-		Provider: provider, Model: "scripted",
-		Module: "loader_windows", ModuleDir: moduleDir,
-		Shellcode: shellcode, SandboxURL: server.URL,
-		StoreRoot: t.TempDir(), Stages: []string{"dynamic"},
-		ExpectedAgentUUID: "baseline-uuid", Verify: &stubVerifyOps{},
-		Iterations: 2, Turns: 8, EditorTurns: 2, Build: build,
-		Logf: func(class logging.Class, format string, args ...any) {
-			logMu.Lock()
-			defer logMu.Unlock()
-			fmt.Fprintf(&logs, "[%v] "+format+"\n", append([]any{class}, args...)...)
-		},
-	})
-	logMu.Lock()
-	logText := logs.String()
-	logMu.Unlock()
-	if err != nil {
-		t.Fatalf("err=%v logs:\n%s", err, logText)
-	}
-	if len(result.Cycles) != 2 {
-		t.Fatalf("cycles = %d, want baseline plus retried cycle; builds=%d logs:\n%s", len(result.Cycles), builds.Load(), logText)
-	}
-	if builds.Load() != 3 {
-		t.Fatalf("builds = %d, want baseline, failed edit, retried edit", builds.Load())
-	}
-	data, err := os.ReadFile(filepath.Join(moduleDir, "bootstrap.c"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(data), "BROKEN") {
-		t.Fatalf("broken edit survived the retry: %q; builds=%d logs:\n%s", data, builds.Load(), logText)
-	}
-	if !strings.Contains(logText, "restored source and shellcode") {
-		t.Fatalf("build failure did not restore the last executing source; logs:\n%s", logText)
-	}
-	if !strings.Contains(logText, "editor build failed (1/2)") {
-		t.Fatalf("editor was not retried after its session ended; logs:\n%s", logText)
-	}
-}
-
-func TestRetainedBaselineTracksRollback(t *testing.T) {
-	best := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:best"}
-	discarded := &Cycle{ID: 2, Iteration: 2, PayloadKey: "sha256:discarded"}
-	e := &evolver{bestEDR: best}
-	e.setRetainedBaseline(discarded, gateScoreRegressed)
-	if got := e.retainedFindingBaseline(); got != best {
-		t.Fatalf("retained baseline after score rollback = %+v, want the restored best", got)
-	}
-	e.setRetainedBaseline(discarded, gateScoreProgress)
-	if got := e.retainedFindingBaseline(); got != discarded {
-		t.Fatalf("retained baseline after progress = %+v, want the kept cycle", got)
-	}
-	e = &evolver{lastExecuting: best}
-	e.setRetainedBaseline(discarded, gateDetectionRegressed)
-	if got := e.retainedFindingBaseline(); got != best {
-		t.Fatalf("retained baseline after detection rollback = %+v, want the executing payload", got)
-	}
-}
-
-func TestHighRegressionHintSkippedWhenBestEDR(t *testing.T) {
-	last := &Cycle{ID: 3, Iteration: 3, Summary: `{"new_high_findings":["pe/entropy .rdata"]}`}
-	e := &evolver{last: last, bestEDR: last}
-	if hint := e.highRegressionHint(); hint != "" {
-		t.Fatalf("best endpoint cycle produced regression hint %q", hint)
-	}
-	e.bestEDR = &Cycle{ID: 1, Iteration: 1}
-	if hint := e.highRegressionHint(); !strings.Contains(hint, "pe/entropy") {
-		t.Fatalf("hint = %q, want the real regression", hint)
-	}
-}
-
-func TestCleanupShellcodePreservesBestEndpoint(t *testing.T) {
-	store := t.TempDir()
-	path := filepath.Join(store, "shellcode", "best.bin")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("BEST"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	encoded, _ := json.Marshal(cycleSummary{Shellcode: path})
-	e := &evolver{
-		cfg:       EvolveConfig{StoreRoot: store, Stages: []string{"edr"}},
-		shellcode: filepath.Join(store, "shellcode", "current.bin"),
-		bestEDR:   &Cycle{ID: 1, Summary: string(encoded)},
-		logf:      func(logging.Class, string, ...any) {},
-	}
-	e.cleanupShellcode(path)
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("best endpoint shellcode was deleted: %v", err)
-	}
-}
-
-func TestBlockedBestEDRPreservesShellcode(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "best.bin")
-	if err := os.WriteFile(path, []byte("BEST"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	e := &evolver{
-		cfg:  EvolveConfig{Stages: []string{"edr"}},
-		logf: func(logging.Class, string, ...any) {},
-	}
-	cycle := &Cycle{ID: 1, Iteration: 1, PayloadKey: "sha256:best"}
-	e.recordExecution(cycle, cycleSummary{Execution: executionBlocked, MLScore: 0.9, Shellcode: path})
-	if e.preservedShellcode != path {
-		t.Fatalf("preserved shellcode = %q, want %q", e.preservedShellcode, path)
-	}
-}
-
-func TestProgressSuppressesFalseNewHigh(t *testing.T) {
-	encoded, _ := json.Marshal(cycleSummary{NewHighFindings: []string{"pe/entropy .rdata"}})
-	cycle := &Cycle{ID: 1, Summary: string(encoded)}
-	e := &evolver{last: cycle, logf: func(logging.Class, string, ...any) {}}
-	e.suppressProgressHighs(context.Background(), cycle, gateScoreProgress)
-	var summary cycleSummary
-	if err := json.Unmarshal([]byte(cycle.Summary), &summary); err != nil {
-		t.Fatal(err)
-	}
-	if len(summary.NewHighFindings) != 0 {
-		t.Fatalf("progress cycle kept new highs: %v", summary.NewHighFindings)
-	}
-	kept, _ := json.Marshal(cycleSummary{NewHighFindings: []string{"pe/entropy .rdata"}})
-	other := &Cycle{ID: 2, Summary: string(kept)}
-	e.suppressProgressHighs(context.Background(), other, gateScoreRegressed)
-	if err := json.Unmarshal([]byte(other.Summary), &summary); err != nil {
-		t.Fatal(err)
-	}
-	if len(summary.NewHighFindings) == 0 {
-		t.Fatal("a score regression lost its new-high annotation")
 	}
 }

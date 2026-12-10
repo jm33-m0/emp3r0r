@@ -28,8 +28,8 @@ type LabsConfig struct {
 }
 
 // DefaultLabs returns the two local lab endpoints. Linux uses its SSH tunnel
-// port; Windows uses the LitterBox port. EMP3R0R_DETECTION_SANDBOX remains a
-// legacy global override.
+// port; Windows uses the LitterBox port. EMP3R0R_DETECTION_SANDBOX is a
+// global override.
 func DefaultLabs() LabsConfig {
 	labs := LabsConfig{
 		Windows: LabConfig{URL: DefaultSandboxURL},

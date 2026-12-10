@@ -97,6 +97,17 @@ func ReadConfigs(file string) (configs []*def.ModuleConfig, err error) {
 		// Opsec describes the module's operational footprint for the
 		// deterministic reviewer. Metadata only.
 		Opsec *def.OpsecProfile `json:"opsec"`
+		// Preflight declares the host checks a local build must pass. It is
+		// per-module configuration, not a loader-name allowlist.
+		Preflight        *def.ModulePreflight `json:"preflight"`
+		ShellcodeExt     string               `json:"shellcode_ext"`
+		Producer         bool                 `json:"producer"`
+		BeaconKinds      []string             `json:"beacon_kinds"`
+		ContractDocs     []string             `json:"contract_docs"`
+		ContractPrefixes []string             `json:"contract_prefixes"`
+		ContractQuery    []string             `json:"contract_query"`
+		RequiresFiles    []string             `json:"requires_files"`
+		RequiresTools    []string             `json:"requires_tools"`
 	}
 
 	jsonData, err := os.ReadFile(file)
@@ -134,6 +145,15 @@ func ReadConfigs(file string) (configs []*def.ModuleConfig, err error) {
 			Examples:         raw.Examples,
 			Help:             raw.Help,
 			Opsec:            raw.Opsec,
+			Preflight:        raw.Preflight,
+			ShellcodeExt:     raw.ShellcodeExt,
+			Producer:         raw.Producer,
+			BeaconKinds:      raw.BeaconKinds,
+			ContractDocs:     raw.ContractDocs,
+			ContractPrefixes: raw.ContractPrefixes,
+			ContractQuery:    raw.ContractQuery,
+			RequiresFiles:    raw.RequiresFiles,
+			RequiresTools:    raw.RequiresTools,
 		}
 
 		config.Invocation.CoffExport = raw.Invocation.CoffExport

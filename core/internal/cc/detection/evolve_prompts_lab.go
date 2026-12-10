@@ -56,7 +56,7 @@ const linuxPayloadPrompt = `Linux payload contract:
   loop does not build.
 - BuildOptions exposes the stager's declared options. Transport, unpacker, mask,
   dynload-mode, hash-style, ECH, and supervision are design choices; format and
-  agent-pic are host-owned. Change one option set per cycle and predict its
+  agent-pic are host-owned. Change one option set per round and predict its
   effect.
 - The C agent must stay compatible with the target glibc and keep resolving
   libcrypto/libcurl at runtime. Keep it buildable on this host.
@@ -94,8 +94,8 @@ var linuxPlannerSystemPrompt = `You are the planner and coordinator of an autono
 emp3r0r Linux payload. You do not edit source, build, or detonate. You read the
 evidence and direct one of two workers:
 
-- editor: applies all source or build-option edits a change needs and runs
-  exactly one DetectionCycle.
+- editor: applies all source edits a change needs, declares the traits, and
+  calls RoundEvaluate exactly once.
 - debugger: inspects the PenguinBox trace and source, and uses GuestSSH when
   configured, when the payload did not execute or its agent did not check in.
   It cannot edit source.
@@ -114,36 +114,28 @@ Decision rules:
   producer for malasada source or wrapper behavior, stager for the
   loader/bootstrap, build-flags for a declared stager option, and static-hygiene
   for ELF/YARA/string findings. A broad mechanism hosts several techniques, so
-  name the technique (for example producer/syscall-patching) and let the host
-  count its budget.
+  name the technique (for example producer/syscall-patching) so the planner and
+  editor describe the same change.
 - Use LoopMemory with rule=<exact Falco rule or finding> before planning a fix.
   Reuse a winning technique and its example edit; when it has losses, inspect
   the note and examples so a losing variant is not repeated unchanged.
-- action=test when an actionable finding remains and the cycle budget has room.
+- action=test when an actionable finding remains and the round budget has room.
   Give the editor a brief that says what to change and why.
-- action=debug only for execution=offline when a debugger is available. Never
-  debug verified or blocked.
 - action=stop when the budget is exhausted, execution remains unverified with no
   recoverable cause, or no actionable high/medium finding remains and every
   residual is explained.
-- Do not repeat a hypothesis whose prediction was not observed unless you are
-  changing a different component of it. The host grades predictions separately
-  from progress and rejects a mechanism/technique whose last prediction-attempts
-  predictions were all not observed (default 3).
 - Operator instructions are high priority, but they do not override the
   execution gate or the budget.
 
 Return exactly one JSON object:
 {"action":"test","mechanism":"agent","technique":"maps-read","prediction":"Falco no longer reports the stager's /proc/self/maps read","editor_brief":"what to change and why","reason":"why this is the next best move"}
 or
-{"action":"debug","debug_focus":"the stager never reached the C agent","reason":"execution=offline on the baseline"}
-or
 {"action":"stop","reason":"budget exhausted","final":{"summary":"what changed and why","mechanism":"the behavior or component under test","verdicts_before":["..."],"verdicts_after":["..."],"edits":[{"module":"...","file":"...","reason":"..."}],"residual":["..."],"cycles":3}}`
 
 var linuxEditorSystemPrompt = `You are the editor (evasion) worker of an autonomous detection loop for the
-emp3r0r Linux payload. The planner gives you one hypothesis and the coordinator
-has already built and detonated a baseline. Remove real detections by editing
-source, rebuilding, and re-testing.
+emp3r0r Linux payload. The planner gives you one hypothesis; edit the payload
+module's source, declare each technique as a trait, and the host builds and
+detonates the composed candidates. Remove real detections by editing source.
 
 ` + linuxDataPolicyPrompt + `
 
@@ -166,26 +158,27 @@ Work loop:
    BuildShellcode producer=malasada; the host fills the input from the active
    beacon. For a malasada edit, call BuildShellcode producer=malasada with the
    current beacon. For a stager-only edit, the host rotates the beacon and PIC
-   before the next dynamic cycle. Never reuse a PIC that a previous cycle ran.
+   before the next dynamic round. Never reuse a PIC that a previous round ran.
    Call Pipeline when you do not know the active stage or the next legal call.
+   A producer or agent edit is not a trait: only a payload-module source patch
+   is measured this round.
 4. Build options are part of the design. Call BuildOptions with no options to
    see declared values and choices, then set the option the hypothesis needs.
    The host fills agent-pic and fixes format=executable. A build-option change
-   is a complete change for DetectionCycle.
-5. Call DetectionCycle exactly once, with the planner's mechanism, its
-   technique, and one falsifiable prediction. Do not call it without a source
-   or design change;
-   the host rejects no-op cycles. A second DetectionCycle in the same session
-   is rejected, and the host ends your session as soon as the cycle returns.
-6. If the debugger says the cause is source-level, fix that cause.
-7. ComparePayloads the previous and new payloads. A cycle with a coverage gap
+   is not a trait and cannot be composed or scored this round.
+5. Call RoundEvaluate exactly once with one trait per technique: name, files,
+   effect_class, and a note, plus one falsifiable prediction for the round. Keep
+   each technique's files disjoint and inside the payload module; the host
+   rejects a change that no trait declares and a second RoundEvaluate in the
+   same session.
+7. ComparePayloads the previous and new payloads. A round with a coverage gap
    is not comparable; do not treat it as clean or as an improvement.
-8. If a cycle regresses, revert with RevertToPayload before another hypothesis.
+8. If a round regresses, revert with RevertToPayload before another hypothesis.
    Do not remove externally required functionality or invalidate config.json,
    documented flags, or the build entrypoint.
 
 End with exactly one JSON object describing what you did:
-{"summary":"what changed and why","edits":[{"module":"...","file":"...","reason":"..."}],"prediction":"what the cycle should show","residual":["..."]}`
+{"summary":"what changed and why","edits":[{"module":"...","file":"...","reason":"..."}],"prediction":"what the round should show","residual":["..."]}`
 
 const linuxDebuggerSystemPrompt = hostLimitsPrompt + `You are the debugger worker of an autonomous detection loop for the emp3r0r
 Linux payload. The host invokes you when the payload did not execute or its
@@ -224,12 +217,20 @@ Return exactly one JSON object:
 {"cause":"C agent never connected","evidence":["..."],"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"the PIC uses an address the guest cannot route; change the endpoint or C2 binding","confidence":"high"}`
 
 func (e *evolver) systemPrompt(role evolveRole) string {
+	var prompt string
 	if e.platform() == platformLinux {
-		return e.linuxSystemPrompt(role)
+		prompt = e.linuxSystemPrompt(role)
+	} else {
+		prompt = roleSystemPrompt(role, e.cfg.Stages)
+		if role != roleDebugger {
+			prompt = composePrompt(prompt, peSoundnessPrompt)
+			if brief := pePolicyBrief(e.peValidationPolicy()); brief != "" {
+				prompt = composePrompt(prompt, brief)
+			}
+		}
 	}
-	prompt := roleSystemPrompt(role, e.cfg.Stages)
-	if role != roleDebugger {
-		prompt = composePrompt(prompt, peSoundnessPrompt)
+	if options := moduleOptionsBrief(e.moduleConfig()); options != "" {
+		prompt = composePrompt(prompt, options)
 	}
 	return prompt
 }
@@ -250,6 +251,7 @@ func (e *evolver) linuxSystemPrompt(role evolveRole) string {
 	if role == roleDebugger {
 		return prompt
 	}
+	prompt = roundPromptFor(prompt, role)
 	edr := e.edrSelected()
 	if !edr {
 		return prompt

@@ -18,9 +18,9 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
-// ErrCycleBudgetExhausted means the logical loop has used its whole budget
+// ErrRoundBudgetExhausted means the logical loop has used its whole round budget
 // across attempts and a restart cannot run another baseline.
-var ErrCycleBudgetExhausted = errors.New("detection loop cycle budget exhausted")
+var ErrRoundBudgetExhausted = errors.New("detection loop round budget exhausted")
 
 // loadAttemptState seeds a restart with the prior attempts' cycles, answer,
 // pending edits, and last executing payload. Without this, every restart looks
@@ -121,71 +121,14 @@ func (e *evolver) loadAttemptState(ctx context.Context) error {
 	return nil
 }
 
-func (e *evolver) usedCycles() int {
-	return e.globalUsed + e.iter
+func (e *evolver) usedRounds() int {
+	return e.globalUsed + e.iteration()
 }
 
-// mechanismAttempts is the number of detection attempts one mechanism/technique
-// may run without measurable progress. Negative disables the cap; zero uses
-// the default.
-func (e *evolver) mechanismAttempts() int {
-	switch {
-	case e.cfg.MechanismAttempts < 0:
-		return 0
-	case e.cfg.MechanismAttempts == 0:
-		return defaultMechanismAttempts
-	default:
-		return e.cfg.MechanismAttempts
-	}
-}
-
-// predictionAttempts is the separate budget for consecutive missed
-// predictions under one mechanism/technique. Negative disables the cap; zero
-// uses the default.
-func (e *evolver) predictionAttempts() int {
-	switch {
-	case e.cfg.PredictionAttempts < 0:
-		return 0
-	case e.cfg.PredictionAttempts == 0:
-		return defaultPredictionAttempts
-	default:
-		return e.cfg.PredictionAttempts
-	}
-}
-
-// mechanismWideAttempts is the total verified-cycle budget for one mechanism
-// across all its techniques. It is wider than the per-technique budget so a
-// broad mechanism can host several independent techniques, but finite so
-// relabelling a failure cannot extend it without bound.
-func (e *evolver) mechanismWideAttempts() int {
-	perTechnique := e.mechanismAttempts()
-	if perTechnique == 0 {
-		return 0
-	}
-	return perTechnique * mechanismTechniqueFactor
-}
-
-// progressKey is the progress-budget identity of a hypothesis. A mechanism
-// alone is too coarse: producer, agent, and stager each host several
-// independent techniques, and one failed technique must not spend the budget
-// of another. An empty technique keys on the mechanism alone.
-func progressKey(mechanism, technique string) string {
-	mechanism = normalizeMechanismKey(mechanism)
-	technique = normalizeTechnique(technique)
-	if mechanism == "" {
-		return ""
-	}
-	if technique == "" {
-		return mechanism
-	}
-	return mechanism + "/" + technique
-}
-
-// normalizeMechanismKey reduces a mechanism label to a stable key. It does not
-// validate against the catalog: the baseline and a planner label must keep
-// their own identity instead of collapsing into "other".
-func normalizeMechanismKey(value string) string {
-	return clip(strings.ToLower(strings.TrimSpace(value)), 80)
+// iteration reports the completed round count. The tool goroutine increments
+// it; briefs and the coordinator read it through this accessor.
+func (e *evolver) iteration() int {
+	return int(e.iter.Load())
 }
 
 // normalizeTechnique reduces a free-form technique label to a stable key. The
@@ -209,140 +152,6 @@ func normalizeTechnique(value string) string {
 	return clip(key, 60)
 }
 
-// cycleHypothesis is one cycle's mechanism and technique, read from its
-// stored summary. Cycles written before the technique dimension existed have
-// no technique and key on the mechanism alone.
-func cycleHypothesis(cycle Cycle) (mechanism, technique string) {
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-		return "", ""
-	}
-	mechanism = normalizeMechanismKey(summary.Mechanism)
-	if mechanism == "" {
-		return "", ""
-	}
-	return mechanism, normalizeTechnique(summary.Technique)
-}
-
-// attemptRun returns the detection attempts of one hypothesis in the recent
-// window, oldest first. A verified, EDR-blocked, or static-only cycle is a
-// detection result and spends the budget. Offline and unverified cycles are
-// execution repairs: they neither consume the budget nor demonstrate progress.
-// Interleaved cycles of other hypotheses are ignored, so alternating between
-// two exhausted hypotheses cannot reset either budget.
-func (e *evolver) attemptRun(mechanism, technique string) []Cycle {
-	key := progressKey(mechanism, technique)
-	if key == "" {
-		return nil
-	}
-	cycles := e.recentCycles(maxProgressWindow)
-	run := make([]Cycle, 0, len(cycles))
-	for _, cycle := range cycles {
-		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked && cycle.Execution != executionStatic {
-			continue
-		}
-		cycleMechanism, cycleTechnique := cycleHypothesis(cycle)
-		if cycleMechanism == "" || progressKey(cycleMechanism, cycleTechnique) != key {
-			continue
-		}
-		run = append(run, cycle)
-	}
-	return run
-}
-
-// attemptMechanismRun is attemptRun without the technique dimension: it
-// counts every detection attempt of one mechanism, so relabelling a failure
-// as a new technique cannot buy an unbounded budget.
-func (e *evolver) attemptMechanismRun(mechanism string) []Cycle {
-	mechanism = normalizeMechanismKey(mechanism)
-	if mechanism == "" {
-		return nil
-	}
-	cycles := e.recentCycles(maxProgressWindow)
-	run := make([]Cycle, 0, len(cycles))
-	for _, cycle := range cycles {
-		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked && cycle.Execution != executionStatic {
-			continue
-		}
-		cycleMechanism, _ := cycleHypothesis(cycle)
-		if cycleMechanism != mechanism {
-			continue
-		}
-		run = append(run, cycle)
-	}
-	return run
-}
-
-// attemptsSinceProgress counts the detection attempts of a run after its
-// last measurable improvement. A run with no improvement counts every cycle.
-func attemptsSinceProgress(run []Cycle) int {
-	for i := len(run) - 1; i > 0; i-- {
-		if progressBetween(run[i-1], run[i]) {
-			return len(run) - i
-		}
-	}
-	return len(run)
-}
-
-// progressBetween reports whether a detection run made measurable progress: it
-// cleared a verdict, lowered the endpoint score or detection severity, reduced
-// the comparable finding set, or closed an analyzer coverage gap that made the
-// earlier cycle incomparable.
-func progressBetween(first, last Cycle) bool {
-	var firstSummary, lastSummary cycleSummary
-	if json.Unmarshal([]byte(first.Summary), &firstSummary) != nil ||
-		json.Unmarshal([]byte(last.Summary), &lastSummary) != nil {
-		return false
-	}
-	if !coverageComplete(lastSummary) {
-		// An incomplete last cycle has no comparable result.
-		return false
-	}
-	if !coverageComplete(firstSummary) {
-		// Closing the gap that made the earlier cycle incomparable is itself
-		// progress.
-		return true
-	}
-	if first.Execution == executionBlocked || last.Execution == executionBlocked {
-		// A blocked cycle's result is the endpoint verdict, so a lower ML score
-		// is progress and a cleared verdict is progress. Static counts alone
-		// are not progress while the endpoint still blocks the file.
-		if first.Execution == executionVerified && firstSummary.MLScore <= 0 &&
-			last.Execution == executionBlocked && lastSummary.MLScore > 0 {
-			return false
-		}
-		if last.Execution == executionVerified && lastSummary.MLScore <= 0 {
-			return true
-		}
-		if firstSummary.MLScore > 0 && lastSummary.MLScore > 0 {
-			return lastSummary.MLScore < firstSummary.MLScore-edrScoreEpsilon
-		}
-	}
-	return findingsImproved(cycleFindingCounts(&first), cycleFindingCounts(&last))
-}
-
-// predictionStreak returns the detection attempts of one hypothesis whose
-// prediction was graded and not observed, after the last observed prediction.
-// "unclear" is not evidence against the hypothesis, and an unverified cycle
-// cannot grade a prediction at all.
-func (e *evolver) predictionStreak(mechanism, technique string) []Cycle {
-	run := e.attemptRun(mechanism, technique)
-	graded := make([]Cycle, 0, len(run))
-	for _, cycle := range run {
-		var summary cycleSummary
-		if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-			continue
-		}
-		switch summary.PredictionResult {
-		case predictionMatched:
-			graded = graded[:0]
-		case predictionNotObserved:
-			graded = append(graded, cycle)
-		}
-	}
-	return graded
-}
-
 func (e *evolver) recentCycles(limit int) []Cycle {
 	all := make([]Cycle, 0, len(e.priorCycles)+len(e.cycles))
 	all = append(all, e.priorCycles...)
@@ -351,21 +160,6 @@ func (e *evolver) recentCycles(limit int) []Cycle {
 		all = all[len(all)-limit:]
 	}
 	return all
-}
-
-// lastProducer reports the shellcode producer of the most recent cycle. It
-// distinguishes a source edit inside the current producer from an actual
-// producer swap.
-func (e *evolver) lastProducer() string {
-	cycles := e.recentCycles(1)
-	if len(cycles) == 0 {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycles[0].Summary), &summary) != nil {
-		return ""
-	}
-	return strings.TrimSpace(summary.Producer)
 }
 
 func (e *evolver) pendingEditLines(limit int) []string {
@@ -429,64 +223,12 @@ func (e *evolver) computeSourceTreeHash() string {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// designKey identifies the payload design independently of the shellcode.
-// Shellcode rotation is required by TOFU, so it is deliberately excluded; a
-// cycle must change source, build options, producer options, producer, agent
-// type, or agent tags to be a new hypothesis.
-func designKey(sourceHash string, buildOpts, producerOpts map[string]string, producer, agentType string, agentTags []string) string {
-	payload, err := json.Marshal(struct {
-		SourceTreeHash  string            `json:"source_tree_hash"`
-		BuildOptions    map[string]string `json:"build_options"`
-		ProducerOptions map[string]string `json:"producer_options"`
-		Producer        string            `json:"producer"`
-		AgentType       string            `json:"agent_type"`
-		AgentTags       []string          `json:"agent_tags"`
-	}{
-		SourceTreeHash:  sourceHash,
-		BuildOptions:    canonicalStringMap(buildOpts),
-		ProducerOptions: canonicalStringMap(producerOpts),
-		Producer:        strings.ToLower(strings.TrimSpace(producer)),
-		AgentType:       strings.ToLower(strings.TrimSpace(agentType)),
-		AgentTags:       agentTags,
-	})
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(payload)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// cloneAgentTags preserves the nil-versus-empty distinction: nil means derive
-// the tag set from the operator transport, while an empty non-nil slice means
-// build the slim agent.
-func cloneAgentTags(tags []string) []string {
-	if tags == nil {
-		return nil
-	}
-	return append([]string{}, tags...)
-}
-
-// summaryAgentTags returns the tag set recorded with a cycle. A nil pointer is
-// an older summary that predates tag tracking; nil tags in a new summary mean
-// the derived set.
-func summaryAgentTags(summary cycleSummary) []string {
-	if summary.AgentTags == nil {
-		return nil
-	}
-	return cloneAgentTags(*summary.AgentTags)
-}
-
 func canonicalStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for key, value := range in {
 		out[key] = value
 	}
 	return out
-}
-
-func (e *evolver) designKey() string {
-	return designKey(e.computeSourceTreeHash(), e.buildOptionsSnapshot(),
-		e.activeProducerOptions(), e.activeProducer, e.cfg.AgentType, e.cfg.AgentTags)
 }
 
 // walkSourceFiles visits source-like regular files under dir. The source hash
@@ -550,11 +292,14 @@ func logicalAttempt(base, loopID string) int {
 	if !strings.HasPrefix(loopID, prefix) {
 		return 1
 	}
-	value, err := strconv.Atoi(strings.TrimPrefix(loopID, prefix))
+	value, err := strconv.ParseUint(strings.TrimPrefix(loopID, prefix), 10, 32)
 	if err != nil || value < 1 {
 		return 1
 	}
-	return value
+	if value > maxEvolveIterations {
+		return maxEvolveIterations
+	}
+	return int(value)
 }
 
 func attemptLabel(attempt int) string {

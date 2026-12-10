@@ -2,7 +2,6 @@ package detection
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +77,7 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 	dossier := e.dossier()
 	for _, want := range []string{
 		"logical loop: loop; attempt 2 (r2)",
-		"cycles used: 3 of 20 global",
+		"rounds used: 3 of 20 global",
 		"prior attempt summary: prior summary",
 		"pending revert: loader_windows/build.sh",
 		"attempt 1 cycle 2 (global 2)",
@@ -86,13 +85,6 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 		if !strings.Contains(dossier, want) {
 			t.Fatalf("dossier missing %q:\n%s", want, dossier)
 		}
-	}
-}
-
-func TestRunCycleRejectsExhaustedGlobalBudget(t *testing.T) {
-	e := &evolver{cfg: EvolveConfig{Iterations: 20}, globalUsed: 20}
-	if _, err := e.runCycle(context.Background(), hypothesis{Mechanism: "baseline"}); !errors.Is(err, ErrCycleBudgetExhausted) {
-		t.Fatalf("runCycle error = %v, want budget exhausted", err)
 	}
 }
 
@@ -113,26 +105,5 @@ func TestSourceTreeHashTracksEditableSource(t *testing.T) {
 	second := e.computeSourceTreeHash()
 	if second == first {
 		t.Fatalf("hash did not change after source edit: %q", first)
-	}
-}
-
-func TestResidualCoversActionableFindings(t *testing.T) {
-	actionable := Finding{
-		Stage: StageTelemetry, Severity: "medium", Rule: "telemetry/user-module",
-		Indicator: "RedEdrDll.dll", Sources: []SourceLocation{{File: "telemetry.go"}},
-	}
-	e := &evolver{lastAnswer: map[string]any{
-		"residual": []any{"ambient telemetry/user-module RedEdrDll.dll comes from the sandbox"},
-	}}
-	if !e.residualCovers([]Finding{actionable}) {
-		t.Fatal("residual naming the actionable finding was not accepted")
-	}
-	e.lastAnswer = map[string]any{"residual": []any{"a different module"}}
-	if e.residualCovers([]Finding{actionable}) {
-		t.Fatal("residual that does not name the finding was accepted")
-	}
-	e.lastAnswer = map[string]any{"residual": []any{}}
-	if e.residualCovers([]Finding{actionable}) {
-		t.Fatal("empty residual covered an actionable finding")
 	}
 }

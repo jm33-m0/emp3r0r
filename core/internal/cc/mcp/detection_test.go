@@ -95,7 +95,7 @@ func TestAttachDetectionAfterBuild(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "bootstrap.c"), []byte("void f(void) { VirtualAllocEx(0,0,0,0,0); char *m = \"marker\"; }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows"}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows", Detection: true}
 	buildLog := fmt.Sprintf("ok\n[+] generated payload: %s (%d bytes)\n", artifact, 9)
 	block := actions.attachDetection(context.Background(), mod, buildLog)
 	if block == nil {
@@ -128,7 +128,7 @@ func TestDetectionRunHandlerScreensExecution(t *testing.T) {
 	if err := actions.Detection.Store.RecordArtifact("loader_windows", mustInspect(t, artifact)); err != nil {
 		t.Fatal(err)
 	}
-	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows"}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows", Detection: true}
 	def.Modules.Store(mod.Name, mod)
 	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
 
@@ -156,7 +156,7 @@ func TestDetectionRejectsUnrecordedArtifact(t *testing.T) {
 	actions := detectionTestActions(t, server.URL)
 	dir := t.TempDir()
 	artifact := writeArtifact(t, dir)
-	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows"}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows", Detection: true}
 	def.Modules.Store(mod.Name, mod)
 	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
 	if _, _, err := actions.resolveDetectionArtifact("loader_windows", artifact); err == nil {
@@ -181,7 +181,7 @@ func TestDetectionFeedbackReportsMissingAnalyst(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "bootstrap.c"), []byte("VirtualAllocEx(0,0,0,0,0);\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows"}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows", Detection: true}
 	block := actions.attachDetection(context.Background(), mod, fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", artifact, 9))
 	runID, _ := block["run_id"].(string)
 	if runID == "" {
@@ -269,7 +269,7 @@ func TestDetectionRunIngestsDynamicTelemetry(t *testing.T) {
 	if err := actions.Detection.Store.RecordArtifact("loader_windows", mustInspect(t, artifact)); err != nil {
 		t.Fatal(err)
 	}
-	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows"}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: dir, Platform: "Windows", Detection: true}
 	def.Modules.Store(mod.Name, mod)
 	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
 

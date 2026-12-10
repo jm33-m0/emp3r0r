@@ -570,7 +570,7 @@ func validateGuestExcludePath(path, platform string) error {
 
 func (e *evolver) guestSSHTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "GuestSSH",
+		Name: toolGuestSSH,
 		Description: "Run a command on the sandbox guest (LitterBox Windows or PenguinBox Linux) and read or transfer evidence. " +
 			"Use it when a dynamic cycle reported execution=offline: check whether the artifact reached the guest, " +
 			"whether the loader process started, why it exited, and whether the guest can reach the C2. " +

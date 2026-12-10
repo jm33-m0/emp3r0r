@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
+	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
 
 // ParseProducerDirs turns repeated name=dir entries into a producer map. The
@@ -31,7 +32,7 @@ func ParseProducerDirs(entries []string) (map[string]string, error) {
 		dir = strings.TrimSpace(dir)
 		if !ok {
 			// A bare name selects the installed producer module.
-			installed, exists := DefaultProducerDirs()[name]
+			installed, exists := ProducerForName(name)
 			if !exists {
 				return nil, fmt.Errorf("producer %q is not installed; pass name=dir", name)
 			}
@@ -46,43 +47,128 @@ func ParseProducerDirs(entries []string) (map[string]string, error) {
 	return out, nil
 }
 
-// DefaultProducerDirs returns the installed shellcode-producer modules. The
-// loop exposes them for editing and for BuildShellcode.
-func DefaultProducerDirs() map[string]string {
-	return producerDirsFor("donut", "crystal_pack")
+// ProducerForName returns the installed directory of a producer module by
+// name. Any local module that declares an output option is a producer.
+func ProducerForName(name string) (string, bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var dir string
+	def.ForEachModule(func(moduleName string, mod *def.ModuleConfig) {
+		if dir != "" || mod == nil || !mod.IsLocal || strings.TrimSpace(mod.Path) == "" {
+			return
+		}
+		if !strings.EqualFold(moduleName, name) {
+			return
+		}
+		if !mod.Producer {
+			return
+		}
+		dir = mod.Path
+	})
+	return dir, dir != ""
 }
 
-// DefaultLinuxProducerDirs returns the installed Linux shellcode producer. The
-// C agent is built as a shared object and wrapped by malasada.
-func DefaultLinuxProducerDirs() map[string]string {
-	return producerDirsFor("malasada")
-}
-
-// LinuxProducerDir returns the shipped malasada module for a source checkout
-// or an installed operator kit. It is resolved from the module, never from a
-// --producer path.
-func LinuxProducerDir(moduleDir string) string {
-	if dir := DefaultLinuxProducerDirs()["malasada"]; dir != "" {
-		return dir
+// SoleProducer returns the name and directory of the single producer module a
+// platform uses. More than one returns empty so the caller offers a choice.
+func SoleProducer(platform string) (string, string) {
+	dirs := producerDirsForPlatform(platform)
+	if len(dirs) != 1 {
+		return "", ""
 	}
-	if strings.TrimSpace(moduleDir) == "" {
+	for name, dir := range dirs {
+		return name, dir
+	}
+	return "", ""
+}
+
+// DefaultProducerDirs returns the installed shellcode-producer modules for a
+// platform. A module opts in by declaring is_local and listing the agent kind
+// it accepts in its manifest, so a new producer needs no host-side name.
+func DefaultProducerDirs(platform string) map[string]string {
+	return producerDirsForPlatform(platform)
+}
+
+// LinuxProducerDir returns the producer directory a Linux loop wraps with.
+func LinuxProducerDir(moduleDir string) string {
+	return ProducerForPlatform(platformLinux, moduleDir)
+}
+
+// ProducerForPlatform returns the sole producer module for a platform, whether
+// installed or kept as a sibling of the module in a source checkout. An
+// ambiguous set returns empty so the caller keeps the full list.
+func ProducerForPlatform(platform, moduleDir string) string {
+	dirs := producerDirsForPlatform(platform)
+	if len(dirs) == 1 {
+		for _, dir := range dirs {
+			return dir
+		}
+	}
+	if len(dirs) > 1 {
 		return ""
 	}
-	candidate := filepath.Join(filepath.Dir(filepath.Clean(moduleDir)), "malasada")
-	if info, err := os.Stat(filepath.Join(candidate, "config.json")); err == nil && info.Mode().IsRegular() {
-		return candidate
+	parent := filepath.Dir(filepath.Clean(moduleDir))
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return ""
+	}
+	var found []string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.EqualFold(entry.Name(), filepath.Base(moduleDir)) {
+			continue
+		}
+		dir := filepath.Join(parent, entry.Name())
+		configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+		if err != nil {
+			continue
+		}
+		for _, mod := range configs {
+			if mod == nil || !mod.Producer || !mod.IsLocal {
+				continue
+			}
+			if !strings.EqualFold(mod.Platform, platform) {
+				continue
+			}
+			found = append(found, dir)
+			break
+		}
+	}
+	if len(found) == 1 {
+		return found[0]
 	}
 	return ""
 }
 
-func producerDirsFor(names ...string) map[string]string {
+// producerDirsForPlatform lists installed local modules that declare a
+// producer contract for a platform.
+func producerDirsForPlatform(platform string) map[string]string {
 	out := map[string]string{}
-	for _, name := range names {
-		if mod, ok := def.GetModule(name); ok && mod != nil && strings.TrimSpace(mod.Path) != "" {
-			out[name] = mod.Path
+	def.ForEachModule(func(name string, mod *def.ModuleConfig) {
+		if mod == nil || !mod.IsLocal || strings.TrimSpace(mod.Path) == "" {
+			return
 		}
-	}
+		declared := strings.ToLower(strings.TrimSpace(mod.Platform))
+		if !strings.EqualFold(declared, platform) &&
+			!(platform == platformWindows && declared == "generic") {
+			return
+		}
+		if !mod.Producer {
+			return
+		}
+		out[strings.ToLower(name)] = mod.Path
+	})
 	return out
+}
+
+// platformForSourceDir derives the platform a module source tree declares.
+func platformForSourceDir(moduleDir string) string {
+	name := ModuleNameForDir(moduleDir)
+	if name == "" {
+		return ""
+	}
+	mod, err := readModuleConfig(moduleDir, name)
+	if err != nil {
+		return ""
+	}
+	return platformForManifest(mod)
 }
 
 // DefaultReadRoots returns the shared build inputs a module links but does not
@@ -93,7 +179,7 @@ func DefaultReadRoots(moduleDir string) []string {
 	parent := filepath.Dir(moduleDir)
 	root := filepath.Dir(parent)
 	dirs := []string{filepath.Join(parent, "common")}
-	if !strings.EqualFold(filepath.Base(moduleDir), "stager_linux") {
+	if platformForSourceDir(moduleDir) != platformLinux {
 		dirs = append(dirs,
 			filepath.Join(root, "c_agent", "src", "util"),
 			filepath.Join(root, "c_agent", "include", "util"),
@@ -320,7 +406,7 @@ func (s *sourceRoots) describe() string {
 // by name.
 func moduleListTool(trees *sourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceList",
+		Name: toolSourceList,
 		Description: "List source files in one root. Defaults to the payload module. " +
 			"Set module to a producer (donut, crystal_pack), an agent source (c_agent, go_agent), or a configured read-only dependency.",
 		Prompt: "List module source files.",
@@ -356,7 +442,7 @@ func moduleListTool(trees *sourceRoots) tool.CoreTool {
 
 func moduleReadTool(trees *sourceRoots, tracker *evolver) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceRead",
+		Name: toolSourceRead,
 		Description: "Read one source file from a root, optionally a line range. " +
 			"Use module to read a producer, an agent source (c_agent, go_agent), or a configured dependency; edits are still limited to writable roots.",
 		Prompt: "Read a module source file.",
@@ -426,8 +512,8 @@ func moduleReadTool(trees *sourceRoots, tracker *evolver) tool.CoreTool {
 			for lineNo := start; lineNo <= end && lineNo <= len(lines); lineNo++ {
 				fmt.Fprintf(&b, "%d: %s\n", lineNo, clipUTF8(lines[lineNo-1], 400))
 			}
-			if tracker != nil && strings.EqualFold(root.Name, "crystal_pack") {
-				rel := strings.TrimPrefix(strings.ReplaceAll(args.Path, "\\", "/"), "crystal_pack/")
+			if tracker != nil && root.Name != trees.def {
+				rel := strings.TrimPrefix(strings.ReplaceAll(args.Path, "\\", "/"), root.Name+"/")
 				tracker.producerReads.Store(root.Name+"|"+strings.ToLower(rel), struct{}{})
 			}
 			if root.Name != trees.def {
@@ -440,7 +526,7 @@ func moduleReadTool(trees *sourceRoots, tracker *evolver) tool.CoreTool {
 
 func moduleSearchTool(trees *sourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceSearch",
+		Name: toolSourceSearch,
 		Description: "Search one source root with a regular expression. Defaults to the payload module; " +
 			"use module for a producer, an agent source (c_agent, go_agent), or a configured dependency.",
 		Prompt: "Search module source.",

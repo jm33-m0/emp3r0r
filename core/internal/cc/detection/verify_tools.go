@@ -57,7 +57,7 @@ type VerifyOps interface {
 // lists or accepts another agent because loop telemetry is untrusted.
 func (e *evolver) agentStatusTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "AgentStatus",
+		Name: toolAgentStatus,
 		Description: "Check whether the agent UUID generated for this loop is connected to the C2. " +
 			"Use it to prove the payload under test checked in before editing the loader or claiming success.",
 		Prompt: "Check whether the payload under test is online.",
@@ -97,7 +97,7 @@ func (e *evolver) agentStatusTool() tool.CoreTool {
 // cannot turn verification into a general post-exploitation console.
 func (e *evolver) runModuleTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "RunModule",
+		Name: toolRunModule,
 		Description: "Run the verification BOF (" + DefaultVerifyModule + ") on the payload agent as a diagnostic and return its output. " +
 			"A live AgentStatus is the health signal; LitterBox may terminate the beacon before this BOF runs. " +
 			"Use AgentStatus first; an agent that is not online cannot run a module.",
@@ -155,7 +155,7 @@ func (e *evolver) runModuleTool() tool.CoreTool {
 // leave stale TOFU records, live entries, or locks behind.
 func (e *evolver) cleanupAgentTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        "CleanupAgent",
+		Name:        toolCleanupAgent,
 		Description: "Forget the expected test agent from the C2 (database, live registry, and lock). BuildBeacon does this automatically.",
 		Prompt:      "Remove the previous test agent from the C2.",
 		Schema: map[string]any{

@@ -41,9 +41,6 @@ var (
 	// errSessionRestarts marks a worker step that could not complete after its
 	// retry budget.
 	errSessionRestarts = errors.New("model session did not complete")
-	// errCycleInfrastructure marks a cycle that failed before producing a
-	// detection result because the host (not the hypothesis) was unavailable.
-	errCycleInfrastructure = errors.New("host cycle failed before a detection result")
 )
 
 // workerResult is the terminal state of one model turn.
@@ -116,7 +113,6 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 	for attempt := 0; ; attempt++ {
 		c.e.sessions.Add(1)
 		sessionCtx, cancel := context.WithCancel(ctx)
-		c.e.setSessionCancel(cancel)
 		var sessionExpired, idleExpired atomic.Bool
 		c.e.deadlineHit.Store(false)
 		started := time.Now()
@@ -132,9 +128,6 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			result.usage.InputTokens, result.usage.OutputTokens,
 			result.usage.CacheReadTokens, result.usage.CacheWriteTokens)
 
-		if c.e.sessionStopped() {
-			return result, nil
-		}
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
@@ -243,18 +236,18 @@ func (c *coordinator) settlementFor(role evolveRole) *harness.Settlement {
 	switch role {
 	case rolePlanner:
 		return &harness.Settlement{
-			Prompt:   "The planner budget is exhausted. Return exactly one planner JSON object now: action=test, action=debug only when the brief says the debugger is available, or action=stop. Do not call tools.",
+			Prompt:   "The planner budget is exhausted. Return exactly one planner JSON object now: action=test or action=stop. Do not call tools.",
 			MaxTurns: 2, DisabledTools: readOnlyToolNames(),
 		}
 	case roleEditor:
 		return &harness.Settlement{
-			Prompt:   "The editor budget is exhausted. Apply the remaining edit with EditSource now and call DetectionCycle exactly once. If you cannot, return the result JSON. Do not read more files.",
+			Prompt:   "The editor budget is exhausted. Apply the remaining edit with EditSource now and call " + toolRoundEvaluate + " exactly once. If you cannot, return the result JSON. Do not read more files.",
 			MaxTurns: 2, DisabledTools: readOnlyToolNames(),
 		}
 	case roleDebugger:
 		return &harness.Settlement{
 			Prompt:   "The debugger budget is exhausted. Return exactly one debugger JSON object now with the cause, evidence, guest actions, and whether the agent is online.",
-			MaxTurns: 2, DisabledTools: []string{"GuestSSH", "AgentStatus", "RunModule", "CleanupAgent"},
+			MaxTurns: 2, DisabledTools: []string{toolGuestSSH, toolAgentStatus, toolRunModule, toolCleanupAgent},
 		}
 	}
 	return nil
@@ -293,10 +286,11 @@ func (e *evolver) recordWorkerUsage(role evolveRole, result workerResult) {
 // the guest. The editor and planner lose these at the settlement boundary.
 func readOnlyToolNames() []string {
 	return []string{
-		"SourceList", "SourceRead", "SourceSearch", "TelemetryQuery",
-		"InspectFeedback", "Payloads", "ComparePayloads", "GitHistory",
-		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList", "ElasticRuleSearch", "SignatureLocate", "SignatureDivide",
-		"AgentStatus",
+		toolSourceList, toolSourceRead, toolSourceSearch, toolTelemetryQuery,
+		toolInspectFeedback, toolPayloads, toolComparePayloads, toolGitHistory,
+		toolKnowledgeSearch, toolKnowledgeRead, toolKnowledgeStats, toolKnowledgeList,
+		toolElasticRule, toolSignatureLocate, toolSignatureDivide,
+		toolAgentStatus,
 	}
 }
 
@@ -309,7 +303,6 @@ func isInfrastructureFailure(err error) bool {
 	}
 	return errors.Is(err, errWorkerEmpty) ||
 		errors.Is(err, errSessionRestarts) ||
-		errors.Is(err, errCycleInfrastructure) ||
 		errors.Is(err, ErrSandboxUnreachable) ||
 		errors.Is(err, context.DeadlineExceeded)
 }

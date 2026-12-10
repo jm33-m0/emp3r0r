@@ -8,7 +8,6 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -272,21 +271,15 @@ func flagBool(cmd *cobra.Command, name string) bool {
 // wrapCAgentWithMalasada runs the installed malasada producer on a C agent
 // shared object. The builder owns the agent; the producer owns the PIC wrapper.
 func wrapCAgentWithMalasada(soPath string) (string, error) {
-	dirs := detection.DefaultLinuxProducerDirs()
-	dir := strings.TrimSpace(dirs["malasada"])
+	producer, dir := detection.SoleProducer("linux")
 	if dir == "" {
-		return "", fmt.Errorf("the malasada producer is not installed")
+		return "", fmt.Errorf("no Linux shellcode producer is installed")
 	}
 	output := strings.TrimSuffix(soPath, ".so") + ".bin"
-	buildLog, err := modules.BuildLocalModuleAt(dir, "malasada", map[string]string{
-		"input": soPath, "output": output, "call-export": "main", "compress": "on",
-	})
+	artifact, buildLog, err := detection.WrapWithProducer(
+		map[string]string{producer: dir}, producer, soPath, output, nil)
 	if err != nil {
-		return "", fmt.Errorf("malasada build: %w\n%s", err, lastLogLines(buildLog, 20))
+		return "", fmt.Errorf("%s build: %w\n%s", producer, err, lastLogLines(buildLog, 20))
 	}
-	payloads := detection.ParseGeneratedPayloads(buildLog)
-	if len(payloads) == 0 {
-		return "", fmt.Errorf("malasada did not report a generated payload")
-	}
-	return payloads[len(payloads)-1].Path, nil
+	return artifact, nil
 }

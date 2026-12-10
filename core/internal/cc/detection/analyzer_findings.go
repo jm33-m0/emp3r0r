@@ -578,6 +578,9 @@ type elasticInt int64
 func (value *elasticInt) UnmarshalJSON(data []byte) error {
 	text := strings.TrimSpace(strings.Trim(string(data), `"`))
 	if parsed, err := strconv.ParseInt(text, 10, 64); err == nil {
+		if parsed < 0 {
+			parsed = 0
+		}
 		*value = elasticInt(parsed)
 		return nil
 	}

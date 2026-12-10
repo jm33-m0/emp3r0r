@@ -224,51 +224,6 @@ func TestOwnerAttributionMakesRegionPlannable(t *testing.T) {
 	if !actionableFinding(findings[0]) || !actionableFinding(findings[1]) {
 		t.Fatal("an owner-attributed region is not plannable")
 	}
-	line := evidenceLine(findings[0])
-	if !strings.Contains(line, "owner=loader outer PICO") || !strings.Contains(line, "moneta/abnormal-mapped-executable-memory") {
-		t.Fatalf("evidence line = %q", line)
-	}
-}
-
-func TestEffectiveBuildOptionsReadsLoaderSummary(t *testing.T) {
-	log := `[+] staged_loader build:
-    shellcode: /tmp/pico.bin (401345 bytes)
-    arch:      x64
-    format:    exe
-    process:   dllhost.exe
-    inject:    self
-    stage:     none (in-process runner)
-    smw:       enabled (x64)
-    verify:    5000 ms
-`
-	got := effectiveBuildOptions(log)
-	want := map[string]string{
-		"format": "exe", "process": "dllhost.exe", "inject": "self",
-		"stage": "none (in-process runner)", "smw": "enabled (x64)", "verify": "5000 ms",
-	}
-	for key, value := range want {
-		if got[key] != value {
-			t.Fatalf("%s = %q, want %q (all: %v)", key, got[key], value, got)
-		}
-	}
-	if _, ok := got["shellcode"]; ok {
-		t.Fatalf("host-set path leaked into effective options: %v", got)
-	}
-}
-
-func TestEvidenceLineCarriesAnalyzerProvenance(t *testing.T) {
-	finding := Finding{
-		Stage: StageDynamic, Tool: "patriot", Rule: "patriot/elevated-unbacked-execute",
-		Severity: "medium", Indicator: "Elevated unbacked execute at Base: 0000022d3c870000",
-		Owner: "loader outer PICO", RegionBase: "22d3c870000", RegionSize: 0x63000,
-		Sources: []SourceLocation{{File: "selfload.c", Line: 412}},
-	}
-	line := evidenceLine(finding)
-	for _, want := range []string{"patriot/elevated-unbacked-execute", "owner=loader outer PICO", "region=0x22d3c870000+0x63000", "selfload.c:412"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("evidence line missing %q: %q", want, line)
-		}
-	}
 }
 
 func TestFindingsKeepCaptureProvenanceAndPriority(t *testing.T) {

@@ -1,0 +1,241 @@
+package detection
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+// roundLoopID is the loop scope of retained round state. Attempts share the
+// base loop, so a resumed attempt keeps the champion and its history.
+func (e *evolver) roundLoopID() string {
+	if id := strings.TrimSpace(e.baseLoopID); id != "" {
+		return id
+	}
+	return e.cfg.LoopID
+}
+
+// roundEngine wires the round engine to this evolver's build and detonation.
+// The engine owns composition and the gate; the evolver only knows how to turn
+// a composed tree into an artifact and how to detonate one.
+func (e *evolver) roundEngine(round int) (*roundEngine, error) {
+	if e.git == nil {
+		return nil, fmt.Errorf("rounds need source versioning; the loop was started without it")
+	}
+	if e.roots == nil {
+		return nil, fmt.Errorf("rounds need the module source root")
+	}
+	root, err := e.roots.pick(e.cfg.Module)
+	if err != nil {
+		return nil, err
+	}
+	return &roundEngine{
+		loopID:                 e.roundLoopID(),
+		round:                  round,
+		rec:                    e.git,
+		root:                   root,
+		store:                  e.db,
+		storeRoot:              e.cfg.StoreRoot,
+		replicates:             DefaultReplicates,
+		requireUsableExecution: e.dynamicEnabled(),
+		build:                  e.buildRoundCandidate,
+		detonate:               e.detonateRoundCandidate,
+		prepare:                e.prepareRoundCandidate,
+	}, nil
+}
+
+// prepareRoundCandidate gives the next detonation a fresh agent identity. The
+// C2 pins the first key per UUID, so a beacon must never run twice under the
+// same UUID; every candidate replicate gets its own build.
+func (e *evolver) prepareRoundCandidate(ctx context.Context) (CandidateIdentity, error) {
+	if err := e.ensureFreshAgent(ctx); err != nil {
+		return CandidateIdentity{}, err
+	}
+	e.payloadSeenOnline.Store(false)
+	return CandidateIdentity{
+		AgentUUID:    strings.TrimSpace(e.expectedAgentUUID),
+		ShellcodeSHA: fileSHA256(e.activeShellcode()),
+	}, nil
+}
+
+// buildRoundCandidate builds one composed candidate by swapping its source
+// into the live module tree for the duration of the build. The live tree is
+// restored from the champion afterwards, so the editor's next round always
+// starts from the retained source.
+func (e *evolver) buildRoundCandidate(ctx context.Context, candidate Candidate, dir string) (string, error) {
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil {
+		return "", err
+	}
+	if !ok || strings.TrimSpace(champion.CommitSHA) == "" {
+		return "", fmt.Errorf("build candidate %s: no champion commit to restore after the build", candidate.Name)
+	}
+	backup := loopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "live-backup")
+	if err := snapshotSourceFiles(e.cfg.ModuleDir, backup); err != nil {
+		return "", err
+	}
+	defer func() {
+		if restoreErr := replaceSourceFiles(backup, e.cfg.ModuleDir); restoreErr != nil {
+			e.logClass(logging.ClassError, "restore live source after candidate build: %v", restoreErr)
+		}
+	}()
+	if err := replaceSourceFiles(dir, e.cfg.ModuleDir); err != nil {
+		return "", err
+	}
+	flags := e.payloadBuildFlagsFor(e.activeShellcode(), e.iteration()+1, filepath.Base(filepath.Dir(dir)))
+	build := e.cfg.Build
+	if build == nil {
+		build = func(moduleDir string, values map[string]string) (string, error) {
+			return modules.BuildLocalModuleAt(moduleDir, e.cfg.Module, values)
+		}
+	}
+	buildLog, buildErr := build(e.cfg.ModuleDir, flags)
+	if len(buildLog) > maxEvolveBuildLog {
+		buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
+	}
+	e.logClass(logging.ClassBuild, "candidate %s:\n%s", candidate.Name, buildLog)
+	if buildErr != nil {
+		return "", fmt.Errorf("build candidate %s: %w\n%s", candidate.Name, buildErr,
+			clipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 6000))
+	}
+	payloads := ParseGeneratedPayloads(buildLog)
+	if len(payloads) == 0 {
+		return "", fmt.Errorf("candidate %s: build did not report a generated payload", candidate.Name)
+	}
+	artifact, err := InspectArtifact(payloads[len(payloads)-1].Path)
+	if err != nil {
+		return "", err
+	}
+	if err := ensurePayloadPreserved(e.activeShellcode(), artifact); err != nil {
+		return "", err
+	}
+	if err := e.loop.Store.RecordArtifact(e.cfg.Module, artifact); err != nil {
+		return "", err
+	}
+	if artifact.Kind == "pe" {
+		validation, err := ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
+		if err != nil {
+			return "", fmt.Errorf("candidate %s: validate PE: %w", candidate.Name, err)
+		}
+		if validation.Fatal() {
+			return "", fmt.Errorf("candidate %s: PE preflight failed:\n%s", candidate.Name, validation.String())
+		}
+	}
+	return artifact.Path, nil
+}
+
+// detonateRoundCandidate detonates one candidate artifact and reports the
+// endpoint score, the execution verdict, and whether it added a detection high.
+func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate Candidate, artifactPath string) (CandidateEvaluation, error) {
+	artifact, err := InspectArtifact(artifactPath)
+	if err != nil {
+		return CandidateEvaluation{}, err
+	}
+	observation, err := e.observeArtifact(ctx, artifact, e.iteration()+1,
+		hypothesis{Mechanism: "round", Technique: candidate.Name, Note: candidate.Name},
+		PEValidation{}, e.activeShellcode())
+	if err != nil {
+		return CandidateEvaluation{}, err
+	}
+	evaluation := CandidateEvaluation{
+		Artifact:  artifactPath,
+		TracePK:   observation.TraceID,
+		Execution: observation.Execution,
+		Blocked:   observation.Execution == executionBlocked,
+		Verified:  observation.Execution == executionVerified,
+	}
+	if run := observation.Run.Telemetry; run != nil {
+		evaluation.PayloadKey = run.PayloadKey
+	}
+	counts := countFindings(observation.Feedback.Findings)
+	evaluation.DetectionHigh = observation.EDRDetected || counts.DetectionHigh > 0
+	evaluation.Findings = topFindingLines(observation.Feedback.Findings, 8)
+	if model, score, threshold := edrMalwareVerdict(observation.Run.Stages); score > 0 {
+		evaluation.Model = model
+		evaluation.Score = score
+		evaluation.Threshold = threshold
+	}
+	return evaluation, nil
+}
+
+// restoreLiveChampion makes the live module tree equal to the champion commit,
+// so the next round edits the retained source rather than a rejected candidate.
+func (e *evolver) restoreLiveChampion(ctx context.Context) error {
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil {
+		return err
+	}
+	if !ok || strings.TrimSpace(champion.CommitSHA) == "" {
+		return fmt.Errorf("restore live champion: no champion commit is recorded")
+	}
+	if e.roots == nil {
+		return fmt.Errorf("restore live champion: no module source root is configured")
+	}
+	root, err := e.roots.pick(e.cfg.Module)
+	if err != nil {
+		return err
+	}
+	dir := loopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "champion-live", root.Name)
+	if err := e.git.MaterializeCommit(ctx, root, champion.CommitSHA, dir); err != nil {
+		return err
+	}
+	return replaceSourceFiles(dir, e.cfg.ModuleDir)
+}
+
+// snapshotSourceFiles copies the source files of src into dst, replacing dst.
+func snapshotSourceFiles(src, dst string) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return fmt.Errorf("reset snapshot %s: %w", dst, err)
+	}
+	return replaceSourceFiles(src, dst)
+}
+
+// replaceSourceFiles makes dst's source files equal to src's, leaving files
+// walkSourceFiles does not consider source untouched.
+func replaceSourceFiles(src, dst string) error {
+	var stale []string
+	if err := walkSourceFiles(dst, func(rel, _ string) error {
+		stale = append(stale, rel)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("list %s: %w", dst, err)
+	}
+	for _, rel := range stale {
+		if err := os.Remove(filepath.Join(dst, filepath.FromSlash(rel))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale %s: %w", rel, err)
+		}
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	return walkSourceFiles(src, func(rel, path string) error {
+		return copySourceFile(path, filepath.Join(dst, filepath.FromSlash(rel)))
+	})
+}
+
+func copySourceFile(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	body, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, body, info.Mode().Perm())
+}
+
+// ensureChampion resolves the retained commit, recording HEAD as the champion
+// on a fresh loop. Trait extraction needs the base commit before a round runs.
+func (e *evolver) ensureChampion(ctx context.Context, engine *roundEngine) (ChampionState, error) {
+	return engine.ensureChampion(ctx, ChampionState{LoopID: e.roundLoopID()})
+}

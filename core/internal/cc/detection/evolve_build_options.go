@@ -26,6 +26,12 @@ import (
 const (
 	buildOptionOutput = "output"
 	buildOptionArch   = "arch"
+
+	// artifactNameLimit keeps a built artifact's basename under the length
+	// RedEdr's driver and the sandbox accept. LitterBox prefixes a 32-character
+	// digest to every upload, so a longer basename pushes the guest-side name
+	// toward the 128-wide-character target limit.
+	artifactNameLimit = 32
 )
 
 // optionView is one declared build option and its effective value.
@@ -102,12 +108,25 @@ func (e *evolver) payloadBuildFlags(shellcode string, iteration int) map[string]
 	}
 	flags["shellcode"] = shellcode
 	flags["arch"] = "x64"
-	if e.cfg.StoreRoot != "" && strings.EqualFold(e.cfg.Module, "loader_windows") {
+	if e.cfg.StoreRoot != "" && e.moduleHasOption(buildOptionOutput) {
 		format := flags["format"]
 		if strings.TrimSpace(format) == "" {
 			format = e.cfg.Format
 		}
 		flags[buildOptionOutput] = e.detonationArtifactPath(iteration, format)
+	}
+	return flags
+}
+
+// payloadBuildFlagsFor layers the model-chosen options over the host-owned
+// values and names the output after the build's source, so two candidates in
+// one round never share a file. Round builds must use it: candidate 1's
+// artifact was overwritten by candidate 2, and both uploads were recorded
+// under the same SHA.
+func (e *evolver) payloadBuildFlagsFor(shellcode string, iteration int, sourceID string) map[string]string {
+	flags := e.payloadBuildFlags(shellcode, iteration)
+	if _, ok := flags[buildOptionOutput]; ok && strings.TrimSpace(sourceID) != "" {
+		flags[buildOptionOutput] = e.detonationArtifactPathFor(iteration, flags["format"], sourceID)
 	}
 	return flags
 }
@@ -120,6 +139,10 @@ func (e *evolver) payloadBuildFlags(shellcode string, iteration int) map[string]
 // default name silently disables kernel and hook telemetry for the baseline
 // only. The loop supplies a short, per-cycle name instead.
 func (e *evolver) detonationArtifactPath(iteration int, format string) string {
+	return e.detonationArtifactPathFor(iteration, format, "")
+}
+
+func (e *evolver) detonationArtifactPathFor(iteration int, format, sourceID string) string {
 	ext := ".exe"
 	if strings.EqualFold(strings.TrimSpace(format), "dll") {
 		ext = ".dll"
@@ -130,7 +153,24 @@ func (e *evolver) detonationArtifactPath(iteration int, format string) string {
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", e.cfg.LoopID, e.attempt)))
 	dir := filepath.Join(root, "artifacts", sanitizeName(e.cfg.Module))
-	return filepath.Join(dir, fmt.Sprintf("sc-%s-%d%s", hex.EncodeToString(sum[:3]), iteration, ext))
+	name := fmt.Sprintf("sc-%s-%d", hex.EncodeToString(sum[:3]), iteration)
+	if id := sanitizeName(strings.TrimSpace(sourceID)); id != "" && id != "module" {
+		// The token is the candidate's own worktree, so two builds in one
+		// round never share a file.
+		if room := artifactNameLimit - len(name) - len(ext) - 1; room > 0 {
+			if len(id) > room {
+				// Clipping a long identity to a prefix would let two
+				// candidates collide again; hash it instead.
+				source := sha256.Sum256([]byte(id))
+				id = hex.EncodeToString(source[:4])
+				if len(id) > room {
+					id = id[:room]
+				}
+			}
+			name += "-" + id
+		}
+	}
+	return filepath.Join(dir, name+ext)
 }
 
 func (e *evolver) buildOptionsSnapshot() map[string]string {
@@ -356,25 +396,25 @@ func clipOptionText(text string, limit int) string {
 }
 
 // buildOptionsTool exposes and changes the build options for the payload
-// module and the configured producers. A change here is a design change: it is
-// recorded in the cycle summary, counted as a change by DetectionCycle, and
-// restored with the last executing payload.
+// module and the configured producers. A build-option change applies to the
+// next round's candidate builds; it is not a trait, so a round cannot compose
+// or score it, and the round restores the previous options when it ends.
 func (e *evolver) buildOptionsTool() tool.CoreTool {
 	description := "List or change build options for the next build. Options are the parameters declared in the module's config.json; " +
-		"unknown names, invalid choices, and host-filled values are rejected. loader_windows options change the host container, " +
-		"injection path, sacrificial process, and call-stack spoofing; producer options change the wrapper, for example Crystal Palace " +
+		"unknown names, invalid choices, and host-filled values are rejected. Module options change the host container, " +
+		"injection path, sacrificial process, or call-stack spoofing; producer options change the wrapper, for example Crystal Palace " +
 		"link options. Call with no options to list effective values and choices. `reset` removes an override so the module's own " +
-		"default applies. A build-option change is a valid change for DetectionCycle and is recorded and restored per cycle."
+		"default applies. Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
 	moduleDescription := "Writable source root: the payload module (default), donut, or crystal_pack."
 	if e.platform() == platformLinux {
 		description = "List or change stager_linux build options. The module's config.json declares transport, unpacker, sleep mask, " +
 			"dynload mode, hash style, ECH, and supervision. format and agent-pic are host-owned: PenguinBox executes an ELF and the host " +
 			"embeds the generated C agent PIC. Call with no options to list effective values and choices; `reset` restores one default. " +
-			"A build-option change is a valid change for DetectionCycle and is recorded and restored per cycle."
+			"Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
 		moduleDescription = "Writable source root: the payload module (default) or malasada."
 	}
 	return tool.Build(tool.Spec{
-		Name:        "BuildOptions",
+		Name:        toolBuildOptions,
 		Description: description,
 		Prompt:      "List or change build options.",
 		Schema: map[string]any{
@@ -513,10 +553,10 @@ func (e *evolver) buildOptionsTool() tool.CoreTool {
 				views = append(views, view)
 			}
 
-			message := "these are the build options the next DetectionCycle uses"
+			message := "these are the build options the next round's candidates use"
 			if changed {
 				e.logClass(logging.ClassEdit, "build options %s: %s", moduleName, formatBuildOptions(current))
-				message = "build options applied; the next DetectionCycle uses them, and an execution-gate restore returns to the last executing values"
+				message = "build options applied; the next round's candidates use them, and the round restores the previous values when it ends"
 			}
 			out := map[string]any{
 				"module":       moduleName,

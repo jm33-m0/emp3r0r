@@ -36,7 +36,7 @@ func (e *evolver) persistPartial() {
 	answer["loop_id"] = e.cfg.LoopID
 	answer["base_loop_id"] = e.baseLoopID
 	answer["attempt"] = e.attempt
-	answer["global_cycles"] = e.usedCycles()
+	answer["global_cycles"] = e.usedRounds()
 	answer["cycles"] = e.cycles
 	answer["token_usage"] = e.usage.snapshot(e.cfg.Pricing)
 	if e.sourceTreeHash != "" {
@@ -55,12 +55,16 @@ func (e *evolver) persistPartial() {
 		return
 	}
 	edits, _ := e.db.LoopEdits(ctx, e.cfg.LoopID)
-	report := RenderLoopReport(answer, e.cycles, edits)
+	report := RenderLoopReport(answer, e.cycles, edits) + e.roundsReport(ctx)
 	reportPath, reportErr := writeLoopReport(e.cfg.StoreRoot, e.cfg.LoopID, report)
 	if reportErr == nil {
 		e.logClass(logging.ClassWarning, "partial report saved: %s", reportPath)
 	}
-	if summaryPath, summaryErr := writeLoopSummary(e.cfg.StoreRoot, e.cfg.LoopID, RenderLoopSummary(answer, e.cycles, edits)); summaryErr == nil {
+	summary := RenderLoopSummary(answer, e.cycles, edits)
+	if line := e.roundSummaryLine(ctx); line != "" {
+		summary += "\n" + line
+	}
+	if summaryPath, summaryErr := writeLoopSummary(e.cfg.StoreRoot, e.cfg.LoopID, summary); summaryErr == nil {
 		e.logClass(logging.ClassWarning, "partial executive summary saved: %s", summaryPath)
 	}
 	if _, err := e.db.db.ExecContext(ctx, `

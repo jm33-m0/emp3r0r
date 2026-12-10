@@ -224,11 +224,6 @@ func (s *Store) KnownArtifact(module, path string) (Artifact, bool) {
 			return artifact, true
 		}
 	}
-	for _, artifact := range s.legacyArtifacts(module) {
-		if artifact.Path == path {
-			return artifact, true
-		}
-	}
 	return Artifact{}, false
 }
 
@@ -264,24 +259,7 @@ func (s *Store) LatestArtifact(module string) (Artifact, bool) {
 			}
 		}
 	}
-	known := s.legacyArtifacts(module)
-	if len(known) == 0 {
-		return Artifact{}, false
-	}
-	return known[len(known)-1], true
-}
-
-func (s *Store) legacyArtifacts(module string) []Artifact {
-	path := filepath.Join(s.Root, "artifacts", sanitizeName(module)+".json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var artifacts []Artifact
-	if json.Unmarshal(data, &artifacts) != nil {
-		return nil
-	}
-	return artifacts
+	return Artifact{}, false
 }
 
 func artifactFile(path string) string {

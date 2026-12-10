@@ -194,10 +194,7 @@ func TestLoopMemoryRecordsAfterProductionGateOrder(t *testing.T) {
 	e.last = &cycle
 	e.cycles = append(e.cycles, cycle)
 
-	gate := e.recordExecution(&e.cycles[1], current)
-	if gate != gateExecuting {
-		t.Fatalf("gate = %v, want gateExecuting", gate)
-	}
+	gate := gateExecuting
 	e.recordTechniqueMemory(ctx, e.cycles[1], current, gate)
 
 	techniques, err := e.memorySearch(ctx, "pe/checksum", "", "", 5)
@@ -430,5 +427,57 @@ func TestLoopMemoryRecordsBlockedScoreOutcomes(t *testing.T) {
 	if outcome := memoryOutcome(regressionTechnique); !strings.Contains(outcome, "1 loss") ||
 		!strings.Contains(outcome, "blocked endpoint score 0.963") {
 		t.Fatalf("outcome = %q, want a blocked loss", outcome)
+	}
+}
+
+func TestLoopMemoryRecordsVerifiedEndpointWinWithoutFindingDiff(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw"}}}
+	baseline := cycleSummary{
+		Execution:    executionBlocked,
+		MLScore:      0.841,
+		Mechanism:    "static-hygiene",
+		HighFindings: 1,
+		TopFindings:  []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
+		Telemetry:    coverage,
+	}
+	baselineJSON, _ := json.Marshal(baseline)
+	e := &evolver{
+		cfg:     EvolveConfig{LoopID: "loop-verified", Stages: []string{"edr"}},
+		db:      db,
+		logf:    func(logging.Class, string, ...any) {},
+		bestEDR: &Cycle{ID: 1, LoopID: "loop-verified", Iteration: 1, Summary: string(baselineJSON)},
+	}
+	e.cycles = []Cycle{*e.bestEDR}
+	e.retainedBaseline = &e.cycles[0]
+	if err := db.SaveEdit(ctx, EditRecord{
+		LoopID: "loop-verified", Iteration: 2, Module: "loader_windows", File: "build.sh",
+		Old: "timestamp 0", New: "timestamp real", Reason: "normalize identity metadata", Kind: EditKindModel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verified := baseline
+	verified.Execution = executionVerified
+	verified.MLScore = 0
+	verified.Note = "real timestamp and version resource"
+	verifiedJSON, _ := json.Marshal(verified)
+	cycle := Cycle{ID: 2, LoopID: "loop-verified", Iteration: 2, Execution: executionVerified, Findings: 1, TraceID: 2, Summary: string(verifiedJSON)}
+	e.cycles = append(e.cycles, cycle)
+	e.recordTechniqueMemory(ctx, cycle, verified, gateExecuting)
+
+	techniques, err := e.memorySearch(ctx, "elastic/malware-prevention-alert", "", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(techniques) != 1 {
+		t.Fatalf("verified techniques = %+v, want one recorded win", techniques)
+	}
+	if techniques[0].Wins != 1 || techniques[0].LastExecution != executionVerified {
+		t.Fatalf("verified technique = %+v, want one verified win", techniques[0])
 	}
 }

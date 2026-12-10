@@ -308,7 +308,7 @@ func collectSourceFiles(dir string) ([]string, error) {
 // accepts only a versioned root, a row limit, and an object name.
 func (e *evolver) gitHistoryTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "GitHistory",
+		Name: toolGitHistory,
 		Description: "Read the loop's source-versioning record. Without commit, return the most recent commit messages " +
 			"and changed files for a versioned root. With commit, return that commit's message and file stats. Use it " +
 			"to see what earlier cycles actually changed when the SQLite edit summary is not enough.",

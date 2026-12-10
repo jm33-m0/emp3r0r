@@ -35,7 +35,7 @@ type signatureChunk struct {
 // it locates a static signature when no cached YARA rule matches.
 func (e *evolver) signatureDivideTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SignatureDivide",
+		Name: toolSignatureDivide,
 		Description: "Split the current payload into equal parts and run the sandbox static analyzers on each part. " +
 			"Use it when no cached YARA rule matches but a static signature is still suspected: the flagged part " +
 			"localizes an unknown signature. Narrow offset/length and parts to bisect. This is static evidence; " +

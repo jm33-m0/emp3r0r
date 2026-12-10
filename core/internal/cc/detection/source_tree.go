@@ -25,7 +25,7 @@ const (
 // thousands of dependency files and no help at all.
 func sourceTreeTool(trees *sourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SourceTree",
+		Name: toolSourceTree,
 		Description: "List one source directory as a bounded tree. Defaults to the payload module root, depth 2, and 200 entries. " +
 			"Dependency directories (vendor, node_modules, .git) are hidden unless include_vendor is true. " +
 			"Use path to descend and depth to control recursion; SourceRead reads a file and SourceSearch searches contents.",

@@ -70,7 +70,7 @@ func TestKnowledgeSyncArgsUsesResolvedCachePath(t *testing.T) {
 }
 
 func TestChooseShellcodeProducerPrefersCrystalPackForAuto(t *testing.T) {
-	donutDir := t.TempDir()
+	donutDir := donutFixture(t)
 	crystalDir := crystalPackFixture(t)
 	producers := map[string]string{
 		"crystal_pack": crystalDir,
@@ -92,7 +92,7 @@ func TestChooseShellcodeProducerUsesCrystalPalaceWhenDonutIsMissing(t *testing.T
 }
 
 func TestChooseShellcodeProducerFallsBackWhenCrystalPalaceIsMissing(t *testing.T) {
-	donutDir := t.TempDir()
+	donutDir := donutFixture(t)
 	producers := map[string]string{"donut": donutDir}
 	producer, gotDir, agentType := chooseShellcodeProducer(producers, "auto")
 	if producer != "donut" || gotDir != donutDir || agentType != builder.PayloadTypeWindowsDLL {
@@ -102,7 +102,7 @@ func TestChooseShellcodeProducerFallsBackWhenCrystalPalaceIsMissing(t *testing.T
 
 func TestChooseShellcodeProducerHonorsExplicitAgentType(t *testing.T) {
 	crystalDir := crystalPackFixture(t)
-	donutDir := t.TempDir()
+	donutDir := donutFixture(t)
 	producers := map[string]string{
 		"crystal_pack": crystalDir,
 		"donut":        donutDir,
@@ -122,6 +122,16 @@ func TestChooseShellcodeProducerRejectsNoProducer(t *testing.T) {
 	if producer != "" {
 		t.Fatalf("producer = %q, want none", producer)
 	}
+}
+
+func donutFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	manifest := `{"name":"donut","is_local":true,"producer":true,"beacon_kinds":["exe","dll","bin"]}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func crystalPackFixture(t *testing.T) string {
@@ -145,13 +155,20 @@ func crystalPackFixture(t *testing.T) string {
 	if err := os.WriteFile(libtcg, []byte("zip"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	java := filepath.Join(dir, "java")
-	if err := os.WriteFile(java, []byte("#!/bin/sh\n"), 0o700); err != nil {
+	for _, tool := range []string{"java", "nasm"} {
+		path := filepath.Join(dir, tool)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("JAVA", filepath.Join(dir, "java"))
+	t.Setenv("CC_64", "sh -c")
+	t.Setenv("NASM", filepath.Join(dir, "nasm"))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	manifest := `{"name":"crystal_pack","is_local":true,"producer":true,"beacon_kinds":["dll"],"requires_files":["crystalpalace/crystalpalace.jar","postex-loader/loader.spec","libtcg.x64.zip"],"requires_tools":["java","nasm"]}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("JAVA", java)
-	t.Setenv("CC_64", "sh -c")
-	t.Setenv("NASM", "/bin/sh")
 	return dir
 }
 

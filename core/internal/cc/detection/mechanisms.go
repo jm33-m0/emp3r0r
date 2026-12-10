@@ -113,7 +113,7 @@ var mechanismSpecs = map[string]mechanismSpec{
 			"Use BuildOptions to list and set the loader's format, inject, process, process-args, smw, or verify-ms; the host fills shellcode, output, and arch.",
 			"A changed inject value changes the loading path: self is self-load, apc is remote-apc, ct is remote-thread. Label the resulting path when that is the hypothesis.",
 			"Use build-flags for a non-path option such as format, process, or smw; do not label a source redesign as a build option change.",
-			"One build option per cycle unless the options are one combined design, and state the option values in the prediction.",
+			"One build option per round unless the options are one combined design, and state the option values in the prediction.",
 		},
 		Signals:      []string{"build log options", "child process/thread/APC events", "ETW-TI call stack", "network/check-in"},
 		Verification: "the cycle summary records the new options and the expected agent checks in",
@@ -174,7 +174,7 @@ func mechanismNames() []string {
 }
 
 // mechanismAllowedOn is the single platform filter for the catalog, forced
-// plans, methodology, and DetectionCycle's schema.
+// plans, methodology, and RoundEvaluate's schema.
 func mechanismAllowedOn(platform, name string) bool {
 	if platform == platformLinux {
 		return linuxMechanism(name)
@@ -251,9 +251,8 @@ func mechanismCatalogBrief() string {
 }
 
 // mechanismCatalogBriefFor lists the mechanisms one platform can run and names
-// which of them host several independent techniques. The attempt budget is
-// counted per mechanism/technique, so a broad mechanism still needs a concrete
-// technique in the plan.
+// which of them host several independent techniques. A broad mechanism still
+// needs a concrete technique in the plan.
 func mechanismCatalogBriefFor(platform string) string {
 	var b strings.Builder
 	b.WriteString("Mechanism catalog (name a technique under broad mechanisms; read methodology/mechanism-<name> for limits):\n")

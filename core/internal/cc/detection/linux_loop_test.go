@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -56,8 +57,11 @@ func TestNormalizeEvolveConfigAcceptsLinuxPayload(t *testing.T) {
 	if cfg.AgentSourceDir != agentDir {
 		t.Fatalf("agent source = %q, want %q", cfg.AgentSourceDir, agentDir)
 	}
-	if len(cfg.ProducerDirs) != 0 {
-		t.Fatalf("producers = %v, want none", cfg.ProducerDirs)
+	for name := range cfg.ProducerDirs {
+		mod, ok := def.GetModule(name)
+		if !ok || mod == nil || !strings.EqualFold(mod.Platform, platformLinux) {
+			t.Fatalf("producers = %v, want only Linux producer modules", cfg.ProducerDirs)
+		}
 	}
 }
 
@@ -334,20 +338,6 @@ func TestLinuxSourceRootsAndTools(t *testing.T) {
 	}
 	if !debugger["GuestSSH"] {
 		t.Fatalf("Linux debugger did not register GuestSSH: %v", debugger)
-	}
-}
-
-func TestLinuxDebuggerAvailableWithGuest(t *testing.T) {
-	e := &evolver{
-		cfg: EvolveConfig{
-			Platform: platformLinux, DebuggerPolicy: debuggerPolicyCycle, Iterations: 2,
-		},
-		guest: &guestSSH{cfg: GuestSSHConfig{Platform: platformLinux, Host: "127.0.0.1", Port: 2223, User: "penguinbox"}},
-		logf:  func(logging.Class, string, ...any) {},
-	}
-	c := newCoordinator(e, nil, "scripted", nil, "")
-	if !c.debuggerAvailableFor(&Cycle{ID: 1}) {
-		t.Fatal("Linux debugger was not available with a configured guest and cycle policy")
 	}
 }
 

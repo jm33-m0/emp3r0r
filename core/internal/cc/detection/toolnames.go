@@ -1,0 +1,41 @@
+package detection
+
+// Tool names shared by registration, role gating, settlement, and result
+// messages. The names are also model-visible contract, so they are defined in
+// one place.
+const (
+	toolAgentStatus     = "AgentStatus"
+	toolBuildBeacon     = "BuildBeacon"
+	toolBuildLoader     = "BuildLoader"
+	toolBuildOptions    = "BuildOptions"
+	toolBuildShellcode  = "BuildShellcode"
+	toolCleanupAgent    = "CleanupAgent"
+	toolComparePayloads = "ComparePayloads"
+	toolEditSource      = "EditSource"
+	toolElasticRule     = "ElasticRuleSearch"
+	toolGitHistory      = "GitHistory"
+	toolGuestSSH        = "GuestSSH"
+	toolInspectFeedback = "InspectFeedback"
+	toolKnowledgeList   = "KnowledgeList"
+	toolKnowledgeRead   = "KnowledgeRead"
+	toolKnowledgeSearch = "KnowledgeSearch"
+	toolKnowledgeStats  = "KnowledgeStats"
+	toolLoopMemory      = "LoopMemory"
+	toolPayloads        = "Payloads"
+	toolPipeline        = "Pipeline"
+	toolRevertPayload   = "RevertToPayload"
+	toolRoundDecision   = "RoundDecision"
+	toolRoundEvaluate   = "RoundEvaluate"
+	toolRunModule       = "RunModule"
+	toolSignatureDivide = "SignatureDivide"
+	toolSignatureLocate = "SignatureLocate"
+	toolSourceDelete    = "SourceDelete"
+	toolSourceList      = "SourceList"
+	toolSourceMove      = "SourceMove"
+	toolSourceMultiEdit = "SourceMultiEdit"
+	toolSourceRead      = "SourceRead"
+	toolSourceSearch    = "SourceSearch"
+	toolSourceTree      = "SourceTree"
+	toolSourceWrite     = "SourceWrite"
+	toolTelemetryQuery  = "TelemetryQuery"
+)

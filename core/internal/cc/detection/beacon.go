@@ -42,7 +42,7 @@ type BeaconPlan struct {
 	SourceDir string
 }
 
-// AgentType is the legacy payload-type name used by builder and manifests.
+// AgentType is the builder payload-type name used by manifests.
 func (p BeaconPlan) AgentType() string {
 	payloadType, err := builder.BeaconPayloadType(p.Platform, p.Kind)
 	if err != nil {

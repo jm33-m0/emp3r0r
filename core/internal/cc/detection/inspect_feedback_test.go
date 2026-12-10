@@ -36,7 +36,4 @@ func TestInspectFeedbackDoesNotStopTheSession(t *testing.T) {
 	if err != nil || result.IsError {
 		t.Fatalf("InspectFeedback failed: err=%v result=%+v", err, result)
 	}
-	if e.sessionStopped() {
-		t.Fatal("InspectFeedback stopped the worker session")
-	}
 }

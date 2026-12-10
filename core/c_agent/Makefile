@@ -151,9 +151,9 @@ PLATFORM_LIBS =
 PLATFORM_LDFLAGS =
 # Link with the lld bundled in zig, not the cc driver: the driver always adds
 # /Brepro, which emits a .buildid section and a REPRO debug entry that no
-# release PE should carry. Timestamp 0 keeps the image reproducible.
-# -RELEASE also writes a valid header checksum; lld otherwise leaves the field
-# zero, which every static analyzer reports as an invalid checksum.
+# release PE should carry. The link pins the timestamp to 0 for a reproducible
+# intermediate; the pe_identity pass then writes the real build epoch, a
+# VERSIONINFO/asInvoker-manifest resource tree, and the final header checksum.
 WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
                   -STACK:1048576 -TIMESTAMP:0 -RELEASE -NOIMPLIB
 
@@ -376,6 +376,16 @@ TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV)
 
 BUILD = build
 
+# Shared PE identity writer: a real build epoch, a VERSIONINFO/asInvoker
+# manifest resource tree, and a checksum over the final image. The loader
+# module links the same source into its pack helper; this host tool applies it
+# to the Windows agent artifacts.
+PE_IDENTITY_DIR ?= src/pe_identity
+PE_IDENTITY ?= $(BUILD)/pe_identity
+
+$(PE_IDENTITY): $(PE_IDENTITY_DIR)/pe_identity.c $(PE_IDENTITY_DIR)/pe_identity.h | $(BUILD)
+	$(HOSTCC) -O2 -Wall -I$(PE_IDENTITY_DIR) -DPE_IDENTITY_CLI -o $@ $(PE_IDENTITY_DIR)/pe_identity.c
+
 .PHONY: all lib agent so dll test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
 
 all: lib
@@ -485,7 +495,7 @@ agent: $(BUILD)/agent
 
 ifeq ($(PLATFORM),windows)
 WINDOWS_AGENT_OBJ = $(BUILD)/windows-agent
-$(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
+$(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
 	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
@@ -499,6 +509,7 @@ $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	fi
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -SUBSYSTEM:CONSOLE -ENTRY:main \
 	  -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o $(EXTRA_LIBS) $(PLATFORM_LIBS)
+	$(PE_IDENTITY) $@
 else
 $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) $(AGENT_LDFLAGS) \
@@ -527,7 +538,7 @@ so:
 # of the agent, so the loader must call one on its own thread.
 dll: $(BUILD)/agent.dll
 
-$(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
+$(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
 	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
@@ -543,6 +554,7 @@ $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 	$(ZIG) lld-link $(WINDOWS_LDFLAGS) -DLL -SUBSYSTEM:WINDOWS \
 	  -ENTRY:DllMainCRTStartup -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o \
 	  $(EXTRA_LIBS) $(PLATFORM_LIBS)
+	$(PE_IDENTITY) $@
 else
 so: $(BUILD)/agent.so
 

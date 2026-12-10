@@ -33,8 +33,8 @@ const (
 func (e *evolver) buildShellcodeTool() tool.CoreTool {
 	description := "Run the configured shellcode producer on the active beacon artifact. " +
 		"The host supplies the input, output path, and arch from the pipeline; pass producer and its declared options only. " +
-		"The output becomes the shellcode every later DetectionCycle loads. " +
-		"Call BuildBeacon first when a dynamic cycle needs a fresh UUID; reusing a shellcode violates TOFU. " +
+		"The output becomes the shellcode later rounds load. " +
+		"Call BuildBeacon first when a dynamic round needs a fresh UUID; reusing a shellcode violates TOFU. " +
 		"Edit the producer module first (module=\"donut\") to change how the generator itself behaves; its build options, " +
 		"including Crystal Palace link options, are changed with options or the BuildOptions tool. " +
 		"Options persist for the active producer and survive agent rotation. " +
@@ -43,12 +43,12 @@ func (e *evolver) buildShellcodeTool() tool.CoreTool {
 	if e.platform() == platformLinux {
 		description = "Run the malasada producer on the active linux_so beacon. " +
 			"The host supplies the input, output path, and arch; pass producer and its declared options only. " +
-			"It writes a raw PIC blob that becomes the shellcode every later DetectionCycle embeds in stager_linux. " +
+			"It writes a raw PIC blob that becomes the shellcode later rounds embed in stager_linux. " +
 			"Call BuildBeacon first for a fresh UUID. Malasada source changes its ELF patching or stage0 behavior; options are call-export and compress."
 		producerDescription = "Producer module name: malasada."
 	}
 	return tool.Build(tool.Spec{
-		Name:        "BuildShellcode",
+		Name:        toolBuildShellcode,
 		Description: description,
 		Prompt:      "Build shellcode with a producer module.",
 		Schema: map[string]any{
@@ -83,9 +83,9 @@ func (e *evolver) buildShellcodeTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			message := "the next DetectionCycle builds the loader with this shellcode"
+			message := "the next round builds the loader with this shellcode"
 			if e.platform() == platformLinux {
-				message = "the next DetectionCycle embeds this PIC in stager_linux"
+				message = "the next round embeds this PIC in stager_linux"
 			}
 			out := map[string]any{
 				"producer":          e.activeProducer,
@@ -284,25 +284,60 @@ func producerArtifact(buildLog, want string) (Artifact, error) {
 // or silently produce a PICO that cannot execute, so the host rejects the
 // combination before the build.
 func producerInputKind(producer, path string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(producer)) {
-	case "crystal_pack":
-		if !isWindowsDLL(path) {
-			return "", fmt.Errorf("crystal_pack wraps only a Windows DLL; build the beacon with kind=dll")
-		}
-		return "dll", nil
-	case "malasada":
-		if !isELFSharedObject(path) {
-			return "", fmt.Errorf("malasada wraps only a Linux ELF shared object; build the beacon with kind=so")
-		}
-		return "so", nil
-	case "donut":
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".exe", ".dll", ".bin":
-			return "pe", nil
-		}
-		return "", fmt.Errorf("donut wraps only a Windows PE executable, DLL, or shellcode file")
+	// The producer's manifest decides which beacon kinds it accepts. The
+	// detection of the actual file kind is generic; only the declaration is
+	// per-module.
+	actual := beaconArtifactKind(path)
+	accepted := producerAcceptsKinds(producer)
+	if len(accepted) == 0 || actual == "" {
+		return actual, nil
 	}
-	return "", nil
+	for _, kind := range accepted {
+		if strings.EqualFold(strings.TrimSpace(kind), actual) {
+			return actual, nil
+		}
+	}
+	return "", fmt.Errorf("%s accepts beacon kinds %s; this artifact is %s",
+		producer, strings.Join(accepted, ", "), actual)
+}
+
+// beaconArtifactKind names the beacon kind a file holds by its content, not its
+// name.
+func beaconArtifactKind(path string) string {
+	if file, err := pe.Open(path); err == nil {
+		defer func() { _ = file.Close() }()
+		if file.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+			return "dll"
+		}
+		return "exe"
+	}
+	if file, err := elf.Open(path); err == nil {
+		defer func() { _ = file.Close() }()
+		if file.Type == elf.ET_DYN {
+			return "so"
+		}
+		return "elf"
+	}
+	return "bin"
+}
+
+// producerAcceptsKinds reads the beacon kinds a producer module declares in
+// its manifest. A producer without a declaration accepts any input.
+func producerAcceptsKinds(producer string) []string {
+	dir, ok := ProducerForName(producer)
+	if !ok {
+		return nil
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return nil
+	}
+	for _, mod := range configs {
+		if mod != nil && strings.EqualFold(mod.Name, producer) {
+			return mod.BeaconKinds
+		}
+	}
+	return nil
 }
 
 // ValidateProducerInput exposes the producer input contract to the operator
@@ -310,24 +345,6 @@ func producerInputKind(producer, path string) (string, error) {
 func ValidateProducerInput(producer, path string) error {
 	_, err := producerInputKind(producer, path)
 	return err
-}
-
-func isWindowsDLL(path string) bool {
-	file, err := pe.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	return file.Characteristics&pe.IMAGE_FILE_DLL != 0
-}
-
-func isELFSharedObject(path string) bool {
-	file, err := elf.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	return file.Type == elf.ET_DYN
 }
 
 // buildShellcodeWithProducer validates the producer options, runs the
@@ -415,7 +432,7 @@ func (e *evolver) saveShellcode(ctx context.Context, producer string, artifact A
 		if _, err := e.db.db.ExecContext(ctx, `
 			INSERT INTO loop_shellcodes(loop_id, iteration, producer, path, sha256, size, options, created_at)
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-			e.cfg.LoopID, e.iter+1, producer, artifact.Path, artifact.SHA256, artifact.Size,
+			e.cfg.LoopID, e.iteration()+1, producer, artifact.Path, artifact.SHA256, artifact.Size,
 			string(encoded), time.Now().UTC().UnixMilli()); err != nil {
 			return err
 		}
@@ -447,9 +464,9 @@ func lastLines(text string, n int) []string {
 // the selected one. It is the rollback path when a redesign regresses.
 func (e *evolver) revertPayloadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "RevertToPayload",
+		Name: toolRevertPayload,
 		Description: "Undo every recorded source edit made after the selected payload, restoring the source and producer " +
-			"state that produced it, including that payload's build and producer options. Use it after a cycle regresses before trying another hypothesis. Then call DetectionCycle.",
+			"state that produced it, including that payload's build and producer options. Use it after a round regresses before trying another hypothesis. Then plan the next round.",
 		Prompt: "Revert source edits to an earlier payload.",
 		Schema: map[string]any{
 			"type": "object",
@@ -472,12 +489,12 @@ func (e *evolver) revertPayloadTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			message := "source restored; call DetectionCycle to verify"
+			message := "source restored; the next round starts from it"
 			if optionsRestored {
 				if reverted == 0 {
-					message = "build options restored to the selected payload; call DetectionCycle to verify"
+					message = "build options restored to the selected payload; the next round starts from them"
 				} else {
-					message = "source and build options restored; call DetectionCycle to verify"
+					message = "source and build options restored; the next round starts from them"
 				}
 			}
 			data, _ := json.Marshal(map[string]any{
@@ -547,7 +564,7 @@ func (e *evolver) revertToPayload(ctx context.Context, payloadKey string) (int, 
 	if len(edits) > maxRevertEdits {
 		return 0, false, fmt.Errorf("more than %d edits were made after payload %q; revert in smaller steps", maxRevertEdits, payloadKey)
 	}
-	reverted, err := e.applyRevertEdits(ctx, edits, e.lastPayloadID(), payloadKey)
+	reverted, err := e.applyRevertEdits(ctx, edits, payloadKey)
 	if err != nil {
 		return 0, false, err
 	}
@@ -573,64 +590,6 @@ func (e *evolver) cycleSummaryForPayload(ctx context.Context, payloadKey string)
 	return nil, nil
 }
 
-// revertCycleEdits undoes only the edits linked to one failed payload. The
-// automatic execution gate uses this so a later failed cycle does not replay
-// the source edits that an earlier auto-revert already undid.
-func (e *evolver) revertCycleEdits(ctx context.Context, payloadID int64, label string) (int, error) {
-	if payloadID == 0 {
-		return 0, fmt.Errorf("failed payload id is required")
-	}
-	base, pattern := e.revertLoopFilter()
-	rows, err := e.db.db.QueryContext(ctx, `
-		SELECT id, COALESCE(module, ''), file, old, new, created FROM loop_edits
-		WHERE (loop_id = ? OR loop_id LIKE ?) AND next_payload_id = ? AND reverted = 0
-		ORDER BY id DESC LIMIT ?`, base, pattern, payloadID, maxRevertEdits+1)
-	if err != nil {
-		return 0, fmt.Errorf("read failed-cycle edits: %w", err)
-	}
-	edits, err := scanRevertEdits(rows)
-	if err != nil {
-		return 0, err
-	}
-	if len(edits) == 0 {
-		return 0, nil
-	}
-	if len(edits) > maxRevertEdits {
-		return 0, fmt.Errorf("more than %d edits produced payload %s; revert in smaller steps", maxRevertEdits, label)
-	}
-	return e.applyRevertEdits(ctx, edits, payloadID, label)
-}
-
-// revertPendingEdits undoes edits that never produced a payload, as happens
-// when a cycle fails to build. Those rows have no next_payload_id, so the
-// failed-cycle revert cannot find them. Only edits made after the known-good
-// payload are included; edits before the baseline are part of that baseline.
-func (e *evolver) revertPendingEdits(ctx context.Context, baseline int64, afterIteration int, label string) (int, error) {
-	if baseline == 0 {
-		return 0, fmt.Errorf("known-good payload id is required")
-	}
-	base, pattern := e.revertLoopFilter()
-	rows, err := e.db.db.QueryContext(ctx, `
-		SELECT id, COALESCE(module, ''), file, old, new, created FROM loop_edits
-		WHERE (loop_id = ? OR loop_id LIKE ?) AND payload_id IS NOT NULL AND payload_id >= ?
-			AND iteration > ? AND next_payload_id IS NULL AND reverted = 0 AND kind = ?
-		ORDER BY id DESC LIMIT ?`, base, pattern, baseline, afterIteration, EditKindModel, maxRevertEdits+1)
-	if err != nil {
-		return 0, fmt.Errorf("read pending edits: %w", err)
-	}
-	edits, err := scanRevertEdits(rows)
-	if err != nil {
-		return 0, err
-	}
-	if len(edits) == 0 {
-		return 0, nil
-	}
-	if len(edits) > maxRevertEdits {
-		return 0, fmt.Errorf("more than %d pending edits were made after payload %s; revert in smaller steps", maxRevertEdits, label)
-	}
-	return e.applyRevertEdits(ctx, edits, baseline, label)
-}
-
 func scanRevertEdits(rows *sql.Rows) ([]revertEdit, error) {
 	defer rows.Close()
 	var edits []revertEdit
@@ -646,14 +605,7 @@ func scanRevertEdits(rows *sql.Rows) ([]revertEdit, error) {
 	return edits, rows.Err()
 }
 
-func (e *evolver) lastPayloadID() int64 {
-	if e.last == nil {
-		return 0
-	}
-	return e.last.PayloadID
-}
-
-func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, payloadID int64, label string) (int, error) {
+func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, label string) (int, error) {
 	for _, item := range edits {
 		root, err := e.roots.pick(item.module)
 		if err != nil {
@@ -684,7 +636,7 @@ func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, payl
 			}
 		}
 		if err := e.db.SaveEdit(ctx, EditRecord{
-			LoopID: e.cfg.LoopID, Iteration: e.iter,
+			LoopID: e.cfg.LoopID, Iteration: e.iteration(),
 			Module: root.Name, File: item.file, Old: item.new, New: item.old,
 			Reason: "revert to payload " + label, Kind: EditKindRestore,
 		}); err != nil {
@@ -716,7 +668,7 @@ func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, payl
 
 func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "KnowledgeSearch",
+		Name: toolKnowledgeSearch,
 		Description: "Search the offline offensive-security reference cache (maldev, edrdev, redteam, amsi, " +
 			"staticanalysis, vulndrivers, crystalstardust, com, lsass, defender, mynotebook). Query with two or " +
 			"three concrete tokens: the mechanism plus the exact detector, API, event, or analyzer. Title and " +
@@ -748,8 +700,8 @@ func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 				return tool.Errorf("invalid arguments"), nil
 			}
 			hits := e.searchKnowledge(ctx, args.Query, args.Notebook, args.Limit)
-			if crystalPalaceQuery(args.Query) {
-				e.producerQueries.Store("crystal_pack", struct{}{})
+			if producer := e.producerForQuery(args.Query); producer != "" {
+				e.producerQueries.Store(producer, struct{}{})
 			}
 			if len(hits) == 0 {
 				return tool.Text("no cached document or methodology entry matched"), nil
@@ -765,7 +717,7 @@ func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 
 func (e *evolver) elasticRuleSearchTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "ElasticRuleSearch",
+		Name: toolElasticRule,
 		Description: "Search the offline cache of public Elastic detection and endpoint-protection rules: SIEM rules, " +
 			"Elastic Defend behavior prevention rules, YARA signatures, and ransomware artifacts. Use the EDR alert's rule_id, title, " +
 			"process, image, or API when an alert fires. The result gives the rule kind, name, severity, MITRE " +
@@ -823,7 +775,7 @@ func (e *evolver) elasticRuleSearchTool() tool.CoreTool {
 
 func (e *evolver) knowledgeReadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "KnowledgeRead",
+		Name: toolKnowledgeRead,
 		Description: "Read one cached document by document_ref from KnowledgeSearch. Start with summary. When the " +
 			"summary names the detector or API under test, read content for implementation and telemetry detail; " +
 			"content is cached only for documents synced with --content. If content is not cached, the summary is " +
@@ -874,7 +826,7 @@ func (e *evolver) knowledgeReadTool() tool.CoreTool {
 
 func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "KnowledgeStats",
+		Name: toolKnowledgeStats,
 		Description: "Return cache coverage by notebook: document counts, summaries, and full-content counts. " +
 			"Use it before searching when the right notebook or content coverage is unclear.",
 		Prompt:     "Check which notebooks and content are cached.",
@@ -900,7 +852,7 @@ func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 
 func (e *evolver) knowledgeListTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "KnowledgeList",
+		Name: toolKnowledgeList,
 		Description: "List cached document references, titles, URLs, and whether summary or content is available. " +
 			"Optionally filter by notebook. Use KnowledgeRead only on the selected documents.",
 		Prompt: "List cached documents when search terms are not yet clear.",

@@ -477,8 +477,11 @@ func compareElasticVersion(a, b string) int {
 		parts := strings.Split(v, ".")
 		out := make([]int, len(parts))
 		for i, part := range parts {
-			n, _ := strconv.Atoi(strings.TrimFunc(part, func(r rune) bool { return r < '0' || r > '9' }))
-			out[i] = n
+			digits := strings.TrimFunc(part, func(r rune) bool { return r < '0' || r > '9' })
+			n, err := strconv.Atoi(digits)
+			if err == nil {
+				out[i] = n
+			}
 		}
 		return out
 	}

@@ -17,7 +17,7 @@ import (
 // host can fill.
 func (e *evolver) pipelineTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        "Pipeline",
+		Name:        toolPipeline,
 		Description: "Report the resolved payload pipeline: the current run objective, configured stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the loader module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
 		Prompt:      "Show the resolved payload pipeline and the next call.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
@@ -48,15 +48,15 @@ func (e *evolver) pipelineTool() tool.CoreTool {
 			loader := map[string]any{
 				"module": e.cfg.Module, "editable": true, "carrier": e.cfg.Module,
 			}
-			next := map[string]any{"tool": "DetectionCycle", "reason": "the pipeline is ready; the cycle builds and detonates the carrier"}
+			next := map[string]any{"tool": toolRoundEvaluate, "reason": "the pipeline is ready; RoundEvaluate measures the round's candidates"}
 			switch {
 			case e.cfg.BuildAgent != nil && (strings.TrimSpace(e.agentArtifact) == "" || e.agentSourceDirty.Load()):
-				next = map[string]any{"tool": "BuildBeacon", "reason": "build the beacon from the editable source"}
+				next = map[string]any{"tool": toolBuildBeacon, "reason": "build the beacon from the editable source"}
 			case e.cfg.BuildAgent != nil && (strings.TrimSpace(shellcode) == "" || e.agentNeedsWrap.Load()):
-				next = map[string]any{"tool": "BuildShellcode", "reason": "wrap the active beacon"}
+				next = map[string]any{"tool": toolBuildShellcode, "reason": "wrap the active beacon"}
 			}
 			out := map[string]any{
-				"objective": e.runObjective(),
+				"objective": e.roundObjective(),
 				"stages":    e.cfg.Stages,
 				"platform":  e.platform(),
 				"beacon":    beacon,
@@ -91,12 +91,12 @@ func (e *evolver) editableStages() []string {
 }
 
 // buildLoaderTool rebuilds the loader with the active shellcode and returns the
-// carrier without detonating. DetectionCycle still performs the real build; this
+// carrier without detonating. RoundEvaluate builds and detonates the round's candidates; this
 // tool is the deterministic preview that catches a loader-side build failure.
 func (e *evolver) buildLoaderTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        "BuildLoader",
-		Description: "Rebuild the payload loader with the active shellcode and return the carrier artifact without detonating it. Use it to check a loader-side source or build-option change before DetectionCycle. The host fills shellcode, output, and arch; build options are set with BuildOptions.",
+		Name:        toolBuildLoader,
+		Description: "Rebuild the payload loader with the active shellcode and return the carrier artifact without detonating it. Use it to check a loader-side source or build-option change before RoundEvaluate. The host fills shellcode, output, and arch; build options are set with BuildOptions.",
 		Prompt:      "Build the loader with the active shellcode.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
@@ -116,7 +116,7 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 					return modules.BuildLocalModuleAt(dir, e.cfg.Module, values)
 				}
 			}
-			buildLog, err := build(e.cfg.ModuleDir, e.payloadBuildFlags(shellcode, e.iter+1))
+			buildLog, err := build(e.cfg.ModuleDir, e.payloadBuildFlags(shellcode, e.iteration()+1))
 			if len(buildLog) > maxEvolveBuildLog {
 				buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
 			}
@@ -132,14 +132,12 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("inspect carrier: %v", err)), nil
 			}
-			if strings.EqualFold(e.cfg.Module, "loader_windows") {
-				if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
-					return tool.Errorf(fmt.Sprintf("%v", err)), nil
-				}
+			if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
 			var peIssues []PEIssue
 			if artifact.Kind == "pe" {
-				validation, validateErr := ValidatePE(artifact.Path)
+				validation, validateErr := ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
 				if validateErr != nil {
 					return tool.Errorf(fmt.Sprintf("validate PE: %v", validateErr)), nil
 				}
@@ -154,8 +152,8 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 				"sha256":   artifact.SHA256,
 				"size":     artifact.Size,
 				"runnable": true,
-				"message":  "the loader is built; call DetectionCycle to detonate this carrier",
-				"next":     map[string]any{"tool": "DetectionCycle", "reason": "detonate the carrier"},
+				"message":  "the loader is built; RoundEvaluate measures the round's candidates",
+				"next":     map[string]any{"tool": toolRoundEvaluate, "reason": "measure the round's candidates"},
 			}
 			if len(peIssues) > 0 {
 				out["pe_issues"] = peIssues

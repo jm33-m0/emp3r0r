@@ -68,7 +68,7 @@ type yaraRuleHit struct {
 // signature candidate, not proof that the endpoint ML classifier fired.
 func (e *evolver) signatureLocateTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: "SignatureLocate",
+		Name: toolSignatureLocate,
 		Description: "Scan the current payload against cached Elastic YARA rules and report matching string offsets. " +
 			"Use ElasticRuleSearch first to find the rule kind/yara; pass its rule_id here. Use offset/length to divide " +
 			"the sample and localize a hit. YARA matches are static signature candidates; they do not prove the " +
@@ -152,9 +152,11 @@ func (e *evolver) signatureLocateTool() tool.CoreTool {
 }
 
 func (e *evolver) signatureArtifact(ctx context.Context) (string, error) {
-	iteration := e.iter
-	if iteration == 0 && e.last != nil {
-		iteration = e.last.Iteration
+	iteration := e.iteration()
+	if iteration == 0 {
+		if cycles := e.recentCycles(1); len(cycles) > 0 {
+			iteration = cycles[0].Iteration
+		}
 	}
 	record, ok, err := e.db.BuildForIteration(ctx, e.cfg.LoopID, iteration)
 	if err != nil {
@@ -286,8 +288,8 @@ func scanYARARule(rule ElasticRuleHit, patterns []yaraPattern, condition string,
 	case strings.Contains(lower, "any of them"):
 		hit.Matched = hit.PatternMatched > 0
 	case yaraCountOfThem.MatchString(condition):
-		count, _ := strconv.Atoi(yaraCountOfThem.FindStringSubmatch(condition)[1])
-		hit.Matched = hit.PatternMatched >= count
+		count, err := strconv.ParseUint(yaraCountOfThem.FindStringSubmatch(condition)[1], 10, 64)
+		hit.Matched = err == nil && hit.PatternMatched >= 0 && uint64(hit.PatternMatched) >= count
 	default:
 		hit.Matched = hit.PatternMatched > 0
 	}
