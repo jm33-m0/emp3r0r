@@ -13,6 +13,21 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.14.0](https://github.com/jm33-m0/emp3r0r/compare/v5.13.1...v5.14.0) (2026-12-10)
+
+
+### Features
+
+* **detection:** adopt round protocol, manifest-driven preflight, per-run agent rotation, and candidate debugging ([705d48a](https://github.com/jm33-m0/emp3r0r/commit/705d48a719d606357f6e071ea76158fe5cef97e7))
+
+
+### Bug Fixes
+
+* **detection:** prioritize EDR verdicts, cache Elastic rules, and localize signatures ([6334010](https://github.com/jm33-m0/emp3r0r/commit/633401050e99978912cec5bd1e4996d5b66e0cee))
+* **detection:** track retained loop baselines and blocked EDR outcomes ([71e5d90](https://github.com/jm33-m0/emp3r0r/commit/71e5d90e016092111747310e18a2a3b9cb050290))
+* elastic EDR telemetry parsing ([baa4b65](https://github.com/jm33-m0/emp3r0r/commit/baa4b65a21ef30f898fae3222cb5830c637ed534))
+* judge the regression gate by region id ([580dc25](https://github.com/jm33-m0/emp3r0r/commit/580dc2560b7fd72f83a28fba9089f2627ba98e3b))
+
 ## [5.13.1](https://github.com/jm33-m0/emp3r0r/compare/v5.13.0...v5.13.1) (2026-12-08)
 
 
