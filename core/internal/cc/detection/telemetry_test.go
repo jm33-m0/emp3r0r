@@ -961,13 +961,13 @@ func TestFetchResultsCapsEDRProfiles(t *testing.T) {
 }
 
 func TestFetchResultsRetriesTransientEDRReset(t *testing.T) {
-	var edrAttempts int32
+	var edrAttempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/results/edr/hash":
 			fmt.Fprint(w, `{"profiles":["elastic"]}`)
 		case "/api/results/edr/elastic/hash":
-			if atomic.AddInt32(&edrAttempts, 1) == 1 {
+			if edrAttempts.Add(1) == 1 {
 				if hj, ok := w.(http.Hijacker); ok {
 					conn, _, err := hj.Hijack()
 					if err == nil {
@@ -987,8 +987,8 @@ func TestFetchResultsRetriesTransientEDRReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	results := client.FetchResults(context.Background(), "hash", json.RawMessage(`{}`), json.RawMessage(`{}`))
-	if got := atomic.LoadInt32(&edrAttempts); got != 2 {
+	results := client.FetchResults(t.Context(), "hash", json.RawMessage(`{}`), json.RawMessage(`{}`))
+	if got := edrAttempts.Load(); got != 2 {
 		t.Fatalf("edrAttempts = %d, want 2", got)
 	}
 	if len(results.EDR["elastic"]) == 0 {

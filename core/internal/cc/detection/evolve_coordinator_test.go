@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -350,63 +351,59 @@ func TestRetainedStateBriefNamesTheKeptSource(t *testing.T) {
 }
 
 func TestSanitizeCandidateDiagnosisForgetsContaminatedAgent(t *testing.T) {
-	t.Run("reported online", func(t *testing.T) {
-		verify := &stubVerifyOps{offline: true}
-		e := &evolver{
-			cfg:               EvolveConfig{Verify: verify},
-			logf:              func(logging.Class, string, ...any) {},
-			expectedAgentUUID: "contaminated-uuid-1",
-		}
-		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
-		diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: true}
-		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
-		if diag.AgentOnlineAfter {
-			t.Fatal("AgentOnlineAfter should be cleared on candidate debugger passes")
-		}
-		if len(verify.forgetCalls) != 1 || verify.forgetCalls[0] != "contaminated-uuid-1" {
-			t.Fatalf("forgetCalls = %v, want [contaminated-uuid-1]", verify.forgetCalls)
-		}
-		if _, used := e.testedAgentUUIDs.Load("contaminated-uuid-1"); !used {
-			t.Fatal("expected contaminated UUID to be marked used")
-		}
-	})
+	cases := []struct {
+		name           string
+		uuid           string
+		offline        bool
+		reportedOnline bool
+		wantForget     []string
+		wantUsed       bool
+	}{
+		{
+			name:           "reported online",
+			uuid:           "contaminated-uuid-1",
+			offline:        true,
+			reportedOnline: true,
+			wantForget:     []string{"contaminated-uuid-1"},
+			wantUsed:       true,
+		},
+		{
+			name:           "observed online on C2",
+			uuid:           "contaminated-uuid-2",
+			offline:        false,
+			reportedOnline: false,
+			wantForget:     []string{"contaminated-uuid-2"},
+			wantUsed:       true,
+		},
+		{
+			name:           "clean offline pass",
+			uuid:           "clean-uuid",
+			offline:        true,
+			reportedOnline: false,
+		},
+	}
 
-	t.Run("observed online on C2", func(t *testing.T) {
-		verify := &stubVerifyOps{offline: false}
-		e := &evolver{
-			cfg:               EvolveConfig{Verify: verify},
-			logf:              func(logging.Class, string, ...any) {},
-			expectedAgentUUID: "contaminated-uuid-2",
-		}
-		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
-		diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: false}
-		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
-		if diag.AgentOnlineAfter {
-			t.Fatal("AgentOnlineAfter should remain false")
-		}
-		if len(verify.forgetCalls) != 1 || verify.forgetCalls[0] != "contaminated-uuid-2" {
-			t.Fatalf("forgetCalls = %v, want [contaminated-uuid-2]", verify.forgetCalls)
-		}
-		if _, used := e.testedAgentUUIDs.Load("contaminated-uuid-2"); !used {
-			t.Fatal("expected contaminated UUID to be marked used")
-		}
-	})
-
-	t.Run("clean offline pass", func(t *testing.T) {
-		verify := &stubVerifyOps{offline: true}
-		e := &evolver{
-			cfg:               EvolveConfig{Verify: verify},
-			logf:              func(logging.Class, string, ...any) {},
-			expectedAgentUUID: "clean-uuid",
-		}
-		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
-		diag := debugDiagnosis{Cause: "missing dll", AgentOnlineAfter: false}
-		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
-		if len(verify.forgetCalls) != 0 {
-			t.Fatalf("unexpected forgetCalls = %v", verify.forgetCalls)
-		}
-		if _, used := e.testedAgentUUIDs.Load("clean-uuid"); used {
-			t.Fatal("clean UUID should not be marked used")
-		}
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verify := &stubVerifyOps{offline: tc.offline}
+			e := &evolver{
+				cfg:               EvolveConfig{Verify: verify},
+				logf:              func(logging.Class, string, ...any) {},
+				expectedAgentUUID: tc.uuid,
+			}
+			c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
+			diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: tc.reportedOnline}
+			c.sanitizeCandidateDiagnosis(t.Context(), &diag)
+			if diag.AgentOnlineAfter {
+				t.Fatal("AgentOnlineAfter should be false on candidate debugger passes")
+			}
+			if !slices.Equal(verify.forgetCalls, tc.wantForget) {
+				t.Fatalf("forgetCalls = %v, want %v", verify.forgetCalls, tc.wantForget)
+			}
+			_, used := e.testedAgentUUIDs.Load(tc.uuid)
+			if used != tc.wantUsed {
+				t.Fatalf("testedAgentUUIDs[%q] = %v, want %v", tc.uuid, used, tc.wantUsed)
+			}
+		})
+	}
 }

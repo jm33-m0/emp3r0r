@@ -431,7 +431,7 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 	var lastArtifact, lastArtifactSHA, lastPayloadKey string
 	var lastTrace int64
 	persisted := false
-	for replicate := 0; replicate < r.replicates; replicate++ {
+	for replicate := range r.replicates {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}

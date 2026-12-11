@@ -151,7 +151,7 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 		maxAttempts = 3
 	}
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := range maxAttempts {
 		if attempt > 0 {
 			delay := time.Duration(attempt) * 250 * time.Millisecond
 			select {

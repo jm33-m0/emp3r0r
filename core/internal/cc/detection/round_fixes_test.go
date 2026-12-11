@@ -187,7 +187,7 @@ func TestRoundsReportIncludesFindings(t *testing.T) {
 }
 
 func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	const loopID = "loop-blocked-then-offline"
 	replicate := 0
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
