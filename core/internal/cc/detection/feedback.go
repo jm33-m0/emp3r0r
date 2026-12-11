@@ -104,6 +104,8 @@ func classifyFinding(finding Finding) findingClass {
 			rule == "telemetry/coverage",
 			rule == "telemetry/attribution":
 			return findingContext
+		case strings.HasPrefix(rule, "pe/"):
+			return findingHygiene
 		case strings.HasPrefix(rule, "analyzer/"):
 			// The analyzer summary only says the analyzer ran and what
 			// severity it reported. The analyzer's own findings, parsed from
@@ -666,24 +668,77 @@ func parseStatic(raw json.RawMessage) []Finding {
 	}
 
 	if checkRaw, ok := top["checkplz"]; ok {
-		var report struct {
-			Findings map[string]any `json:"findings"`
-		}
-		if json.Unmarshal(checkRaw, &report) == nil {
-			for _, key := range []string{"initial_threat", "final_threat_detection"} {
-				if value, ok := report.Findings[key]; ok && value != nil {
-					findings = append(findings, Finding{
-						Tool: "checkplz", Severity: "high", Rule: key,
-						Indicator: fmt.Sprintf("%v", value),
-					})
-				}
-			}
-		}
+		findings = append(findings, parseCheckPlz(checkRaw)...)
 	}
 	for i := range findings {
-		findings[i].Stage = StageStatic
+		if findings[i].Stage == "" {
+			findings[i].Stage = StageStatic
+		}
 	}
 	return findings
+}
+
+// parseCheckPlz turns the AV scanner's verdict into findings. A positive
+// initial_threat or final_threat_detection is a detection, not static hygiene:
+// the endpoint engine flagged the file as malware, so the class must not be
+// hygiene or the loop would keep a detected build as clean.
+func parseCheckPlz(raw json.RawMessage) []Finding {
+	var report struct {
+		Findings map[string]any `json:"findings"`
+	}
+	if json.Unmarshal(raw, &report) != nil {
+		return nil
+	}
+	var findings []Finding
+	for _, key := range []string{"initial_threat", "final_threat_detection"} {
+		threat, ok := checkPlzThreat(report.Findings[key])
+		if !ok {
+			continue
+		}
+		findings = append(findings, Finding{
+			Stage: StageEDR, Tool: "checkplz", Severity: "high", Rule: key,
+			Indicator: threat,
+		})
+	}
+	return findings
+}
+
+// checkPlzThreat reports whether a scan value names a threat. The scanner
+// reports a clean file as false, null, or an empty/"clean" string.
+func checkPlzThreat(value any) (string, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return "", false
+	case bool:
+		if !typed {
+			return "", false
+		}
+		return "flagged", true
+	case string:
+		text := strings.TrimSpace(typed)
+		switch strings.ToLower(text) {
+		case "", "clean", "none", "false", "null", "n/a", "no", "0":
+			return "", false
+		}
+		return text, true
+	case float64:
+		if typed == 0 {
+			return "", false
+		}
+	case map[string]any:
+		if len(typed) == 0 {
+			return "", false
+		}
+	case []any:
+		if len(typed) == 0 {
+			return "", false
+		}
+	}
+	text := strings.TrimSpace(fmt.Sprintf("%v", value))
+	if text == "" {
+		return "", false
+	}
+	return text, true
 }
 
 func yaraMeta(match yaraMatch) (string, string) {

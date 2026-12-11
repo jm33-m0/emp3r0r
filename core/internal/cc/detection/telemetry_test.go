@@ -1214,3 +1214,102 @@ func TestDefenderCacheMissIsNotAVerdict(t *testing.T) {
 		t.Fatal("a named Defender verdict stopped being a threat")
 	}
 }
+
+// A positive CheckPlz verdict is a detection: the AV engine flagged the file.
+// Classifying it as static hygiene let a Defender-detected build stay in the
+// champion with detection_high=0.
+func TestCheckPlzThreatCountsAsDetection(t *testing.T) {
+	run := Run{
+		ID: "run-checkplz-threat", Module: "loader_windows",
+		Stages: []StageResult{{
+			Kind: StageStatic, Tool: "checkplz", Status: "completed",
+			Raw: json.RawMessage(`{"checkplz":{"findings":{"initial_threat":"Trojan:Win32/Sabsik.FL.A!ml"}}}`),
+		}},
+	}
+	feedback := BuildFeedback(run)
+	var threat *Finding
+	for i := range feedback.Findings {
+		if feedback.Findings[i].Rule == "initial_threat" {
+			threat = &feedback.Findings[i]
+		}
+	}
+	if threat == nil {
+		t.Fatalf("initial_threat finding missing: %+v", feedback.Findings)
+	}
+	if threat.Stage != StageEDR {
+		t.Fatalf("stage = %q, want %q", threat.Stage, StageEDR)
+	}
+	if class := classifyFinding(*threat); class != findingDetection {
+		t.Fatalf("class = %v, want detection", class)
+	}
+	if counts := countFindings(feedback.Findings); counts.DetectionHigh == 0 {
+		t.Fatalf("counts = %+v, want a detection high", counts)
+	}
+}
+
+// The findings table is what the planner's SQL queries see. The analyzer's own
+// rules must be stored there, not only the coverage summary row: a query for
+// pe/sections or an AV verdict found nothing before.
+func TestImportSandboxPersistsAnalyzerDetailFindings(t *testing.T) {
+	ctx := t.Context()
+	db := openTestTelemetry(t)
+	results := SandboxResults{
+		Info:   json.RawMessage(`{"pe_info":{"detection_notes":["Non-standard PE sections detected - May trigger static analysis"],"sections":[{"name":".xdata","is_standard":false}]},"risk_assessment":{"level":"Low","score":0,"factors":[]}}`),
+		Static: json.RawMessage(`{"checkplz":{"findings":{"initial_threat":"Trojan:Win32/Sabsik.FL.A!ml"}}}`),
+	}
+	trace, err := db.ImportSandbox(ctx, results, ImportOptions{
+		RunID: "analyzer-details", Module: "loader_windows", ArtifactSHA256: "deadbeef",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := db.Findings(ctx, trace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := findingRules(findings)
+	pe, ok := rules["pe/sections"]
+	if !ok {
+		t.Fatalf("pe/sections finding missing: %+v", rules)
+	}
+	if pe.Stage != StageStatic || pe.Tool != "pe-info" || classifyFinding(pe) != findingHygiene {
+		t.Fatalf("pe/sections = stage:%q tool:%q class:%v, want static/pe-info/hygiene", pe.Stage, pe.Tool, classifyFinding(pe))
+	}
+	threat, ok := rules["initial_threat"]
+	if !ok {
+		t.Fatalf("initial_threat finding missing: %+v", rules)
+	}
+	if threat.Severity != "high" || threat.Stage != StageEDR || threat.Tool != "checkplz" || classifyFinding(threat) != findingDetection {
+		t.Fatalf("initial_threat = sev:%q stage:%q tool:%q class:%v, want high/edr/checkplz/detection",
+			threat.Severity, threat.Stage, threat.Tool, classifyFinding(threat))
+	}
+	// Reloading through persistedFindings must keep pe/* classified as hygiene.
+	reloaded, err := db.Findings(ctx, trace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedRules := findingRules(reloaded)
+	if peReloaded, ok := reloadedRules["pe/sections"]; !ok || classifyFinding(peReloaded) != findingHygiene {
+		t.Fatalf("reloaded pe/sections = %+v class=%v, want hygiene", peReloaded, classifyFinding(peReloaded))
+	}
+	if threatReloaded, ok := reloadedRules["initial_threat"]; !ok || classifyFinding(threatReloaded) != findingDetection {
+		t.Fatalf("reloaded initial_threat = %+v class=%v, want detection", threatReloaded, classifyFinding(threatReloaded))
+	}
+}
+
+func TestCheckPlzThreatIgnoresCleanAndEmptyValues(t *testing.T) {
+	for _, value := range []any{
+		nil, false, float64(0), "", " ", "clean", "CLEAN", "none", "false", "null", "n/a", "no", "0",
+		map[string]any{}, []any{},
+	} {
+		if threat, ok := checkPlzThreat(value); ok {
+			t.Errorf("checkPlzThreat(%#v) = (%q, true), want false", value, threat)
+		}
+	}
+	if threat, ok := checkPlzThreat(true); !ok || threat != "flagged" {
+		t.Fatalf("checkPlzThreat(true) = (%q, %v), want (flagged, true)", threat, ok)
+	}
+	if threat, ok := checkPlzThreat("Trojan:Win32/Test"); !ok || threat != "Trojan:Win32/Test" {
+		t.Fatalf("checkPlzThreat(named) = (%q, %v), want (Trojan:Win32/Test, true)", threat, ok)
+	}
+}

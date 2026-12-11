@@ -54,7 +54,10 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact Artifact, iterat
 	// the payload executed and must not be downgraded to offline afterwards.
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	seenOnline := e.watchAgentOnline(watchCtx, e.expectedAgentUUID)
-	runCtx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+	// The run budget must outlast the EDR stage (EDRTimeout+30s) plus the
+	// static and dynamic stages; otherwise a slow analyzer fetch is cut by
+	// the outer context before the stage can report its own result.
+	runCtx, cancel := context.WithTimeout(ctx, 16*time.Minute)
 	run, runErr := e.loop.RunPlan(runCtx, plan, RunOptions{
 		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
 		Timeout: 10 * time.Minute, ParentKey: parentKey,

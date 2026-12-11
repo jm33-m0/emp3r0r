@@ -1080,10 +1080,27 @@ func elasticAlertEvent(profile string, block elasticBlock, alert elasticAlert, a
 // findings from its result block, so the aggregate row is only context.
 func parsedAnalyzer(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "hsb", "moneta", "patriot", "pe_sieve", "pe-sieve", "edr/elastic":
+	case "hsb", "moneta", "patriot", "pe_sieve", "pe-sieve", "edr/elastic", "info", "checkplz", "static/checkplz":
 		return true
 	}
 	return false
+}
+
+// analyzerDetailFindings extracts the analyzer's own findings from its event
+// payload. Without this, the findings table carries only the coverage summary
+// row, and a query for the concrete rule (pe/sections, an AV threat) finds
+// nothing even though the analyzer reported it.
+func analyzerDetailFindings(name string, raw json.RawMessage) []Finding {
+	if len(raw) == 0 {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "info":
+		return parseInfo(raw)
+	case "static/checkplz", "checkplz":
+		return parseCheckPlz(raw)
+	}
+	return nil
 }
 
 // analyzerMetadataKeys are result-block keys that carry run status rather than
@@ -1561,10 +1578,12 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 	}
 
 	// LitterBox analyzer events: Moneta, pe-sieve, HollowsHunter, HSB, Patriot,
-	// Blender, YARA, CheckPlz, HolyGrail, and EDR profiles.
-	analyzers, err := t.rows(ctx, `SELECT event, severity FROM events
+	// Blender, YARA, CheckPlz, HolyGrail, and EDR profiles. The aggregate row
+	// is coverage context; the analyzer's own findings come from the event
+	// payload so the planner's queries target rules and evidence.
+	analyzers, err := t.rows(ctx, `SELECT event, severity, attrs FROM events
 		WHERE trace_pk = ? AND category = 'analysis'
-		AND severity IN ('critical', 'high', 'medium') ORDER BY id LIMIT 200`, traceID)
+		ORDER BY id LIMIT 200`, traceID)
 	if err != nil {
 		return nil, err
 	}
@@ -1572,18 +1591,38 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 	for _, row := range analyzers {
 		name := row.string("event")
 		severity := row.string("severity")
-		key := name + "|" + severity
-		if name == "" || seenAnalyzer[key] {
+		if name == "" {
 			continue
 		}
-		seenAnalyzer[key] = true
-		detail := "LitterBox analyzer " + name + " reported " + severity + " findings; this row is the analyzer result summary, not a per-finding rule"
-		if parsedAnalyzer(name) {
-			detail += "; the analyzer's own findings are imported separately with its rule and region evidence"
+		switch severity {
+		case "critical", "high", "medium":
+			key := name + "|" + severity
+			if !seenAnalyzer[key] {
+				seenAnalyzer[key] = true
+				detail := "LitterBox analyzer " + name + " reported " + severity + " findings; this row is the analyzer result summary, not a per-finding rule"
+				if parsedAnalyzer(name) {
+					detail += "; the analyzer's own findings are imported separately with its rule and region evidence"
+				}
+				if finding := addSignal(severity, "analyzer/"+name, name, detail, "info"); finding != nil {
+					finding.Source = "litterbox"
+					finding.SeveritySource = "analyzer"
+				}
+			}
 		}
-		if finding := addSignal(severity, "analyzer/"+name, name, detail, "info"); finding != nil {
-			finding.Source = "litterbox"
-			finding.SeveritySource = "analyzer"
+		for _, detail := range analyzerDetailFindings(name, row.raw("attrs")) {
+			if finding := addSignal(detail.Severity, detail.Rule, detail.Indicator, detail.Detail, detail.Signal); finding != nil {
+				if detail.Stage != "" {
+					finding.Stage = detail.Stage
+				}
+				if detail.Tool != "" {
+					finding.Tool = detail.Tool
+				}
+				finding.Executes = detail.Executes
+				if detail.SourceHint != "" {
+					finding.SourceHint = detail.SourceHint
+				}
+				finding.Source = "litterbox"
+			}
 		}
 	}
 
@@ -2198,6 +2237,15 @@ func (r telemetryRow) json(key string) map[string]any {
 		return map[string]any{}
 	}
 	return value
+}
+
+// raw returns the stored JSON text of one column without re-encoding it.
+func (r telemetryRow) raw(key string) json.RawMessage {
+	text, _ := r[key].(string)
+	if text == "" {
+		return nil
+	}
+	return json.RawMessage(text)
 }
 
 func (t *TelemetryDB) rows(ctx context.Context, query string, args ...any) ([]telemetryRow, error) {

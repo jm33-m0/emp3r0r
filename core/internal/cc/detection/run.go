@@ -16,9 +16,10 @@ const (
 	defaultStageTimeout = 10 * time.Minute
 	// defaultEDRTimeout bounds EDR alert correlation. A detection-rule cycle
 	// can take several minutes: the reference Elastic profile waits 420s for
-	// alerts before it reports a clean result, so a shorter budget would turn
-	// "no alerts" into a timeout.
-	defaultEDRTimeout = 8 * time.Minute
+	// alerts before it reports a clean result, and the analyzer result fetch
+	// has to complete after that wait, so a shorter budget turns a completed
+	// detonation into a discarded round.
+	defaultEDRTimeout = 10 * time.Minute
 )
 
 // RunOptions selects stages and gates execution.
