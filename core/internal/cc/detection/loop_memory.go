@@ -906,7 +906,7 @@ func (e *evolver) traitOutcomeBrief() string {
 	if len(outcomes) == 0 {
 		return ""
 	}
-	var good, bad []string
+	var good, bad, neutral []string
 	for _, item := range outcomes {
 		line := fmt.Sprintf("`%s` (round %d", item.Name, item.Round)
 		if item.Scans > 0 && item.Score > 0 {
@@ -916,38 +916,50 @@ func (e *evolver) traitOutcomeBrief() string {
 		if note := clip(sanitizeLine(item.Note), 160); note != "" && item.Status != TraitStatusAccepted {
 			line += ": " + note
 		}
-		switch item.Status {
-		case TraitStatusAccepted:
+		switch {
+		case item.Verdict == string(CandidateVerdictAccepted), item.Status == TraitStatusAccepted:
+			// A measured improvement stays good even when the planner did not
+			// promote it; a retained champion trait is what the loop runs.
 			good = append(good, line)
-		case TraitStatusDropped:
+		case item.Verdict == string(CandidateVerdictRejected):
 			bad = append(bad, line)
+		case item.Status == TraitStatusDropped:
+			neutral = append(neutral, line)
 		}
 	}
-	if len(good) == 0 && len(bad) == 0 {
+	if len(good) == 0 && len(bad) == 0 && len(neutral) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("Traits measured in this loop (do not re-test a known-bad trait unchanged; build on a known-good one):")
 	if len(good) > 0 {
-		fmt.Fprintf(&b, "\nKnown good (retained champion): %s", strings.Join(limitStrings(good, 6), "; "))
+		fmt.Fprintf(&b, "\nKnown good (measured improvement or retained champion): %s", strings.Join(limitStrings(good, 6), "; "))
 	}
 	if len(bad) > 0 {
-		fmt.Fprintf(&b, "\nKnown bad (rejected; the measured score is worse than the champion): %s", strings.Join(limitStrings(bad, 8), "; "))
+		fmt.Fprintf(&b, "\nKnown bad (measured regression): %s", strings.Join(limitStrings(bad, 8), "; "))
+	}
+	if len(neutral) > 0 {
+		fmt.Fprintf(&b, "\nDropped inside the noise band (no measured regression): %s", strings.Join(limitStrings(neutral, 8), "; "))
 	}
 	return b.String()
 }
 
-// recordTraitOutcomes writes the round's final verdicts into loop memory, so a
-// later loop starts from what this one proved. The round protocol records the
-// outcome once, and without this pass a rejected trait leaves no trace outside
-// its own loop.
-func (e *evolver) recordTraitOutcomes(ctx context.Context) {
-	if e == nil || e.db == nil || e.db.db == nil {
+// recordTraitOutcomes writes one measured round's verdicts into loop memory, so
+// a later loop starts from what this one proved. It records the measurement,
+// not the decision: a trait the planner dropped after the host classified it as
+// progress is a win, and the retained champion's trait does not collect a win
+// for every round it survives.
+func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
+	if e == nil || e.db == nil || e.db.db == nil || len(result.Candidates) == 0 {
 		return
 	}
-	outcomes := e.traitOutcomes(ctx)
-	if len(outcomes) == 0 {
+	traits, err := e.db.TraitsInLoop(ctx, e.roundLoopID())
+	if err != nil {
 		return
+	}
+	stored := make(map[string]Trait, len(traits))
+	for _, trait := range traits {
+		stored[trait.Name] = trait
 	}
 	champion, _, err := e.db.Champion(ctx, e.roundLoopID())
 	if err != nil {
@@ -963,23 +975,32 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context) {
 	}
 	loopID := e.roundLoopID()
 	now := time.Now().UnixMilli()
-	for _, item := range outcomes {
-		if item.Status != TraitStatusAccepted && item.Status != TraitStatusDropped {
+	seen := make(map[string]struct{})
+	for _, candidate := range result.Candidates {
+		win, loss := 0, 0
+		switch candidate.Verdict {
+		case CandidateVerdictAccepted:
+			win = 1
+		case CandidateVerdictRejected:
+			loss = 1
+		default:
 			continue
 		}
-		win, loss := 0, 0
-		switch item.Status {
-		case TraitStatusAccepted:
-			win = 1
-		case TraitStatusDropped:
-			loss = 1
-		}
-		note := sanitizeMemoryText(item.Note, 1000)
-		if item.Score > 0 {
-			note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)", note, item.Score, headerOrNone(item.Verdict), item.Scans))
-		}
-		name := clipUTF8("trait|"+sanitizeMemoryText(item.Name, 120), 180)
-		if _, err := e.db.db.ExecContext(ctx, `
+		for _, traitName := range candidate.Candidate.TraitNames {
+			if _, done := seen[traitName]; done {
+				continue
+			}
+			// The round plans single traits before their pairs, so the first
+			// decisive candidate carrying a trait is that trait's measurement.
+			seen[traitName] = struct{}{}
+			trait := stored[traitName]
+			note := sanitizeMemoryText(trait.Note, 1000)
+			if candidate.Summary.Median > 0 {
+				note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
+					note, candidate.Summary.Median, headerOrNone(string(candidate.Verdict)), candidate.Summary.N))
+			}
+			name := clipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
+			if _, err := e.db.db.ExecContext(ctx, `
 			INSERT INTO loop_memory_techniques
 				(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score,
 				 last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
@@ -1004,13 +1025,15 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context) {
 					WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 					ELSE best_ml_score END,
 				updated_at = excluded.updated_at`,
-			name, sanitizeMemoryText(strings.Join(item.Files, ","), 500), note,
-			win, loss, item.Score, item.Score, item.Score,
-			loopID, item.Round, headerOrNone(item.Verdict), item.Score, item.Score, now); err != nil {
-			e.logClass(logging.ClassWarning, "round memory: technique %s: %v", item.Name, err)
-			continue
+				name, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), note,
+				win, loss, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
+				loopID, result.Round, headerOrNone(candidate.Execution),
+				candidate.Summary.Median, candidate.Summary.Median, now); err != nil {
+				e.logClass(logging.ClassWarning, "round memory: technique %s: %v", traitName, err)
+				continue
+			}
+			e.linkMemoryFinding(ctx, "round-trait", name, target, loopID, result.Round, now)
 		}
-		e.linkMemoryFinding(ctx, "round-trait", name, target, loopID, item.Round, now)
 	}
 }
 

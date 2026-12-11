@@ -161,15 +161,16 @@ func TestRoundComposesNeutralSinglesIntoWinningPair(t *testing.T) {
 			t.Fatalf("trait %s status = %q, want accepted", name, trait.Status)
 		}
 	}
-	report := (&evolver{cfg: EvolveConfig{LoopID: loopID}, db: db}).roundsReport(ctx)
-	for _, want := range []string{"## Rounds", "alpha+beta", "accepted", "Traits:", "`alpha`"} {
+	e := &evolver{cfg: EvolveConfig{LoopID: loopID}, db: db}
+	report := e.loopReport(ctx, map[string]any{"loop_id": loopID}, nil)
+	for _, want := range []string{"## Rounds", "alpha+beta", "accepted", "## Traits", "`alpha`"} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report is missing %q: %s", want, report)
 		}
 	}
-	line := (&evolver{cfg: EvolveConfig{LoopID: loopID}, db: db}).roundSummaryLine(ctx)
-	if !strings.Contains(line, "rounds=1") {
-		t.Fatalf("summary line = %q", line)
+	summary := e.loopSummary(ctx, map[string]any{"loop_id": loopID}, nil)
+	if !strings.Contains(summary, "| Rounds | 1 |") {
+		t.Fatalf("summary = %q", summary)
 	}
 }
 
@@ -328,6 +329,59 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	}
 	if objective := e.roundObjective(); !strings.Contains(objective, "no measured artifact") {
 		t.Fatalf("unmeasured objective = %q", objective)
+	}
+	if brief := e.championBrief(ctx); !strings.Contains(brief, "has not detonated successfully") {
+		t.Fatalf("unmeasured brief = %q", brief)
+	}
+	// A verified champion with no endpoint verdict is neither a build failure
+	// nor an execution failure: the payload ran and no alert fired.
+	champion.Execution = executionVerified
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	if objective := e.roundObjective(); !strings.Contains(objective, "payload verified") || strings.Contains(objective, "no measured artifact") {
+		t.Fatalf("verified high objective = %q", objective)
+	}
+	champion.High = false
+	champion.Findings = nil
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	if objective := e.roundObjective(); !strings.Contains(objective, "Stop") || strings.Contains(objective, "no measured artifact") {
+		t.Fatalf("verified clean objective = %q", objective)
+	}
+	if brief := e.championBrief(ctx); !strings.Contains(brief, "execution verified") || strings.Contains(brief, "has not detonated") {
+		t.Fatalf("verified brief = %q", brief)
+	}
+	if e.roundNeedsMoreWork(ctx) {
+		t.Fatal("a verified champion with no detection and no finding still demands work")
+	}
+	// The analyzer's sandbox-cleanup correlation is baseline, not payload
+	// behavior: it must not keep the loop alive.
+	champion.Findings = []string{"medium elastic/process-termination-followed-by-deletion Process Termination followed by Deletion"}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	if objective := e.roundObjective(); !strings.Contains(objective, "Stop") {
+		t.Fatalf("cleanup-only objective = %q", objective)
+	}
+	if e.roundNeedsMoreWork(ctx) {
+		t.Fatal("a harness cleanup alert still demands work")
+	}
+	champion.Findings = []string{"medium pe/imports missing"}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	if objective := e.roundObjective(); !strings.Contains(objective, "Reduce the remaining findings") {
+		t.Fatalf("verified residual objective = %q", objective)
+	}
+	if !e.roundNeedsMoreWork(ctx) {
+		t.Fatal("a real medium finding does not demand work")
+	}
+	champion.Execution = executionBlocked
+	champion.High = true
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
 	}
 	champion.Measured = true
 	if err := db.SetChampion(ctx, champion); err != nil {

@@ -138,7 +138,11 @@ type CandidateEvaluation struct {
 	DetectionHigh bool     `json:"detection_high,omitempty"`
 	Verified      bool     `json:"verified,omitempty"`
 	Findings      []string `json:"findings,omitempty"`
-	CreatedAt     int64    `json:"created_at,omitempty"`
+	// Coverage records which analyzers and telemetry sources produced evidence
+	// for this run. A finding count without coverage is a gap, not a clean
+	// result, so it is stored next to the findings.
+	Coverage  *TelemetryCoverage `json:"coverage,omitempty"`
+	CreatedAt int64              `json:"created_at,omitempty"`
 }
 
 // RoundDecision is what the planner returns after a round's evaluation: which

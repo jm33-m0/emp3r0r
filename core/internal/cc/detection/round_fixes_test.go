@@ -177,8 +177,8 @@ func TestRoundsReportIncludesFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &evolver{db: db, cfg: EvolveConfig{LoopID: loopID}}
-	report := e.roundsReport(ctx)
-	if !strings.Contains(report, "## Rounds") || !strings.Contains(report, "Findings by candidate") {
+	report := e.loopReport(ctx, map[string]any{"loop_id": loopID}, nil)
+	if !strings.Contains(report, "## Rounds") || !strings.Contains(report, "Findings per candidate") {
 		t.Fatalf("round report omitted its findings section:\n%s", report)
 	}
 	if !strings.Contains(report, "pe/import getmodulehandlea") {

@@ -152,6 +152,8 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate Candidat
 	}
 	if run := observation.Run.Telemetry; run != nil {
 		evaluation.PayloadKey = run.PayloadKey
+		coverage := run.Coverage
+		evaluation.Coverage = &coverage
 	}
 	counts := countFindings(observation.Feedback.Findings)
 	evaluation.DetectionHigh = observation.EDRDetected || counts.DetectionHigh > 0

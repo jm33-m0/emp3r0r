@@ -763,6 +763,11 @@ func parseEDRResults(profile string, raw json.RawMessage) []Finding {
 // every run, so this rule reports sandbox cleanup, not payload behavior.
 const elasticHarnessCleanupRule = "process termination followed by deletion"
 
+// elasticHarnessCleanupFinding is the rule name analyzerRule assigns to that
+// correlation. A round carries findings as rendered lines, so the baseline rule
+// is matched by name when deciding whether actionable work remains.
+const elasticHarnessCleanupFinding = "elastic/process-termination-followed-by-deletion"
+
 func isElasticHarnessCleanup(alert elasticAlert) bool {
 	title := strings.ToLower(strings.TrimSpace(firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription)))
 	if !strings.Contains(title, elasticHarnessCleanupRule) {

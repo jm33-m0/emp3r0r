@@ -510,6 +510,9 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_rounds", "sigma", "REAL NOT NULL DEFAULT 0"},
+		{"loop_rounds", "band", "REAL NOT NULL DEFAULT 0"},
+		{"loop_evaluations", "coverage", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
 			db.Close()

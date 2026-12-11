@@ -55,15 +55,12 @@ func (e *evolver) persistPartial() {
 		return
 	}
 	edits, _ := e.db.LoopEdits(ctx, e.cfg.LoopID)
-	report := RenderLoopReport(answer, e.cycles, edits) + e.roundsReport(ctx)
+	report := e.loopReport(ctx, answer, edits)
 	reportPath, reportErr := writeLoopReport(e.cfg.StoreRoot, e.cfg.LoopID, report)
 	if reportErr == nil {
 		e.logClass(logging.ClassWarning, "partial report saved: %s", reportPath)
 	}
-	summary := RenderLoopSummary(answer, e.cycles, edits)
-	if line := e.roundSummaryLine(ctx); line != "" {
-		summary += "\n" + line
-	}
+	summary := e.loopSummary(ctx, answer, edits)
 	if summaryPath, summaryErr := writeLoopSummary(e.cfg.StoreRoot, e.cfg.LoopID, summary); summaryErr == nil {
 		e.logClass(logging.ClassWarning, "partial executive summary saved: %s", summaryPath)
 	}

@@ -25,6 +25,12 @@ type RoundRecord struct {
 	ChampionCandidate int64  `json:"champion_candidate,omitempty"`
 	Verdict           string `json:"verdict,omitempty"`
 	Note              string `json:"note,omitempty"`
+	// Sigma is the replicate spread and Band the delta a candidate had to beat
+	// to count as progress. They are stored with the measurement so a decision
+	// made from a reloaded round sees the same numbers the host classified it
+	// with.
+	Sigma float64 `json:"sigma,omitempty"`
+	Band  float64 `json:"band,omitempty"`
 }
 
 // ready reports whether the database handle is usable.
@@ -191,13 +197,13 @@ func (t *TelemetryDB) SaveEvaluation(ctx context.Context, evaluation CandidateEv
 	_, err := t.db.ExecContext(ctx, `
 		INSERT INTO loop_evaluations
 			(candidate_id, replicate, artifact_sha256, trace_pk, ml_model,
-			 ml_score, ml_threshold, blocked, execution, detection_high, verified, findings, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 ml_score, ml_threshold, blocked, execution, detection_high, verified, findings, coverage, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		evaluation.CandidateID, evaluation.Replicate, evaluation.ArtifactSHA,
 		evaluation.TracePK, evaluation.Model, evaluation.Score,
 		evaluation.Threshold, boolInt(evaluation.Blocked), evaluation.Execution,
 		boolInt(evaluation.DetectionHigh), boolInt(evaluation.Verified),
-		encodeStored(evaluation.Findings), evaluation.CreatedAt)
+		encodeStored(evaluation.Findings), encodeStored(evaluation.Coverage), evaluation.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("save evaluation: %w", err)
 	}
@@ -212,7 +218,7 @@ func (t *TelemetryDB) Evaluations(ctx context.Context, candidateID int64) ([]Can
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT candidate_id, replicate, artifact_sha256, trace_pk, ml_model,
 		       ml_score, ml_threshold, blocked, execution, detection_high, verified,
-		       findings, created_at
+		       findings, coverage, created_at
 		FROM loop_evaluations WHERE candidate_id = ? ORDER BY replicate, id`, candidateID)
 	if err != nil {
 		return nil, fmt.Errorf("evaluations: %w", err)
@@ -221,17 +227,18 @@ func (t *TelemetryDB) Evaluations(ctx context.Context, candidateID int64) ([]Can
 	var out []CandidateEvaluation
 	for rows.Next() {
 		var item CandidateEvaluation
-		var findings string
+		var findings, coverage string
 		var blocked, detectionHigh, verified int
 		if err := rows.Scan(&item.CandidateID, &item.Replicate, &item.ArtifactSHA, &item.TracePK,
 			&item.Model, &item.Score, &item.Threshold, &blocked,
-			&item.Execution, &detectionHigh, &verified, &findings, &item.CreatedAt); err != nil {
+			&item.Execution, &detectionHigh, &verified, &findings, &coverage, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan evaluation: %w", err)
 		}
 		item.Blocked = blocked != 0
 		item.DetectionHigh = detectionHigh != 0
 		item.Verified = verified != 0
 		item.Findings = decodeStored[[]string](findings)
+		item.Coverage = decodeStored[*TelemetryCoverage](coverage)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -248,8 +255,8 @@ func (t *TelemetryDB) SaveRound(ctx context.Context, record RoundRecord) error {
 	_, err := t.db.ExecContext(ctx, `
 		INSERT INTO loop_rounds
 			(loop_id, round, plan, decision, champion_before, champion_after,
-			 champion_candidate, verdict, note, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 champion_candidate, verdict, note, sigma, band, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop_id, round) DO UPDATE SET
 			plan = excluded.plan,
 			decision = excluded.decision,
@@ -257,10 +264,12 @@ func (t *TelemetryDB) SaveRound(ctx context.Context, record RoundRecord) error {
 			champion_after = excluded.champion_after,
 			champion_candidate = excluded.champion_candidate,
 			verdict = excluded.verdict,
-			note = excluded.note`,
+			note = excluded.note,
+			sigma = CASE WHEN excluded.band > 0 THEN excluded.sigma ELSE sigma END,
+			band = CASE WHEN excluded.band > 0 THEN excluded.band ELSE band END`,
 		record.LoopID, record.Round, record.Plan, record.Decision, record.ChampionBefore,
 		record.ChampionAfter, record.ChampionCandidate, record.Verdict, record.Note,
-		time.Now().UnixMilli())
+		record.Sigma, record.Band, time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("save round %d: %w", record.Round, err)
 	}
@@ -402,6 +411,11 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 	if err := rows.Err(); err != nil {
 		return result, fmt.Errorf("round candidates: %w", err)
 	}
+	if champ, ok, err := t.Champion(ctx, loopID); err != nil {
+		return result, err
+	} else if ok {
+		result.Champion = champ
+	}
 	for _, candidate := range loaded {
 		evaluations, err := t.Evaluations(ctx, candidate.ID)
 		if err != nil {
@@ -418,7 +432,7 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 			} else {
 				noScore++
 			}
-			execution = evaluation.Execution
+			execution = mergeReplicateExecution(execution, evaluation.Execution)
 			for _, finding := range evaluation.Findings {
 				findings = appendUnique(findings, finding)
 			}
@@ -460,6 +474,25 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 			}
 		}
 	}
+	// The acceptance band is stored with the measurement. Recomputing it needs
+	// the round's replicate count, and a round loaded without one told the
+	// planner "band 0.000" for candidates the host had classified against a
+	// real band.
+	if err := t.db.QueryRowContext(ctx,
+		`SELECT sigma, band FROM loop_rounds WHERE loop_id = ? AND round = ?`,
+		loopID, round).Scan(&result.Sigma, &result.Band); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return result, fmt.Errorf("load round band: %w", err)
+	}
+	if result.Band <= 0 {
+		// Rounds measured before the band was recorded: rebuild both from the
+		// replicate spread the candidate rows still carry.
+		result.Sigma = estimateSigma(result.Candidates)
+		replicates := 1
+		for _, candidate := range result.Candidates {
+			replicates = max(replicates, candidate.Summary.N)
+		}
+		result.Band = acceptanceBand(result.Sigma, replicates)
+	}
 	result.Champion.LoopID = loopID
 	return result, nil
 }
@@ -471,7 +504,7 @@ func (t *TelemetryDB) Rounds(ctx context.Context, loopID string) ([]RoundRecord,
 	}
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT loop_id, round, plan, decision, champion_before, champion_after,
-		       champion_candidate, verdict, note
+		       champion_candidate, verdict, note, sigma, band
 		FROM loop_rounds WHERE loop_id = ? ORDER BY round`, loopID)
 	if err != nil {
 		return nil, fmt.Errorf("rounds: %w", err)
@@ -482,7 +515,7 @@ func (t *TelemetryDB) Rounds(ctx context.Context, loopID string) ([]RoundRecord,
 		var record RoundRecord
 		if err := rows.Scan(&record.LoopID, &record.Round, &record.Plan, &record.Decision,
 			&record.ChampionBefore, &record.ChampionAfter, &record.ChampionCandidate,
-			&record.Verdict, &record.Note); err != nil {
+			&record.Verdict, &record.Note, &record.Sigma, &record.Band); err != nil {
 			return nil, fmt.Errorf("scan round: %w", err)
 		}
 		out = append(out, record)

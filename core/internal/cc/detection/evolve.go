@@ -1179,17 +1179,14 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		return nil, fmt.Errorf("encode loop answer: %w", err)
 	}
 	edits, _ := e.db.LoopEdits(ctx, cfg.LoopID)
-	report := RenderLoopReport(answer, e.cycles, edits) + e.roundsReport(ctx)
+	report := e.loopReport(ctx, answer, edits)
 	reportPath, reportErr := writeLoopReport(cfg.StoreRoot, cfg.LoopID, report)
 	if reportErr != nil {
 		e.logClass(logging.ClassError, "write report: %v", reportErr)
 	} else {
 		e.logClass(logging.ClassAnswer, "final report: %s", reportPath)
 	}
-	summary := RenderLoopSummary(answer, e.cycles, edits)
-	if line := e.roundSummaryLine(ctx); line != "" {
-		summary += "\n" + line
-	}
+	summary := e.loopSummary(ctx, answer, edits)
 	if summaryPath, summaryErr := writeLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
 		e.logClass(logging.ClassError, "write executive summary: %v", summaryErr)
 	} else {
@@ -2639,18 +2636,29 @@ func (e *evolver) roundNeedsMoreWork(ctx context.Context) bool {
 		return false
 	}
 	state := e.loadRoundState(ctx)
-	if !state.hasChampion || !state.champion.Measured || state.undecided > 0 {
+	if !state.hasChampion || state.undecided > 0 {
+		return true
+	}
+	// A verified champion with no endpoint score is a success, not an
+	// unmeasured build: the payload ran and checked in, and no
+	// malware-prevention alert fired, so the classifier produced no score.
+	if !state.champion.Measured && state.champion.Execution != executionVerified {
 		return true
 	}
 	return state.champion.High || len(state.reducible) > 0
 }
 
 // reducibleFindingLines returns the high/medium rows a round can still act on.
+// The analyzer's sandbox-cleanup baseline is not payload behavior, so it never
+// counts as work even though Elastic labels it medium.
 func reducibleFindingLines(findings []string) []string {
 	var out []string
 	for _, finding := range findings {
 		fields := strings.Fields(finding)
 		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) > 1 && strings.EqualFold(fields[1], elasticHarnessCleanupFinding) {
 			continue
 		}
 		if actionableSeverity(fields[0]) {
@@ -2680,7 +2688,20 @@ func (e *evolver) roundObjective() string {
 		return fmt.Sprintf("Decide round %d before changing anything: the planner calls RoundDecision with the candidate id that becomes the champion and the traits to keep or drop.", state.undecided)
 	}
 	champion := state.champion
+	rows := strings.Join(limitStrings(state.reducible, 4), "; ")
+	if champion.Execution == executionVerified && !champion.High {
+		if rows == "" {
+			return "Stop: the retained source executed and its agent checked in, no detection high is recorded, and no actionable finding remains. No endpoint score exists because no malware-prevention alert fired."
+		}
+		return "Reduce the remaining findings: " + rows + ". The endpoint raised no verdict on a verified champion, so these are static residuals."
+	}
 	if !champion.Measured {
+		if champion.Execution == executionVerified {
+			if rows == "" {
+				rows = "the highest-priority rows in the round table"
+			}
+			return "Remove the detection the champion still carries: " + rows + ". The payload verified, so this is a detection result, not an execution failure."
+		}
 		reason := clip(sanitizeLine(state.baselineReason), 300)
 		if reason == "" {
 			reason = "the retained artifact was not detonated"
@@ -2691,7 +2712,6 @@ func (e *evolver) roundObjective() string {
 	case executionOffline, executionUnverified, "":
 		return "Restore execution: the champion did not run or its agent did not check in. Fix that cause before another detection change; detections and static findings are not this run's objective."
 	}
-	rows := strings.Join(limitStrings(state.reducible, 4), "; ")
 	if champion.High {
 		if rows == "" {
 			rows = "the highest-priority rows in the round table"

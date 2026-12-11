@@ -363,6 +363,7 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 	}
 	if err := r.store.SaveRound(ctx, RoundRecord{
 		LoopID: r.loopID, Round: r.round, Plan: r.note, Verdict: RoundVerdictEvaluated,
+		Sigma: result.Sigma, Band: result.Band,
 	}); err != nil {
 		return result, err
 	}
@@ -612,6 +613,18 @@ func roundBaseline(result RoundResult) (CandidateResult, bool) {
 	return CandidateResult{}, false
 }
 
+// acceptedImprovement returns the round's first candidate the host classified
+// as progress, so a decision cannot keep a worse champion while a measured
+// improvement sits in the same round.
+func acceptedImprovement(result RoundResult) *CandidateResult {
+	for i := range result.Candidates {
+		if result.Candidates[i].Verdict == CandidateVerdictAccepted {
+			return &result.Candidates[i]
+		}
+	}
+	return nil
+}
+
 // ApplyDecision moves the champion to the chosen measured candidate. It never
 // merges a candidate that the round did not measure, and it never moves the
 // champion to a candidate that was rejected.
@@ -624,6 +637,21 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		ChampionBefore: base.CommitSHA,
 	}
 	if decision.Champion == 0 {
+		// A measured improvement is the host's own verdict. Keeping the
+		// champion over it would discard the only evidence the round produced
+		// and leave a worse artifact retained, so the planner must name it.
+		if base.Measured {
+			if accepted := acceptedImprovement(result); accepted != nil {
+				candLabel := "verified with no endpoint verdict"
+				if accepted.Summary.N > 0 {
+					candLabel = fmt.Sprintf("measured %.3f", accepted.Summary.Median)
+				}
+				return base, fmt.Errorf(
+					"candidate %d (%s) %s against the champion's %.3f and was classified %s; pass champion=%d to move the champion",
+					accepted.Candidate.ID, headerOrNone(accepted.Candidate.Name),
+					candLabel, base.Score, accepted.Verdict, accepted.Candidate.ID)
+			}
+		}
 		state, err := r.keepChampion(ctx, base, result, decision)
 		if err != nil {
 			return base, err
@@ -692,11 +720,17 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 	if err := r.rec.MoveRef(r.root, championBranch, commit); err != nil {
 		return base, err
 	}
+	// The chosen candidate is composed on the champion commit, so the new
+	// champion carries the retained traits as well as the chosen one.
+	carried := append([]string(nil), base.Traits...)
+	for _, name := range chosen.Candidate.TraitNames {
+		carried = appendUnique(carried, name)
+	}
 	state := ChampionState{
 		LoopID:    r.loopID,
 		CommitSHA: commit,
 		Candidate: chosen.Candidate.ID,
-		Traits:    append([]string(nil), chosen.Candidate.TraitNames...),
+		Traits:    carried,
 		Measured:  chosen.Summary.N > 0,
 		Score:     chosen.Summary.Median,
 		Findings:  chosen.Findings,
@@ -738,7 +772,9 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 }
 
 // checkDecisionTraits enforces that keep/drop name traits that exist in this
-// round and that keep names only traits of the chosen candidate.
+// round and that keep names only traits of the chosen candidate. Keeping a
+// trait the champion already carries is a no-op: that trait already lives in
+// the retained commit the candidate is composed on.
 func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision RoundDecision) error {
 	known := map[string]struct{}{}
 	for _, candidate := range result.Candidates {
@@ -746,7 +782,14 @@ func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision Ro
 			known[name] = struct{}{}
 		}
 	}
+	retained := make(map[string]struct{}, len(result.Champion.Traits))
+	for _, name := range result.Champion.Traits {
+		retained[name] = struct{}{}
+	}
 	for _, name := range decision.Keep {
+		if _, ok := retained[name]; ok {
+			continue
+		}
 		if _, ok := known[name]; !ok {
 			return fmt.Errorf("keep names unknown trait %q", name)
 		}
