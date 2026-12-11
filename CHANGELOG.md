@@ -13,6 +13,13 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.14.1](https://github.com/jm33-m0/emp3r0r/compare/v5.14.0...v5.14.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **detection:** preserve blocked execution across replicates and retry EDR fetches ([78c60d2](https://github.com/jm33-m0/emp3r0r/commit/78c60d2e44f80a0f06af7543d282ea1a69c943bd))
+
 ## [5.13.1](https://github.com/jm33-m0/emp3r0r/compare/v5.13.0...v5.13.1) (2026-12-08)
 
 
