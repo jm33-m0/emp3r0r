@@ -115,6 +115,28 @@ A named rule engine such as Falco is the stable detection vocabulary. Its events
 
 Static analyzers follow the same model. A YARA match is one finding per matching rule, the rule name is the indicator, and `meta.severity` supplies the severity. `attrs` carries the matched strings and offsets.
 
+## Score protocol
+
+Every round evaluation records a `(score_model, score)` pair so candidates from any lab or sensor stack are judged on one consistent scale without mixing incompatible metrics. The extractor selects the highest-priority model that produced a non-zero score for the run:
+
+| Tier | `score_model` | Source | Scale | Minimum band |
+| --- | --- | --- | --- | --- |
+| 3 | `<edr-model>` (for example `endpointpe-v4-model`) | Endpoint ML prevention classifier probability from an EDR stage | `[0, 1]` | `0.02` |
+| 2 | `findings/detection` | Severity-weighted sum of active detection findings (EDR rules, AV/CheckPlz, dynamic memory scanners, Tracee, Falco, YARA) | `>= 0` | `1.0` |
+| 1 | `findings/hygiene` | Severity-weighted sum of static hygiene findings (`pe/*`, ELF) when active detections are zero or in static-only mode | `>= 0` | `1.0` |
+| 0 | `""` (empty) | Neither an ML verdict nor any actionable finding fired | `0` | — |
+
+### Finding weights
+
+Finding-derived models (`findings/detection` and `findings/hygiene`) sum normalized finding severities using fixed weights: `critical = 10.0`, `high = 4.0`, `medium = 1.5`, `low = 0.5`, and `info = 0`. Events marked `noise`, `baseline`, or `context` (including analyzer coverage summaries and sandbox harness-cleanup rules) are excluded from the sum.
+
+### Comparability, tier transitions, and coverage parity
+
+- **Metric and option pinning:** The champion row stores `score_model`, `build_options`, and `producer_options`. Numeric scores are compared only when `champion.score_model == candidate.score_model`, using the acceptance band `max(2σ/√k, min_band)` where `min_band` comes from the active model (`0.02` for `[0, 1]` ML models, `1.0` for `findings/*`).
+- **Tier transitions:** Lower tiers represent lower detection risk. When `candidate.score_model` differs from `champion.score_model`, a drop to a lower tier with usable execution and no fresh detection high is classified `accepted` (for example, bypassing an ML prevention alert so only `findings/hygiene` remains); moving to a higher tier is classified `rejected`; different models in the same tier are `neutral`.
+- **Option-drift guard:** When a round's `build_options` or `producer_options` differ from the champion's, the round re-measures a baseline under the new options. Candidates are judged against `min(drifted_baseline, retained_champion)` when both share the same `score_model`, so a worse drifted baseline cannot promote a regression over the retained champion. Keep decisions preserve the champion's retained reference and options, and unpromoted option edits are restored after each round.
+- **Coverage parity:** For `findings/*` models, every source in the baseline's `coverage.delivered` and every non-failing analyzer in `coverage.analyzers` must also be delivered in the candidate's run. If coverage shrank (for example, a memory scanner or rule engine failed), a lower finding score is downgraded to `neutral` rather than `accepted`.
+
 ## Reference Linux lab
 
 PenguinBox is the reference Linux lab. Its dynamic result is the legacy LitterBox document; the `emp3r0r.telemetry/v1` adapter normalizes `findings.events` as follows:
