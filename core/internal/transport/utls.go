@@ -95,12 +95,16 @@ func dialUTLS(network, addr string, cfg *utls.Config, clientHelloID *utls.Client
 	if cfg == nil || cfg.ServerName == "" {
 		serverName, _, err := net.SplitHostPort(addr)
 		if err != nil {
+			conn.Close()
 			return nil, err
 		}
 		uconn.SetSNI(serverName)
 	}
-	err = uconn.Handshake()
+	hsCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err = uconn.HandshakeContext(hsCtx)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 	return uconn, nil

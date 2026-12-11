@@ -129,28 +129,47 @@ func TestCreateEmp3r0rHTTPClient(t *testing.T) {
 	t.Run("Proxy Connection", func(t *testing.T) {
 		// Start Mock HTTP Proxy
 		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				destConn, err := net.DialTimeout("tcp", r.Host, 10*time.Second)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusServiceUnavailable)
-					return
-				}
-				w.WriteHeader(http.StatusOK)
-				hijacker, ok := w.(http.Hijacker)
-				if !ok {
-					http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
-					return
-				}
-				clientConn, _, err := hijacker.Hijack()
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusServiceUnavailable)
-					return
-				}
-				go io.Copy(destConn, clientConn)
-				go io.Copy(clientConn, destConn)
-			} else {
+			if r.Method != http.MethodConnect {
 				http.Error(w, "Only CONNECT supported", http.StatusMethodNotAllowed)
+				return
 			}
+			destConn, err := net.DialTimeout("tcp", r.Host, 10*time.Second)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				destConn.Close()
+				http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+				return
+			}
+			clientConn, bufrw, err := hijacker.Hijack()
+			if err != nil {
+				destConn.Close()
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			if _, err := bufrw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				destConn.Close()
+				clientConn.Close()
+				return
+			}
+			if err := bufrw.Flush(); err != nil {
+				destConn.Close()
+				clientConn.Close()
+				return
+			}
+			go func() {
+				defer destConn.Close()
+				defer clientConn.Close()
+				_, _ = io.Copy(destConn, bufrw)
+			}()
+			go func() {
+				defer clientConn.Close()
+				defer destConn.Close()
+				_, _ = io.Copy(clientConn, destConn)
+			}()
 		}))
 		defer proxy.Close()
 
