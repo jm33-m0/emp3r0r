@@ -173,12 +173,12 @@ func (e *evolver) roundEvaluateTool() tool.CoreTool {
 				return toolFailure(err), nil
 			}
 			engine.note = clip(args.Note+" "+args.Prediction, 600)
-			guard := e.snapshotRoundState(engine.root)
-			defer e.restoreRoundState(guard)
 			champion, err := e.ensureChampion(ctx, engine)
 			if err != nil {
 				return toolFailure(err), nil
 			}
+			guard := e.snapshotRoundState(engine.root, champion)
+			defer e.restoreRoundState(guard)
 			traits, err := (traitExtraction{
 				rec: e.git, root: engine.root, store: e.db, loopID: e.roundLoopID(),
 				round: round, baseSHA: champion.CommitSHA, liveDir: e.cfg.ModuleDir,
@@ -360,11 +360,20 @@ type roundStateGuard struct {
 }
 
 // snapshotRoundState captures the unscored state before a round runs.
-func (e *evolver) snapshotRoundState(payload sourceRoot) roundStateGuard {
+func (e *evolver) snapshotRoundState(payload sourceRoot, champion ChampionState) roundStateGuard {
+	opts := e.buildOptionsSnapshot()
+	prodOpts := e.activeProducerOptions()
+	if champion.Measured {
+		// Restore to the champion's option set, not the editor's pre-round
+		// mutations; otherwise a rejected or unpromoted option change leaks
+		// into every later round.
+		opts = maps.Clone(champion.BuildOptions)
+		prodOpts = maps.Clone(champion.ProducerOptions)
+	}
 	guard := roundStateGuard{
-		options:         e.buildOptionsSnapshot(),
+		options:         opts,
 		producer:        e.activeProducer,
-		producerOptions: e.activeProducerOptions(),
+		producerOptions: prodOpts,
 	}
 	if e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
 		return guard

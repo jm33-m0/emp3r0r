@@ -187,7 +187,16 @@ func (e *evolver) restoreLiveChampion(ctx context.Context) error {
 	if err := e.git.MaterializeCommit(ctx, root, champion.CommitSHA, dir); err != nil {
 		return err
 	}
-	return replaceSourceFiles(dir, e.cfg.ModuleDir)
+	if err := replaceSourceFiles(dir, e.cfg.ModuleDir); err != nil {
+		return err
+	}
+	if champion.Measured {
+		e.replaceBuildOptions(champion.BuildOptions)
+		if e.activeProducer != "" {
+			e.replaceProducerOptions(e.activeProducer, champion.ProducerOptions)
+		}
+	}
+	return nil
 }
 
 // snapshotSourceFiles copies the source files of src into dst, replacing dst.

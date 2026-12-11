@@ -395,7 +395,7 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT id, name, round, base_commit, trait_names, composition_commits, tree_sha,
 		       build_options, producer_options, state, verdict, reason
-		FROM loop_candidates WHERE loop_id = ? AND round = ? ORDER BY id`, loopID, round)
+		FROM loop_candidates WHERE loop_id = ? AND round = ? AND verdict <> '' ORDER BY id`, loopID, round)
 	if err != nil {
 		return result, fmt.Errorf("round candidates: %w", err)
 	}

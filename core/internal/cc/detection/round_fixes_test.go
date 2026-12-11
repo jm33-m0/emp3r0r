@@ -296,6 +296,78 @@ func TestRoundRemeasuresBaselineWhenProducerOptionsDrift(t *testing.T) {
 	}
 }
 
+func TestDriftedWorseBaselineCannotPromoteRegressionOverChampion(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-drifted-worse-baseline"
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			score := 0.953
+			if len(candidate.TraitNames) == 0 {
+				score = 0.985
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
+			}, nil
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	champion := ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.797, Execution: executionBlocked,
+		BuildOptions:    map[string]string{"inject": "self"},
+		ProducerOptions: map[string]string{"link_options": "+regdance"},
+	}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+
+	roundResult, err := engine.Run(ctx, champion, []plannedCandidate{{
+		Name:            "alpha",
+		Traits:          []string{"alpha"},
+		BuildOptions:    map[string]string{"inject": "ct"},
+		ProducerOptions: map[string]string{"link_options": "+regdance +mutate"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := findTestCandidate(t, roundResult, "alpha")
+	if alpha.Verdict != CandidateVerdictRejected {
+		t.Fatalf("alpha verdict = %q, want rejected (0.953 is worse than retained champion 0.797 despite beating drifted 0.985 baseline)", alpha.Verdict)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := engine.ApplyDecision(ctx, loaded, RoundDecision{Champion: 0, Drop: []string{"alpha"}})
+	if err != nil {
+		t.Fatalf("keep decision should succeed when candidate regressed vs retained champion: %v", err)
+	}
+	if state.Score != 0.797 || state.BuildOptions["inject"] != "self" || state.ProducerOptions["link_options"] != "+regdance" {
+		t.Fatalf("champion = %+v, want retained 0.797 with inject=self and +regdance", state)
+	}
+}
+
+func TestSnapshotRoundStateRestoresChampionOptionsNotEditorDrift(t *testing.T) {
+	e := &evolver{activeProducer: "crystal_pack"}
+	champion := ChampionState{
+		Measured:        true,
+		BuildOptions:    map[string]string{"inject": "self"},
+		ProducerOptions: map[string]string{"link_options": "+regdance"},
+	}
+	// Simulate editor mutating build and producer options before RoundEvaluate.
+	e.replaceBuildOptions(map[string]string{"inject": "ct"})
+	e.replaceProducerOptions("crystal_pack", map[string]string{"link_options": "+regdance +mutate"})
+
+	guard := e.snapshotRoundState(sourceRoot{Name: "loader_windows"}, champion)
+	e.restoreRoundState(guard)
+
+	if got := e.buildOptionsSnapshot()["inject"]; got != "self" {
+		t.Fatalf("build option inject = %q, want self (champion option)", got)
+	}
+	if got := e.activeProducerOptions()["link_options"]; got != "+regdance" {
+		t.Fatalf("producer link_options = %q, want +regdance (champion option)", got)
+	}
+}
+
 func findTestCandidate(t *testing.T, result RoundResult, name string) CandidateResult {
 	t.Helper()
 	for _, candidate := range result.Candidates {

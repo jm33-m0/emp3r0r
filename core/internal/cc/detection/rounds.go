@@ -306,6 +306,8 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 	}
 	result = RoundResult{Round: r.round, Champion: base}
 	baselineHigh := base.High
+	retainedMeasured := base.Measured
+	retainedScore := base.Score
 	var roundBuildOpts, roundProducerOpts map[string]string
 	var roundAgentType string
 	if len(planned) > 0 {
@@ -394,7 +396,14 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 			// execution or a fresh detection decides otherwise.
 			candidate.Verdict = classifyUnscored(candidate.Verified, candidate.NewDetectionHigh)
 		default:
-			candidate.Verdict = classifyCandidate(base.Score, candidate.Summary.Median, result.Band,
+			// Never classify a candidate as progress if it is worse than the
+			// retained champion's score, even when drifted options raised this
+			// round's baseline above the retained champion.
+			refScore := base.Score
+			if retainedMeasured && retainedScore > 0 && retainedScore < refScore {
+				refScore = retainedScore
+			}
+			candidate.Verdict = classifyCandidate(refScore, candidate.Summary.Median, result.Band,
 				candidate.NewDetectionHigh, candidate.Verified)
 		}
 		candidate.Candidate.Verdict = string(candidate.Verdict)
