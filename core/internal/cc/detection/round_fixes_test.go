@@ -197,9 +197,13 @@ func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
 				return CandidateEvaluation{
 					Model: "endpointpe-v4-model", Score: 0.995, Execution: executionBlocked,
 					DetectionHigh: true, Findings: []string{"high Malware Prevention Alert"},
+					TracePK: 214, ArtifactSHA: "sha-blocked", PayloadKey: "pk-blocked",
 				}, nil
 			}
-			return CandidateEvaluation{Execution: executionOffline}, nil
+			return CandidateEvaluation{
+				Execution: executionOffline,
+				TracePK:   215, ArtifactSHA: "sha-offline", PayloadKey: "pk-offline",
+			}, nil
 		})
 	defer db.Close()
 	engine.replicates = 2
@@ -215,8 +219,77 @@ func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
 	if cand.Execution != executionBlocked {
 		t.Fatalf("execution = %q, want %q", cand.Execution, executionBlocked)
 	}
+	if cand.TracePK != 214 || cand.ArtifactSHA != "sha-blocked" || cand.PayloadKey != "pk-blocked" {
+		t.Fatalf("evidence = (trace=%d sha=%q pk=%q), want replicate 0 (214, sha-blocked, pk-blocked)",
+			cand.TracePK, cand.ArtifactSHA, cand.PayloadKey)
+	}
 	if targets := offlineDebugTargets(roundResult); len(targets) != 0 {
 		t.Fatalf("offlineDebugTargets = %+v, want none for blocked candidate", targets)
+	}
+}
+
+func TestRoundRemeasuresBaselineWhenProducerOptionsDrift(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-option-drift"
+	var sawBaseline bool
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			if candidate.ProducerOptions["link_options"] != "+blockparty" {
+				t.Errorf("candidate %q producer_options = %v, want +blockparty", candidate.Name, candidate.ProducerOptions)
+			}
+			score := 0.687
+			if len(candidate.TraitNames) == 0 {
+				sawBaseline = true
+				score = 0.690
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
+			}, nil
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	champion := ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.950, Execution: executionBlocked,
+	}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+
+	roundResult, err := engine.Run(ctx, champion, []plannedCandidate{{
+		Name:            "alpha",
+		Traits:          []string{"alpha"},
+		ProducerOptions: map[string]string{"link_options": "+blockparty"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawBaseline {
+		t.Fatal("expected baseline to be re-measured after producer_options drifted")
+	}
+	alpha := findTestCandidate(t, roundResult, "alpha")
+	if alpha.Verdict != CandidateVerdictNeutral {
+		t.Fatalf("alpha verdict = %q, want neutral against re-measured 0.690 baseline (not stale 0.950)", alpha.Verdict)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Champion.ProducerOptions["link_options"] != "+blockparty" {
+		t.Fatalf("loaded champion producer_options = %v, want +blockparty", loaded.Champion.ProducerOptions)
+	}
+	state, err := engine.ApplyDecision(ctx, loaded, RoundDecision{Champion: 0, Drop: []string{"alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.ProducerOptions["link_options"] != "+blockparty" || state.Score != 0.690 {
+		t.Fatalf("kept champion = score %.3f opts %v, want 0.690 with +blockparty", state.Score, state.ProducerOptions)
+	}
+	stored, ok, err := db.Champion(ctx, loopID)
+	if err != nil || !ok {
+		t.Fatalf("stored champion = %v %v", ok, err)
+	}
+	if stored.ProducerOptions["link_options"] != "+blockparty" {
+		t.Fatalf("stored champion producer_options = %v, want +blockparty", stored.ProducerOptions)
 	}
 }
 

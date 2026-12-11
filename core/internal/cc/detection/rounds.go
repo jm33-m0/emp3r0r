@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -168,6 +169,10 @@ func executionRank(execution string) int {
 	}
 }
 
+func optionsEqual(a, b map[string]string) bool {
+	return maps.Equal(canonicalStringMap(a), canonicalStringMap(b))
+}
+
 // RoundResult is the table the planner decides from.
 type RoundResult struct {
 	Round      int
@@ -290,8 +295,31 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 	}
 	result = RoundResult{Round: r.round, Champion: base}
 	baselineHigh := base.High
-	if !base.Measured {
-		baseline, err := r.evaluate(ctx, base, plannedCandidate{Name: baselineCandidateName}, candidateDirName(r.round, -1), true)
+	var roundBuildOpts, roundProducerOpts map[string]string
+	var roundAgentType string
+	if len(planned) > 0 {
+		roundBuildOpts = planned[0].BuildOptions
+		roundProducerOpts = planned[0].ProducerOptions
+		roundAgentType = planned[0].AgentType
+	}
+	optionsDrifted := base.Measured && len(planned) > 0 &&
+		(!optionsEqual(base.BuildOptions, roundBuildOpts) || !optionsEqual(base.ProducerOptions, roundProducerOpts))
+	if !base.Measured || optionsDrifted {
+		if optionsDrifted {
+			// Build or producer options changed since the champion's score was
+			// measured; drop the stale reference so candidates cannot be judged
+			// against a score from a different option set.
+			base.Measured = false
+			base.Score = 0
+			result.Champion = base
+		}
+		baselinePlan := plannedCandidate{
+			Name:            baselineCandidateName,
+			BuildOptions:    roundBuildOpts,
+			ProducerOptions: roundProducerOpts,
+			AgentType:       roundAgentType,
+		}
+		baseline, err := r.evaluate(ctx, base, baselinePlan, candidateDirName(r.round, -1), true)
 		if err != nil {
 			return result, err
 		}
@@ -304,6 +332,8 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 			base.Execution = baseline.Execution
 			base.Findings = baseline.Findings
 			base.High = baseline.DetectionHigh
+			base.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
+			base.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
 			result.Champion = base
 			baselineHigh = baseline.DetectionHigh
 		}
@@ -492,9 +522,11 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 		} else {
 			noScore++
 		}
-		execution = mergeReplicateExecution(execution, evaluation.Execution)
-		lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
-		lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
+		if executionRank(evaluation.Execution) >= executionRank(execution) {
+			execution = evaluation.Execution
+			lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
+			lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
+		}
 		for _, finding := range evaluation.Findings {
 			findings = appendUnique(findings, finding)
 		}
@@ -580,6 +612,8 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 		state.Execution = baseline.Execution
 		state.Findings = baseline.Findings
 		state.High = baseline.DetectionHigh
+		state.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
+		state.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
 	}
 	for name := range known {
 		status := TraitStatusDropped
@@ -684,6 +718,8 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 			state.Findings = chosen.Findings
 			state.Execution = chosen.Execution
 			state.High = chosen.DetectionHigh
+			state.BuildOptions = maps.Clone(chosen.Candidate.BuildOptions)
+			state.ProducerOptions = maps.Clone(chosen.Candidate.ProducerOptions)
 		}
 		if err := r.store.SetChampion(ctx, state); err != nil {
 			return base, err
@@ -727,15 +763,17 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		carried = appendUnique(carried, name)
 	}
 	state := ChampionState{
-		LoopID:    r.loopID,
-		CommitSHA: commit,
-		Candidate: chosen.Candidate.ID,
-		Traits:    carried,
-		Measured:  chosen.Summary.N > 0,
-		Score:     chosen.Summary.Median,
-		Findings:  chosen.Findings,
-		Execution: chosen.Execution,
-		High:      chosen.DetectionHigh,
+		LoopID:          r.loopID,
+		CommitSHA:       commit,
+		Candidate:       chosen.Candidate.ID,
+		Traits:          carried,
+		Measured:        chosen.Summary.N > 0,
+		Score:           chosen.Summary.Median,
+		Findings:        chosen.Findings,
+		Execution:       chosen.Execution,
+		High:            chosen.DetectionHigh,
+		BuildOptions:    maps.Clone(chosen.Candidate.BuildOptions),
+		ProducerOptions: maps.Clone(chosen.Candidate.ProducerOptions),
 	}
 	for _, candidate := range result.Candidates {
 		for _, name := range candidate.Candidate.TraitNames {

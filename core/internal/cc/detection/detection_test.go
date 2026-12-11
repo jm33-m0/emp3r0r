@@ -259,6 +259,48 @@ func TestRunPlanSkipsExecutionWithoutApproval(t *testing.T) {
 	}
 }
 
+func TestRunExecutedFalseWhenEDRStageFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/health":
+			w.Write([]byte(`{"scanners":{"rows":[]},"edr_agents":{"agents":[{"profile":"elastic","ok":true}]}}`))
+		case r.URL.Path == "/api/edr/profiles":
+			w.Write([]byte(`{"profiles":[{"name":"elastic","kind":"edr"}]}`))
+		case r.URL.Path == "/upload":
+			w.Write([]byte(`{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`))
+		case strings.HasPrefix(r.URL.Path, "/analyze/edr/"):
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	loop, err := NewLoop(LoopConfig{SandboxURL: server.URL, StoreRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	artifact := filepath.Join(dir, "loader.exe")
+	if err := os.WriteFile(artifact, []byte("MZpayload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := loop.CreatePlan(t.Context(), Request{Module: "loader_windows", ModuleDir: dir, Platform: "windows", ArtifactPath: artifact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := loop.RunPlan(t.Context(), plan, RunOptions{EDR: true, EDRProfile: "elastic", ApproveExecution: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Executed {
+		t.Fatalf("run.Executed = true after HTTP 502 EDR dispatch error, want false; stages=%+v", run.Stages)
+	}
+	if len(run.Stages) != 1 || run.Stages[0].Status != "error" {
+		t.Fatalf("stages = %+v, want 1 errored EDR stage", run.Stages)
+	}
+}
+
 func TestStoreRecordsArtifactsAndRuns(t *testing.T) {
 	store := NewStore(t.TempDir())
 	dir := t.TempDir()

@@ -177,6 +177,11 @@ type ChampionState struct {
 	// candidate that does not add one is not rejected for the champion's own
 	// finding.
 	High bool `json:"detection_high,omitempty"`
+	// BuildOptions and ProducerOptions record the option set under which Score
+	// was measured. When a later round changes either map, the host re-measures
+	// the champion under the new options instead of comparing across option sets.
+	BuildOptions    map[string]string `json:"build_options,omitempty"`
+	ProducerOptions map[string]string `json:"producer_options,omitempty"`
 }
 
 // candidateDesignKey names one artifact: the composed tree plus every pinned

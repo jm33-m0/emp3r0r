@@ -196,7 +196,6 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 			}
 			raw, stageErr = staticRaw, staticErr
 		case StageDynamic:
-			run.Executed = true
 			if !dynamicDone {
 				stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 				dynamicRaw, dynamicErr = client.Analyze(stageCtx, upload.MD5, StageDynamic, true)
@@ -205,7 +204,6 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 			}
 			raw, stageErr = dynamicRaw, dynamicErr
 		case StageEDR:
-			run.Executed = true
 			stageCtx, cancel := context.WithTimeout(ctx, opts.EDRTimeout+30*time.Second)
 			raw, stageErr = client.AnalyzeEDR(stageCtx, stage.Tool, upload.MD5, opts.EDRTimeout)
 			cancel()
@@ -218,6 +216,9 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 		} else {
 			result.Status = "completed"
 			result.Raw = trimRaw(raw)
+			if stage.Kind == StageDynamic || stage.Kind == StageEDR {
+				run.Executed = true
+			}
 		}
 		run.Stages = append(run.Stages, result)
 	}

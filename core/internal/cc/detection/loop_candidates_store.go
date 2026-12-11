@@ -282,13 +282,14 @@ func (t *TelemetryDB) Champion(ctx context.Context, loopID string) (ChampionStat
 	if err := t.ready(); err != nil {
 		return state, false, err
 	}
-	var traits, carry, findings string
+	var traits, carry, findings, buildOpts, producerOpts string
 	var high, measured int
 	err := t.db.QueryRowContext(ctx, `
-		SELECT loop_id, commit_sha, candidate_id, traits, carry, score, detection_high, findings, execution, measured
+		SELECT loop_id, commit_sha, candidate_id, traits, carry, score, detection_high, findings, execution, measured,
+		       build_options, producer_options
 		FROM loop_champion WHERE loop_id = ?`, loopID).
 		Scan(&state.LoopID, &state.CommitSHA, &state.Candidate, &traits, &carry, &state.Score, &high,
-			&findings, &state.Execution, &measured)
+			&findings, &state.Execution, &measured, &buildOpts, &producerOpts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, false, nil
 	}
@@ -300,6 +301,8 @@ func (t *TelemetryDB) Champion(ctx context.Context, loopID string) (ChampionStat
 	state.Findings = decodeStored[[]string](findings)
 	state.High = high != 0
 	state.Measured = measured != 0
+	state.BuildOptions = decodeStored[map[string]string](buildOpts)
+	state.ProducerOptions = decodeStored[map[string]string](producerOpts)
 	return state, true, nil
 }
 
@@ -313,8 +316,8 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 		return fmt.Errorf("champion needs a loop id and a commit")
 	}
 	_, err := t.db.ExecContext(ctx, `
-		INSERT INTO loop_champion (loop_id, commit_sha, candidate_id, traits, carry, score, detection_high, findings, execution, measured, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO loop_champion (loop_id, commit_sha, candidate_id, traits, carry, score, detection_high, findings, execution, measured, build_options, producer_options, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop_id) DO UPDATE SET
 			commit_sha = excluded.commit_sha,
 			candidate_id = excluded.candidate_id,
@@ -325,10 +328,13 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 			findings = excluded.findings,
 			execution = excluded.execution,
 			measured = excluded.measured,
+			build_options = excluded.build_options,
+			producer_options = excluded.producer_options,
 			updated_at = excluded.updated_at`,
 		state.LoopID, state.CommitSHA, state.Candidate, encodeStored(state.Traits),
 		encodeStored(state.Carry), state.Score, boolInt(state.High), encodeStored(state.Findings),
-		state.Execution, boolInt(state.Measured), time.Now().UnixMilli())
+		state.Execution, boolInt(state.Measured), encodeStored(canonicalStringMap(state.BuildOptions)),
+		encodeStored(canonicalStringMap(state.ProducerOptions)), time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("set champion %s: %w", state.LoopID, err)
 	}
@@ -388,7 +394,7 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 	}
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT id, name, round, base_commit, trait_names, composition_commits, tree_sha,
-		       state, verdict, reason
+		       build_options, producer_options, state, verdict, reason
 		FROM loop_candidates WHERE loop_id = ? AND round = ? ORDER BY id`, loopID, round)
 	if err != nil {
 		return result, fmt.Errorf("round candidates: %w", err)
@@ -397,24 +403,21 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 	var loaded []Candidate
 	for rows.Next() {
 		var candidate Candidate
-		var names, commits string
+		var names, commits, buildOpts, producerOpts string
 		if err := rows.Scan(&candidate.ID, &candidate.Name, &candidate.Round, &candidate.BaseCommit,
-			&names, &commits, &candidate.TreeSHA, &candidate.State, &candidate.Verdict,
-			&candidate.Reason); err != nil {
+			&names, &commits, &candidate.TreeSHA, &buildOpts, &producerOpts,
+			&candidate.State, &candidate.Verdict, &candidate.Reason); err != nil {
 			return result, fmt.Errorf("scan candidate: %w", err)
 		}
 		candidate.TraitNames = decodeStored[[]string](names)
 		candidate.CompositionCommits = decodeStored[[]string](commits)
+		candidate.BuildOptions = decodeStored[map[string]string](buildOpts)
+		candidate.ProducerOptions = decodeStored[map[string]string](producerOpts)
 		candidate.LoopID = loopID
 		loaded = append(loaded, candidate)
 	}
 	if err := rows.Err(); err != nil {
 		return result, fmt.Errorf("round candidates: %w", err)
-	}
-	if champ, ok, err := t.Champion(ctx, loopID); err != nil {
-		return result, err
-	} else if ok {
-		result.Champion = champ
 	}
 	for _, candidate := range loaded {
 		evaluations, err := t.Evaluations(ctx, candidate.ID)
@@ -461,6 +464,8 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 					result.Champion.Execution = candidateResult.Execution
 					result.Champion.Findings = candidateResult.Findings
 					result.Champion.High = candidateResult.DetectionHigh
+					result.Champion.BuildOptions = candidate.BuildOptions
+					result.Champion.ProducerOptions = candidate.ProducerOptions
 				}
 			}
 		}
