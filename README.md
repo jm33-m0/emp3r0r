@@ -14,12 +14,30 @@ Linux-first multi-operator C2 built to stay quiet and keep working. Self-healing
 
 <img width="2033" height="1206" alt="Screenshot From 2026-12-11 19-04-50" src="https://github.com/user-attachments/assets/a19fbb46-fe5d-4754-b1f7-4c3cdd9bd162" />
 
-
 ## What is emp3r0r?
 
-emp3r0r started as a Linux post-exploitation framework with interactive remote shells and autonomous network pivoting. Over time it grew into a multi-operator C2 featuring modular Go and C agents, a self-healing P2P mesh, in-memory execution across Linux and Windows, and an OPSEC-screened MCP server that lets operators turn their own private AI harness into a fully interactive, natural-language C2 interface.
+emp3r0r started as a Linux post-exploitation framework with interactive remote shells and autonomous network pivoting. Over time it grew into a multi-operator C2 featuring modular Go and C agents, a self-healing P2P mesh, in-memory execution across Linux and Windows, an autonomous AI evasion lab (`detect_loop`) that iteratively hardens payloads against real EDR and sandbox telemetry, and an OPSEC-screened MCP server for interactive AI-assisted operations.
 
 ## Features
+
+### AI and automation
+
+> [!WARNING]
+> AI-driven tooling is not a security boundary: prompt rules, the OPSEC screen, and edit checks reduce risk, but any model with source or build access can execute code on the operator host. Keep the MCP server for lab and development workflows, and isolate `detect_loop` in a disposable VM with only local sandboxes and a local C2, no host credentials, production keys, or live infrastructure. See [AI security](./docs/SECURITY.md#ai-security) for model-risk and reporting scope.
+
+#### Autonomous evasion loop (`detect_loop`)
+
+`detect_loop` hardens Windows (`loader_windows` with `crystal_pack` or `donut`) and Linux (`stager_linux` with `malasada` and the C agent) payloads against local [LitterBox](https://github.com/BlackSnufkin/LitterBox) or PenguinBox sandboxes using three host-coordinated Norma workers: a planner, an editor, and an SSH guest debugger. Each round commits one to four source patches as isolated traits in a pure-Go `go-git` shadow repository, then builds and detonates every single trait and pair under pinned build and producer options. Candidates are judged over replicates against a measured acceptance band (`2σ/√k`, `0.02` floor) rather than single-run noise, and `RoundDecision` merges only winning traits into the champion while restoring live source after every round.
+
+Before planning, workers consult `LoopMemory` (which persists measured trait outcomes, detection rules, and winning edits across loops) alongside an offline reference cache (`KnowledgeSearch`/`KnowledgeRead`, synced with `knowledge-sync`), keeping the loop free of external network calls. Windows imports RedEdr, Moneta, pe-sieve, HollowsHunter, HSB, Patriot, Blender, YARA, CheckPlz, HolyGrail, and configured EDR profiles; Linux imports Tracee, Falco, ELF findings, and YARA into one SQLite store mapped to source file, line, and column. Every detonation rotates to a fresh agent UUID (TOFU-safe) and latches live C2 check-ins (`verified`, `blocked`, or `offline`), re-baselining automatically if build or producer options drift. Final Markdown reports pair finding counts with scanner coverage (flagging missing memory scanners), winning edits, and per-role token cost; see the [detection testing guide](./docs/detection.md) for usage and MCP equivalents.
+
+#### MCP server and OPSEC screen
+
+The server speaks the Model Context Protocol over stdin/stdout so external clients such as Claude Code and Codex can select targets, inspect and run modules, use typed filesystem and process tools, transfer files, read job output, reload modules, build Go or C agents, and drive `detection_*` workflows.
+
+Every mutating tool call passes through a deterministic OPSEC screen before reaching the target. The screen classifies module metadata and command lines into telemetry capabilities (such as process creation, filesystem writes, CLR loading, and credential access), noise bands, and reversibility, then enforces the operator's `mcp.json` policy (`allow`, `warn`, or `block`) and writes pre- and post-execution records to the audit log. The C2 still enforces WireGuard peer identity, single-owner target locks, and job ownership. Read-only tools expose the module registry, target detail, job output, and operator log, and `review_command` previews the OPSEC verdict without executing anything. For server internals, see the [MCP development guide](./docs/MCP.md).
+
+MCP trusts the operator harness and treats target output as hostile data; isolation and harness-side controls remain the operator's responsibility.
 
 ### Extensibility
 
@@ -129,29 +147,6 @@ Only the listed subnet goes through the agent. Everything else keeps using the o
 On Windows, emp3r0r can use an access token from another process for Go modules, [Starlark](#scriptable-agents), and [BOFs](#compiled-modules). Modules accept `--token` for an existing token, `--user` for a disposable netonly session, and `--ticket` for a Kerberos ticket.
 
 A netonly session keeps the agent's local identity and borrows the target user only for outbound authentication. A ticket can be imported into the same session, so the network identity becomes the ticket's identity while the local process stays unchanged. Because the session is disposable, the credential material can be purged when the operation is done.
-
-### AI and automation
-
-#### MCP server and OPSEC screen
-
-> [!WARNING]
-> The MCP server exposes the operator surface to an AI harness and creates a large attack surface. Run it in a dedicated VM or container with no host credentials, no production C2 keys, and restricted egress.
-
-The server speaks the Model Context Protocol over stdin/stdout so external clients such as Claude Code and Codex can select targets, inspect and run modules, use typed filesystem and process tools, transfer files, read job output, reload modules, and build Go or C agents.
-
-Every mutating tool call passes through a deterministic OPSEC screen before reaching the target. The screen classifies module metadata and command lines into telemetry capabilities (such as process creation, filesystem writes, CLR loading, and credential access), noise bands, and reversibility, then enforces the operator's `mcp.json` policy (`allow`, `warn`, or `block`) and writes pre- and post-execution records to the audit log. The C2 still enforces WireGuard peer identity, single-owner target locks, and job ownership. Tool help is served over MCP; for changing the server, see the [MCP development guide](./docs/MCP.md).
-
-Read-only tools expose the module registry, target detail, job output, and the operator log, and `review_command` computes the same deterministic OPSEC verdict without executing anything.
-
-MCP trusts the operator harness and treats target output as hostile data. emp3r0r does not control the harness and cannot mitigate all AI-related threats; isolation and the harness's own security controls remain the operator's responsibility. The screen, source-edit review, payload reversion, and prompt instructions reduce attack surface but do not guarantee containment. A model that can edit source or build inputs can execute code on the operator host, including through a `Makefile` or another build input when a build-script change is blocked. The loop prompt is a soft guardrail against prompt injection, not a defense. Use complete host or VM isolation for autonomous work. See [AI security](./docs/SECURITY.md#ai-security) for model-risk and reporting scope.
-
-#### Autonomous evasion loop
-
-`detect_loop` builds `loader_windows` for Windows or `stager_linux` with a C agent PIC wrapped by the editable malasada producer for Linux, detonates it in a local [LitterBox](https://github.com/BlackSnufkin/LitterBox) or LitterBox-compatible PenguinBox sandbox, and runs three model workers: a planner that chooses the next hypothesis, an editor that edits module, agent, or producer source, rebuilds, and re-tests, and a debugger that inspects the sandbox when the payload never checks in. Every cycle is also recorded in a shadow go-git repository under the detection store. Windows imports RedEdr, Moneta, pe-sieve, HollowsHunter, HSB, Patriot, Blender, YARA, CheckPlz, HolyGrail, and every configured EDR profile; Linux imports Tracee syscall/LSM events, Falco alerts, ELF findings, and YARA matches. All traces share one SQLite store with a `platform` tag, so every verdict maps back to a module file, line, and column. The loop labels the mechanism under test in every cycle and reverts a regression to the best earlier payload.
-
-Before choosing a mechanism, the model reads a cached reference notebook through `KnowledgeSearch` and `KnowledgeRead`. `knowledge-sync` refreshes that offline cache from an MCP notebook server, so the loop itself makes no network calls. The prompt classifies findings by detection surface, asks for a falsifiable telemetry prediction per cycle, and requires source evidence before an edit.
-
-A final host-side check polls for the generated agent UUID and, on Windows, optionally runs a small BOF before the loop reports success. The loop uses the console's C2 connection for agent generation and single-UUID verification. Every dispatch and denial is written to the operator audit log. Source and build edits are code execution; review and prompt rules reduce exposure but do not contain the model, so run the loop in an isolated VM or container. See the [detection testing guide](./docs/detection.md) for stages, approvals, and the MCP equivalents.
 
 ### Build profiles
 
