@@ -22,13 +22,51 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Select OS matrix
+    runs-on: ubuntu-latest
+    outputs:
+      os_matrix: ${{ steps.detect.outputs.os_matrix }}
+    steps:
+      - name: Checkout code
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Windows tests are needed
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" != "push" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo 'os_matrix=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo 'os_matrix=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NON_AGENT_RE='^core/(internal/cc|internal/live|lib/cli|lib/cagent|lib/donut|lib/elfutil|lib/libbpf|lib/rvvm|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|c_agent|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
+          if git diff --name-only "$BASE" "$HEAD" -- core/ | grep -vqE "$NON_AGENT_RE"; then
+            echo 'os_matrix=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'os_matrix=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: Test on ${{ matrix.os }} with Go ${{ matrix.go-version }}
+    needs: [changes]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.os_matrix) }}
         go-version: ["1.26"]
     env:
       # Agent features are opt-in Go build tags. CI exercises the full set so
@@ -208,7 +246,7 @@ jobs:
           # Operator and C2 code runs only on Linux. Windows exercises the
           # agent and its shared dependencies so those Linux-only suites do
           # not burn a Windows runner.
-          $exclude = '/(internal/cc|lib/cli|cmd/cc|cmd/listener|pkg/transportbridge|transports/tor/bridge)(/|$)'
+          $exclude = '/(internal/cc|internal/live|lib/cli|lib/cagent|lib/donut|lib/elfutil|lib/libbpf|lib/rvvm|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
           $packages = go list -tags "$env:BUILD_TAGS" ./... | Where-Object { $_ -notmatch $exclude }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v -race -tags "$env:BUILD_TAGS" $packages
