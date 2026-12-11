@@ -141,6 +141,33 @@ func offlineDebugTargets(result RoundResult) []debugTarget {
 	return targets
 }
 
+// mergeReplicateExecution keeps the strongest execution outcome observed across
+// replicates so a later transient fetch failure cannot downgrade a completed
+// EDR block or verified check-in into offline.
+func mergeReplicateExecution(current, next string) string {
+	if executionRank(next) >= executionRank(current) {
+		return next
+	}
+	return current
+}
+
+func executionRank(execution string) int {
+	switch execution {
+	case executionVerified:
+		return 5
+	case executionBlocked:
+		return 4
+	case executionStatic:
+		return 3
+	case executionOffline:
+		return 2
+	case executionUnverified:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // RoundResult is the table the planner decides from.
 type RoundResult struct {
 	Round      int
@@ -464,7 +491,7 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 		} else {
 			noScore++
 		}
-		execution = evaluation.Execution
+		execution = mergeReplicateExecution(execution, evaluation.Execution)
 		lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
 		lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
 		for _, finding := range evaluation.Findings {

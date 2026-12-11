@@ -142,11 +142,37 @@ func DefaultSandboxURLForPlatform(platform string) string {
 // URL returns the normalized sandbox base URL.
 func (c *Client) URL() string { return c.baseURL }
 
-// do sends one request and returns a bounded body.
+// do sends one request and returns a bounded body. Idempotent GET requests with
+// no body retry transient transport errors (such as loopback connection resets)
+// so a single dropped socket does not discard a completed analyzer result.
 func (c *Client) do(ctx context.Context, method, path, contentType string, body io.Reader) ([]byte, int, error) {
+	maxAttempts := 1
+	if method == http.MethodGet && body == nil {
+		maxAttempts = 3
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 250 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		data, status, err, retryable := c.doOnce(ctx, method, path, contentType, body)
+		if err == nil || !retryable || ctx.Err() != nil {
+			return data, status, err
+		}
+		lastErr = err
+	}
+	return nil, 0, lastErr
+}
+
+func (c *Client) doOnce(ctx context.Context, method, path, contentType string, body io.Reader) ([]byte, int, error, bool) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sandbox request: %w", err)
+		return nil, 0, fmt.Errorf("sandbox request: %w", err), false
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -154,20 +180,20 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("sandbox %s %s: %w", method, path, err)
+		return nil, 0, fmt.Errorf("sandbox %s %s: %w", method, path, err), true
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSandboxResponse+1))
 	if err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("read sandbox response: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("read sandbox response: %w", err), true
 	}
 	if len(data) > maxSandboxResponse {
-		return nil, resp.StatusCode, fmt.Errorf("sandbox response exceeds %d bytes", maxSandboxResponse)
+		return nil, resp.StatusCode, fmt.Errorf("sandbox response exceeds %d bytes", maxSandboxResponse), false
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return data, resp.StatusCode, fmt.Errorf("sandbox %s %s: HTTP %d: %s", method, path, resp.StatusCode, excerpt(data))
+		return data, resp.StatusCode, fmt.Errorf("sandbox %s %s: HTTP %d: %s", method, path, resp.StatusCode, excerpt(data)), false
 	}
-	return data, resp.StatusCode, nil
+	return data, resp.StatusCode, nil, false
 }
 
 func excerpt(data []byte) string {

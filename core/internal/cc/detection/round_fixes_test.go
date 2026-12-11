@@ -186,6 +186,40 @@ func TestRoundsReportIncludesFindings(t *testing.T) {
 	}
 }
 
+func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
+	ctx := context.Background()
+	const loopID = "loop-blocked-then-offline"
+	replicate := 0
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			replicate++
+			if replicate == 1 {
+				return CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.995, Execution: executionBlocked,
+					DetectionHigh: true, Findings: []string{"high Malware Prevention Alert"},
+				}, nil
+			}
+			return CandidateEvaluation{Execution: executionOffline}, nil
+		})
+	defer db.Close()
+	engine.replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+
+	roundResult, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.95, Execution: executionBlocked,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand := findTestCandidate(t, roundResult, "alpha")
+	if cand.Execution != executionBlocked {
+		t.Fatalf("execution = %q, want %q", cand.Execution, executionBlocked)
+	}
+	if targets := offlineDebugTargets(roundResult); len(targets) != 0 {
+		t.Fatalf("offlineDebugTargets = %+v, want none for blocked candidate", targets)
+	}
+}
+
 func findTestCandidate(t *testing.T, result RoundResult, name string) CandidateResult {
 	t.Helper()
 	for _, candidate := range result.Candidates {

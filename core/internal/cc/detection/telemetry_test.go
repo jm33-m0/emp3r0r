@@ -960,6 +960,45 @@ func TestFetchResultsCapsEDRProfiles(t *testing.T) {
 	}
 }
 
+func TestFetchResultsRetriesTransientEDRReset(t *testing.T) {
+	var edrAttempts int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/results/edr/hash":
+			fmt.Fprint(w, `{"profiles":["elastic"]}`)
+		case "/api/results/edr/elastic/hash":
+			if atomic.AddInt32(&edrAttempts, 1) == 1 {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						conn.Close()
+						return
+					}
+				}
+			}
+			fmt.Fprint(w, `{"status":"blocked_by_av","summary":{"blocked_by_av":true}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := client.FetchResults(context.Background(), "hash", json.RawMessage(`{}`), json.RawMessage(`{}`))
+	if got := atomic.LoadInt32(&edrAttempts); got != 2 {
+		t.Fatalf("edrAttempts = %d, want 2", got)
+	}
+	if len(results.EDR["elastic"]) == 0 {
+		t.Fatalf("missing EDR result after retry: warnings=%v", results.Warnings)
+	}
+	if len(results.Warnings) != 0 {
+		t.Fatalf("unexpected warnings after retry: %v", results.Warnings)
+	}
+}
+
 func TestImportSandboxIgnoresCleanAnalyzerOutput(t *testing.T) {
 	db := openTestTelemetry(t)
 	results := SandboxResults{

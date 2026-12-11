@@ -411,6 +411,9 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 		diag, parseErr := parseDebugDiagnosis(result.text)
 		c.recordWorkerResult(ctx, roleDebugger, prompt, result, parseErr)
 		if parseErr == nil {
+			if len(req.Targets) > 0 {
+				c.sanitizeCandidateDiagnosis(ctx, &diag)
+			}
 			c.lastDiagnosis = &diag
 			c.e.logClass(logging.ClassCycle, "debugger: cause=%s source_fix=%v online=%v",
 				clip(diag.Cause, 200), diag.SourceFixRequired, diag.AgentOnlineAfter)
@@ -421,6 +424,34 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 			return nil, parseErr
 		}
 		prompt = "Your previous answer was not the required debugger JSON object: " + parseErr.Error() + ". Return exactly one JSON object now."
+	}
+}
+
+// sanitizeCandidateDiagnosis strips any debug-assisted check-in from a
+// candidate debugger pass and forgets the pinned agent UUID if the debugger
+// relaunched a payload under it, preventing a debug-only check-in from
+// contaminating later execution verification.
+func (c *coordinator) sanitizeCandidateDiagnosis(ctx context.Context, diag *debugDiagnosis) {
+	uuid := strings.TrimSpace(c.e.expectedAgentUUID)
+	contaminated := diag.AgentOnlineAfter
+	if !contaminated && c.e.cfg.Verify != nil && uuid != "" {
+		if status, err := c.e.cfg.Verify.AgentStatus(ctx, uuid); err == nil && status != nil && status.Online {
+			contaminated = true
+		}
+	}
+	diag.AgentOnlineAfter = false
+	if !contaminated {
+		return
+	}
+	c.e.markActiveAgentUsed()
+	if uuid != "" {
+		c.e.logClass(logging.ClassWarning, "candidate debugger checked in pinned agent %s; forgetting contaminated identity", uuid)
+		if err := c.e.forgetAgent(ctx, uuid); err != nil {
+			c.e.logClass(logging.ClassWarning, "candidate debugger cleanup: forget %s: %v", uuid, err)
+			c.e.audit("cleanup_agent_denied", uuid, err.Error())
+		} else {
+			c.e.audit("cleanup_agent", uuid, "candidate debugger contamination")
+		}
 	}
 }
 

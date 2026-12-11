@@ -348,3 +348,65 @@ func TestRetainedStateBriefNamesTheKeptSource(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeCandidateDiagnosisForgetsContaminatedAgent(t *testing.T) {
+	t.Run("reported online", func(t *testing.T) {
+		verify := &stubVerifyOps{offline: true}
+		e := &evolver{
+			cfg:               EvolveConfig{Verify: verify},
+			logf:              func(logging.Class, string, ...any) {},
+			expectedAgentUUID: "contaminated-uuid-1",
+		}
+		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
+		diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: true}
+		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
+		if diag.AgentOnlineAfter {
+			t.Fatal("AgentOnlineAfter should be cleared on candidate debugger passes")
+		}
+		if len(verify.forgetCalls) != 1 || verify.forgetCalls[0] != "contaminated-uuid-1" {
+			t.Fatalf("forgetCalls = %v, want [contaminated-uuid-1]", verify.forgetCalls)
+		}
+		if _, used := e.testedAgentUUIDs.Load("contaminated-uuid-1"); !used {
+			t.Fatal("expected contaminated UUID to be marked used")
+		}
+	})
+
+	t.Run("observed online on C2", func(t *testing.T) {
+		verify := &stubVerifyOps{offline: false}
+		e := &evolver{
+			cfg:               EvolveConfig{Verify: verify},
+			logf:              func(logging.Class, string, ...any) {},
+			expectedAgentUUID: "contaminated-uuid-2",
+		}
+		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
+		diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: false}
+		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
+		if diag.AgentOnlineAfter {
+			t.Fatal("AgentOnlineAfter should remain false")
+		}
+		if len(verify.forgetCalls) != 1 || verify.forgetCalls[0] != "contaminated-uuid-2" {
+			t.Fatalf("forgetCalls = %v, want [contaminated-uuid-2]", verify.forgetCalls)
+		}
+		if _, used := e.testedAgentUUIDs.Load("contaminated-uuid-2"); !used {
+			t.Fatal("expected contaminated UUID to be marked used")
+		}
+	})
+
+	t.Run("clean offline pass", func(t *testing.T) {
+		verify := &stubVerifyOps{offline: true}
+		e := &evolver{
+			cfg:               EvolveConfig{Verify: verify},
+			logf:              func(logging.Class, string, ...any) {},
+			expectedAgentUUID: "clean-uuid",
+		}
+		c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
+		diag := debugDiagnosis{Cause: "missing dll", AgentOnlineAfter: false}
+		c.sanitizeCandidateDiagnosis(context.Background(), &diag)
+		if len(verify.forgetCalls) != 0 {
+			t.Fatalf("unexpected forgetCalls = %v", verify.forgetCalls)
+		}
+		if _, used := e.testedAgentUUIDs.Load("clean-uuid"); used {
+			t.Fatal("clean UUID should not be marked used")
+		}
+	})
+}
