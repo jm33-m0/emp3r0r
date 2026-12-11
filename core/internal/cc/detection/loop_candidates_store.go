@@ -455,8 +455,11 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 			Findings:         findings,
 		}
 		if len(candidate.TraitNames) == 0 {
-			result.Champion.CommitSHA = candidate.BaseCommit
-			if candidate.State != CandidateStateInvalid && candidateResult.Summary.N > 0 {
+			if result.Champion.CommitSHA == "" {
+				result.Champion.CommitSHA = candidate.BaseCommit
+			}
+			if candidate.State != CandidateStateInvalid && candidateResult.Summary.N > 0 &&
+				baselineComparable(result.Champion, candidate) {
 				switch candidateResult.Execution {
 				case executionVerified, executionBlocked, executionStatic:
 					result.Champion.Measured = true

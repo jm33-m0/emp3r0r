@@ -274,22 +274,25 @@ func TestRoundRemeasuresBaselineWhenProducerOptionsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Champion.ProducerOptions["link_options"] != "+blockparty" {
-		t.Fatalf("loaded champion producer_options = %v, want +blockparty", loaded.Champion.ProducerOptions)
+	if loaded.Champion.Score != 0.950 || len(loaded.Champion.ProducerOptions) != 0 {
+		t.Fatalf("loaded champion = score %.3f opts %v, want retained 0.950 with empty opts",
+			loaded.Champion.Score, loaded.Champion.ProducerOptions)
 	}
 	state, err := engine.ApplyDecision(ctx, loaded, RoundDecision{Champion: 0, Drop: []string{"alpha"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.ProducerOptions["link_options"] != "+blockparty" || state.Score != 0.690 {
-		t.Fatalf("kept champion = score %.3f opts %v, want 0.690 with +blockparty", state.Score, state.ProducerOptions)
+	if state.Score != 0.950 || len(state.ProducerOptions) != 0 {
+		t.Fatalf("kept champion = score %.3f opts %v, want retained 0.950 with empty opts",
+			state.Score, state.ProducerOptions)
 	}
 	stored, ok, err := db.Champion(ctx, loopID)
 	if err != nil || !ok {
 		t.Fatalf("stored champion = %v %v", ok, err)
 	}
-	if stored.ProducerOptions["link_options"] != "+blockparty" {
-		t.Fatalf("stored champion producer_options = %v, want +blockparty", stored.ProducerOptions)
+	if stored.Score != 0.950 || len(stored.ProducerOptions) != 0 {
+		t.Fatalf("stored champion = score %.3f opts %v, want retained 0.950 with empty opts",
+			stored.Score, stored.ProducerOptions)
 	}
 }
 

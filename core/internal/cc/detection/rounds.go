@@ -173,6 +173,16 @@ func optionsEqual(a, b map[string]string) bool {
 	return maps.Equal(canonicalStringMap(a), canonicalStringMap(b))
 }
 
+// baselineComparable reports whether a traitless baseline candidate can update
+// the champion's stored measurement. An unmeasured champion always adopts its
+// first baseline; an already-measured champion only adopts a baseline built
+// under the same build and producer option set.
+func baselineComparable(champion ChampionState, baseline Candidate) bool {
+	return !champion.Measured ||
+		(optionsEqual(champion.BuildOptions, baseline.BuildOptions) &&
+			optionsEqual(champion.ProducerOptions, baseline.ProducerOptions))
+}
+
 // RoundResult is the table the planner decides from.
 type RoundResult struct {
 	Round      int
@@ -572,12 +582,38 @@ func (r *roundEngine) invalidCandidate(ctx context.Context, result CandidateResu
 // records a valid baseline measurement and the fate of every round trait, so a
 // "keep" cannot silently discard the round's evidence.
 func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, result RoundResult, decision RoundDecision) (ChampionState, error) {
+	dropped, err := validateKeepDecisionTraits(base, result, decision)
+	if err != nil {
+		return base, err
+	}
+	state := base
+	if baseline, ok := roundBaseline(result); ok &&
+		referenceMeasured(baseline, r.requireUsableExecution) &&
+		baselineComparable(state, baseline.Candidate) {
+		state.Measured = true
+		state.Score = baseline.Summary.Median
+		state.Execution = baseline.Execution
+		state.Findings = baseline.Findings
+		state.High = baseline.DetectionHigh
+		state.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
+		state.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
+	}
+	if err := r.applyTraitVerdicts(ctx, state, result, dropped); err != nil {
+		return base, err
+	}
+	if err := r.store.SetChampion(ctx, state); err != nil {
+		return base, err
+	}
+	return state, nil
+}
+
+// validateKeepDecisionTraits checks keep/drop lists for decisions that keep the
+// current champion commit (either champion=0 or a baseline candidate id).
+func validateKeepDecisionTraits(base ChampionState, result RoundResult, decision RoundDecision) (map[string]struct{}, error) {
 	known := make(map[string]struct{})
-	verdicts := make(map[string]CandidateVerdict)
 	for _, candidate := range result.Candidates {
 		for _, name := range candidate.Candidate.TraitNames {
 			known[name] = struct{}{}
-			verdicts[name] = candidate.Verdict
 		}
 	}
 	// The retained champion's own traits are valid keep names: the planner
@@ -594,26 +630,35 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 			continue
 		}
 		if _, ok := known[name]; !ok {
-			return base, fmt.Errorf("keep names unknown trait %q", name)
+			return nil, fmt.Errorf("keep names unknown trait %q", name)
 		}
-		return base, fmt.Errorf("keep names %q, but no candidate was chosen; pass that candidate's id instead", name)
+		return nil, fmt.Errorf("keep names %q, but no candidate was chosen; pass that candidate's id instead", name)
 	}
 	dropped := make(map[string]struct{}, len(decision.Drop))
 	for _, name := range decision.Drop {
 		if _, ok := known[name]; !ok {
-			return base, fmt.Errorf("drop names unknown trait %q", name)
+			return nil, fmt.Errorf("drop names unknown trait %q", name)
 		}
 		dropped[name] = struct{}{}
 	}
-	state := base
-	if baseline, ok := roundBaseline(result); ok && referenceMeasured(baseline, r.requireUsableExecution) {
-		state.Measured = true
-		state.Score = baseline.Summary.Median
-		state.Execution = baseline.Execution
-		state.Findings = baseline.Findings
-		state.High = baseline.DetectionHigh
-		state.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
-		state.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
+	return dropped, nil
+}
+
+// applyTraitVerdicts records the round's trait lifecycle against the retained
+// state: a trait the champion now carries is accepted, a neutral one stays
+// neutral, and everything else is dropped, including a trait the decision
+// explicitly drops.
+func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state ChampionState, result RoundResult, dropped map[string]struct{}) error {
+	known := make(map[string]struct{})
+	verdicts := make(map[string]CandidateVerdict)
+	for _, candidate := range result.Candidates {
+		for _, name := range candidate.Candidate.TraitNames {
+			known[name] = struct{}{}
+			verdicts[name] = candidate.Verdict
+		}
+	}
+	for _, name := range state.Traits {
+		known[name] = struct{}{}
 	}
 	for name := range known {
 		status := TraitStatusDropped
@@ -627,13 +672,10 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 			status = TraitStatusDropped
 		}
 		if err := r.store.SetTraitStatus(ctx, r.loopID, name, status); err != nil {
-			return base, err
+			return err
 		}
 	}
-	if err := r.store.SetChampion(ctx, state); err != nil {
-		return base, err
-	}
-	return state, nil
+	return nil
 }
 
 // roundBaseline returns the champion's own measurement candidate. It is the
@@ -708,11 +750,18 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		return base, fmt.Errorf("candidate %d was rejected; it cannot become the champion", decision.Champion)
 	}
 	if len(chosen.Candidate.TraitNames) == 0 {
-		// The round only measured the champion; record its score and keep the
-		// commit, so the next round has a reference point. A baseline that
-		// produced no scan cannot clear a reference the champion already has.
+		// The round only measured the champion source; record its score and
+		// keep the commit, so the next round has a reference point. Only a
+		// baseline built with the champion's own options is comparable: a
+		// global build or producer option change rebuilds the same source
+		// differently, and adopting that score would pin the drifted artifact
+		// as the reference while the stored options silently move with it.
+		dropped, err := validateKeepDecisionTraits(base, result, decision)
+		if err != nil {
+			return base, err
+		}
 		state := base
-		if chosen.Summary.N > 0 {
+		if chosen.Summary.N > 0 && baselineComparable(state, chosen.Candidate) {
 			state.Measured = true
 			state.Score = chosen.Summary.Median
 			state.Findings = chosen.Findings
@@ -720,6 +769,13 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 			state.High = chosen.DetectionHigh
 			state.BuildOptions = maps.Clone(chosen.Candidate.BuildOptions)
 			state.ProducerOptions = maps.Clone(chosen.Candidate.ProducerOptions)
+		}
+		// The baseline path keeps the champion, so the round's traits never
+		// move it; their lifecycle still has to follow the decision, or a
+		// dropped trait stays "committed" and later rounds and the report
+		// treat it as live.
+		if err := r.applyTraitVerdicts(ctx, state, result, dropped); err != nil {
+			return base, err
 		}
 		if err := r.store.SetChampion(ctx, state); err != nil {
 			return base, err
