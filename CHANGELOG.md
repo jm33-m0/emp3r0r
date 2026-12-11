@@ -13,6 +13,14 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.14.2](https://github.com/jm33-m0/emp3r0r/compare/v5.14.1...v5.14.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **detection:** persist round bands and coverage and fix reload/memory bugs ([3e861d1](https://github.com/jm33-m0/emp3r0r/commit/3e861d19bc7c4cf07c1ea0deefba2ac58bf44a5a))
+* **detection:** tie champion options, harden reports ([51f68d8](https://github.com/jm33-m0/emp3r0r/commit/51f68d80ef243e0c500aba7f4b7baa65fd639343))
+
 ## [5.14.1](https://github.com/jm33-m0/emp3r0r/compare/v5.14.0...v5.14.1) (2026-12-11)
 
 
