@@ -247,7 +247,7 @@ func runEditorScriptLoop(t *testing.T, editor []llm.Message) (*EvolveResult, str
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"planner": {
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"test","mechanism":"self-load","editor_brief":"change the default in bootstrap.c","reason":"test"}`),
+				llm.TextBlock(`{"action":"test","mechanism":"self-load","technique":"bootstrap-default","editor_brief":"change the default in bootstrap.c","reason":"test"}`),
 			}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 				llm.TextBlock(`{"action":"stop","final":{"summary":"done","residual":[]}}`),

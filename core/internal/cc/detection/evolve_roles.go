@@ -421,6 +421,9 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 		}
 	}
 	if plan.Action == "test" {
+		if plan.Technique == "" || plan.Technique == "none" {
+			return plannerPlan{}, fmt.Errorf("a test plan must name its technique in the technique field; the field is empty")
+		}
 		plan.Mechanism = strings.ToLower(strings.TrimSpace(plan.Mechanism))
 		if !evolveMechanisms[plan.Mechanism] {
 			plan.Mechanism = "other"

@@ -279,7 +279,7 @@ func TestEditorInfrastructureFailuresStopTheLoop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(moduleDir, "loader.c"), []byte("int f(void){return 0;}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	provider := &failingEditorProvider{planner: `{"action":"test","mechanism":"other","prediction":"x","editor_brief":"y"}`}
+	provider := &failingEditorProvider{planner: `{"action":"test","mechanism":"other","technique":"x","prediction":"x","editor_brief":"y"}`}
 	e := &evolver{
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,

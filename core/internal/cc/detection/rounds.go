@@ -25,6 +25,7 @@ type roundStore interface {
 	Champion(context.Context, string) (ChampionState, bool, error)
 	SetChampion(context.Context, ChampionState) error
 	TraitByName(context.Context, string, string) (Trait, bool, error)
+	TraitsInLoop(context.Context, string) ([]Trait, error)
 	SetTraitStatus(context.Context, string, string, string) error
 }
 
@@ -582,7 +583,7 @@ func (r *roundEngine) invalidCandidate(ctx context.Context, result CandidateResu
 // records a valid baseline measurement and the fate of every round trait, so a
 // "keep" cannot silently discard the round's evidence.
 func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, result RoundResult, decision RoundDecision) (ChampionState, error) {
-	dropped, err := validateKeepDecisionTraits(base, result, decision)
+	dropped, err := r.validateKeepDecisionTraits(ctx, base, result, decision)
 	if err != nil {
 		return base, err
 	}
@@ -598,7 +599,7 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 		state.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
 		state.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
 	}
-	if err := r.applyTraitVerdicts(ctx, state, result, dropped); err != nil {
+	if err := r.applyTraitVerdicts(ctx, &state, result, dropped); err != nil {
 		return base, err
 	}
 	if err := r.store.SetChampion(ctx, state); err != nil {
@@ -607,9 +608,26 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 	return state, nil
 }
 
+// decisionTraitNames returns every trait the loop has ever recorded, so a
+// decision may name a trait resolved in an earlier round instead of being
+// rejected as unknown.
+func (r *roundEngine) decisionTraitNames(ctx context.Context) map[string]struct{} {
+	out := map[string]struct{}{}
+	traits, err := r.store.TraitsInLoop(ctx, r.loopID)
+	if err != nil {
+		return out
+	}
+	for _, trait := range traits {
+		out[trait.Name] = struct{}{}
+	}
+	return out
+}
+
 // validateKeepDecisionTraits checks keep/drop lists for decisions that keep the
-// current champion commit (either champion=0 or a baseline candidate id).
-func validateKeepDecisionTraits(base ChampionState, result RoundResult, decision RoundDecision) (map[string]struct{}, error) {
+// current champion commit (either champion=0 or a baseline candidate id). The
+// retained set includes the traits the champion carries but has not committed,
+// and a drop may name a trait an earlier round already resolved.
+func (r *roundEngine) validateKeepDecisionTraits(ctx context.Context, base ChampionState, result RoundResult, decision RoundDecision) (map[string]struct{}, error) {
 	known := make(map[string]struct{})
 	for _, candidate := range result.Candidates {
 		for _, name := range candidate.Candidate.TraitNames {
@@ -618,12 +636,17 @@ func validateKeepDecisionTraits(base ChampionState, result RoundResult, decision
 	}
 	// The retained champion's own traits are valid keep names: the planner
 	// sees them in the brief and lists them even when this round re-measured
-	// none of them.
-	retained := make(map[string]struct{}, len(base.Traits))
+	// none of them. Carried traits are retained but not committed.
+	retained := make(map[string]struct{}, len(base.Traits)+len(base.Carry))
 	for _, name := range base.Traits {
 		retained[name] = struct{}{}
 		known[name] = struct{}{}
 	}
+	for _, name := range base.Carry {
+		retained[name] = struct{}{}
+		known[name] = struct{}{}
+	}
+	historic := r.decisionTraitNames(ctx)
 	for _, name := range decision.Keep {
 		if _, ok := retained[name]; ok {
 			// Keeping a trait the champion already carries is a no-op.
@@ -636,19 +659,28 @@ func validateKeepDecisionTraits(base ChampionState, result RoundResult, decision
 	}
 	dropped := make(map[string]struct{}, len(decision.Drop))
 	for _, name := range decision.Drop {
-		if _, ok := known[name]; !ok {
-			return nil, fmt.Errorf("drop names unknown trait %q", name)
+		if slices.Contains(base.Traits, name) {
+			return nil, fmt.Errorf("drop names %q, which the retained commit carries", name)
 		}
-		dropped[name] = struct{}{}
+		if _, ok := known[name]; ok {
+			dropped[name] = struct{}{}
+			continue
+		}
+		if _, ok := historic[name]; ok {
+			// Already resolved by the round that produced it; a repeated drop
+			// is a no-op, not a planner error.
+			continue
+		}
+		return nil, fmt.Errorf("drop names unknown trait %q", name)
 	}
 	return dropped, nil
 }
 
 // applyTraitVerdicts records the round's trait lifecycle against the retained
-// state: a trait the champion now carries is accepted, a neutral one stays
-// neutral, and everything else is dropped, including a trait the decision
-// explicitly drops.
-func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state ChampionState, result RoundResult, dropped map[string]struct{}) error {
+// state: a trait the champion now carries is accepted, a carried or neutral one
+// stays neutral, and everything else is dropped, including a trait the decision
+// explicitly drops. A dropped carried trait is removed from the carry set.
+func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state *ChampionState, result RoundResult, dropped map[string]struct{}) error {
 	known := make(map[string]struct{})
 	verdicts := make(map[string]CandidateVerdict)
 	for _, candidate := range result.Candidates {
@@ -660,22 +692,47 @@ func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state ChampionStat
 	for _, name := range state.Traits {
 		known[name] = struct{}{}
 	}
+	for _, name := range state.Carry {
+		known[name] = struct{}{}
+	}
+	for name := range dropped {
+		known[name] = struct{}{}
+	}
 	for name := range known {
 		status := TraitStatusDropped
 		switch {
 		case slices.Contains(state.Traits, name):
 			status = TraitStatusAccepted
+			state.Carry = removeTraitName(state.Carry, name)
+		case slices.Contains(state.Carry, name):
+			status = TraitStatusNeutral
 		case verdicts[name] == CandidateVerdictNeutral:
 			status = TraitStatusNeutral
 		}
 		if _, drop := dropped[name]; drop && status != TraitStatusAccepted {
 			status = TraitStatusDropped
+			state.Carry = removeTraitName(state.Carry, name)
 		}
 		if err := r.store.SetTraitStatus(ctx, r.loopID, name, status); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// removeTraitName returns a copy of names without remove, preserving order
+// without mutating the caller's backing array.
+func removeTraitName(names []string, remove string) []string {
+	if !slices.Contains(names, remove) {
+		return names
+	}
+	kept := make([]string, 0, len(names)-1)
+	for _, name := range names {
+		if name != remove {
+			kept = append(kept, name)
+		}
+	}
+	return kept
 }
 
 // roundBaseline returns the champion's own measurement candidate. It is the
@@ -756,7 +813,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		// global build or producer option change rebuilds the same source
 		// differently, and adopting that score would pin the drifted artifact
 		// as the reference while the stored options silently move with it.
-		dropped, err := validateKeepDecisionTraits(base, result, decision)
+		dropped, err := r.validateKeepDecisionTraits(ctx, base, result, decision)
 		if err != nil {
 			return base, err
 		}
@@ -774,7 +831,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		// move it; their lifecycle still has to follow the decision, or a
 		// dropped trait stays "committed" and later rounds and the report
 		// treat it as live.
-		if err := r.applyTraitVerdicts(ctx, state, result, dropped); err != nil {
+		if err := r.applyTraitVerdicts(ctx, &state, result, dropped); err != nil {
 			return base, err
 		}
 		if err := r.store.SetChampion(ctx, state); err != nil {
@@ -784,7 +841,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		record.ChampionAfter = state.CommitSHA
 		return state, r.store.SaveRound(ctx, record)
 	}
-	if err := checkDecisionTraits(result, chosen, decision); err != nil {
+	if err := checkDecisionTraits(result, chosen, decision, r.decisionTraitNames(ctx)); err != nil {
 		return base, err
 	}
 	dir := r.candidateDir(fmt.Sprintf("r%d-decision", result.Round))
@@ -813,16 +870,47 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		return base, err
 	}
 	// The chosen candidate is composed on the champion commit, so the new
-	// champion carries the retained traits as well as the chosen one.
+	// champion carries the retained traits as well as the chosen one. Traits
+	// held in carry (neutral prerequisites) survive unless the decision drops
+	// them; a promotion must not silently forget them.
 	carried := append([]string(nil), base.Traits...)
 	for _, name := range chosen.Candidate.TraitNames {
 		carried = appendUnique(carried, name)
+	}
+	droppedNames := make(map[string]struct{}, len(decision.Drop))
+	for _, name := range decision.Drop {
+		droppedNames[name] = struct{}{}
+	}
+	carry := make([]string, 0, len(base.Carry))
+	for _, name := range base.Carry {
+		if slices.Contains(carried, name) {
+			continue
+		}
+		if _, drop := droppedNames[name]; drop {
+			continue
+		}
+		carry = appendUnique(carry, name)
+	}
+	for _, candidate := range result.Candidates {
+		if candidate.Verdict != CandidateVerdictNeutral {
+			continue
+		}
+		for _, name := range candidate.Candidate.TraitNames {
+			if slices.Contains(carried, name) {
+				continue
+			}
+			if _, drop := droppedNames[name]; drop {
+				continue
+			}
+			carry = appendUnique(carry, name)
+		}
 	}
 	state := ChampionState{
 		LoopID:          r.loopID,
 		CommitSHA:       commit,
 		Candidate:       chosen.Candidate.ID,
 		Traits:          carried,
+		Carry:           carry,
 		Measured:        chosen.Summary.N > 0,
 		Score:           chosen.Summary.Median,
 		Findings:        chosen.Findings,
@@ -831,24 +919,8 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		BuildOptions:    maps.Clone(chosen.Candidate.BuildOptions),
 		ProducerOptions: maps.Clone(chosen.Candidate.ProducerOptions),
 	}
-	for _, candidate := range result.Candidates {
-		for _, name := range candidate.Candidate.TraitNames {
-			switch {
-			case slices.Contains(state.Traits, name):
-				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusAccepted); err != nil {
-					return base, err
-				}
-			case candidate.Verdict == CandidateVerdictNeutral:
-				state.Carry = appendUnique(state.Carry, name)
-				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusNeutral); err != nil {
-					return base, err
-				}
-			default:
-				if err := r.store.SetTraitStatus(ctx, r.loopID, name, TraitStatusDropped); err != nil {
-					return base, err
-				}
-			}
-		}
+	if err := r.applyTraitVerdicts(ctx, &state, result, droppedNames); err != nil {
+		return base, err
 	}
 	if err := r.store.SetChampion(ctx, state); err != nil {
 		return base, err
@@ -869,15 +941,18 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 // round and that keep names only traits of the chosen candidate. Keeping a
 // trait the champion already carries is a no-op: that trait already lives in
 // the retained commit the candidate is composed on.
-func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision RoundDecision) error {
+func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision RoundDecision, historic map[string]struct{}) error {
 	known := map[string]struct{}{}
 	for _, candidate := range result.Candidates {
 		for _, name := range candidate.Candidate.TraitNames {
 			known[name] = struct{}{}
 		}
 	}
-	retained := make(map[string]struct{}, len(result.Champion.Traits))
+	retained := make(map[string]struct{}, len(result.Champion.Traits)+len(result.Champion.Carry))
 	for _, name := range result.Champion.Traits {
+		retained[name] = struct{}{}
+	}
+	for _, name := range result.Champion.Carry {
 		retained[name] = struct{}{}
 	}
 	for _, name := range decision.Keep {
@@ -892,12 +967,22 @@ func checkDecisionTraits(result RoundResult, chosen CandidateResult, decision Ro
 		}
 	}
 	for _, name := range decision.Drop {
-		if _, ok := known[name]; !ok {
-			return fmt.Errorf("drop names unknown trait %q", name)
-		}
 		if slices.Contains(chosen.Candidate.TraitNames, name) {
 			return fmt.Errorf("drop names %q, which is part of the chosen candidate", name)
 		}
+		if slices.Contains(result.Champion.Traits, name) {
+			return fmt.Errorf("drop names %q, which the retained commit carries", name)
+		}
+		if _, ok := known[name]; ok {
+			continue
+		}
+		if _, ok := retained[name]; ok {
+			continue
+		}
+		if _, ok := historic[name]; ok {
+			continue
+		}
+		return fmt.Errorf("drop names unknown trait %q", name)
 	}
 	return nil
 }
