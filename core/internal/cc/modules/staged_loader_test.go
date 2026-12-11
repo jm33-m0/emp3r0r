@@ -237,8 +237,13 @@ func TestStagedLoaderPackRC4RoundTrip(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		packExe += ".exe"
 	}
-	buildPack := exec.Command(cc, "-O2", "-Wall", "-I", "../../c_agent/include", "-o", packExe,
-		"pack.c", "../../c_agent/src/freestanding/rc4.c")
+	buildPack := exec.Command(cc, "-O2", "-Wall",
+		"-I", "../../c_agent/include",
+		"-I", "../../c_agent/src/pe_identity",
+		"-o", packExe,
+		"pack.c",
+		"../../c_agent/src/pe_identity/pe_identity.c",
+		"../../c_agent/src/freestanding/rc4.c")
 	buildPack.Dir = dir
 	if out, err := buildPack.CombinedOutput(); err != nil {
 		t.Fatalf("compiling pack: %v\n%s", err, out)
