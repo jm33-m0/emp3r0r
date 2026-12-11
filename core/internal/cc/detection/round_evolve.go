@@ -158,7 +158,7 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate Candidat
 	counts := countFindings(observation.Feedback.Findings)
 	evaluation.DetectionHigh = observation.EDRDetected || counts.DetectionHigh > 0
 	evaluation.Findings = topFindingLines(observation.Feedback.Findings, 8)
-	if model, score, threshold := edrMalwareVerdict(observation.Run.Stages); score > 0 {
+	if model, score, threshold := extractRoundScore(observation.Run.Stages, observation.Feedback.Findings); score > 0 {
 		evaluation.Model = model
 		evaluation.Score = score
 		evaluation.Threshold = threshold

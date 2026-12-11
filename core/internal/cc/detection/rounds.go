@@ -54,6 +54,8 @@ type plannedCandidate struct {
 type CandidateResult struct {
 	Candidate        Candidate
 	Summary          replicateSummary
+	ScoreModel       string
+	Coverage         *TelemetryCoverage
 	Verdict          CandidateVerdict
 	Verified         bool
 	DetectionHigh    bool
@@ -308,6 +310,8 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 	baselineHigh := base.High
 	retainedMeasured := base.Measured
 	retainedScore := base.Score
+	retainedModel := base.ScoreModel
+	var baseCoverage *TelemetryCoverage
 	var roundBuildOpts, roundProducerOpts map[string]string
 	var roundAgentType string
 	if len(planned) > 0 {
@@ -324,6 +328,7 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 			// against a score from a different option set.
 			base.Measured = false
 			base.Score = 0
+			base.ScoreModel = ""
 			result.Champion = base
 		}
 		baselinePlan := plannedCandidate{
@@ -342,11 +347,13 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 			// score reference for this round.
 			base.Measured = true
 			base.Score = baseline.Summary.Median
+			base.ScoreModel = baseline.ScoreModel
 			base.Execution = baseline.Execution
 			base.Findings = baseline.Findings
 			base.High = baseline.DetectionHigh
 			base.BuildOptions = maps.Clone(baseline.Candidate.BuildOptions)
 			base.ProducerOptions = maps.Clone(baseline.Candidate.ProducerOptions)
+			baseCoverage = baseline.Coverage
 			result.Champion = base
 			baselineHigh = baseline.DetectionHigh
 		}
@@ -361,8 +368,17 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 		}
 		result.Candidates = append(result.Candidates, candidate)
 	}
+	roundModel := base.ScoreModel
+	if roundModel == "" {
+		for _, c := range result.Candidates {
+			if c.ScoreModel != "" {
+				roundModel = c.ScoreModel
+				break
+			}
+		}
+	}
 	result.Sigma = estimateSigma(result.Candidates)
-	result.Band = acceptanceBand(result.Sigma, r.replicates)
+	result.Band = acceptanceBandForModel(result.Sigma, r.replicates, roundModel)
 	for i := range result.Candidates {
 		candidate := &result.Candidates[i]
 		if len(candidate.Candidate.TraitNames) == 0 {
@@ -391,20 +407,45 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 		case r.requireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != executionStatic:
 			candidate.Verdict = CandidateVerdictRejected
 		case candidate.Summary.N == 0:
-			// The run produced no endpoint classifier score. It cannot be
-			// compared with the champion's score; record it as neutral unless
-			// execution or a fresh detection decides otherwise.
+			// The run produced no numeric score. It cannot be compared with the
+			// champion's score; record it as neutral unless execution or a
+			// fresh detection decides otherwise.
 			candidate.Verdict = classifyUnscored(candidate.Verified, candidate.NewDetectionHigh)
+		case base.ScoreModel != "" && candidate.ScoreModel != "" && base.ScoreModel != candidate.ScoreModel:
+			// Never compare numeric values across different score models; judge
+			// by tier transition (e.g. ML alert -> hygiene-only is a win).
+			baseTier := scoreTier(base.ScoreModel)
+			candTier := scoreTier(candidate.ScoreModel)
+			switch {
+			case candidate.Verified && !candidate.NewDetectionHigh && candTier <= baseTier:
+				candidate.Verdict = CandidateVerdictAccepted
+			case candidate.NewDetectionHigh || candTier > baseTier:
+				candidate.Verdict = CandidateVerdictRejected
+			case candTier < baseTier:
+				if isFindingsScoreModel(candidate.ScoreModel) && !coverageSufficientForComparison(baseCoverage, candidate.Coverage) {
+					candidate.Verdict = CandidateVerdictNeutral
+				} else {
+					candidate.Verdict = CandidateVerdictAccepted
+				}
+			default:
+				candidate.Verdict = CandidateVerdictNeutral
+			}
 		default:
 			// Never classify a candidate as progress if it is worse than the
-			// retained champion's score, even when drifted options raised this
-			// round's baseline above the retained champion.
+			// retained champion's score under the same score model, even when
+			// drifted options raised this round's baseline above the champion.
 			refScore := base.Score
-			if retainedMeasured && retainedScore > 0 && retainedScore < refScore {
+			sameRetainedModel := retainedModel == "" || base.ScoreModel == "" || retainedModel == base.ScoreModel
+			if retainedMeasured && sameRetainedModel && retainedScore > 0 && retainedScore < refScore {
 				refScore = retainedScore
 			}
 			candidate.Verdict = classifyCandidate(refScore, candidate.Summary.Median, result.Band,
 				candidate.NewDetectionHigh, candidate.Verified)
+			if candidate.Verdict == CandidateVerdictAccepted && !candidate.Verified &&
+				isFindingsScoreModel(candidate.ScoreModel) &&
+				!coverageSufficientForComparison(baseCoverage, candidate.Coverage) {
+				candidate.Verdict = CandidateVerdictNeutral
+			}
 		}
 		candidate.Candidate.Verdict = string(candidate.Verdict)
 		if _, err := r.store.SaveCandidate(ctx, candidate.Candidate); err != nil {
@@ -475,12 +516,14 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 	candidate.TreeSHA = treeSHA
 	var scores []float64
 	noScore := 0
+	scoreModel := ""
 	var findings []string
 	verified := false
 	newHigh := false
 	execution := ""
 	var lastArtifact, lastArtifactSHA, lastPayloadKey string
 	var lastTrace int64
+	var lastCoverage *TelemetryCoverage
 	persisted := false
 	for replicate := range r.replicates {
 		if err := ctx.Err(); err != nil {
@@ -539,6 +582,9 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 		}
 		if evaluation.Model != "" {
 			scores = append(scores, evaluation.Score)
+			if scoreModel == "" {
+				scoreModel = evaluation.Model
+			}
 		} else {
 			noScore++
 		}
@@ -546,6 +592,9 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 			execution = evaluation.Execution
 			lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
 			lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
+			if evaluation.Coverage != nil {
+				lastCoverage = evaluation.Coverage
+			}
 		}
 		for _, finding := range evaluation.Findings {
 			findings = appendUnique(findings, finding)
@@ -562,6 +611,8 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 	result.Candidate = candidate
 	result.Summary = summarizeReplicates(scores)
 	result.Summary.NoScore = noScore
+	result.ScoreModel = scoreModel
+	result.Coverage = lastCoverage
 	result.Execution = execution
 	result.Findings = findings
 	result.Verified = verified
@@ -602,6 +653,7 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 		baselineComparable(state, baseline.Candidate) {
 		state.Measured = true
 		state.Score = baseline.Summary.Median
+		state.ScoreModel = baseline.ScoreModel
 		state.Execution = baseline.Execution
 		state.Findings = baseline.Findings
 		state.High = baseline.DetectionHigh
@@ -830,6 +882,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		if chosen.Summary.N > 0 && baselineComparable(state, chosen.Candidate) {
 			state.Measured = true
 			state.Score = chosen.Summary.Median
+			state.ScoreModel = chosen.ScoreModel
 			state.Findings = chosen.Findings
 			state.Execution = chosen.Execution
 			state.High = chosen.DetectionHigh
@@ -922,6 +975,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		Carry:           carry,
 		Measured:        chosen.Summary.N > 0,
 		Score:           chosen.Summary.Median,
+		ScoreModel:      chosen.ScoreModel,
 		Findings:        chosen.Findings,
 		Execution:       chosen.Execution,
 		High:            chosen.DetectionHigh,

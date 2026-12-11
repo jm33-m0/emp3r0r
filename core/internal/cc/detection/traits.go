@@ -169,6 +169,10 @@ type ChampionState struct {
 	// regression.
 	Measured bool    `json:"measured,omitempty"`
 	Score    float64 `json:"score,omitempty"`
+	// ScoreModel identifies which metric produced Score (for example an EDR ML
+	// classifier name, findings/detection, or findings/hygiene) so candidates
+	// are never compared across incompatible score scales.
+	ScoreModel string `json:"score_model,omitempty"`
 	// Findings are the champion candidate's prioritized findings; the round
 	// objective reads them instead of a stale cycle summary.
 	Findings  []string `json:"findings,omitempty"`
