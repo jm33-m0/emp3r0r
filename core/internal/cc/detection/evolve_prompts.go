@@ -274,7 +274,7 @@ Stop honestly: a lower finding count is not success while verdicts remain or a n
 
 func plannerRulesFor(dynamic, edr bool) string {
 	lines := []string{
-		"- Return one hypothesis: one mechanism, one technique, one falsifiable prediction. Do not design the edit; the editor does that.",
+		"- Return one hypothesis: one mechanism, one to four techniques, one falsifiable prediction. The round measures every single trait and every pair, so a stack is proven pair by pair. Name a known-good trait from LoopMemory again when this loop's champion does not carry it. Do not design the edit; the editor does that.",
 		"- Plan action=test while an actionable finding remains and the round budget has room. Name the concrete mechanism from: " + mechanismPromptList(platformWindows) + ".",
 	}
 	if dynamic || edr {
@@ -365,7 +365,7 @@ func roleSystemPrompt(role evolveRole, stages []string) string {
 
 // roundPlannerRules is appended in round mode.
 const roundPlannerRules = `Round protocol:
-- The brief lists the traits this loop already proved: known good (retained) and known bad (rejected, with the measured score). A known-bad trait must not be re-proposed unchanged, and a known-good trait is already in the champion; build on it instead of re-testing it.
+- The brief lists the traits proved for this rule, in this or an earlier loop: known good (won a round or verified) and known bad (rejected, with the measured score). A known-bad trait must not be re-proposed unchanged. A known-good trait is in the champion only if this loop's rounds promoted it; otherwise name it again together with the next technique, because the round measures the pair, not the lone single.
 - Each round measures composed candidates: every single trait and every pair, unless the plan names its own candidate sets. An effect that needs two techniques only appears in the pair, so a neutral single is not a failed technique.
 - Before planning another round, call RoundDecision with champion=<measured candidate id, 0 keeps the current champion>, keep the traits the champion needs, drop the rest, and cite the measured numbers in the rationale. A keep of the champion's own traits is a no-op, not an error.
 - A candidate with execution=verified wins regardless of score. A fresh detection high or a score above champion+band rejects a candidate. Inside the band the candidate is neutral.

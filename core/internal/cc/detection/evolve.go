@@ -2674,7 +2674,7 @@ func reducibleFindingLines(findings []string) []string {
 // Actions name their actor: the editor calls RoundEvaluate, the planner
 // applies RoundDecision.
 func (e *evolver) roundObjective() string {
-	const firstRound = "Plan the first round: name one technique as a payload-module source patch, the only shape a round can compose. The editor applies it and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
+	const firstRound = "Plan the first round: name one to four techniques as payload-module source patches. A round composes every single trait and every pair it declares, so a second technique is how a stack is measured, and a known-good trait from an earlier loop is not in this loop's champion until a round promotes it. The editor applies the traits and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
 	if e.db == nil {
 		return firstRound
 	}

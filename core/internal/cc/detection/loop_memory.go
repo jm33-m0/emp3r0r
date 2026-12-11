@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -977,6 +978,15 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 	now := time.Now().UnixMilli()
 	seen := make(map[string]struct{})
 	for _, candidate := range result.Candidates {
+		// A build, a preflight, or a sandbox run that never produced a usable
+		// scan is not evidence for the trait. Recording it as a loss tells a
+		// later planner the technique was tested and failed, so a family that
+		// never ran looks exhausted. Only a verified execution, a blocked
+		// endpoint scan, or a static-mode scan is a measurement.
+		if candidate.Candidate.State == CandidateStateInvalid ||
+			(!candidate.Verified && candidate.Execution != executionBlocked && candidate.Execution != executionStatic) {
+			continue
+		}
 		win, loss := 0, 0
 		switch candidate.Verdict {
 		case CandidateVerdictAccepted:
@@ -1033,6 +1043,49 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 				continue
 			}
 			e.linkMemoryFinding(ctx, "round-trait", name, target, loopID, result.Round, now)
+			if win > 0 {
+				e.linkRoundTraitEdits(ctx, "round-trait", name, loopID, result.Round, trait)
+			}
+		}
+	}
+}
+
+// linkRoundTraitEdits attaches the source edits a trait declared to its memory
+// row, so LoopMemory returns the exact winning change instead of a prose note
+// the editor has to reconstruct from the round's logs. Edits are recorded under
+// the round in which the editor made them, and the trait names its own files,
+// so the match is the loop, the round, and the file (with or without the
+// module prefix the edit may carry).
+func (e *evolver) linkRoundTraitEdits(ctx context.Context, mechanism, name, loopID string, round int, trait Trait) {
+	if len(trait.Files) == 0 {
+		return
+	}
+	if trait.Round > 0 {
+		round = trait.Round
+	}
+	var techniqueID int64
+	if err := e.db.db.QueryRowContext(ctx,
+		`SELECT id FROM loop_memory_techniques WHERE mechanism = ? AND name = ?`,
+		mechanism, name).Scan(&techniqueID); err != nil {
+		return
+	}
+	editLoopID := strings.TrimSpace(e.cfg.LoopID)
+	if editLoopID == "" {
+		editLoopID = loopID
+	}
+	for _, file := range trait.Files {
+		file = strings.TrimSpace(file)
+		if file == "" {
+			continue
+		}
+		file = filepath.ToSlash(filepath.Clean(file))
+		if _, err := e.db.db.ExecContext(ctx, `
+			INSERT OR IGNORE INTO loop_memory_edits(technique_id, edit_id)
+			SELECT ?, id FROM loop_edits
+			WHERE loop_id IN (?, ?) AND iteration = ? AND kind = ? AND reverted = 0
+			  AND (file = ? OR (COALESCE(module, '') <> '' AND module || '/' || file = ?))`,
+			techniqueID, loopID, editLoopID, round, EditKindModel, file, file); err != nil {
+			e.logClass(logging.ClassWarning, "round memory: link edit %s: %v", file, err)
 		}
 	}
 }
