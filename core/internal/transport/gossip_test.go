@@ -537,18 +537,34 @@ func TestStartGossip_BootstrapRetry(t *testing.T) {
 	t.Log("Node B successfully rediscovered Node A via bootstrap retry")
 }
 
+// freeTCPUDPPort returns an ephemeral port bindable on both TCP and UDP 0.0.0.0.
+// Probing only TCP 127.0.0.1 can pick a port inside Windows's Hyper-V/WinNAT
+// excluded UDP range, causing memberlist's UDP listener to fail with WSAEACCES.
+func freeTCPUDPPort(t *testing.T) int {
+	t.Helper()
+	for range 32 {
+		l, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatalf("find free TCP port: %v", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		pc, udpErr := net.ListenPacket("udp", fmt.Sprintf("0.0.0.0:%d", port))
+		l.Close()
+		if udpErr == nil {
+			pc.Close()
+			return port
+		}
+	}
+	t.Fatal("could not find a port bindable on both TCP and UDP 0.0.0.0")
+	return 0
+}
+
 func TestStartGossip_SingleNode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping network test in short mode")
 	}
 
-	// Find a free port
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := freeTCPUDPPort(t)
 
 	tok := &def.AgentToken{
 		AgentID:    "local",
@@ -585,12 +601,7 @@ func TestStartGossip_ContextCancel(t *testing.T) {
 		t.Skip("skipping network test in short mode")
 	}
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := freeTCPUDPPort(t)
 
 	origPW := def.AESPassword
 	def.AESPassword = make([]byte, 16)
