@@ -27,7 +27,7 @@ type LoopMemoryBackfillStats struct {
 // detection cycle uses, and records the resulting observations with
 // recordTechniqueMemory. A cycle that already has evidence is never recorded
 // twice, so the pass is idempotent and safe to run before every loop.
-func BackfillLoopMemory(ctx context.Context, db *TelemetryDB, loopIDs []string, dryRun bool) (LoopMemoryBackfillStats, error) {
+func BackfillLoopMemory(ctx context.Context, db *TelemetryDB, loopIDs []string, dryRun bool, logf func(logging.Class, string, ...any)) (LoopMemoryBackfillStats, error) {
 	var stats LoopMemoryBackfillStats
 	if db == nil || db.db == nil {
 		return stats, fmt.Errorf("telemetry database is unavailable")
@@ -61,7 +61,7 @@ func BackfillLoopMemory(ctx context.Context, db *TelemetryDB, loopIDs []string, 
 	}
 	for _, loopID := range ids {
 		stats.Loops++
-		if err := backfillLoopMemory(ctx, db, loopID, dryRun, &stats); err != nil {
+		if err := backfillLoopMemory(ctx, db, loopID, dryRun, &stats, logf); err != nil {
 			return stats, fmt.Errorf("backfill %s: %w", loopID, err)
 		}
 	}
@@ -72,7 +72,7 @@ func BackfillLoopMemory(ctx context.Context, db *TelemetryDB, loopIDs []string, 
 // recordExecution and setRetainedBaseline: bestEDR only moves on a lower
 // blocked score, a score rollback keeps the best payload as the source
 // baseline, and a verified cycle becomes the executing baseline.
-func backfillLoopMemory(ctx context.Context, db *TelemetryDB, loopID string, dryRun bool, stats *LoopMemoryBackfillStats) error {
+func backfillLoopMemory(ctx context.Context, db *TelemetryDB, loopID string, dryRun bool, stats *LoopMemoryBackfillStats, logf func(logging.Class, string, ...any)) error {
 	cycles, err := db.CyclesForLoop(ctx, loopID)
 	if err != nil {
 		return err
@@ -95,14 +95,17 @@ func backfillLoopMemory(ctx context.Context, db *TelemetryDB, loopID string, dry
 			break
 		}
 	}
-	e := &evolver{
-		cfg: EvolveConfig{LoopID: loopID, Stages: stages},
-		db:  db,
-		logf: func(class logging.Class, format string, args ...any) {
+	if logf == nil {
+		logf = func(class logging.Class, format string, args ...any) {
 			if class == logging.ClassWarning || class == logging.ClassError {
 				logging.Warningf(format, args...)
 			}
-		},
+		}
+	}
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: loopID, Stages: stages},
+		db:   db,
+		logf: logf,
 	}
 	var retained, best, lastExecuting *Cycle
 	var bestScore float64

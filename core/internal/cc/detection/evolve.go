@@ -1049,7 +1049,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if e.usedRounds() >= cfg.Iterations {
 		return nil, fmt.Errorf("%w: %d of %d rounds used across attempts", ErrRoundBudgetExhausted, e.usedRounds(), cfg.Iterations)
 	}
-	if stats, backfillErr := BackfillLoopMemory(ctx, e.db, nil, false); backfillErr != nil {
+	if stats, backfillErr := BackfillLoopMemory(ctx, e.db, nil, false, e.logf); backfillErr != nil {
 		e.logClass(logging.ClassWarning, "loop memory backfill: %v", backfillErr)
 	} else if stats.Recorded > 0 {
 		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",

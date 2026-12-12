@@ -1,10 +1,14 @@
 package detection
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -83,7 +87,7 @@ func TestBackfillLoopMemoryRecordsHistoricalOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := BackfillLoopMemory(ctx, db, []string{"loop-backfill"}, false)
+	stats, err := BackfillLoopMemory(ctx, db, []string{"loop-backfill"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +116,7 @@ func TestBackfillLoopMemoryRecordsHistoricalOutcomes(t *testing.T) {
 	}
 
 	// A second pass must not double-count the same observations.
-	stats, err = BackfillLoopMemory(ctx, db, []string{"loop-backfill"}, false)
+	stats, err = BackfillLoopMemory(ctx, db, []string{"loop-backfill"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +159,7 @@ func TestBackfillLoopMemoryDryRunDoesNotWrite(t *testing.T) {
 		}
 	}
 
-	stats, err := BackfillLoopMemory(ctx, db, []string{"loop-dry"}, true)
+	stats, err := BackfillLoopMemory(ctx, db, []string{"loop-dry"}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,5 +172,74 @@ func TestBackfillLoopMemoryDryRunDoesNotWrite(t *testing.T) {
 	}
 	if evidence != 0 {
 		t.Fatalf("dry run wrote %d observation(s)", evidence)
+	}
+}
+
+type syncBackfillBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBackfillBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBackfillBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestBackfillLoopMemoryUsesProvidedLogger(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+
+	result, err := db.db.ExecContext(ctx,
+		`INSERT INTO payloads(payload_key, sha256, module, table_name) VALUES('sha256:log', 'log', 'loader_windows', 'payload_log')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadID, _ := result.LastInsertId()
+	summaries := []cycleSummary{
+		{Execution: executionBlocked, MLScore: 0.93, HighFindings: 1, TopFindings: []string{"high pe/entropy .rdata"}},
+		{Execution: executionBlocked, MLScore: 0.84, Mechanism: "static-hygiene", TopFindings: []string{"medium pe/import empty"}, Note: "encode container"},
+	}
+	for i, summary := range summaries {
+		encoded, _ := json.Marshal(summary)
+		if _, err := db.db.ExecContext(ctx, `
+			INSERT INTO loop_cycles(loop_id, iteration, payload_id, run_id, execution, summary)
+			VALUES('loop-log', ?, ?, 'run', ?, ?)`, i+1, payloadID, summary.Execution, string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Drop loop_memory_techniques so recordTechniqueMemory emits a warning.
+	if _, err := db.db.ExecContext(ctx, `DROP TABLE loop_memory_techniques`); err != nil {
+		t.Fatal(err)
+	}
+
+	var globalBuf syncBackfillBuffer
+	logging.SetOutput(&globalBuf)
+	t.Cleanup(func() { logging.SetOutput(io.Discard) })
+
+	var loopWarnings []string
+	_, err = BackfillLoopMemory(ctx, db, []string{"loop-log"}, false, func(class logging.Class, format string, args ...any) {
+		if class == logging.ClassWarning || class == logging.ClassError {
+			loopWarnings = append(loopWarnings, fmt.Sprintf(format, args...))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loopWarnings) == 0 {
+		t.Fatal("expected backfill warning via caller logf")
+	}
+	if got := globalBuf.String(); strings.Contains(got, "loop memory:") {
+		t.Fatalf("backfill warning leaked to global logger: %q", got)
 	}
 }

@@ -309,7 +309,7 @@ has memory evidence is never recorded twice.`,
 			}
 			defer func() { _ = db.Close() }()
 			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			stats, err := detection.BackfillLoopMemory(context.Background(), db, args, dryRun)
+			stats, err := detection.BackfillLoopMemory(context.Background(), db, args, dryRun, nil)
 			if err != nil {
 				logging.Errorf("detect_loop memory-backfill: %v", err)
 				return
@@ -1190,7 +1190,7 @@ func (l *loopLogger) logf(class logging.Class, format string, args ...any) {
 
 // forgetLoopAgent drops the prior test identity so a restart never reuses a
 // TOFU-pinned UUID.
-func forgetLoopAgent(uuid string) {
+func forgetLoopAgent(uuid string, logf func(string, ...any)) {
 	uuid = strings.TrimSpace(uuid)
 	if uuid == "" {
 		return
@@ -1198,6 +1198,10 @@ func forgetLoopAgent(uuid string) {
 	if _, err := client.SendCBORRequest(transport.OperatorForgetAgent, def.Operation{
 		AgentTag: uuid, Action: "forget_agent",
 	}); err != nil {
+		if logf != nil {
+			logf("forget previous agent %s: %v", uuid, err)
+			return
+		}
 		logging.Warningf("detect_loop: forget previous agent %s: %v", uuid, err)
 	}
 }

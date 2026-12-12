@@ -357,24 +357,25 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 		saveLoopManifest(baseID, run.currentLoopID(), int(run.attempt.Load()), run.terminalStatus(), currentOpts, run)
 		run.finish()
 	}()
-	lastAgent := opts.AgentUUID
-	producers, err := detection.ParseProducerDirs(opts.Producers)
-	if err != nil {
-		run.setError(fmt.Errorf("producer paths: %w", err))
-		return
-	}
-	guest, err := opts.guestConfig()
-	if err != nil {
-		run.setError(fmt.Errorf("guest SSH: %w", err))
-		logging.Errorf("detect_loop: %v", err)
-		return
-	}
-
 	logf := func(format string, args ...any) {
 		if run.logger != nil {
 			run.logger.printf(format, args...)
 		}
 	}
+	lastAgent := opts.AgentUUID
+	producers, err := detection.ParseProducerDirs(opts.Producers)
+	if err != nil {
+		run.setError(fmt.Errorf("producer paths: %w", err))
+		logf("producer paths: %v", err)
+		return
+	}
+	guest, err := opts.guestConfig()
+	if err != nil {
+		run.setError(fmt.Errorf("guest SSH: %w", err))
+		logf("guest SSH: %v", err)
+		return
+	}
+
 	for attempt := startAttempt; attempt <= maxAttempts; attempt++ {
 		if run.ctx.Err() != nil {
 			run.setError(run.ctx.Err())
@@ -386,7 +387,7 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 				break
 			}
 			logf("payload verification failed; restarting loop with a fresh agent (attempt %d/3)", attempt)
-			forgetLoopAgent(lastAgent)
+			forgetLoopAgent(lastAgent, logf)
 			nextShellcode, agentArtifact, producer, agentType, agentUUID, genErr := generateAgentShellcode(currentOpts, logf)
 			if genErr != nil {
 				run.setError(fmt.Errorf("restart shellcode generation: %w", genErr))

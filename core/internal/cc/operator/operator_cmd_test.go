@@ -5,14 +5,20 @@ package operator
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/reeflective/console"
 	"github.com/spf13/cobra"
 )
@@ -219,4 +225,82 @@ func TestModuleCommandTreeDoesNotCacheFlags(t *testing.T) {
 	if !ok || mod.Options["riscv"] == nil || mod.Options["riscv"].Val != "0" {
 		t.Fatalf("module option default was changed: %+v", mod)
 	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func waitForSubstring(t *testing.T, buf *syncBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in %q", want, buf.String())
+}
+
+func TestConsoleCommandsRouteOutputAndErrorsToLogging(t *testing.T) {
+	var logBuf syncBuffer
+	logging.SetOutput(&logBuf)
+	t.Cleanup(func() { logging.SetOutput(io.Discard) })
+
+	app := console.New(AppName)
+	root := Emp3r0rCommands(app)()
+	if root.OutOrStdout() == os.Stdout || root.ErrOrStderr() == os.Stderr {
+		t.Fatalf("console root command still writes to process stdio")
+	}
+
+	// generate --list-agent-tags uses cmd.OutOrStdout().
+	root.SetArgs([]string{"generate", "--list-agent-tags"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("generate --list-agent-tags: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "with_mesh") {
+		t.Fatalf("generate --list-agent-tags missed logging sink: %q", logBuf.String())
+	}
+
+	// detect_loop list --json uses cmd.Println().
+	id := "loop-20261212-080000"
+	_, _ = fakeDetectRun(t, id)
+	root2 := Emp3r0rCommands(app)()
+	root2.SetArgs([]string{"detect_loop", "list", "--json"})
+	if err := root2.Execute(); err != nil {
+		t.Fatalf("detect_loop list --json: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), id) {
+		t.Fatalf("detect_loop list missed logging sink: %q", logBuf.String())
+	}
+
+	// groupedFlagHelp writes to cmd.OutOrStdout().
+	root3 := Emp3r0rCommands(app)()
+	root3.SetArgs([]string{"generate", "--help"})
+	if err := root3.Execute(); err != nil {
+		t.Fatalf("generate --help: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "Payload & Target Options:") {
+		t.Fatalf("generate --help missed logging sink: %q", logBuf.String())
+	}
+
+	// consoleErrorHandler routes console errors to logging instead of os.Stderr.
+	if err := consoleErrorHandler(errors.New("console-routing-sentinel")); err != nil {
+		t.Fatalf("consoleErrorHandler returned %v, want nil", err)
+	}
+	waitForSubstring(t, &logBuf, "console-routing-sentinel")
 }

@@ -40,7 +40,7 @@ func Writer() io.Writer {
 	if logger == nil {
 		return io.Discard
 	}
-	return logger.writerSnapshot()
+	return logger
 }
 
 func Sprintf(format string, a ...any) string {

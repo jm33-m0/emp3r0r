@@ -182,3 +182,33 @@ func TestDisplayMarkdownWithoutLogger(t *testing.T) {
 
 	DisplayMarkdown("# report")
 }
+
+func TestWriterFollowsLiveSinks(t *testing.T) {
+	old := logger
+	testLogger, err := NewLogger("", 2)
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+	logger = testLogger
+	t.Cleanup(func() {
+		if testLogger.cancel != nil {
+			testLogger.cancel()
+		}
+		logger = old
+	})
+
+	var fileBuf, paneBuf lockedBuffer
+	SetFileOutput(&fileBuf)
+	w := Writer()
+	AddWriter(&paneBuf)
+
+	if _, err := w.Write([]byte("\x1b[32mhello\x1b[0m\n")); err != nil {
+		t.Fatalf("Writer.Write: %v", err)
+	}
+	if got := paneBuf.String(); !strings.Contains(got, "\x1b[32mhello\x1b[0m") {
+		t.Fatalf("pane sink missed output added after Writer() call: %q", got)
+	}
+	if got := fileBuf.String(); got != "hello\n" {
+		t.Fatalf("file sink = %q, want ANSI-stripped %q", got, "hello\n")
+	}
+}

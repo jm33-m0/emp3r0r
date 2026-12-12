@@ -123,6 +123,7 @@ func CliMain(wg_server_ip string, wg_server_port int) {
 
 	mainMenu := EMP3R0R_CONSOLE.ActiveMenu()
 	EMP3R0R_CONSOLE.SetPrintLogo(CliBanner)
+	mainMenu.ErrorHandler = consoleErrorHandler
 
 	// History
 	histFile := fmt.Sprintf("%s/%s.history", live.EmpWorkSpace, AppName)
@@ -177,6 +178,15 @@ func CliMain(wg_server_ip string, wg_server_port int) {
 
 	// Run the console
 	logging.Fatal(EMP3R0R_CONSOLE.Start())
+}
+
+// consoleErrorHandler routes interactive console errors to the logging sink
+// so they appear in the output pane rather than the command pane.
+func consoleErrorHandler(err error) error {
+	if err != nil {
+		logging.Errorf("%v", err)
+	}
+	return nil
 }
 
 func highLighter(line []rune) string {

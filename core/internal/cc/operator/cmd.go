@@ -207,6 +207,12 @@ func Emp3r0rCommands(app *console.Console) console.Commands {
 		rootCmd.Short = "Emp3r0r Console"
 		rootCmd.Args = cobra.MinimumNArgs(1)
 		rootCmd.DisableSuggestions = true
+		// Route Cobra output and usage to the logging sink (OutputPane + log file)
+		// and let the menu ErrorHandler report returned errors once via logging.
+		rootCmd.SilenceErrors = true
+		out := logging.Writer()
+		rootCmd.SetOut(out)
+		rootCmd.SetErr(out)
 
 		rootCmd.AddGroup(
 			&cobra.Group{ID: "core", Title: "Core Commands"},

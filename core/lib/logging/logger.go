@@ -150,48 +150,37 @@ func (l *Logger) writerSnapshot() io.Writer {
 
 // Start starts the logger, it listens for log messages and writes to the writer
 func (l *Logger) Start() {
-	// Cancel the previous logger if applicable
-	if l.cancel != nil {
-		l.cancel()
-	}
-
-	// Keep the current sinks across the restart.
-	sinks := l.snapshotSinks()
-
-	// Create a new logger outside the lock: NewLogger initializes its own
-	// state and can fail.
-	newLogger, err := NewLogger("", 2)
-	if err != nil {
-		panic(err)
-	}
-	newLogger.sinks = sinks
-	newLogger.rebuildWriterLocked()
-
 	l.mu.Lock()
-	l.sinks = newLogger.sinks
-	l.writer = newLogger.writer
-	l.logChan = newLogger.logChan
-	l.ctx = newLogger.ctx
-	l.cancel = newLogger.cancel
+	prevCancel := l.cancel
+	ch := make(chan string, 4096)
+	ctx, cancel := context.WithCancel(context.Background())
+	l.logChan = ch
+	l.ctx = ctx
+	l.cancel = cancel
 	l.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 
 	// Start logging
 	log.SetOutput(l)
 
-	// Listen for log messages without blocking
-	go func() {
+	// Listen for log messages without blocking; capture channel and context
+	// so a later restart does not race with this goroutine.
+	go func(logCh <-chan string, runCtx context.Context) {
 		for {
 			select {
-			case msg, ok := <-l.logChan:
+			case msg, ok := <-logCh:
 				if !ok {
 					return // Channel closed, exit goroutine
 				}
 				log.Print(msg)
-			case <-l.ctx.Done():
+			case <-runCtx.Done():
 				return // Stop logging when context is canceled
 			}
 		}
-	}()
+	}(ch, ctx)
 }
 
 // sanitizeLogArg sanitizes a single log argument, with defense-in-depth approach.
@@ -232,7 +221,12 @@ func (l *Logger) helper(format string, a []any, msgColor *color.Color, _ string,
 	if msgColor != nil {
 		logMsg = msgColor.Sprint(logMsg)
 	}
-	l.logChan <- logMsg
+	l.mu.RLock()
+	ch := l.logChan
+	l.mu.RUnlock()
+	if ch != nil {
+		ch <- logMsg
+	}
 }
 
 func (l *Logger) Debug(format string, a ...any) {

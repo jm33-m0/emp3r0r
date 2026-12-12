@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
@@ -226,7 +227,7 @@ func CreateWireGuardDevice(config WireGuardConfig) (*WireGuardDevice, error) {
 	// netstack enables the IPv4 protocol (Is4 must be true).
 	localAddr = localAddr.Unmap()
 
-	wg.logger = device.NewLogger(int(config.LogLevel), fmt.Sprintf("(%s) ", config.InterfaceName))
+	wg.logger = newDeviceLogger(config.LogLevel, config.InterfaceName)
 
 	if wg.PrivateKey == "" {
 		wg.PrivateKey, err = GeneratePrivateKey()
@@ -337,4 +338,25 @@ func buildUAPIConfig(privateKey string, listenPort int, peers []PeerConfig) (str
 	}
 
 	return sb.String(), nil
+}
+
+// newDeviceLogger routes WireGuard device logs through lib/logging so they
+// follow the operator's configured sinks instead of writing to os.Stdout.
+func newDeviceLogger(level LogLevel, iface string) *device.Logger {
+	prefix := fmt.Sprintf("(%s) ", iface)
+	logger := &device.Logger{
+		Verbosef: device.DiscardLogf,
+		Errorf:   device.DiscardLogf,
+	}
+	if level >= LogLevelError {
+		logger.Errorf = func(format string, args ...any) {
+			logging.Errorf("wireguard %s%s", prefix, fmt.Sprintf(format, args...))
+		}
+	}
+	if level >= LogLevelVerbose {
+		logger.Verbosef = func(format string, args ...any) {
+			logging.Debugf("wireguard %s%s", prefix, fmt.Sprintf(format, args...))
+		}
+	}
+	return logger
 }

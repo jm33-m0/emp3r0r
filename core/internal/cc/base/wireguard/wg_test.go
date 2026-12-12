@@ -1,13 +1,17 @@
 package wireguard
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 // freeUDPPort reserves a loopback UDP port and releases it. The WireGuard
@@ -185,5 +189,62 @@ func TestBuildUAPIConfigValidatesInput(t *testing.T) {
 	}
 	if _, err := buildUAPIConfig(key, 0, []PeerConfig{{PublicKey: pub, AllowedIPs: "not-a-cidr"}}); err == nil {
 		t.Fatal("expected invalid allowed IP to be rejected")
+	}
+}
+
+type syncLogBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncLogBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncLogBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestNewDeviceLoggerRoutesToLogging(t *testing.T) {
+	var buf syncLogBuffer
+	prevLevel := logging.Level
+	logging.SetOutput(&buf)
+	logging.SetDebugLevel(3)
+	t.Cleanup(func() {
+		logging.SetDebugLevel(prevLevel)
+		logging.SetOutput(io.Discard)
+	})
+
+	silent := newDeviceLogger(LogLevelSilent, "wg-silent")
+	silent.Errorf("should-not-appear-silent")
+	silent.Verbosef("should-not-appear-verbose")
+
+	errOnly := newDeviceLogger(LogLevelError, "wg-err")
+	errOnly.Verbosef("should-not-appear-err-only")
+	errOnly.Errorf("wg-err-sentinel")
+
+	verbose := newDeviceLogger(LogLevelVerbose, "wg-verb")
+	verbose.Verbosef("wg-verb-sentinel")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got := buf.String()
+		if strings.Contains(got, "wg-err-sentinel") && strings.Contains(got, "wg-verb-sentinel") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := buf.String()
+	if !strings.Contains(got, "wg-err-sentinel") || !strings.Contains(got, "wg-verb-sentinel") {
+		t.Fatalf("WireGuard logger missed lib/logging sink: %q", got)
+	}
+	for _, unexpected := range []string{"should-not-appear-silent", "should-not-appear-verbose", "should-not-appear-err-only"} {
+		if strings.Contains(got, unexpected) {
+			t.Fatalf("WireGuard logger emitted %q below configured level: %q", unexpected, got)
+		}
 	}
 }
