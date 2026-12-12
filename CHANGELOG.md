@@ -13,6 +13,22 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.14.3](https://github.com/jm33-m0/emp3r0r/compare/v5.14.2...v5.14.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **detection:** accept clean unscored candidates, intersect replicate coverage, and require configured stages ([e653212](https://github.com/jm33-m0/emp3r0r/commit/e6532126720ec6a0aa867b4e452a7b6fa76ced0b))
+* **detection:** classify checkplz verdicts as detections and persist analyzer detail findings ([07ac2b9](https://github.com/jm33-m0/emp3r0r/commit/07ac2b9893344a14a8b8b64f5dccfa4e6681a110))
+* **detection:** guard drifted baselines consistently across reload and decisions ([653a639](https://github.com/jm33-m0/emp3r0r/commit/653a639cb395fd75bdd54de6f18b55c42d1320c6))
+* **detection:** restore champion options after rounds and block regression on drifted baselines ([b88feb6](https://github.com/jm33-m0/emp3r0r/commit/b88feb6ec3bae348b54903a96e3b04b6367792a8))
+* **detection:** skip unmeasured trait memory and link winning round edits ([86765d8](https://github.com/jm33-m0/emp3r0r/commit/86765d8d54ed3267c80b25962e6293ca0b6dd5df))
+* **detection:** support multi-source round scoring with metric pinning and coverage parity ([edc87c0](https://github.com/jm33-m0/emp3r0r/commit/edc87c02d4b595fd7307312439a1ba063b8a7547))
+* **detection:** validate carried/historic round decision traits and require planner technique ([5f3a6dc](https://github.com/jm33-m0/emp3r0r/commit/5f3a6dcc74a4b86ef6b686e56d6206d088f6ab44))
+* **loader:** make remote injection path compatible with static evasion ([72e7b4e](https://github.com/jm33-m0/emp3r0r/commit/72e7b4ee640e72e805345f2855507210de304efe))
+* **logging:** print logs to logging pane ([af2ace8](https://github.com/jm33-m0/emp3r0r/commit/af2ace844c851fcc41bea1ef04748e00f2932cd9))
+* **transport:** bound uTLS handshake timeout and fix mock CONNECT proxy hijack ([9c3b2c8](https://github.com/jm33-m0/emp3r0r/commit/9c3b2c89af4e2286821b63a4eb4a93275a6e42d2))
+
 ## [5.14.2](https://github.com/jm33-m0/emp3r0r/compare/v5.14.1...v5.14.2) (2026-12-11)
 
 
