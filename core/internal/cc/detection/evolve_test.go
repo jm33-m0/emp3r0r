@@ -241,7 +241,7 @@ func TestPromptStages(t *testing.T) {
 			t.Fatalf("EDR planner prompt is missing %q", want)
 		}
 	}
-	if strings.Contains(withEDR, "A high/medium static finding from the loader-owned container is actionable") {
+	if strings.Contains(withEDR, "A high/medium static finding from the payload-owned container is actionable") {
 		t.Fatal("EDR planner prompt still treats container static findings as a separate objective")
 	}
 	withoutEDR := plannerSystemPrompt([]string{"static", "dynamic"})
@@ -261,7 +261,7 @@ func TestPromptStages(t *testing.T) {
 			t.Fatalf("static/dynamic prompt is missing the generic detection guard %q", want)
 		}
 	}
-	if !strings.Contains(withoutEDR, "A high/medium static finding from the loader-owned container is actionable") {
+	if !strings.Contains(withoutEDR, "A high/medium static finding from the payload-owned container is actionable") {
 		t.Fatal("static-only prompt dropped container static actionability")
 	}
 	edrOnly := editorSystemPrompt([]string{"edr"})

@@ -12,13 +12,13 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
-// pipelineTool reports the resolved beacon, producer, loader, carrier, and the
-// exact next call. The model never has to infer a default or an argument the
-// host can fill.
+// pipelineTool reports the resolved beacon, producer, payload module, carrier,
+// and the exact next call. The model never has to infer a default or an
+// argument the host can fill.
 func (e *evolver) pipelineTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        toolPipeline,
-		Description: "Report the resolved payload pipeline: the current run objective, configured stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the loader module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
+		Description: "Report the resolved payload pipeline: the current run objective, configured stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the payload module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
 		Prompt:      "Show the resolved payload pipeline and the next call.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
@@ -45,29 +45,30 @@ func (e *evolver) pipelineTool() tool.CoreTool {
 				producer["options"] = e.activeProducerOptions()
 			}
 			shellcode := e.activeShellcode()
-			loader := map[string]any{
+			requiresShellcode := e.moduleRequiresShellcode()
+			payloadModule := map[string]any{
 				"module": e.cfg.Module, "editable": true, "carrier": e.cfg.Module,
 			}
 			next := map[string]any{"tool": toolRoundEvaluate, "reason": "the pipeline is ready; RoundEvaluate measures the round's candidates"}
 			switch {
 			case e.cfg.BuildAgent != nil && (strings.TrimSpace(e.agentArtifact) == "" || e.agentSourceDirty.Load()):
 				next = map[string]any{"tool": toolBuildBeacon, "reason": "build the beacon from the editable source"}
-			case e.cfg.BuildAgent != nil && (strings.TrimSpace(shellcode) == "" || e.agentNeedsWrap.Load()):
+			case requiresShellcode && e.cfg.BuildAgent != nil && (strings.TrimSpace(shellcode) == "" || e.agentNeedsWrap.Load()):
 				next = map[string]any{"tool": toolBuildShellcode, "reason": "wrap the active beacon"}
 			}
 			out := map[string]any{
-				"objective": e.roundObjective(),
-				"stages":    e.cfg.Stages,
-				"platform":  e.platform(),
-				"beacon":    beacon,
-				"producer":  producer,
-				"shellcode": shellcode,
-				"loader":    loader,
-				"carrier":   map[string]any{"name": e.cfg.Module, "runnable": true},
-				"editable":  e.editableStages(),
-				"next":      next,
+				"objective":      e.roundObjective(),
+				"stages":         e.cfg.Stages,
+				"platform":       e.platform(),
+				"beacon":         beacon,
+				"producer":       producer,
+				"shellcode":      shellcode,
+				"payload_module": payloadModule,
+				"carrier":        map[string]any{"name": e.cfg.Module, "runnable": true},
+				"editable":       e.editableStages(),
+				"next":           next,
 			}
-			if strings.TrimSpace(shellcode) == "" {
+			if requiresShellcode && strings.TrimSpace(shellcode) == "" {
 				out["carrier"] = map[string]any{"name": e.cfg.Module, "runnable": false, "reason": "no active shellcode"}
 			}
 			data, _ := json.Marshal(out)
@@ -85,29 +86,31 @@ func (e *evolver) editableStages() []string {
 		stages = append(stages, "producer")
 	}
 	if strings.TrimSpace(e.cfg.ModuleDir) != "" {
-		stages = append(stages, "loader")
+		stages = append(stages, "payload")
 	}
 	return stages
 }
 
-// buildLoaderTool rebuilds the loader with the active shellcode and returns the
-// carrier without detonating. RoundEvaluate builds and detonates the round's candidates; this
-// tool is the deterministic preview that catches a loader-side build failure.
-func (e *evolver) buildLoaderTool() tool.CoreTool {
+// buildPayloadTool rebuilds the payload module with the active shellcode and
+// returns the carrier without detonating. RoundEvaluate builds and detonates the
+// round's candidates; this tool is the deterministic preview that catches a
+// payload-side build failure.
+func (e *evolver) buildPayloadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        toolBuildLoader,
-		Description: "Rebuild the payload loader with the active shellcode and return the carrier artifact without detonating it. Use it to check a loader-side source or build-option change before RoundEvaluate. The host fills shellcode, output, and arch; build options are set with BuildOptions.",
-		Prompt:      "Build the loader with the active shellcode.",
+		Name:        toolBuildPayload,
+		Description: "Rebuild the payload module with the active shellcode and return the carrier artifact without detonating it. Use it to check a payload-side source or build-option change before RoundEvaluate. The host fills only the options the module declares; build options are set with BuildOptions.",
+		Prompt:      "Build the payload module with the active shellcode.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
 		Run: func(_ context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			if e.cfg.Build == nil && strings.TrimSpace(e.cfg.ModuleDir) == "" {
-				return tool.Errorf("loader build is not configured for this loop"), nil
+				return tool.Errorf("payload build is not configured for this loop"), nil
 			}
 			shellcode := e.activeShellcode()
-			if strings.TrimSpace(shellcode) == "" {
+			requiresShellcode := e.moduleRequiresShellcode()
+			if requiresShellcode && strings.TrimSpace(shellcode) == "" {
 				return tool.Errorf("no active shellcode; call BuildShellcode first"), nil
 			}
 			build := e.cfg.Build
@@ -122,18 +125,20 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 			}
 			e.logClass(logging.ClassBuild, "%s", buildLog)
 			if err != nil {
-				return tool.Errorf(fmt.Sprintf("build loader: %v\n%s", err, clipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))), nil
+				return tool.Errorf(fmt.Sprintf("build payload: %v\n%s", err, clipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))), nil
 			}
 			payloads := ParseGeneratedPayloads(buildLog)
 			if len(payloads) == 0 {
-				return tool.Errorf("loader build did not report a generated payload"), nil
+				return tool.Errorf("payload build did not report a generated payload"), nil
 			}
 			artifact, err := InspectArtifact(payloads[len(payloads)-1].Path)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("inspect carrier: %v", err)), nil
 			}
-			if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			if requiresShellcode || strings.TrimSpace(shellcode) != "" {
+				if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
 			}
 			var peIssues []PEIssue
 			if artifact.Kind == "pe" {
@@ -147,13 +152,13 @@ func (e *evolver) buildLoaderTool() tool.CoreTool {
 				peIssues = validation.Issues
 			}
 			out := map[string]any{
-				"loader":   e.cfg.Module,
-				"carrier":  artifact.Path,
-				"sha256":   artifact.SHA256,
-				"size":     artifact.Size,
-				"runnable": true,
-				"message":  "the loader is built; RoundEvaluate measures the round's candidates",
-				"next":     map[string]any{"tool": toolRoundEvaluate, "reason": "measure the round's candidates"},
+				"payload_module": e.cfg.Module,
+				"carrier":        artifact.Path,
+				"sha256":         artifact.SHA256,
+				"size":           artifact.Size,
+				"runnable":       true,
+				"message":        "the payload module is built; RoundEvaluate measures the round's candidates",
+				"next":           map[string]any{"tool": toolRoundEvaluate, "reason": "measure the round's candidates"},
 			}
 			if len(peIssues) > 0 {
 				out["pe_issues"] = peIssues

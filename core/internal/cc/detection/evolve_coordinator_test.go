@@ -44,7 +44,7 @@ func TestWorkerToolPartition(t *testing.T) {
 	if !planner["Pipeline"] {
 		t.Fatal("planner is missing Pipeline")
 	}
-	if planner["BuildLoader"] || planner["BuildBeacon"] {
+	if planner["BuildPayload"] || planner["BuildBeacon"] {
 		t.Fatal("planner has a stage builder")
 	}
 	for _, want := range []string{"SourceRead", "TelemetryQuery", "AgentStatus", "KnowledgeSearch", "KnowledgeRead"} {
@@ -59,7 +59,7 @@ func TestWorkerToolPartition(t *testing.T) {
 	}
 
 	editor := names(roleEditor)
-	for _, want := range []string{"EditSource", "RoundEvaluate", "BuildShellcode", "BuildLoader", "RevertToPayload", "SourceRead"} {
+	for _, want := range []string{"EditSource", "RoundEvaluate", "BuildShellcode", "BuildPayload", "RevertToPayload", "SourceRead"} {
 		if !editor[want] {
 			t.Fatalf("editor is missing %s", want)
 		}

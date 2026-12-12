@@ -2,6 +2,7 @@ package detection
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -487,6 +488,113 @@ func newRoundTestEngine(t *testing.T, loopID string, build candidateBuildFunc, d
 		detonate:               detonate,
 	}
 	return engine, db, rec, root
+}
+
+// A check-in is evidence, not a verdict: a verified candidate must still lose
+// when its measured score is above the champion plus the band.
+func TestRoundVerifiedCandidateLosesOnWorseScore(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-score-gate-verified"
+	engine, db, rec, root := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			score := 0.95
+			if candidate.Name == "beta" {
+				score = 0.76
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: score,
+				Execution: executionVerified, Verified: true,
+			}, nil
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
+	result, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.84,
+		ScoreModel: "endpointpe-v4-model", Execution: executionVerified,
+	}, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}},
+		{Name: "beta", Traits: []string{"beta"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := findTestCandidate(t, result, "alpha").Verdict; got != CandidateVerdictRejected {
+		t.Fatalf("alpha verdict = %q, want rejected: a verified check-in must not override a worse score", got)
+	}
+	if got := findTestCandidate(t, result, "beta").Verdict; got != CandidateVerdictAccepted {
+		t.Fatalf("beta verdict = %q, want accepted from the lower score", got)
+	}
+}
+
+// One replicate can lose the endpoint ML verdict while another keeps it. The
+// gate must use one model; averaging a findings score with a classifier
+// probability fabricated the 1.157 champion that accepted a worse ML sample.
+func TestRoundDoesNotAverageMixedScoreModels(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-mixed-score-models"
+	calls := 0
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			calls++
+			if calls == 1 {
+				return CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: 1.5,
+					Execution: executionBlocked,
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.8143,
+				Execution: executionBlocked,
+			}, nil
+		})
+	defer db.Close()
+	engine.replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+	result, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.7832,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := findTestCandidate(t, result, "alpha")
+	if candidate.ScoreModel != "endpointpe-v4-model" || candidate.Summary.N != 1 || candidate.Summary.NoScore != 1 {
+		t.Fatalf("summary = model:%q %+v, want one endpoint scan and one dropped findings scan",
+			candidate.ScoreModel, candidate.Summary)
+	}
+	if candidate.Summary.Median != 0.8143 {
+		t.Fatalf("median = %v, want the endpoint scan 0.8143", candidate.Summary.Median)
+	}
+	if candidate.Verdict != CandidateVerdictRejected {
+		t.Fatalf("verdict = %q, want rejected: the endpoint score 0.8143 is above champion 0.7832", candidate.Verdict)
+	}
+}
+
+func TestRoundSandboxFailureKeepsTraitCommitted(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-sandbox-failure"
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			return CandidateEvaluation{}, fmt.Errorf("%w: sandbox planned no runnable stage", ErrSandboxUnreachable)
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	_, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.84,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if !errors.Is(err, ErrSandboxUnreachable) {
+		t.Fatalf("round error = %v, want ErrSandboxUnreachable", err)
+	}
+	trait, ok, err := db.TraitByName(ctx, loopID, "alpha")
+	if err != nil || !ok {
+		t.Fatalf("trait alpha = %+v, %v", ok, err)
+	}
+	if trait.Status != TraitStatusCommitted {
+		t.Fatalf("trait status = %q, want %q: an unreachable sandbox did not measure the trait",
+			trait.Status, TraitStatusCommitted)
+	}
 }
 
 func TestRoundInvalidChampionAcceptsTheFirstBlockedCandidate(t *testing.T) {

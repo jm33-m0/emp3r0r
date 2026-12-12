@@ -52,7 +52,7 @@ type Finding struct {
 	RegionBase string `json:"region_base,omitempty"`
 	RegionSize int64  `json:"region_size,omitempty"`
 	// Owner names the payload component responsible for an attributed region:
-	// the loader's outer PICO or the producer's inner PICO. It is host
+	// the payload module's outer PICO or the producer's inner PICO. It is host
 	// attribution of analyzer evidence, not a new finding.
 	Owner string `json:"owner,omitempty"`
 	// Source is the capture that reported the finding: "rededr" for an event,
@@ -384,9 +384,9 @@ func priorityBrief(edr bool) string {
 		"The sandbox harness terminating and deleting its own sample is baseline cleanup, not a payload detection; do not plan for it."
 }
 
-// telemetrySourceHint points a RedEdr behavioral finding at the loader API
-// that produced it. The literal may not exist when the loader uses a direct
-// syscall, so a missing match is not a reason to drop the finding.
+// telemetrySourceHint points a RedEdr behavioral finding at the payload module
+// API that produced it. The literal may not exist when the payload uses a
+// direct syscall, so a missing match is not a reason to drop the finding.
 func telemetrySourceHint(finding Finding) string {
 	if finding.Stage != StageTelemetry {
 		return ""
@@ -513,7 +513,7 @@ func suggestion(finding Finding) string {
 			case "pe/checksum":
 				return "Patch the PE checksum after the link step in build.sh, then rebuild and verify the checksum is valid."
 			case "pe/sections":
-				return "Rename or merge the non-standard PE section, then rebuild and verify the loader still finds its data."
+				return "Rename or merge the non-standard PE section, then rebuild and verify the payload module still finds its data."
 			case "pe/injection":
 				return "Remove the injection-capable import sequence or resolve it at runtime, then rebuild and verify execution."
 			case "pe/import":
@@ -521,7 +521,7 @@ func suggestion(finding Finding) string {
 			case "pe/entropy":
 				return "Move the high-entropy container or change its packing; do not add padding only to dilute entropy."
 			default:
-				return "Remove or reshape the static indicator, then rebuild and verify the loader still executes."
+				return "Remove or reshape the static indicator, then rebuild and verify the payload still executes."
 			}
 		}
 		switch strings.ToLower(finding.Tool) {

@@ -39,6 +39,19 @@ func TestSummarizeReplicates(t *testing.T) {
 	}
 }
 
+func TestSelectScoreModelDoesNotMixModels(t *testing.T) {
+	model, scores, dropped := selectScoreModel(map[string][]float64{
+		scoreModelFindingsDetection: {1.5},
+		"endpointpe-v4-model":       {0.8143},
+	}, []string{scoreModelFindingsDetection, "endpointpe-v4-model"})
+	if model != "endpointpe-v4-model" || len(scores) != 1 || scores[0] != 0.8143 || dropped != 1 {
+		t.Fatalf("selected (%q, %v, dropped=%d), want the endpoint model only", model, scores, dropped)
+	}
+	if model, scores, dropped := selectScoreModel(nil, nil); model != "" || scores != nil || dropped != 0 {
+		t.Fatalf("empty selection = (%q, %v, dropped=%d)", model, scores, dropped)
+	}
+}
+
 func TestAcceptanceBand(t *testing.T) {
 	if band := acceptanceBand(0, 2); band != TraitNoiseFloor {
 		t.Fatalf("band with no spread = %v, want floor %v", band, TraitNoiseFloor)
@@ -59,19 +72,17 @@ func TestClassifyCandidate(t *testing.T) {
 		champion  float64
 		candidate float64
 		newHigh   bool
-		verified  bool
 		want      CandidateVerdict
 	}{
-		{"verified wins", 0.9, 9.9, true, true, CandidateVerdictAccepted},
-		{"new high rejects even on a lower score", 0.9, 0.1, true, false, CandidateVerdictRejected},
-		{"clear improvement", 0.84, 0.76, false, false, CandidateVerdictAccepted},
-		{"clear regression", 0.76, 0.95, false, false, CandidateVerdictRejected},
-		{"inside the band is neutral", 0.84, 0.845, false, false, CandidateVerdictNeutral},
-		{"exactly at the band is neutral", 0.84, 0.81, false, false, CandidateVerdictNeutral},
-		{"just past the band is accepted", 0.84, 0.809, false, false, CandidateVerdictAccepted},
+		{"new high rejects even on a lower score", 0.9, 0.1, true, CandidateVerdictRejected},
+		{"clear improvement", 0.84, 0.76, false, CandidateVerdictAccepted},
+		{"clear regression", 0.76, 0.95, false, CandidateVerdictRejected},
+		{"inside the band is neutral", 0.84, 0.845, false, CandidateVerdictNeutral},
+		{"exactly at the band is neutral", 0.84, 0.81, false, CandidateVerdictNeutral},
+		{"just past the band is accepted", 0.84, 0.809, false, CandidateVerdictAccepted},
 	}
 	for _, tc := range cases {
-		if got := classifyCandidate(tc.champion, tc.candidate, band, tc.newHigh, tc.verified); got != tc.want {
+		if got := classifyCandidate(tc.champion, tc.candidate, band, tc.newHigh); got != tc.want {
 			t.Errorf("%s: classifyCandidate(%v, %v) = %s, want %s", tc.name, tc.champion, tc.candidate, got, tc.want)
 		}
 	}

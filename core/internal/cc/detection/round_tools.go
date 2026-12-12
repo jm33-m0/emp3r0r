@@ -441,9 +441,9 @@ func (e *evolver) championBrief(ctx context.Context) string {
 	if !champion.Measured {
 		switch champion.Execution {
 		case executionVerified:
-			// The payload ran and checked in; no malware-prevention verdict
-			// means there is no comparable score, not that it never detonated.
-			score = "no endpoint score (execution verified; no malware-prevention verdict)"
+			// The payload ran and checked in; no detection verdict means there
+			// is no comparable score, not that it never detonated.
+			score = "no score (execution verified; no detection verdict)"
 		default:
 			score = "unmeasured (the retained source has not detonated successfully)"
 		}
@@ -733,7 +733,7 @@ func (e *evolver) roundsSummaryBody(ctx context.Context, answer map[string]any) 
 	if championEval.Model != "" {
 		fmt.Fprintf(&b, "| Endpoint verdict | %s |\n", endpointVerdictLabel(championEval))
 	} else if err == nil && hasChampion && champion.Execution == executionVerified {
-		b.WriteString("| Endpoint verdict | bypassed: no malware-prevention verdict, execution verified |\n")
+		b.WriteString("| Endpoint verdict | no score recorded (execution verified; no detection verdict) |\n")
 	}
 	fmt.Fprintf(&b, "| Scanner coverage | %s |\n", label)
 	if usage, ok := tokenUsageFromAnswer(answer); ok {
@@ -796,9 +796,9 @@ func championScoreLabel(champion ChampionState) string {
 		return fmt.Sprintf("score %.3f", champion.Score)
 	}
 	if champion.Execution == executionVerified {
-		return "no endpoint score (execution verified; no malware-prevention verdict)"
+		return "no score (execution verified; no detection verdict)"
 	}
-	return "no endpoint score"
+	return "no score"
 }
 
 func yesNoLabel(value bool) string {
@@ -913,7 +913,11 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 	fmt.Fprintf(b, "| Execution | %s | %s |\n", headerOrNone(baselineExecution), headerOrNone(final.Execution))
 	fmt.Fprintf(b, "| Detection high | %s | %s |\n", yesNoLabel(baselineHigh), yesNoLabel(final.DetectionHigh))
 	if len(traits) > 0 {
-		fmt.Fprintf(b, "\n**Bypassed by:** %s.\n\n", inlineCodeList(traits))
+		if final.DetectionHigh {
+			fmt.Fprintf(b, "\n**Accepted score-reducing traits:** %s. The endpoint still records a detection high.\n\n", inlineCodeList(traits))
+		} else {
+			fmt.Fprintf(b, "\n**Bypassed by:** %s.\n\n", inlineCodeList(traits))
+		}
 	}
 
 	analyzer := analyzerFindings(finalEval.Findings)
@@ -943,7 +947,11 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 	}
 	b.WriteString(".\n")
 	if len(traits) > 0 {
-		fmt.Fprintf(b, "- Bypass: %s; each accepted trait is a source edit listed below.\n", inlineCodeList(traits))
+		if final.DetectionHigh {
+			fmt.Fprintf(b, "- Accepted score-reducing traits: %s; each accepted trait is a source edit listed below.\n", inlineCodeList(traits))
+		} else {
+			fmt.Fprintf(b, "- Bypass: %s; each accepted trait is a source edit listed below.\n", inlineCodeList(traits))
+		}
 	}
 	b.WriteString("\n")
 }

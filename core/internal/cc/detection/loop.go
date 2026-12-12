@@ -260,7 +260,7 @@ func (l *Loop) Compare(runID string) (*Comparison, error) {
 
 // findingKey is a finding's identity across runs. A memory-analyzer region is
 // keyed by the rule, the component that owns it, and its page-rounded size,
-// never by its base address: the loader and the producer are reloaded at a
+// never by its base address: the payload module and the producer are reloaded at a
 // fresh address on every run, so an address key reports the same region as one
 // resolved finding and one new finding in the same comparison.
 func findingKey(finding Finding) string {

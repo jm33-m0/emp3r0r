@@ -83,9 +83,9 @@ func (e *evolver) buildShellcodeTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			message := "the next round builds the loader with this shellcode"
+			message := "the next round builds the payload module with this shellcode"
 			if e.platform() == platformLinux {
-				message = "the next round embeds this PIC in stager_linux"
+				message = "the next round embeds this PIC in the payload module"
 			}
 			out := map[string]any{
 				"producer":          e.activeProducer,

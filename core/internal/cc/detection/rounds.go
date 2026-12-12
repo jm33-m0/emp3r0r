@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -219,11 +220,9 @@ type roundEngine struct {
 	replicates int
 	// note is the round's prediction, stored with the round record.
 	note string
-	// requireUsableExecution rejects a candidate with no usable execution
-	// signal when the loop runs dynamic or EDR stages. A blocked candidate is a
-	// measured detection result and keeps its score; only an offline or
-	// unverified run is rejected, because a lower score from a payload that
-	// never ran is not progress.
+	// requireUsableExecution rejects a baseline with no usable execution signal
+	// when the loop runs dynamic or EDR stages, so an offline build is not
+	// recorded as the champion's score reference.
 	requireUsableExecution bool
 	build                  candidateBuildFunc
 	detonate               candidateDetonateFunc
@@ -255,12 +254,11 @@ func referenceMeasured(candidate CandidateResult, requireUsableExecution bool) b
 }
 
 // classifyUnreferenced handles the first round of a loop whose champion has no
-// measured score. The first candidate that builds and yields a real detection
-// result establishes the reference; an execution failure does not.
+// measured score. The first candidate that yields a real score from a usable
+// execution establishes the reference; a static score from a payload that never
+// ran is not a detection measurement.
 func classifyUnreferenced(candidate CandidateResult) CandidateVerdict {
 	if candidate.Summary.N == 0 {
-		// A real execution without an endpoint classifier score cannot
-		// establish a numeric reference. Keep it eligible but neutral.
 		return CandidateVerdictNeutral
 	}
 	switch candidate.Execution {
@@ -270,16 +268,16 @@ func classifyUnreferenced(candidate CandidateResult) CandidateVerdict {
 	return CandidateVerdictRejected
 }
 
-// classifyUnscored handles a candidate whose run produced no endpoint
-// classifier score. A verified execution still wins; a fresh detection high
-// still rejects; otherwise there is no comparable number, so the candidate is
-// neutral rather than a fabricated zero or risk score.
-func classifyUnscored(verified, newDetectionHigh bool) CandidateVerdict {
+// classifyUnscored handles a candidate whose run produced no score. A fresh
+// detection high rejects, a clean verified or static run with preserved
+// scanner coverage drops to tier 0 and is accepted, and an unscored blocked or
+// coverage-degraded run stays neutral.
+func classifyUnscored(newDetectionHigh, clean bool) CandidateVerdict {
 	switch {
-	case verified:
-		return CandidateVerdictAccepted
 	case newDetectionHigh:
 		return CandidateVerdictRejected
+	case clean:
+		return CandidateVerdictAccepted
 	default:
 		return CandidateVerdictNeutral
 	}
@@ -401,24 +399,28 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 			candidate.Verdict = CandidateVerdictRejected
 		case !base.Measured:
 			// There is no score reference: the first candidate that yields a
-			// real detection result establishes it. A blocked candidate is a
-			// measured EDR result; an offline or unverified run is not.
+			// real score establishes it.
 			candidate.Verdict = classifyUnreferenced(*candidate)
 		case r.requireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != executionStatic:
+			// An offline or unverified run is not a detection measurement; a
+			// lower score from a payload that never ran is not progress.
 			candidate.Verdict = CandidateVerdictRejected
 		case candidate.Summary.N == 0:
-			// The run produced no numeric score. It cannot be compared with the
-			// champion's score; record it as neutral unless execution or a
-			// fresh detection decides otherwise.
-			candidate.Verdict = classifyUnscored(candidate.Verified, candidate.NewDetectionHigh)
+			// The run produced no score. A clean verified or static run that
+			// keeps baseline scanner coverage eliminates all detections and
+			// findings (tier 0); an unscored blocked or coverage-degraded run
+			// stays neutral unless a fresh detection decides otherwise.
+			clean := !candidate.DetectionHigh &&
+				(candidate.Verified || candidate.Execution == executionStatic) &&
+				(scoreTier(base.ScoreModel) > 0 || base.Score > 0) &&
+				coverageSufficientForComparison(baseCoverage, candidate.Coverage)
+			candidate.Verdict = classifyUnscored(candidate.NewDetectionHigh, clean)
 		case base.ScoreModel != "" && candidate.ScoreModel != "" && base.ScoreModel != candidate.ScoreModel:
 			// Never compare numeric values across different score models; judge
 			// by tier transition (e.g. ML alert -> hygiene-only is a win).
 			baseTier := scoreTier(base.ScoreModel)
 			candTier := scoreTier(candidate.ScoreModel)
 			switch {
-			case candidate.Verified && !candidate.NewDetectionHigh && candTier <= baseTier:
-				candidate.Verdict = CandidateVerdictAccepted
 			case candidate.NewDetectionHigh || candTier > baseTier:
 				candidate.Verdict = CandidateVerdictRejected
 			case candTier < baseTier:
@@ -440,8 +442,8 @@ func (r *roundEngine) Run(ctx context.Context, base ChampionState, planned []pla
 				refScore = retainedScore
 			}
 			candidate.Verdict = classifyCandidate(refScore, candidate.Summary.Median, result.Band,
-				candidate.NewDetectionHigh, candidate.Verified)
-			if candidate.Verdict == CandidateVerdictAccepted && !candidate.Verified &&
+				candidate.NewDetectionHigh)
+			if candidate.Verdict == CandidateVerdictAccepted &&
 				isFindingsScoreModel(candidate.ScoreModel) &&
 				!coverageSufficientForComparison(baseCoverage, candidate.Coverage) {
 				candidate.Verdict = CandidateVerdictNeutral
@@ -514,16 +516,18 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 		return result, fmt.Errorf("hash candidate %s: %w", plan.Name, err)
 	}
 	candidate.TreeSHA = treeSHA
-	var scores []float64
+	scoresByModel := make(map[string][]float64, 2)
+	coveragesByModel := make(map[string][]*TelemetryCoverage, 2)
+	var allCoverages []*TelemetryCoverage
+	var modelOrder []string
+	scored := 0
 	noScore := 0
-	scoreModel := ""
 	var findings []string
 	verified := false
 	newHigh := false
 	execution := ""
 	var lastArtifact, lastArtifactSHA, lastPayloadKey string
 	var lastTrace int64
-	var lastCoverage *TelemetryCoverage
 	persisted := false
 	for replicate := range r.replicates {
 		if err := ctx.Err(); err != nil {
@@ -532,7 +536,7 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 		if r.prepare != nil {
 			identity, err := r.prepare(ctx)
 			if err != nil {
-				if len(scores) > 0 {
+				if scored > 0 {
 					break
 				}
 				return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
@@ -544,7 +548,7 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 			candidate.ProducerOptions, candidate.AgentType, candidate.ShellcodeSHA, candidate.PackKey)
 		artifact, err := r.build(ctx, candidate, dir)
 		if err != nil {
-			if len(scores) > 0 {
+			if scored > 0 {
 				break
 			}
 			return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
@@ -564,11 +568,17 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 			if ctx.Err() != nil {
 				return result, err
 			}
-			if len(scores) > 0 {
+			if scored > 0 {
 				// A later replicate failed in the sandbox or its analyzer
 				// fetch. Keep the scans that produced a classifier verdict;
 				// discarding them would lose the candidate and the round.
 				break
+			}
+			if errors.Is(err, ErrSandboxUnreachable) {
+				// An unreachable sandbox is not a candidate failure. Abort the
+				// round so the trait stays committed and can be measured again;
+				// rejecting it here would teach the planner a false loss.
+				return result, fmt.Errorf("candidate %s: %w", plan.Name, err)
 			}
 			return r.invalidCandidate(ctx, result, candidate, nil, err.Error())
 		}
@@ -581,43 +591,46 @@ func (r *roundEngine) evaluate(ctx context.Context, base ChampionState, plan pla
 			return result, err
 		}
 		if evaluation.Model != "" {
-			scores = append(scores, evaluation.Score)
-			if scoreModel == "" {
-				scoreModel = evaluation.Model
+			scored++
+			if _, seen := scoresByModel[evaluation.Model]; !seen {
+				modelOrder = append(modelOrder, evaluation.Model)
 			}
+			scoresByModel[evaluation.Model] = append(scoresByModel[evaluation.Model], evaluation.Score)
+			coveragesByModel[evaluation.Model] = append(coveragesByModel[evaluation.Model], evaluation.Coverage)
 		} else {
 			noScore++
 		}
+		allCoverages = append(allCoverages, evaluation.Coverage)
 		if executionRank(evaluation.Execution) >= executionRank(execution) {
 			execution = evaluation.Execution
 			lastArtifact, lastArtifactSHA = artifact, evaluation.ArtifactSHA
 			lastTrace, lastPayloadKey = evaluation.TracePK, evaluation.PayloadKey
-			if evaluation.Coverage != nil {
-				lastCoverage = evaluation.Coverage
-			}
 		}
 		for _, finding := range evaluation.Findings {
 			findings = appendUnique(findings, finding)
 		}
 		verified = verified || evaluation.Verified
 		newHigh = newHigh || evaluation.DetectionHigh
-		if evaluation.Verified {
-			break
-		}
 	}
 	if !persisted {
 		return r.invalidCandidate(ctx, result, candidate, nil, "candidate produced no build")
 	}
+	scoreModel, scores, mismatched := selectScoreModel(scoresByModel, modelOrder)
+	noScore += mismatched
 	result.Candidate = candidate
 	result.Summary = summarizeReplicates(scores)
 	result.Summary.NoScore = noScore
 	result.ScoreModel = scoreModel
-	result.Coverage = lastCoverage
+	if scoreModel != "" {
+		result.Coverage = intersectCoverage(coveragesByModel[scoreModel])
+	} else {
+		result.Coverage = intersectCoverage(allCoverages)
+	}
 	result.Execution = execution
 	result.Findings = findings
 	result.Verified = verified
 	result.DetectionHigh = newHigh
-	result.NewDetectionHigh = newHigh && !verified
+	result.NewDetectionHigh = newHigh
 	result.Artifact = lastArtifact
 	result.ArtifactSHA = lastArtifactSHA
 	result.TracePK = lastTrace
@@ -836,7 +849,7 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 		// and leave a worse artifact retained, so the planner must name it.
 		if base.Measured {
 			if accepted := acceptedImprovement(result); accepted != nil {
-				candLabel := "verified with no endpoint verdict"
+				candLabel := "no score"
 				if accepted.Summary.N > 0 {
 					candLabel = fmt.Sprintf("measured %.3f", accepted.Summary.Median)
 				}

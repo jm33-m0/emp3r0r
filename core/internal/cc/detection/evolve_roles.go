@@ -119,7 +119,7 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 		tools = append(tools, e.roundDecisionTool())
 	case roleEditor:
 		tools = append(tools, e.editSourceTool(), e.sourceWriteTool(), e.sourceMultiEditTool(), e.sourceDeleteTool(), e.sourceMoveTool(),
-			e.buildOptionsTool(), e.buildShellcodeTool(), e.buildLoaderTool(), e.revertPayloadTool())
+			e.buildOptionsTool(), e.buildShellcodeTool(), e.buildPayloadTool(), e.revertPayloadTool())
 		tools = append(tools, e.roundEvaluateTool())
 		if e.cfg.BuildAgent != nil {
 			tools = append(tools, e.buildBeaconTool())
@@ -201,7 +201,7 @@ func readOnlyToolName(name string) bool {
 func mutatingToolName(name string) bool {
 	switch name {
 	case toolEditSource, toolSourceWrite, toolSourceMultiEdit, toolSourceDelete, toolSourceMove,
-		toolBuildOptions, toolBuildShellcode, toolBuildLoader, toolRevertPayload,
+		toolBuildOptions, toolBuildShellcode, toolBuildPayload, toolRevertPayload,
 		toolRoundEvaluate, toolRoundDecision,
 		toolBuildBeacon, toolRunModule, toolCleanupAgent:
 		return true

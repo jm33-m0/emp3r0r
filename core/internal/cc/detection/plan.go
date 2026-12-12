@@ -261,3 +261,24 @@ func (p Plan) StageRunnable(kind StageKind) bool {
 	}
 	return false
 }
+
+// HasRunnableStage reports whether the plan can run at least one test.
+func (p Plan) HasRunnableStage() bool {
+	return p.StageRunnable(StageStatic) || p.StageRunnable(StageDynamic) || p.StageRunnable(StageEDR)
+}
+
+// StagesRunnable reports whether the plan can run the required configured
+// stages. Executing stages (dynamic and EDR) are required whenever requested;
+// static is required when no executing stage is configured.
+func (p Plan) StagesRunnable(static, dynamic, edr bool) bool {
+	if dynamic && !p.StageRunnable(StageDynamic) {
+		return false
+	}
+	if edr && !p.StageRunnable(StageEDR) {
+		return false
+	}
+	if static && !dynamic && !edr && !p.StageRunnable(StageStatic) {
+		return false
+	}
+	return p.HasRunnableStage()
+}

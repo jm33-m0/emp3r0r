@@ -72,6 +72,22 @@ func (e *evolver) initBuildOptions(opts map[string]string) {
 	}
 }
 
+// moduleRequiresShellcode reports whether the payload module declares a
+// shellcode (or Linux agent-pic) input option. Agent-only payload modules do
+// not declare one and can be built without an active shellcode stage.
+func (e *evolver) moduleRequiresShellcode() bool {
+	declared, err := moduleOptions(e.cfg.ModuleDir, e.cfg.Module)
+	if err != nil {
+		return true
+	}
+	if e.platform() == platformLinux {
+		opt, ok := declared["agent-pic"]
+		return ok && opt != nil
+	}
+	opt, ok := declared["shellcode"]
+	return ok && opt != nil
+}
+
 // payloadBuildFlags layers the model-chosen options over the host-owned
 // shellcode, arch, and output values. Host values win so a restored or
 // malformed option map cannot redirect a build.
@@ -96,18 +112,37 @@ func (e *evolver) payloadBuildFlags(shellcode string, iteration int) map[string]
 		}
 		flags[key] = value
 	}
+	// Host-owned flags are only passed to a module that declares them. A
+	// payload module is not always a loader; an agent-only module has no
+	// shellcode, arch, or agent-pic option, and passing one would break its
+	// build.
+	declares := func(name string) bool {
+		if declared == nil {
+			return true
+		}
+		opt, ok := declared[name]
+		return ok && opt != nil
+	}
 	if e.platform() == platformLinux {
-		flags["agent-pic"] = shellcode
+		if declares("agent-pic") {
+			flags["agent-pic"] = shellcode
+		}
 		// The Linux detonation container executes an ELF; the stager's raw and
 		// packed formats are shellcode for a loader that this loop does not
 		// build, and a shared object has no entry point. The model can change
 		// stager source and build options, not the artifact contract the
 		// sandbox needs to run it.
-		flags["format"] = "executable"
+		if declares("format") {
+			flags["format"] = "executable"
+		}
 		return flags
 	}
-	flags["shellcode"] = shellcode
-	flags["arch"] = "x64"
+	if declares("shellcode") {
+		flags["shellcode"] = shellcode
+	}
+	if declares("arch") {
+		flags["arch"] = "x64"
+	}
 	if e.cfg.StoreRoot != "" && e.moduleHasOption(buildOptionOutput) {
 		format := flags["format"]
 		if strings.TrimSpace(format) == "" {
@@ -131,7 +166,7 @@ func (e *evolver) payloadBuildFlagsFor(shellcode string, iteration int, sourceID
 	return flags
 }
 
-// detonationArtifactPath returns the host-owned output path for a loader
+// detonationArtifactPath returns the host-owned output path for a payload
 // build. The module derives its default name from the shellcode basename, and
 // the first cycle's shellcode carries the full agent artifact name. RedEdr's
 // kernel driver rejects target filenames of 128 wide characters or more, and

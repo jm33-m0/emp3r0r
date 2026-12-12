@@ -6,7 +6,7 @@ package detection
 const (
 	toolAgentStatus     = "AgentStatus"
 	toolBuildBeacon     = "BuildBeacon"
-	toolBuildLoader     = "BuildLoader"
+	toolBuildPayload    = "BuildPayload"
 	toolBuildOptions    = "BuildOptions"
 	toolBuildShellcode  = "BuildShellcode"
 	toolCleanupAgent    = "CleanupAgent"

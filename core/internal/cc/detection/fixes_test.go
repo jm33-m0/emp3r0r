@@ -499,6 +499,22 @@ func TestNormalizeEvolveConfigHonoursOperatorBudget(t *testing.T) {
 	}
 }
 
+func TestNormalizeEvolveConfigRejectsCombinedExecutingStages(t *testing.T) {
+	moduleDir := t.TempDir()
+	shellcode := filepath.Join(t.TempDir(), "agent.bin")
+	if err := os.WriteFile(shellcode, []byte("shellcode"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := EvolveConfig{
+		Module: "loader_windows", ModuleDir: moduleDir, Shellcode: shellcode,
+		StoreRoot: t.TempDir(), Stages: []string{"static", "dynamic", "edr"},
+	}
+	err := normalizeEvolveConfig(&cfg)
+	if err == nil || !strings.Contains(err.Error(), "cannot run together") {
+		t.Fatalf("combined dynamic+edr stages were accepted: %v", err)
+	}
+}
+
 func TestDonutProducerModuleContract(t *testing.T) {
 	moduleDir := filepath.Join("..", "..", "..", "modules", "donut")
 	configs, err := modconfig.ReadConfigs(filepath.Join(moduleDir, "config.json"))

@@ -573,7 +573,7 @@ func (e *evolver) guestSSHTool() tool.CoreTool {
 		Name: toolGuestSSH,
 		Description: "Run a command on the sandbox guest (LitterBox Windows or PenguinBox Linux) and read or transfer evidence. " +
 			"Use it when a dynamic cycle reported execution=offline: check whether the artifact reached the guest, " +
-			"whether the loader process started, why it exited, and whether the guest can reach the C2. " +
+			"whether the payload process started, why it exited, and whether the guest can reach the C2. " +
 			"The guest is the disposable sandbox: run commands, launch tools, and change detection settings " +
 			"as needed to debug execution. Windows commands run in PowerShell; Linux commands run in bash. Record every change in " +
 			"guest_actions. Such a cycle is debug-assisted, not a clean evasion baseline. The only host-side credential " +

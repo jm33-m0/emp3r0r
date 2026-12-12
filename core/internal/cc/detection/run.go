@@ -111,6 +111,9 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 	if !opts.anySelected() {
 		opts.Static = true
 	}
+	if opts.Dynamic && opts.EDR {
+		return Run{}, errStageConflict
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultStageTimeout
 	}

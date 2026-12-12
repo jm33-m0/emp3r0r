@@ -12,9 +12,9 @@ import (
 
 const (
 	// DefaultReplicates is how many independent runs one candidate gets. Each
-	// run builds under a fresh agent identity, so replicates measure the
-	// endpoint's spread without reusing a pinned UUID. A verified execution
-	// ends them because the candidate already did what the loop wants.
+	// run builds under a fresh agent identity, so replicates measure the score
+	// spread without reusing a pinned UUID. Every replicate runs: a check-in
+	// is not a verdict, and one early run must not decide the median.
 	DefaultReplicates = 2
 	// MaxTraitsPerCandidate bounds a composed candidate. Beyond four traits a
 	// build either fails or the score delta stops being attributable.
@@ -254,9 +254,11 @@ func traitSetKey(names []string) string {
 }
 
 // replicateSummary is the robust view of one candidate's repeated detonations.
-// N counts the scans that produced an endpoint classifier score; NoScore counts
-// the runs that blocked or executed without that verdict. The two are separate
-// because a refusal risk score is not a comparable classifier probability.
+// N counts the scans that produced a score in the selected model, either an
+// endpoint classifier verdict or the severity-weighted finding score the
+// dynamic stage reports; NoScore counts the runs without one, including runs
+// whose score came from a different model. The two are separate because a
+// refusal risk score is not a comparable classifier probability.
 type replicateSummary struct {
 	N       int     `json:"n"`
 	NoScore int     `json:"no_score,omitempty"`
@@ -266,9 +268,42 @@ type replicateSummary struct {
 	Max     float64 `json:"max"`
 }
 
+// selectScoreModel returns the one model the gate may compare. Replicate
+// scores from different models are not comparable: one run can lose the
+// endpoint verdict while another keeps it, and averaging a classifier
+// probability with a severity-weighted finding score fabricates a value no
+// detonation produced. The most conservative model wins (highest tier, then
+// most samples, then first seen); samples from other models are counted as
+// no-score because they cannot be compared with the selected model.
+func selectScoreModel(scoresByModel map[string][]float64, order []string) (string, []float64, int) {
+	best := ""
+	bestTier := -1
+	bestCount := 0
+	for _, model := range order {
+		scores := scoresByModel[model]
+		if len(scores) == 0 {
+			continue
+		}
+		tier := scoreTier(model)
+		if tier > bestTier || (tier == bestTier && len(scores) > bestCount) {
+			best, bestTier, bestCount = model, tier, len(scores)
+		}
+	}
+	if best == "" {
+		return "", nil, 0
+	}
+	dropped := 0
+	for model, scores := range scoresByModel {
+		if model != best {
+			dropped += len(scores)
+		}
+	}
+	return best, scoresByModel[best], dropped
+}
+
 // summarizeReplicates returns the median-first summary the gate uses. Callers
-// pass only endpoint classifier scores; a run without that verdict is counted
-// in NoScore instead of being treated as a zero or risk-score value.
+// pass only comparable scores; a run without one is counted in NoScore instead
+// of being treated as a zero or risk-score value.
 func summarizeReplicates(scores []float64) replicateSummary {
 	if len(scores) == 0 {
 		return replicateSummary{}
@@ -321,14 +356,13 @@ const (
 	CandidateVerdictRejected CandidateVerdict = "rejected"
 )
 
-// classifyCandidate applies the gate. A verified execution always wins;
-// otherwise a new detection high rejects the candidate regardless of score,
-// and only a delta beyond the band is progress or regression. Anything inside
-// the band is neutral, not failed, so a prerequisite stays eligible.
-func classifyCandidate(championScore, candidateScore, band float64, newDetectionHigh, verified bool) CandidateVerdict {
+// classifyCandidate applies the gate. The measured score decides: a delta
+// below the band is progress, above it is a regression, and inside it is
+// neutral. A fresh detection high rejects regardless of score. Execution state
+// is evidence for the report but never a verdict: a beacon that checks in can
+// still be stopped or flagged later, so a check-in does not prove evasion.
+func classifyCandidate(championScore, candidateScore, band float64, newDetectionHigh bool) CandidateVerdict {
 	switch {
-	case verified:
-		return CandidateVerdictAccepted
 	case newDetectionHigh:
 		return CandidateVerdictRejected
 	case candidateScore < championScore-band:

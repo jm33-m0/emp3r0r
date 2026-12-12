@@ -174,7 +174,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("cc", "", "C2 address for the generated agent; defaults to the configured address and is used verbatim")
 	cmd.Flags().String("sandbox", "", "LitterBox-compatible lab URL; defaults to the platform entry in labs.json")
 	cmd.Flags().Int("iterations", 3, "Maximum detection rounds across attempts")
-	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr")
+	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr; dynamic and edr are exclusive")
 	cmd.Flags().String("process", "", "Override the sacrificial process; empty uses the module default")
 	cmd.Flags().String("format", "exe", "Windows loader host format: exe, dll, or service; stager_linux always builds an executable")
 	cmd.Flags().String("inject", "", "Override where the loader runs the payload: self (default), apc, or ct; empty uses the module default")
@@ -741,6 +741,10 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.Sandbox, _ = cmd.Flags().GetString("sandbox")
 	opts.Iterations, _ = cmd.Flags().GetInt("iterations")
 	opts.Stages, _ = cmd.Flags().GetStringSlice("stages")
+	if err := detection.ValidateStages(opts.Stages); err != nil {
+		logging.Errorf("detect_loop: %v", err)
+		return
+	}
 	opts.Process, _ = cmd.Flags().GetString("process")
 	opts.Format, _ = cmd.Flags().GetString("format")
 	opts.Inject, _ = cmd.Flags().GetString("inject")

@@ -71,11 +71,11 @@ const (
 	// unless the operator opts into candidate diagnosis.
 	defaultDebuggerPolicy = debuggerPolicyFinal
 	// minAgentShellcodeBytes rejects a tiny blob that no real Go agent could
-	// have produced. It catches a loader that drops the payload to reduce
+	// have produced. It catches a build that drops the payload to reduce
 	// detections.
 	minAgentShellcodeBytes = 32 << 10
-	// A loader embeds the active shellcode. Requiring the artifact to be at
-	// least a quarter of it catches a build that removes the payload while
+	// The artifact embeds the active shellcode. Requiring it to be at least a
+	// quarter of the shellcode catches a build that removes the payload while
 	// allowing a producer that compresses the blob.
 	minArtifactShellcodeRatio = 4
 )
@@ -114,9 +114,9 @@ type EvolveConfig struct {
 	InitialShellcodeGenerated bool
 	SandboxURL                string
 	StoreRoot                 string
-	// Process is passed to the loader build when non-empty. Leave it empty to
-	// let the module's own default control the sacrificial process, so a source
-	// edit to that default changes the next build.
+	// Process is passed to the payload module build when non-empty. Leave it
+	// empty to let the module's own default control the sacrificial process, so
+	// a source edit to that default changes the next build.
 	Process string
 	Format  string
 	Inject  string
@@ -886,13 +886,34 @@ var ErrSandboxUnreachable = errors.New("sandbox unreachable")
 // failure budget.
 var errBuildFailed = errors.New("build failed")
 
-// waitSandbox probes the sandbox once. The failure goes straight to the model
-// instead of a host retry loop, so the loop never rebuilds or detonates again
-// without model feedback.
+// probeRetryDelay returns the backoff before the next transient sandbox probe
+// attempt, honoring e.cfg.RetryBase so tests can use a short delay.
+func (e *evolver) probeRetryDelay(attempt int) time.Duration {
+	base := e.cfg.RetryBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	return time.Duration(attempt) * base
+}
+
+// waitSandbox probes the sandbox up to planProbeAttempts times to absorb
+// transient outages before returning ErrSandboxUnreachable so an infrastructure
+// hiccup does not become a candidate or hypothesis failure.
 func (e *evolver) waitSandbox(ctx context.Context) (Health, error) {
-	health := e.loop.AvailableFor(ctx, e.platform())
-	if health.Available {
-		return health, nil
+	var health Health
+	for attempt := 1; attempt <= planProbeAttempts; attempt++ {
+		health = e.loop.AvailableFor(ctx, e.platform())
+		if health.Available {
+			return health, nil
+		}
+		if attempt == planProbeAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return Health{}, ctx.Err()
+		case <-time.After(e.probeRetryDelay(attempt)):
+		}
 	}
 	reason := strings.TrimSpace(health.Error)
 	if reason == "" {
@@ -1328,14 +1349,9 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 	if len(cfg.Stages) == 0 {
 		cfg.Stages = []string{"static", "dynamic"}
 	}
-	static, dynamic, edr, err := parseEvolveStages(cfg.Stages)
-	if err != nil {
+	if err := ValidateStages(cfg.Stages); err != nil {
 		return err
 	}
-	if !dynamic && !edr {
-		return fmt.Errorf("the autonomous loop requires the dynamic or edr stage for per-payload telemetry")
-	}
-	_ = static
 	if cfg.Iterations <= 0 {
 		cfg.Iterations = defaultEvolveIterations
 	}
@@ -1384,6 +1400,28 @@ func normalizeEvolveConfig(cfg *EvolveConfig) error {
 		cfg.DebuggerPolicy = strings.ToLower(strings.TrimSpace(cfg.DebuggerPolicy))
 	default:
 		return fmt.Errorf("unknown debugger policy %q; use final, candidate, or off", cfg.DebuggerPolicy)
+	}
+	return nil
+}
+
+// errStageConflict is the single rejection for a run that selects both
+// executing stages: each detonates the artifact, and only one can own its agent
+// identity.
+var errStageConflict = errors.New("dynamic and EDR stages cannot run together: both detonate the artifact, and the C2 pins the artifact's agent identity to one key")
+
+// ValidateStages rejects unknown stage names, a selection without an executing
+// stage, and the dynamic/EDR conflict before a caller builds a payload.
+func ValidateStages(stages []string) error {
+	static, dynamic, edr, err := parseEvolveStages(stages)
+	if err != nil {
+		return err
+	}
+	_ = static
+	if !dynamic && !edr {
+		return fmt.Errorf("the autonomous loop requires the dynamic or edr stage for per-payload telemetry")
+	}
+	if dynamic && edr {
+		return errStageConflict
 	}
 	return nil
 }
@@ -1503,7 +1541,7 @@ type cycleSummary struct {
 	// analyzers that flag the same range are one region to fix, not two
 	// findings; the grouping keeps every analyzer's own rule as evidence.
 	Regions []string `json:"regions,omitempty"`
-	// EffectiveBuild is the loader's own report of what it built, read from
+	// EffectiveBuild is the module's own report of what it built, read from
 	// the build log. A requested option can be inert on the loading path, so
 	// the planner must see the effective value, not the requested one.
 	EffectiveBuild     map[string]string `json:"effective_build,omitempty"`
@@ -1720,7 +1758,7 @@ var dynamicRegionPattern = regexp.MustCompile(`(?i)Base:\s*(?:0x)?([0-9a-f]{4,16
 
 // attributeFindingOwners labels memory-analyzer regions with the payload
 // component that owns them. Ownership is decided by the analyzer's own region
-// size against the active shellcode: a page-rounded match is the loader's
+// size against the active shellcode: a page-rounded match is the payload's
 // outer PICO; any other executable region is inside the producer's PICO. The
 // label is host attribution of analyzer evidence, not a new finding.
 func attributeFindingOwners(findings []Finding, shellcode string) {
@@ -2261,10 +2299,11 @@ func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *atomic.Boo
 
 // checkExecution verifies that a dynamic payload reached the agent runtime. It
 // returns the recorded state, the C2 online flag when it was checked, and the
-// trace's network event count as corroborating evidence. An EDR detection is
-// decided first: a high/critical endpoint alert means the payload was stopped
-// or flagged before a check-in, which polling the C2 cannot turn into an
-// execution failure.
+// trace's network event count as corroborating evidence. A latched check-in
+// proves the payload ran; only a payload that never checked in and was flagged
+// by the EDR is recorded as blocked. The execution state labels the run; the
+// round gate still compares measured scores, because a process that checks in
+// can be stopped or flagged afterwards.
 func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic bool, seenOnline *atomic.Bool, edrDetected bool) (string, *bool, int) {
 	network := 0
 	if e.db != nil && traceID != 0 {
@@ -2773,7 +2812,7 @@ func actionableFinding(finding Finding) bool {
 	if isEDRDetection(finding) {
 		return true
 	}
-	// An analyzer region attributed to the loader or the producer is
+	// An analyzer region attributed to the payload module or the producer is
 	// plannable even without a literal source line: the owner decides the
 	// edit. The attribution is analyzer evidence, not a new detection.
 	if finding.Owner != "" && actionableSeverity(finding.Severity) {

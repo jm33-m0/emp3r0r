@@ -23,6 +23,38 @@ type artifactObservation struct {
 	TraceID         int64
 }
 
+// planProbeAttempts bounds the transient sandbox-probe retries before a
+// detonation. A probe failure must abort as an infrastructure error, not become
+// a rejected trait: the candidate was never measured.
+const planProbeAttempts = 3
+
+// createRunnablePlan builds the plan and retries a transient probe failure. A
+// plan missing a required configured stage means the sandbox was unreachable or
+// failed to probe that stage at plan time; the error is retryable and carries
+// ErrSandboxUnreachable.
+func (e *evolver) createRunnablePlan(ctx context.Context, req Request, static, dynamic, edr bool) (Plan, error) {
+	var last Plan
+	for attempt := 1; attempt <= planProbeAttempts; attempt++ {
+		plan, err := e.loop.CreatePlan(ctx, req)
+		if err != nil {
+			return Plan{}, fmt.Errorf("create plan: %w", err)
+		}
+		if plan.StagesRunnable(static, dynamic, edr) {
+			return plan, nil
+		}
+		last = plan
+		if attempt == planProbeAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return Plan{}, ctx.Err()
+		case <-time.After(e.probeRetryDelay(attempt)):
+		}
+	}
+	return Plan{}, fmt.Errorf("%w: sandbox %s planned no runnable stage for configured stages", ErrSandboxUnreachable, last.Sandbox.URL)
+}
+
 // observeArtifact detonates one built artifact and classifies the result. The
 // cycle path and the round path share it, so a round candidate is measured
 // exactly like the payload the loop would have shipped.
@@ -30,15 +62,15 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact Artifact, iterat
 	peValidation PEValidation, shellcode string,
 ) (artifactObservation, error) {
 	observation := artifactObservation{}
-	plan, err := e.loop.CreatePlan(ctx, Request{
-		Module: e.cfg.Module, ModuleDir: e.cfg.ModuleDir,
-		AgentSourceDir: e.cfg.AgentSourceDir,
-		ArtifactPath:   artifact.Path,
-	})
+	static, dynamic, edr, err := parseEvolveStages(e.cfg.Stages)
 	if err != nil {
 		return observation, err
 	}
-	static, dynamic, edr, err := parseEvolveStages(e.cfg.Stages)
+	plan, err := e.createRunnablePlan(ctx, Request{
+		Module: e.cfg.Module, ModuleDir: e.cfg.ModuleDir,
+		AgentSourceDir: e.cfg.AgentSourceDir,
+		ArtifactPath:   artifact.Path,
+	}, static, dynamic, edr)
 	if err != nil {
 		return observation, err
 	}

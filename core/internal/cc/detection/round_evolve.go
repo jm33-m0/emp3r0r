@@ -112,8 +112,10 @@ func (e *evolver) buildRoundCandidate(ctx context.Context, candidate Candidate, 
 	if err != nil {
 		return "", err
 	}
-	if err := ensurePayloadPreserved(e.activeShellcode(), artifact); err != nil {
-		return "", err
+	if shellcode := e.activeShellcode(); e.moduleRequiresShellcode() || strings.TrimSpace(shellcode) != "" {
+		if err := ensurePayloadPreserved(shellcode, artifact); err != nil {
+			return "", err
+		}
 	}
 	if err := e.loop.Store.RecordArtifact(e.cfg.Module, artifact); err != nil {
 		return "", err

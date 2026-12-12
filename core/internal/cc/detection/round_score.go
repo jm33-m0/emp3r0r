@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// A findings score is a severity-weighted sum, not a probability: medium 1.5,
+// high 4.0, critical 10.0, so values above 1 are normal and have no upper
+// bound. It is never compared with a [0,1] endpoint classifier value; the gate
+// selects one model and compares only that model's samples.
 const (
 	// scoreModelFindingsDetection is the severity-weighted sum of active
 	// detection findings (EDR rules, Defender/CheckPlz, dynamic memory
@@ -153,4 +157,103 @@ func coverageSufficientForComparison(base, cand *TelemetryCoverage) bool {
 		}
 	}
 	return true
+}
+
+// intersectCoverage combines replicate coverages conservatively: a telemetry
+// source or analyzer counts as delivered only when every replicate in list
+// delivered it. If any replicate lacked coverage metadata, nil is returned so
+// a missing-scanner replicate cannot hide behind a complete sibling.
+func intersectCoverage(list []*TelemetryCoverage) *TelemetryCoverage {
+	if len(list) == 0 {
+		return nil
+	}
+	for _, cov := range list {
+		if cov == nil {
+			return nil
+		}
+	}
+	if len(list) == 1 {
+		return list[0]
+	}
+	commonDelivered := make(map[string]struct{}, len(list[0].Delivered))
+	for _, src := range list[0].Delivered {
+		if s := strings.ToLower(strings.TrimSpace(src)); s != "" {
+			commonDelivered[s] = struct{}{}
+		}
+	}
+	for _, cov := range list[1:] {
+		present := make(map[string]struct{}, len(cov.Delivered))
+		for _, src := range cov.Delivered {
+			if s := strings.ToLower(strings.TrimSpace(src)); s != "" {
+				present[s] = struct{}{}
+			}
+		}
+		for s := range commonDelivered {
+			if _, ok := present[s]; !ok {
+				delete(commonDelivered, s)
+			}
+		}
+	}
+	delivered := make([]string, 0, len(commonDelivered))
+	seenDelivered := make(map[string]struct{}, len(commonDelivered))
+	for _, src := range list[0].Delivered {
+		s := strings.ToLower(strings.TrimSpace(src))
+		if _, ok := commonDelivered[s]; !ok {
+			continue
+		}
+		if _, dup := seenDelivered[s]; dup {
+			continue
+		}
+		seenDelivered[s] = struct{}{}
+		delivered = append(delivered, src)
+	}
+
+	analyzerNames := make(map[string]struct{})
+	for _, cov := range list {
+		for name := range cov.Analyzers {
+			analyzerNames[name] = struct{}{}
+		}
+	}
+	var analyzers map[string]string
+	if len(analyzerNames) > 0 {
+		analyzers = make(map[string]string, len(analyzerNames))
+		for name := range analyzerNames {
+			status := list[0].Analyzers[name]
+			if !analyzerStatusDelivered(status) {
+				if strings.TrimSpace(status) == "" {
+					status = "missing"
+				}
+				analyzers[name] = status
+				continue
+			}
+			for _, cov := range list[1:] {
+				next, ok := cov.Analyzers[name]
+				if !ok || !analyzerStatusDelivered(next) {
+					if strings.TrimSpace(next) == "" {
+						status = "missing"
+					} else {
+						status = next
+					}
+					break
+				}
+			}
+			analyzers[name] = status
+		}
+	}
+
+	var expected, missing []string
+	for _, cov := range list {
+		for _, src := range cov.Expected {
+			expected = appendUnique(expected, src)
+		}
+		for _, src := range cov.Missing {
+			missing = appendUnique(missing, src)
+		}
+	}
+	return &TelemetryCoverage{
+		Delivered: delivered,
+		Expected:  expected,
+		Missing:   missing,
+		Analyzers: analyzers,
+	}
 }

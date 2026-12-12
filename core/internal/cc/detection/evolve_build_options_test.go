@@ -178,6 +178,41 @@ func TestSummaryBuildOptionsRestoresState(t *testing.T) {
 	}
 }
 
+func TestPayloadBuildFlagsSkipUndeclaredLoaderOptions(t *testing.T) {
+	moduleDir := t.TempDir()
+	config := `[
+  {
+    "name": "agent_windows",
+    "build": "bash ./build.sh",
+    "is_local": true,
+    "parameters": [
+      {"name": "format", "type": "string", "default": "exe"},
+      {"name": "output", "type": "string"}
+    ]
+  }
+]`
+	if err := os.WriteFile(filepath.Join(moduleDir, "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "agent_windows", ModuleDir: moduleDir,
+			StoreRoot: t.TempDir(), Platform: "windows",
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.initBuildOptions(nil)
+	flags := e.payloadBuildFlags("agent.bin", 1)
+	for _, key := range []string{"shellcode", "arch"} {
+		if _, ok := flags[key]; ok {
+			t.Fatalf("undeclared %s flag was passed to an agent-only module: %v", key, flags)
+		}
+	}
+	if _, ok := flags["output"]; !ok {
+		t.Fatalf("declared output flag was dropped: %v", flags)
+	}
+}
+
 func TestPayloadBuildFlagsProtectHostValues(t *testing.T) {
 	e := newBuildOptionTestEvolver(t)
 	e.replaceBuildOptions(map[string]string{

@@ -154,3 +154,65 @@ func TestTraitOwnsFileDistinguishesSubdirs(t *testing.T) {
 		t.Fatal("different directory with same basename should not match")
 	}
 }
+
+func TestRenderRoundDetectionHighAvoidsBypassWording(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const loopID = "loop-high-no-bypass"
+	if err := db.SaveRound(ctx, RoundRecord{
+		LoopID: loopID, Round: 1, Verdict: "accepted", Decision: "promote trait-a", ChampionCandidate: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	baselineID, err := db.SaveCandidate(ctx, Candidate{
+		LoopID: loopID, Name: "champion", Round: 1, State: CandidateStateEvaluated,
+		Verdict: "baseline", BaseCommit: "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateID, err := db.SaveCandidate(ctx, Candidate{
+		LoopID: loopID, Name: "trait-a", Round: 1, TraitNames: []string{"trait-a"},
+		State: CandidateStateEvaluated, Verdict: "accepted", BaseCommit: "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "deadbeefcafe", Candidate: candidateID,
+		Traits: []string{"trait-a"}, Execution: executionBlocked, High: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
+		CandidateID: baselineID, Replicate: 0, Model: "endpointpe-v4-model",
+		Score: 0.99, Threshold: 0.58, Execution: executionBlocked, DetectionHigh: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
+		CandidateID: candidateID, Replicate: 0, Model: "endpointpe-v4-model",
+		Score: 0.75, Threshold: 0.58, Execution: executionBlocked, DetectionHigh: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveTrait(ctx, Trait{
+		LoopID: loopID, Name: "trait-a", Kind: TraitKindSourcePatch, Files: []string{"pack.c"},
+		Status: TraitStatusAccepted, Round: 1, CommitSHA: "abc123",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{db: db, cfg: EvolveConfig{LoopID: loopID, Platform: platformWindows}}
+	report := e.loopReport(ctx, map[string]any{"loop_id": loopID}, nil)
+	if strings.Contains(report, "**Bypassed by:**") || strings.Contains(report, "- Bypass:") {
+		t.Fatalf("report claimed a bypass while DetectionHigh is true:\n%s", report)
+	}
+	if !strings.Contains(report, "**Accepted score-reducing traits:**") ||
+		!strings.Contains(report, "- Accepted score-reducing traits:") {
+		t.Fatalf("report missing score-reducing traits wording:\n%s", report)
+	}
+}

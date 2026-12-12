@@ -301,6 +301,18 @@ func TestRunExecutedFalseWhenEDRStageFails(t *testing.T) {
 	}
 }
 
+func TestRunPlanRejectsCombinedDynamicAndEDR(t *testing.T) {
+	loop, err := NewLoop(LoopConfig{SandboxURL: "http://127.0.0.1:1337", StoreRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{Module: "loader_windows", Platform: "windows"}
+	_, err = loop.RunPlan(t.Context(), plan, RunOptions{Dynamic: true, EDR: true, ApproveExecution: true})
+	if err == nil || !strings.Contains(err.Error(), "cannot run together") {
+		t.Fatalf("combined dynamic+edr stages were accepted: %v", err)
+	}
+}
+
 func TestStoreRecordsArtifactsAndRuns(t *testing.T) {
 	store := NewStore(t.TempDir())
 	dir := t.TempDir()

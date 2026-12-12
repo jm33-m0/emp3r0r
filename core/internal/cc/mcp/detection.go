@@ -58,7 +58,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 				Type: "function",
 				Function: FunctionDef{
 					Name:        "detection_run",
-					Description: "Upload a recorded module artifact to the LitterBox sandbox and run the selected stages. stages defaults to static; static is passive, dynamic and EDR detonate the payload and require approve_execution=true. Returns the plan, stage statuses, risk score, and source-mapped feedback. Screened and audited; no stage touches a target.",
+					Description: "Upload a recorded module artifact to the LitterBox sandbox and run the selected stages. stages defaults to static; static is passive, dynamic and EDR detonate the payload and require approve_execution=true. dynamic and EDR are exclusive because each detonates the same artifact under one agent identity. Returns the plan, stage statuses, risk score, and source-mapped feedback. Screened and audited; no stage touches a target.",
 					Parameters: ObjectSchema(map[string]any{
 						"module":    StringProp("Module name: loader_windows or stager_linux"),
 						"artifact":  StringProp("Artifact path from a recorded build. Omit to use the newest recorded artifact."),
@@ -66,7 +66,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"stages": map[string]any{
 							"type":        "array",
 							"items":       map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}},
-							"description": "Stages to run. Default static.",
+							"description": "Stages to run. Default static; dynamic and EDR are exclusive.",
 						},
 						"edr_profile":       StringProp("EDR profile name from detection_plan. Omit to run every configured profile."),
 						"approve_execution": BooleanProp("Allow dynamic and EDR stages to execute the payload in the sandbox."),
@@ -170,7 +170,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"cache_read_price":     map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_write_price":    map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
 						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
-						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; dynamic or edr is required."},
+						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; exactly one of dynamic or edr is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
 						"format":               StringProp("Windows loader host format: exe, dll, or service. stager_linux always builds an executable."),
 						"inject":               StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),
@@ -711,6 +711,9 @@ func detectionRunOptions(args detectionArgs) (detection.RunOptions, error) {
 		default:
 			return opts, fmt.Errorf("unknown stage %q; use static, dynamic, or edr", stage)
 		}
+	}
+	if opts.Dynamic && opts.EDR {
+		return opts, fmt.Errorf("dynamic and EDR stages cannot run together; select one")
 	}
 	if (opts.Dynamic || opts.EDR) && !opts.ApproveExecution {
 		return opts, fmt.Errorf("dynamic and EDR stages detonate the payload; pass approve_execution=true")
