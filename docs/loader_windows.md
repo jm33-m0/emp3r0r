@@ -42,8 +42,10 @@ RC4-encrypted and embedded in the host with `.incbin` through `stage_data.S`.
 `.incbin` approach rather than RCDATA so the DLL form still works when mapped in
 memory.
 
+The RC4-encrypted shellcode is appended to the finished image past `SizeOfImage` by `overlay.c`: 76-column base64 text followed by a 20-byte `OVL1` trailer holding the base64 offset and length, with the PE checksum re-stamped. The container reads its own file at run time (`overlay_read.c`), validates the trailer, decodes the text and runs the unchanged decrypt path, so the mapped section table carries no high-entropy payload blob. `--format dll` is the exception: a DLL may be mapped from memory rather than loaded from disk, so it keeps the ciphertext in a data section and skips the overlay.
+
 `--inject self` is the default loading path and requires `--format exe` or
-`--format dll`. It compiles `selfload.c`, `rc4.c`, a payload-only
+`--format dll`. It compiles `selfload.c`, `rc4.c`, `overlay_read.c`,
 `stage_data.S`, and on x64 `ntsys`, plus SilentMoonwalk when `smw=on`; the
 result is one artifact. There is no stage DLL, reflective mapping, injection
 into another process, sacrificial process, or verification loop. "No
