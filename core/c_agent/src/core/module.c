@@ -71,7 +71,14 @@ static c2_status coff_arg_token(CborValue *v, char wire, char *buf, size_t cap,
   case 'i':
   case 's': {
     int64_t n = 0;
-    if (cbor_value_is_integer(v)) {
+    if (cbor_value_is_boolean(v)) {
+      bool b = false;
+      if (cbor_value_get_boolean(v, &b) != CborNoError)
+        return C2_ERR_PROTO;
+      n = b ? 1 : 0;
+      if ((st = c2_cbor_dc(cbor_value_advance(v))) != C2_OK)
+        return st;
+    } else if (cbor_value_is_integer(v)) {
       if (cbor_value_get_int64_checked(v, &n) != CborNoError)
         return C2_ERR_OVERFLOW;
       if ((st = c2_cbor_dc(cbor_value_advance(v))) != C2_OK)

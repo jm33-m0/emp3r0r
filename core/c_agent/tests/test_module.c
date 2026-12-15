@@ -95,6 +95,42 @@ int main(void) {
     CHECK_EQ_LONG(tokenc, 0);
   }
 
+  /* Regression: a module option declared as bool is packed as CBOR boolean
+   * even when the COFF wire type is i; the parser used to reject it. */
+  {
+    uint8_t bool_cbor[128];
+    CborEncoder benc, btop, bcoff, barr, barg;
+    cbor_encoder_init(&benc, bool_cbor, sizeof(bool_cbor), 0);
+    CHECK_EQ_LONG(cbor_encoder_create_map(&benc, &btop, 1), CborNoError);
+    cbor_encode_uint(&btop, 4);
+    cbor_encoder_create_map(&btop, &bcoff, 2);
+    cbor_encode_uint(&bcoff, 1);
+    cbor_encode_text_stringz(&bcoff, "go");
+    cbor_encode_uint(&bcoff, 2);
+    cbor_encoder_create_array(&bcoff, &barr, 1);
+    cbor_encoder_create_map(&barr, &barg, 2);
+    cbor_encode_uint(&barg, 1);
+    cbor_encode_text_stringz(&barg, "i");
+    cbor_encode_uint(&barg, 2);
+    cbor_encode_boolean(&barg, true);
+    cbor_encoder_close_container(&barr, &barg);
+    cbor_encoder_close_container(&bcoff, &barr);
+    cbor_encoder_close_container(&btop, &bcoff);
+    cbor_encoder_close_container(&benc, &btop);
+    size_t blen = cbor_encoder_get_buffer_size(&benc, bool_cbor);
+    char bool_b64[256];
+    size_t bn =
+        c2_base64url_encode(bool_cbor, blen, bool_b64, sizeof(bool_b64));
+    CHECK(bn > 0);
+    rst = c2_coff_invocation_parse(bool_b64, bn, export_name,
+                                   sizeof(export_name), tokens, &tokenc, 8,
+                                   tbuf, sizeof(tbuf), &tbuf_used);
+    CHECK_EQ_LONG(rst, C2_OK);
+    CHECK_EQ_LONG(tokenc, 1);
+    CHECK_EQ_LONG(tokens[0].len, 2);
+    CHECK_BYTES(tokens[0].ptr, "i1", 2);
+  }
+
   /* Malformed base64 and a truncated CBOR body must fail, not crash. */
   CHECK(c2_coff_invocation_parse("!!!!", 4, export_name, sizeof(export_name),
                                  tokens, &tokenc, 8, tbuf, sizeof(tbuf),
