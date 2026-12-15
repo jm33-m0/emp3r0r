@@ -13,6 +13,32 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.15.0](https://github.com/jm33-m0/emp3r0r/compare/v5.14.3...v5.15.0) (2026-12-15)
+
+
+### Features
+
+* **agent:** live sleep retuning, opt-in remote completion, quieter HTTP ([8987692](https://github.com/jm33-m0/emp3r0r/commit/8987692a9a138ee49413397c75bc4e4f1c74d4cd))
+* **modules:** add implementation-aware dispatch and C BOF payloads ([1b0746f](https://github.com/jm33-m0/emp3r0r/commit/1b0746f43f670097685cfd0c0c3da14ca8bdfa02))
+
+
+### Bug Fixes
+
+* **agent:** harden memfs BOF host bridge and add fuzzing ([766c9b0](https://github.com/jm33-m0/emp3r0r/commit/766c9b097ad5cf0eca21f88f5e2ed041bf1c6ee5))
+* **agent:** serialize Go agent module dispatch ([e88aafa](https://github.com/jm33-m0/emp3r0r/commit/e88aafab93499c08f71f6838eef298a8fc32c541))
+* **c_agent:** accept CBOR booleans for integer COFF arguments ([d8526de](https://github.com/jm33-m0/emp3r0r/commit/d8526de4fe3c027c237bb5d629aba766eed1c6c7))
+* **c_agent:** clear BOF host bridge and fix URL port length ([6b2b1ee](https://github.com/jm33-m0/emp3r0r/commit/6b2b1ee74646140c689dfcd406422f79ef5c627b))
+* **c_agent:** size job result buffers for long commands ([3c2ddc9](https://github.com/jm33-m0/emp3r0r/commit/3c2ddc91c6d790e7f2888eee5b9b926c63fb8f33))
+* **c_agent:** use sizeof for output literals ([0db21b3](https://github.com/jm33-m0/emp3r0r/commit/0db21b3c970a66c4a63b91cc2628a4d24edbc1c3))
+* **detection:** ignore generic arch tokens in source mapping ([17d6424](https://github.com/jm33-m0/emp3r0r/commit/17d64249153fa43f69cbf5bc074e83bf844d8305))
+* **ftp:** keep stream entry until handler drains ([6ccd552](https://github.com/jm33-m0/emp3r0r/commit/6ccd552d4c4c1999dbe2a0d13871db8c81b8df60))
+* **ftp:** normalize Windows remote paths for local downloads ([d8eaee1](https://github.com/jm33-m0/emp3r0r/commit/d8eaee13c6d386a6eaf63ff69af8be95cb9e03d8))
+* **mcp:** reject operations C agents cannot run ([29c1bc1](https://github.com/jm33-m0/emp3r0r/commit/29c1bc1263dd25f7742a240066a05eb4a23efe44))
+* **modules:** rebuild stale suite payloads and clean installs ([6a122d2](https://github.com/jm33-m0/emp3r0r/commit/6a122d24aa6a77564e5a84ba2b8ec3d3fe7e2b59))
+* **modules:** repair LDAP scope, trust parsing, and netgroup domains ([0d9775d](https://github.com/jm33-m0/emp3r0r/commit/0d9775d112dbc71137d6ce7f23bc71dfd5caec04))
+* **server:** honor --c2-hosts when initializing the C2 config ([d4db69d](https://github.com/jm33-m0/emp3r0r/commit/d4db69df61d62133841856a7a344cdebd85862a2))
+* **utls:** honor uTLS ALPN, avoid hybrid HRR crash, and fix gossip test port ([47dfcff](https://github.com/jm33-m0/emp3r0r/commit/47dfcff50ea00558b04b0bdc54ed234393eff91a))
+
 ## [5.14.3](https://github.com/jm33-m0/emp3r0r/compare/v5.14.2...v5.14.3) (2026-12-12)
 
 
