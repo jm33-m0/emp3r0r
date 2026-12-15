@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -169,15 +170,16 @@ func GenerateGetFilePaths(file_path string) (write_dir, save_to_file, tempname, 
 	// But we must ensure it doesn't escape FileGetDir.
 	// So we treat the remote absolute path as relative.
 
-	// properties of the remote path
-	// Use ToSlash to ensure consistent handling of separators
-	cleanPath := filepath.ToSlash(filepath.Clean(file_path))
+	// Remote paths may use Windows separators regardless of the operator host.
+	// Normalize them before cleaning so a Windows path does not become one
+	// literal filename containing backslashes on Linux.
+	cleanPath := pathpkg.Clean(strings.ReplaceAll(file_path, `\`, "/"))
 
 	// Strip absolute parts (drive letter and/or leading slash)
 	// We want to treat the remote path as relative to our download directory
 	relPath := cleanPath
-	if vol := filepath.VolumeName(cleanPath); vol != "" {
-		relPath = cleanPath[len(vol):]
+	if len(relPath) >= 2 && relPath[1] == ':' {
+		relPath = relPath[2:]
 	}
 	relPath = strings.TrimLeft(relPath, "/")
 

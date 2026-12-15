@@ -12,6 +12,21 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
+func TestGenerateGetFilePathsNormalizesWindowsPath(t *testing.T) {
+	oldDir := live.FileGetDir
+	live.FileGetDir = filepath.Join(t.TempDir(), "file-get")
+	t.Cleanup(func() { live.FileGetDir = oldDir })
+
+	_, saveToFile, _, _ := GenerateGetFilePaths(`C:\Windows\win.ini`)
+	want := filepath.Join(live.FileGetDir, "Windows", "win.ini")
+	if saveToFile != want {
+		t.Fatalf("saveToFile = %q, want %q", saveToFile, want)
+	}
+	if strings.Contains(saveToFile, `\`) {
+		t.Fatalf("saveToFile contains backslashes: %q", saveToFile)
+	}
+}
+
 func TestStatFile(t *testing.T) {
 	// Mock ExecCmd
 	ExecCmd = func(cmd, job_id, tag string) (string, error) {
