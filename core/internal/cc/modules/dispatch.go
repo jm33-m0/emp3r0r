@@ -93,6 +93,18 @@ func DispatchModule(target *def.Emp3r0rAgent, moduleName string, flags map[strin
 	return dispatchModuleJob(target, moduleName, moduleName, flags, false)
 }
 
+// ValidateModuleTarget rejects payload modules the target implementation
+// cannot execute before a job is created.
+func ValidateModuleTarget(target *def.Emp3r0rAgent, mod *def.ModuleConfig) error {
+	if target == nil || mod == nil || !strings.EqualFold(target.AgentImpl, "c") {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(mod.AgentConfig.Type), "coff") {
+		return nil
+	}
+	return fmt.Errorf("module %q uses type %q; C agents only run coff BOF modules", mod.Name, mod.AgentConfig.Type)
+}
+
 // dispatchModuleJob is DispatchModule with a caller-chosen job name and the
 // optional RV32 fallback. The job name is what the console and the job-output
 // readers use to recognise the command, so a filesystem command dispatched as
@@ -108,6 +120,9 @@ func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, fla
 	}
 	if mod.IsLocal {
 		return "", fmt.Errorf("module %q runs on the C2 and has no target output", moduleName)
+	}
+	if err := ValidateModuleTarget(target, mod); err != nil {
+		return "", err
 	}
 	switch strings.ToLower(strings.TrimSpace(mod.AgentConfig.Type)) {
 	case "coff", "starlark", "dll":

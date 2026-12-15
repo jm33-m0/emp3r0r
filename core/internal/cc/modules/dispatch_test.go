@@ -12,6 +12,20 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 )
 
+func TestDispatchModuleRejectsUnsupportedCAgentType(t *testing.T) {
+	mod := &def.ModuleConfig{
+		Name:        "dispatch_starlark",
+		AgentConfig: def.AgentModuleConfig{Type: "starlark"},
+	}
+	def.Modules.Store(mod.Name, mod)
+	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+
+	target := &def.Emp3r0rAgent{Tag: "target", GOOS: "windows", GOArch: "amd64", AgentImpl: "c"}
+	if _, err := DispatchModule(target, mod.Name, nil); err == nil || !strings.Contains(err.Error(), "C agents only run coff BOF modules") {
+		t.Fatalf("DispatchModule error = %v", err)
+	}
+}
+
 // TestDispatchModuleTracksJob covers the MCP run_module path: the caller gets
 // the job ID back and that same ID must be the one the agent response is
 // correlated with. A fresh random ID here leaves the MCP job forever pending

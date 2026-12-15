@@ -230,6 +230,50 @@ func TestBuiltinCAgentUsesFsModule(t *testing.T) {
 	}
 }
 
+func TestRunModuleRejectsStarlarkOnCAgent(t *testing.T) {
+	mod := &def.ModuleConfig{
+		Name:        "test_starlark",
+		AgentConfig: def.AgentModuleConfig{Type: "starlark"},
+	}
+	def.Modules.Store(mod.Name, mod)
+	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+
+	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "windows", AgentImpl: "c"}
+	exec := &recordingExecutor{}
+	actions := &Actions{
+		Target:   func() *def.Emp3r0rAgent { return target },
+		Policy:   opsec.DefaultPolicy(),
+		Executor: exec,
+	}
+	out, err := actions.runModule(context.Background(), json.RawMessage(`{"module":"test_starlark"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := out.(map[string]any)
+	if result["executed"] != false || result["valid"] != false {
+		t.Fatalf("starlark module was not rejected for C agent: %v", result)
+	}
+	if len(exec.modules) != 0 {
+		t.Fatalf("starlark module reached the executor: %v", exec.modules)
+	}
+}
+
+func TestNetHelperRejectsWindowsCAgent(t *testing.T) {
+	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "windows", AgentImpl: "c"}
+	exec := &recordingExecutor{}
+	actions := &Actions{
+		Target:   func() *def.Emp3r0rAgent { return target },
+		Policy:   opsec.DefaultPolicy(),
+		Executor: exec,
+	}
+	if _, err := actions.netHelper(context.Background(), json.RawMessage(`{}`)); err == nil {
+		t.Fatal("net_helper was accepted for a Windows C agent")
+	}
+	if len(exec.builtins) != 0 || len(exec.modules) != 0 {
+		t.Fatalf("net_helper reached the target: builtins=%v modules=%v", exec.builtins, exec.modules)
+	}
+}
+
 func TestPsRoutesWindowsCAgentToTasklist(t *testing.T) {
 	target := &def.Emp3r0rAgent{Tag: "target-1", GOOS: "windows", AgentImpl: "c"}
 	exec := &recordingExecutor{}

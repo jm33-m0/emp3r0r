@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/operator"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/opsec"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
@@ -261,6 +262,17 @@ func (a *Actions) runModule(ctx context.Context, raw json.RawMessage) (any, erro
 			"command":  command,
 			"reason":   "no active target; call list_agents and select_agent",
 		}, nil
+	}
+	if !mod.IsLocal {
+		if err := modules.ValidateModuleTarget(target, mod); err != nil {
+			return map[string]any{
+				"executed": false,
+				"valid":    false,
+				"module":   mod.Name,
+				"command":  command,
+				"reason":   err.Error(),
+			}, nil
+		}
 	}
 	if a.Executor == nil {
 		return nil, fmt.Errorf("executor is not configured")

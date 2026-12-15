@@ -211,13 +211,17 @@ func (a *Actions) builtinTarget() (*def.Emp3r0rAgent, error) {
 	if target == nil {
 		return nil, fmt.Errorf("no active target; call list_agents and select_agent")
 	}
-	if modules.CanRunExecBOF(target) {
+	if isCAgent(target) {
 		return nil, fmt.Errorf("a C agent does not run built-in commands; use run_module")
 	}
 	if a.Executor == nil {
 		return nil, fmt.Errorf("executor is not configured")
 	}
 	return target, nil
+}
+
+func isCAgent(target *def.Emp3r0rAgent) bool {
+	return target != nil && strings.EqualFold(target.AgentImpl, "c")
 }
 
 // fsTarget accepts both agent implementations: the Go agent runs the command
@@ -386,7 +390,7 @@ func (a *Actions) ps(ctx context.Context, raw json.RawMessage) (any, error) {
 	if isWindowsCAgent(target) {
 		return a.runTasklist(ctx, command, target, args.PID != 0 || args.User != "" || args.Name != "" || args.Cmdline != "")
 	}
-	if modules.CanRunExecBOF(target) {
+	if isCAgent(target) {
 		return nil, fmt.Errorf("a C agent does not run built-in commands; use run_module")
 	}
 	if a.Executor == nil {
@@ -398,8 +402,7 @@ func (a *Actions) ps(ctx context.Context, raw json.RawMessage) (any, error) {
 // isWindowsCAgent reports whether the target has no native process list and
 // the SA tasklist BOF is the platform's replacement.
 func isWindowsCAgent(target *def.Emp3r0rAgent) bool {
-	return target != nil && strings.EqualFold(target.GOOS, "windows") &&
-		strings.EqualFold(target.AgentImpl, "c")
+	return target != nil && strings.EqualFold(target.GOOS, "windows") && isCAgent(target)
 }
 
 // runTasklist runs the SA tasklist BOF for a Windows C agent. The BOF needs the
