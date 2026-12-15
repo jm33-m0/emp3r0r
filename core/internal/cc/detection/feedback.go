@@ -1319,7 +1319,19 @@ func (idx *sourceIndex) scan(candidates []string, budget *int, fold bool) []Sour
 	return out
 }
 
-var identifierLike = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{4,}$`)
+var identifierLike = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{5,}$`)
+
+// genericSourceToken filters build metadata and platform names that occur in
+// almost every source tree; treating them as source locations sends the
+// operator to unrelated lines.
+func genericSourceToken(token string) bool {
+	switch strings.ToLower(strings.Trim(token, "_.-")) {
+	case "amd64", "arm64", "x86_64", "x86", "i386", "i686",
+		"win32", "win64", "windows", "linux", "mingw32", "mingw64":
+		return true
+	}
+	return false
+}
 
 // codeShaped reports whether a token is likely to appear in source: it has an
 // underscore, a digit, an inner capital, or a path separator.
@@ -1361,9 +1373,9 @@ func sourceCandidates(indicator string) []string {
 	add(decodeMaybeBase64(indicator))
 	multiWord := strings.ContainsAny(indicator, " \t")
 	for _, token := range strings.FieldsFunc(indicator, func(r rune) bool {
-		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '=' || r == '(' || r == ')' || r == '"' || r == '\''
+		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '=' || r == '(' || r == ')' || r == '"' || r == '\'' || r == '<' || r == '>' || r == '/'
 	}) {
-		if !identifierLike.MatchString(token) {
+		if !identifierLike.MatchString(token) || genericSourceToken(token) {
 			continue
 		}
 		// In a sentence, only code-shaped tokens are worth searching for.

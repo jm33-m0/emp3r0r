@@ -279,6 +279,19 @@ func TestSourceMoveReverts(t *testing.T) {
 	}
 }
 
+func TestSourceLocatorIgnoresManifestArchitectureTokens(t *testing.T) {
+	dir := t.TempDir()
+	build := "x64 | amd64)\n\"$C2_WIN\"/syscall_amd64.S \"$BUILDDIR\"/\nif [[ \"$ARCH\" == x64 || \"$ARCH\" == amd64 ]]; then\n"
+	if err := os.WriteFile(filepath.Join(dir, "build.sh"), []byte(build), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	locator := newLocator(newSourceIndex(dir))
+	indicator := `<assemblyIdentity type="win32" name="Microsoft.Windows.Application" version="1.0.0.0" processorArchitecture="amd64"/>`
+	if got := locator.locate(indicator); len(got) != 0 {
+		t.Fatalf("manifest literal mapped to unrelated architecture lines: %+v", got)
+	}
+}
+
 func TestSourceIndexSkipsDependenciesAndKeepsLargeTrees(t *testing.T) {
 	dir := t.TempDir()
 	for _, path := range []string{"vendor/dep/bad.go", "build/gen.go"} {
