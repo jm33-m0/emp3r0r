@@ -229,26 +229,65 @@ c2_status c2_msgtun_encode(CborEncoder *w, const c2_msgtun *m) {
   return c2_cbor_ec(cbor_encoder_close_container(w, &map));
 }
 
-/* Encode a MsgTunData into a buffer sized for its response. Command results
- * are arbitrary BOF output and do not fit a fixed control-frame buffer. */
+/* Encode a MsgTunData into a buffer sized for its response and command
+ * slice. Command results are arbitrary BOF output, and the echoed command
+ * slice can carry a large module invocation; neither fits a fixed
+ * control-frame buffer. */
 #define C2_MSGTUN_RESPONSE_MAX (8u << 20)
+static c2_status c2_msgtun_add_cap(size_t *cap, size_t n) {
+  if (n > SIZE_MAX - *cap)
+    return C2_ERR_OVERFLOW;
+  *cap += n;
+  return C2_OK;
+}
+
 c2_status c2_msgtun_encode_alloc(const c2_msgtun *m, uint8_t **out,
                                  size_t *out_len) {
   if (m == NULL || out == NULL || out_len == NULL)
     return C2_ERR_ARG;
   *out = NULL;
   *out_len = 0;
-  /* The response dominates; this leaves room for the map header, job id,
-   * command slice, tag, timestamp and ephemeral key. */
-  if (m->response.len > SIZE_MAX - 4096u)
+  if (m->cmd_slice.count > 0 && m->cmd_slice.items == NULL)
+    return C2_ERR_ARG;
+  if (m->response.len > C2_MSGTUN_RESPONSE_MAX)
     return C2_ERR_OVERFLOW;
-  size_t cap = m->response.len + 4096u;
+
+  /* Every CBOR text/bytes/array header fits in 9 bytes. Start with room for
+   * the map header, job id, tag, timestamp, and ephemeral key. */
+  size_t cap = 512u;
+  c2_status st = c2_msgtun_add_cap(&cap, m->job_id.len);
+  if (st != C2_OK)
+    return st;
+  st = c2_msgtun_add_cap(&cap, m->response.len);
+  if (st != C2_OK)
+    return st;
+  st = c2_msgtun_add_cap(&cap, m->tag.len);
+  if (st != C2_OK)
+    return st;
+  st = c2_msgtun_add_cap(&cap, m->ephem_public_key.len);
+  if (st != C2_OK)
+    return st;
+  if (m->cmd_slice.count > 0) {
+    st = c2_msgtun_add_cap(&cap, 16u);
+    if (st != C2_OK)
+      return st;
+    for (size_t i = 0; i < m->cmd_slice.count; i++) {
+      c2_str w = m->cmd_slice.items[i];
+      if (w.len > 0 && w.ptr == NULL)
+        return C2_ERR_ARG;
+      st = c2_msgtun_add_cap(&cap, 16u);
+      if (st == C2_OK)
+        st = c2_msgtun_add_cap(&cap, w.len);
+      if (st != C2_OK)
+        return st;
+    }
+  }
   uint8_t *buf = (uint8_t *)malloc(cap);
   if (buf == NULL)
     return C2_ERR_NOMEM;
   CborEncoder enc;
   cbor_encoder_init(&enc, buf, cap, 0);
-  c2_status st = c2_msgtun_encode(&enc, m);
+  st = c2_msgtun_encode(&enc, m);
   if (st != C2_OK) {
     free(buf);
     return st;
