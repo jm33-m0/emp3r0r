@@ -104,7 +104,11 @@ func DownloadFromAgent(target *def.Emp3r0rAgent, filePath string, isRecursive bo
 	if err != nil {
 		return err
 	}
-	for ftpSh != nil {
+	if ftpSh == nil {
+		// A directory listing or an already-complete copy has no stream.
+		return nil
+	}
+	for {
 		if val, ok := network.FTPStreams.Load(filePath); ok {
 			if sh, ok := val.(*network.StreamHandler); ok && sh != nil && ftpSh.Token == sh.Token {
 				util.TakeABlink()
@@ -112,6 +116,11 @@ func DownloadFromAgent(target *def.Emp3r0rAgent, filePath string, isRecursive bo
 			}
 		}
 		break
+	}
+	_, targetFile, tempname, lock := GenerateGetFilePaths(filePath)
+	if util.IsFileExist(tempname) || util.IsFileExist(lock) || !util.IsFileExist(targetFile) {
+		received := max(util.FileSize(tempname), 0)
+		return fmt.Errorf("%s: transfer stopped after %d bytes", filePath, received)
 	}
 	return nil
 }

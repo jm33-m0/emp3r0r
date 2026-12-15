@@ -80,11 +80,15 @@ func (c *relayFTPConn) Push(data []byte) error {
 var ftpRelayConns sync.Map // map[token]*relayFTPConn
 
 // dropFTPRelayConn removes token from the relay registry and closes its
-// connection, then drops the local stream registration and tells the server to
-// do the same so a finished or failed transfer cannot leak stream handlers.
+// connection, then tells the server to drop the stream registration. The local
+// stream entry stays when a relay handler was started: the agent can close a
+// tiny transfer before HandleFTPStream's goroutine gets scheduled, and deleting
+// the entry here would make that handler time out and lose the already-buffered
+// data. HandleFTPStream's cleanup removes the local entry after draining.
 func dropFTPRelayConn(token string) {
 	val, ok := ftpRelayConns.LoadAndDelete(token)
-	if ok {
+	started := ok
+	if started {
 		if rc, ok := val.(*relayFTPConn); ok && rc != nil {
 			_ = rc.Close()
 		}
@@ -99,7 +103,9 @@ func dropFTPRelayConn(token string) {
 		if key, isStr := k.(string); isStr && !strings.HasPrefix(key, "token:") {
 			filePath = key
 		}
-		network.FTPStreams.Delete(k)
+		if !started {
+			network.FTPStreams.Delete(k)
+		}
 		return true
 	})
 	if filePath != "" {
