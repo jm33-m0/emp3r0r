@@ -78,6 +78,58 @@ func addrForDial(url *url.URL) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+// isRandomizedClientHello reports whether id uses uTLS's randomized ClientHello
+// generator, which picks SupportedCurves and KeyShares independently.
+func isRandomizedClientHello(id *utls.ClientHelloID) bool {
+	if id == nil {
+		return false
+	}
+	return id.Client == utls.HelloRandomized.Client ||
+		id.Client == utls.HelloRandomizedALPN.Client ||
+		id.Client == utls.HelloRandomizedNoALPN.Client
+}
+
+// stripUnsharedHybridCurves removes X25519MLKEM768 from SupportedCurves when
+// the randomized ClientHello did not also include a matching KeyShare. Without
+// a key share, TLS 1.3 servers preferring X25519MLKEM768 reply with a
+// HelloRetryRequest that uTLS rejects as an unsupported curve.
+func stripUnsharedHybridCurves(uconn *utls.UConn) error {
+	if err := uconn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	for _, ext := range uconn.Extensions {
+		ks, ok := ext.(*utls.KeyShareExtension)
+		if !ok {
+			continue
+		}
+		for _, share := range ks.KeyShares {
+			if share.Group == utls.X25519MLKEM768 {
+				return nil
+			}
+		}
+	}
+	changed := false
+	for _, ext := range uconn.Extensions {
+		sc, ok := ext.(*utls.SupportedCurvesExtension)
+		if !ok {
+			continue
+		}
+		filtered := sc.Curves[:0]
+		for _, curve := range sc.Curves {
+			if curve == utls.X25519MLKEM768 {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, curve)
+		}
+		sc.Curves = filtered
+	}
+	if !changed {
+		return nil
+	}
+	return uconn.BuildHandshakeState()
+}
+
 // Analogous to tls.Dial. Connect to the given address and initiate a TLS
 // handshake using the given ClientHelloID, returning the resulting connection.
 func dialUTLS(network, addr string, cfg *utls.Config, clientHelloID *utls.ClientHelloID, forward proxy.Dialer) (*utls.UConn, error) {
@@ -99,6 +151,12 @@ func dialUTLS(network, addr string, cfg *utls.Config, clientHelloID *utls.Client
 			return nil, err
 		}
 		uconn.SetSNI(serverName)
+	}
+	if isRandomizedClientHello(clientHelloID) {
+		if err := stripUnsharedHybridCurves(uconn); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	hsCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -235,8 +293,10 @@ func makeProxyDialer(proxyURL *url.URL, cfg *utls.Config, clientHelloID *utls.Cl
 	return proxyDialer, err
 }
 
-// we will just return an http.Transport, this function helps us build EmpHTTPClient's transport, with proxy support
-func makeTransport(url *url.URL, clientHelloID *utls.ClientHelloID, cfg *utls.Config, proxyDialer proxy.Dialer) (*http2.Transport, error) {
+// makeTransport builds a RoundTripper matching the ALPN protocol negotiated by
+// the initial uTLS handshake: http2.Transport for "h2", or a tuned
+// http.Transport for HTTP/1.1.
+func makeTransport(url *url.URL, clientHelloID *utls.ClientHelloID, cfg *utls.Config, proxyDialer proxy.Dialer) (http.RoundTripper, error) {
 	addr, err := addrForDial(url)
 	if err != nil {
 		return nil, err
@@ -278,6 +338,7 @@ func makeTransport(url *url.URL, clientHelloID *utls.ClientHelloID, cfg *utls.Co
 			return nil, err
 		}
 		if uconn.ConnectionState().NegotiatedProtocol != protocol {
+			uconn.Close()
 			return nil, fmt.Errorf("unexpected switch from ALPN %q to %q",
 				protocol, uconn.ConnectionState().NegotiatedProtocol)
 		}
@@ -285,17 +346,23 @@ func makeTransport(url *url.URL, clientHelloID *utls.ClientHelloID, cfg *utls.Co
 		return uconn, nil
 	}
 
-	// return http.Transport and upgrade it to http2 later
-	// With http.Transport, copy important default fields from
-	// http.DefaultTransport, such as TLSHandshakeTimeout and
-	// IdleConnTimeout, before overriding DialTLS.
-	return &http2.Transport{
-		DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
-			// Ignore the *tls.Config parameter; use our
-			// static cfg instead.
+	switch protocol {
+	case http2.NextProtoTLS:
+		return &http2.Transport{
+			DisableCompression: true,
+			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
+				// Ignore the *tls.Config parameter; use our
+				// static cfg instead.
+				return dialTLS(network, addr)
+			},
+		}, nil
+	default:
+		tr := tuneC2Transport(httpRoundTripper.Clone())
+		tr.DialTLSContext = func(_ context.Context, network, addr string) (net.Conn, error) {
 			return dialTLS(network, addr)
-		},
-	}, nil
+		}
+		return tr, nil
+	}
 }
 
 // Keep this map in sync with doc/meek-client.1.txt.

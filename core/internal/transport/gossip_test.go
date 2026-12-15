@@ -442,12 +442,7 @@ func TestStartGossip_BootstrapRetry(t *testing.T) {
 	}
 
 	// Find a free port for Node A (the seed)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	portA := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	portA := freeTCPUDPPort(t)
 
 	// 1. Start Node A
 	ctx, cancel := context.WithCancel(context.Background())
@@ -470,9 +465,13 @@ func TestStartGossip_BootstrapRetry(t *testing.T) {
 	tokB := &def.AgentToken{AgentID: "node-b", Capability: def.CapabilityRouter, ExpiresAt: time.Now().Add(time.Hour).Unix()}
 	bootstrap := []byte(fmt.Sprintf("127.0.0.1:%d", portA))
 	// We need a different port for Node B
-	lB, _ := net.Listen("tcp", "127.0.0.1:0")
-	portB := lB.Addr().(*net.TCPAddr).Port
-	lB.Close()
+	portB := freeTCPUDPPort(t)
+	for tries := 0; portB == portA && tries < 8; tries++ {
+		portB = freeTCPUDPPort(t)
+	}
+	if portB == portA {
+		t.Fatalf("failed to allocate distinct port from Node A (%d)", portA)
+	}
 
 	listB, err := startGossipWithTakeASnap(ctx, "node-b", []string{string(bootstrap)}, portB, func() *def.MeshNodeMeta {
 		return &def.MeshNodeMeta{Token: tokB, Distance: 1}
