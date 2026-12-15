@@ -76,6 +76,34 @@ func runStat(cmd *cobra.Command, args []string) {
 	c2transport.NotifyC2Binary(cmd, data)
 }
 
+// runSetSleep adjusts the live beacon profile. Omitted fields keep their
+// current value; both are bounded so a hostile or mistaken command cannot
+// force a zero-delay poll loop.
+func runSetSleep(cmd *cobra.Command, _ []string) {
+	interval, _ := cmd.Flags().GetInt("interval")
+	jitter, _ := cmd.Flags().GetInt("jitter")
+	if !cmd.Flags().Changed("interval") && !cmd.Flags().Changed("jitter") {
+		c2transport.NotifyC2(cmd,
+			"usage: %s --interval <1-86400> [--jitter <0-100>]",
+			def.C2CmdSetSleep)
+		return
+	}
+	if interval == -1 {
+		interval = common.RuntimeConfig.PollInterval
+	}
+	if jitter == -1 {
+		jitter = common.RuntimeConfig.Jitter
+	}
+	if interval < 1 || interval > 86400 || jitter < 0 || jitter > 100 {
+		c2transport.NotifyC2(cmd,
+			"invalid beacon profile: interval must be 1-86400, jitter 0-100")
+		return
+	}
+	common.SetPollTiming(interval, jitter)
+	c2transport.NotifyC2(cmd, "beacon profile updated: interval=%ds jitter=%d%%",
+		interval, jitter)
+}
+
 // runCustomModule implements !custom_module --mod_name <name> --invocation <base64> --checksum <checksum> --type <payload_type> --file_to_download <file> --peer <ip> [--dep_checksum <sha256>]
 func runCustomModule(cmd *cobra.Command, args []string) {
 	defer func() {

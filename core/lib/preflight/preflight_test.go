@@ -3,6 +3,11 @@ package preflight
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,5 +101,61 @@ func TestPreflightFlow(t *testing.T) {
 	}
 	if parsedResp.Instruction != resp.Instruction {
 		t.Errorf("Instruction mismatch: got %v, want %v", parsedResp.Instruction, resp.Instruction)
+	}
+}
+
+// TestCheckUsesBrowserRequest guards the preflight request's wire signature:
+// the Go transport must not add its default User-Agent, gzip negotiation, or a
+// persistent socket that the C agent never exposes.
+func TestCheckUsesBrowserRequest(t *testing.T) {
+	oldKey := def.AESPassword
+	oldCA := transport.GetCACrtPEM()
+	def.AESPassword = []byte("12345678901234567890123456789012")
+	defer func() {
+		def.AESPassword = oldKey
+		transport.SetCACrtPEM(oldCA)
+	}()
+
+	var gotUA, gotEncoding string
+	var gotClose bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotEncoding = r.Header.Get("Accept-Encoding")
+		gotClose = r.Close
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read preflight body: %v", err)
+			return
+		}
+		resp, err := ProcessRequest(body, true)
+		if err != nil {
+			t.Errorf("process preflight request: %v", err)
+			return
+		}
+		_, _ = w.Write(resp)
+	}))
+	defer server.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	transport.SetCACrtPEM(caPEM)
+
+	cfg := &def.Config{
+		PreflightEnabled: true,
+		PreflightURL:     server.URL,
+		PreflightMethod:  http.MethodPost,
+		AgentUUID:        "preflight-header-test",
+		PreflightHeaders: map[string]string{"X-Test": "1"},
+	}
+	if !Check(cfg) {
+		t.Fatal("preflight check failed")
+	}
+	if gotUA == "" || strings.Contains(gotUA, "Go-http-client") || !strings.Contains(gotUA, "Mozilla/5.0") {
+		t.Fatalf("preflight User-Agent = %q", gotUA)
+	}
+	if gotEncoding != "" {
+		t.Fatalf("preflight advertised Accept-Encoding: %q", gotEncoding)
+	}
+	if !gotClose {
+		t.Fatal("preflight did not request Connection: close")
 	}
 }

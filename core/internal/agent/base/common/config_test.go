@@ -176,6 +176,28 @@ func TestInitConfig_ExplicitTLSURL(t *testing.T) {
 	}
 }
 
+func TestSetPollTiming(t *testing.T) {
+	old := RuntimeConfig
+	defer func() { RuntimeConfig = old }()
+	RuntimeConfig = &def.Config{PollInterval: 60, Jitter: 20}
+
+	SetPollTiming(0, 101)
+	if RuntimeConfig.PollInterval != 1 || RuntimeConfig.Jitter != 100 {
+		t.Fatalf("clamped profile = %d/%d, want 1/100",
+			RuntimeConfig.PollInterval, RuntimeConfig.Jitter)
+	}
+	interval, jitter, set := transport.PollTiming()
+	if !set || interval != 1 || jitter != 100 {
+		t.Fatalf("transport profile = %d/%d set=%v, want 1/100 set=true",
+			interval, jitter, set)
+	}
+	SetPollTiming(120, 30)
+	if RuntimeConfig.PollInterval != 120 || RuntimeConfig.Jitter != 30 {
+		t.Fatalf("updated profile = %d/%d, want 120/30",
+			RuntimeConfig.PollInterval, RuntimeConfig.Jitter)
+	}
+}
+
 func TestOfflineGraceSeconds(t *testing.T) {
 	old := RuntimeConfig
 	defer func() { RuntimeConfig = old }()

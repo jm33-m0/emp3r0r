@@ -520,6 +520,51 @@ func Emp3r0rCommands(app *console.Console) console.Commands {
 		}
 		rootCmd.AddCommand(suicideCmd)
 
+		sleepCmd := &cobra.Command{
+			Use:     "sleep --interval <seconds> [--jitter <percent>]",
+			GroupID: "agent",
+			Short:   "Retune the selected agent's beacon interval and jitter",
+			Long: `Change the selected agent's C2 beacon cadence at runtime.
+
+The interval is the upper bound of one sleep cycle in seconds; jitter is the
+percentage of that interval removed at random on each cycle. Omitted fields
+keep their current value. This is a live change only: a restart restores the
+compiled profile.`,
+			Example: "sleep --interval 120 --jitter 30",
+			Args:    cobra.NoArgs,
+			Run: func(cmd *cobra.Command, _ []string) {
+				interval, _ := cmd.Flags().GetInt("interval")
+				jitter, _ := cmd.Flags().GetInt("jitter")
+				if interval == -1 && jitter == -1 {
+					logging.Errorf("sleep: set --interval and/or --jitter")
+					return
+				}
+				if interval != -1 && (interval < 1 || interval > 86400) {
+					logging.Errorf("sleep: interval must be 1-86400 seconds")
+					return
+				}
+				if jitter != -1 && (jitter < 0 || jitter > 100) {
+					logging.Errorf("sleep: jitter must be 0-100 percent")
+					return
+				}
+				command := def.C2CmdSetSleep
+				if interval != -1 {
+					command += fmt.Sprintf(" --interval %d", interval)
+				}
+				if jitter != -1 {
+					command += fmt.Sprintf(" --jitter %d", jitter)
+				}
+				executeCmd(command)
+			},
+		}
+		sleepCmd.Flags().Int("interval", -1, "Beacon interval in seconds (1-86400)")
+		sleepCmd.Flags().Int("jitter", -1, "Jitter percentage (0-100)")
+		rootCmd.AddCommand(sleepCmd)
+		carapace.Gen(sleepCmd).FlagCompletion(carapace.ActionMap{
+			"interval": carapace.ActionValues("30", "60", "120", "300", "600"),
+			"jitter":   carapace.ActionValues("0", "20", "50"),
+		})
+
 		lsModCmd := &cobra.Command{
 			Use:     "ls_modules",
 			GroupID: "module",

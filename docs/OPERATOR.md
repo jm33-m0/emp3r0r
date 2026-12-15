@@ -494,6 +494,20 @@ This is the normal CDN path: the CDN terminates HTTPS and forwards HTTP to the
 C2, so no special transport is needed. For a transport that is not HTTP, see
 [Custom transports](./CUSTOM_C2.md).
 
+## Runtime controls
+
+`sleep --interval <seconds> [--jitter <percent>]` retunes the selected agent's
+beacon cadence without reconnecting it. The interval is the upper bound of one
+sleep cycle; jitter is the percentage removed at random each cycle. Values are
+bounded to 1-86400 seconds and 0-100 percent. The change is live only, so a
+restart restores the compiled profile. The same operation is exposed to MCP as
+`set_sleep`.
+
+Remote path completion is disabled by default: completing `ls`, `cat`, `get`,
+`put`, or another remote path would otherwise run `!ls_dir` on every keystroke
+and leave a directory-listing trail. Set `EMP3R0R_REMOTE_COMPLETION=1` in
+`operator.env` or the environment to enable it explicitly.
+
 ## MCP server
 
 `emp3r0r mcp` serves the operator surface over the Model Context Protocol, so

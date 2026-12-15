@@ -68,6 +68,9 @@ func Check(config *def.Config) bool {
 	for k, v := range config.PreflightHeaders {
 		req.Header.Set(k, v)
 	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", transport.BrowserUserAgent())
+	}
 	req.Header.Set("Content-Type", "application/octet-stream") // Or malleable?
 
 	client := transport.CreatePreflightHTTPClient(config.PreflightURL)

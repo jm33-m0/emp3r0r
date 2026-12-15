@@ -3,10 +3,13 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,15 +73,52 @@ func setMalleableHeader(h http.Header, name, value, sessionID string) {
 }
 
 func applyMalleableConfig(req *http.Request, config *def.MalleableHTTPConfig, sessionID string) {
-	if config == nil {
-		return
+	if config != nil {
+		// Custom static headers
+		for k, v := range config.CustomHeaders {
+			req.Header.Set(k, v)
+		}
+		// Session ID
+		setMalleableHeader(req.Header, config.SessionHeader, config.SessionValue, sessionID)
 	}
-	// Custom static headers
-	for k, v := range config.CustomHeaders {
-		req.Header.Set(k, v)
+	// A request with no User-Agent would be sent with Go-http-client/1.1. The
+	// C agent falls back to a browser string, so do the same when a profile
+	// omits the header.
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", defaultBrowserUserAgent())
 	}
-	// Session ID
-	setMalleableHeader(req.Header, config.SessionHeader, config.SessionValue, sessionID)
+}
+
+var (
+	defaultUAOnce sync.Once
+	defaultUA     string
+)
+
+// BrowserUserAgent returns the process-wide browser User-Agent used whenever a
+// C2 or preflight profile does not provide one.
+func BrowserUserAgent() string {
+	return defaultBrowserUserAgent()
+}
+
+// defaultBrowserUserAgent returns one browser string per process. A UA that
+// changes on every request is itself unnatural, so keep it stable for the life
+// of the agent.
+func defaultBrowserUserAgent() string {
+	defaultUAOnce.Do(func() {
+		var seed [8]byte
+		if _, err := rand.Read(seed[:]); err != nil {
+			binary.LittleEndian.PutUint64(seed[:], uint64(time.Now().UnixNano()))
+		}
+		major := 118 + int(seed[0]%8)
+		build := 5000 + int(binary.LittleEndian.Uint16(seed[1:3])%5000)
+		patch := 50 + int(seed[3]%150)
+		platform := "X11; Linux x86_64"
+		if runtime.GOOS == "windows" {
+			platform = "Windows NT 10.0; Win64; x64"
+		}
+		defaultUA = fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.%d.%d Safari/537.36", platform, major, build, patch)
+	})
+	return defaultUA
 }
 
 // WriteBareStatus sends a response carrying only a status code and no body.
@@ -87,6 +127,43 @@ func applyMalleableConfig(req *http.Request, config *def.MalleableHTTPConfig, se
 // (known/unknown session, body limits, shutdown) from the response body.
 func WriteBareStatus(w http.ResponseWriter, status int) {
 	w.WriteHeader(status)
+}
+
+// Poll timing is process-wide: every C2 stream shares the agent's current
+// beacon profile, and an operator can retune it without reconnecting.
+var (
+	pollIntervalSec atomic.Int64
+	pollJitterPct   atomic.Int64
+	pollTimingSet   atomic.Bool
+)
+
+// SetPollTiming updates the beacon interval and jitter for every HTTP polling
+// stream. Values are bounded so a malformed command cannot pin the agent at a
+// zero-delay poll loop or integer-overflow the jitter calculation.
+func SetPollTiming(interval, jitter int) {
+	if interval < 1 {
+		interval = 1
+	}
+	if interval > 86400 {
+		interval = 86400
+	}
+	if jitter < 0 {
+		jitter = 0
+	}
+	if jitter > 100 {
+		jitter = 100
+	}
+	pollIntervalSec.Store(int64(interval))
+	pollJitterPct.Store(int64(jitter))
+	pollTimingSet.Store(true)
+}
+
+// PollTiming returns the current beacon profile and whether SetPollTiming has
+// been called. A stream created by a unit test without the agent uses its own
+// configured fields instead.
+func PollTiming() (interval, jitter int, set bool) {
+	return int(pollIntervalSec.Load()), int(pollJitterPct.Load()),
+		pollTimingSet.Load()
 }
 
 // http_poll timing is randomized: a fixed long-poll hold and a fixed re-poll
@@ -231,12 +308,17 @@ func (s *HTTPClientStream) pollRead() {
 		// Calculate sleep interval (CS-style: interval - rand(interval * jitter / 100))
 		// Range: [interval*(1-jitter/100), interval]
 		interval := 10 // Safe default (seconds)
-		if s.pollInterval > 0 {
-			interval = s.pollInterval
-		}
-		jitter := 20 // Default jitter
-		if s.jitter > 0 {
-			jitter = s.jitter
+		jitter := 20   // Default jitter
+		if configured, configuredJitter, set := PollTiming(); set {
+			interval = configured
+			jitter = configuredJitter
+		} else {
+			if s.pollInterval > 0 {
+				interval = s.pollInterval
+			}
+			if s.jitter > 0 {
+				jitter = s.jitter
+			}
 		}
 
 		// Baseline sleep

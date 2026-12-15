@@ -38,6 +38,7 @@ func InitConfig() (err error) {
 	if RuntimeConfig.PollWindow == 0 {
 		RuntimeConfig.PollWindow = 5
 	}
+	transport.SetPollTiming(RuntimeConfig.PollInterval, RuntimeConfig.Jitter)
 
 	// Control-frame padding is a sender-side knob; 0 disables it.
 	transport.SetC2Padding(RuntimeConfig.PaddingMin, RuntimeConfig.PaddingMax)
@@ -81,6 +82,26 @@ func InitConfig() (err error) {
 	transport.SetCACrtPEM([]byte(RuntimeConfig.CAPEM))
 
 	return err
+}
+
+// SetPollTiming updates the live beacon profile used by the HTTP poll loop and
+// the copy reported in check-in metadata.
+func SetPollTiming(interval, jitter int) {
+	if interval < 1 {
+		interval = 1
+	}
+	if interval > 86400 {
+		interval = 86400
+	}
+	if jitter < 0 {
+		jitter = 0
+	}
+	if jitter > 100 {
+		jitter = 100
+	}
+	RuntimeConfig.PollInterval = interval
+	RuntimeConfig.Jitter = jitter
+	transport.SetPollTiming(interval, jitter)
 }
 
 // OfflineGraceSeconds returns the removal deadline this agent reports to the

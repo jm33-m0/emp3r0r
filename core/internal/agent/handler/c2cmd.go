@@ -131,6 +131,17 @@ func C2Commands() *cobra.Command {
 	dnsQueryCmd.Flags().StringP("server", "", "", "DNS server the client addressed (host[:port]); forwards the raw query there")
 	rootCmd.AddCommand(dnsQueryCmd)
 
+	sleepCmd := &cobra.Command{
+		Use:     def.C2CmdSetSleep,
+		Short:   "Retune the C2 beacon interval and jitter",
+		Example: "!set_sleep --interval 120 --jitter 30",
+		GroupID: "generic",
+		Run:     runSetSleep,
+	}
+	sleepCmd.Flags().Int("interval", -1, "Beacon interval in seconds (1-86400)")
+	sleepCmd.Flags().Int("jitter", -1, "Jitter percentage (0-100)")
+	rootCmd.AddCommand(sleepCmd)
+
 	platformCommands(rootCmd)
 
 	return rootCmd

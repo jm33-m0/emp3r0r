@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -59,8 +60,25 @@ func listAgentExes(ctx carapace.Context) carapace.Action {
 	return carapace.ActionValues(exes...)
 }
 
+const remoteCompletionEnv = "EMP3R0R_REMOTE_COMPLETION"
+
+// remoteDirCompletionEnabled reports whether the operator may issue a remote
+// `!ls_dir` for path completion. It is off by default: every keystroke can
+// otherwise become a command round trip and a visible directory listing.
+func remoteDirCompletionEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(remoteCompletionEnv))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // autocomplete items in current remote directory
 func listRemoteDir(ctx carapace.Context) carapace.Action {
+	if !remoteDirCompletionEnabled() {
+		return carapace.ActionValues()
+	}
 	activeAgent := agents.MustGetActiveAgent()
 	if activeAgent == nil {
 		logging.Debugf("No valid target selected so no auto-completion for remote directory")

@@ -71,7 +71,7 @@ func CreateEmp3r0rHTTPClient(c2_addr, proxyServer string) *http.Client {
 	// For plain HTTP, we do not need TLS camouflage or uTLS probes.
 	if c2url.Scheme == "http" {
 		logging.Infof("Using plain HTTP client for %s", c2url)
-		tr := httpRoundTripper.Clone()
+		tr := tuneC2Transport(httpRoundTripper.Clone())
 		if proxyServer != "" {
 			proxyUrl, _ := url.Parse(proxyServer)
 			tr.Proxy = http.ProxyURL(proxyUrl)

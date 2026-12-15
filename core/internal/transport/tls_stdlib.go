@@ -95,7 +95,7 @@ func CreateEmp3r0rHTTPClient(c2_addr, proxyServer string) *http.Client {
 	// For plain HTTP, there is no TLS to camouflage.
 	if c2url.Scheme == "http" {
 		logging.Infof("Using plain HTTP client for %s", c2url)
-		tr := httpRoundTripper.Clone()
+		tr := tuneC2Transport(httpRoundTripper.Clone())
 		tr.Proxy = proxyFunc
 		return &http.Client{Transport: tr}
 	}
@@ -107,14 +107,14 @@ func CreateEmp3r0rHTTPClient(c2_addr, proxyServer string) *http.Client {
 		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
 	}
 	baseTLS := stdlibTLSConfig(c2_host, rootCAs)
-	tr := &http.Transport{
+	tr := tuneC2Transport(&http.Transport{
 		Proxy:             proxyFunc,
 		TLSClientConfig:   baseTLS,
 		ForceAttemptHTTP2: true,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialStdTLSWithECH(ctx, network, addr, baseTLS, dialContext)
 		},
-	}
+	})
 
 	logging.Infof("Transport initialized (%s)", c2url)
 	return &http.Client{Transport: tr}
@@ -189,10 +189,10 @@ func CreatePreflightHTTPClient(c2Addr string) *http.Client {
 		return nil
 	}
 
-	tr := &http.Transport{
+	tr := tuneC2Transport(&http.Transport{
 		TLSClientConfig:   stdlibTLSConfig(c2url.Hostname(), rootCAs),
 		ForceAttemptHTTP2: true,
-	}
+	})
 
 	return &http.Client{
 		Transport: tr,

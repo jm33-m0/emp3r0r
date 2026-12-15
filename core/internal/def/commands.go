@@ -43,4 +43,9 @@ const (
 	// agent-side networks must be resolved by the agent, because only the
 	// agent can reach those names.
 	C2CmdDNSQuery = "!dns_query"
+
+	// C2CmdSetSleep retunes the agent's beacon interval and jitter without
+	// replacing the binary. Both fields are optional; omitted fields keep the
+	// current value.
+	C2CmdSetSleep = "!set_sleep"
 )

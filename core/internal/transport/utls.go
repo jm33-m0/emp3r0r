@@ -341,7 +341,7 @@ func NewUTLSRoundTripper(name string, cfg *utls.Config, proxyURL *url.URL) (http
 
 	// This special-case RoundTripper is used for HTTP requests, which don't
 	// use uTLS but should use the specified proxy.
-	httpRT := httpRoundTripper.Clone()
+	httpRT := tuneC2Transport(httpRoundTripper.Clone())
 	httpRT.Proxy = http.ProxyURL(proxyURL)
 
 	return &UTLSRoundTripper{

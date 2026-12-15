@@ -17,6 +17,19 @@ import (
 // connections and as the proxy-only transport inside the uTLS wrapper.
 var httpRoundTripper *http.Transport = http.DefaultTransport.(*http.Transport).Clone()
 
+// tuneC2Transport matches the C agent's raw HTTP transport. The C agent sends
+// "Connection: close" and never advertises gzip; Go's transport would otherwise
+// keep idle sockets established and add an Accept-Encoding: gzip header, both
+// of which make the Go agent stand out next to it.
+func tuneC2Transport(tr *http.Transport) *http.Transport {
+	if tr == nil {
+		return nil
+	}
+	tr.DisableKeepAlives = true
+	tr.DisableCompression = true
+	return tr
+}
+
 // c2ServerName stores the operator-configured SNI override for C2 TLS.
 var c2ServerName atomic.Value // string
 

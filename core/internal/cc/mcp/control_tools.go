@@ -136,6 +136,21 @@ func (a *Actions) controlTools() map[string]Tool {
 			ReadOnly: true,
 			Run:      a.tun2socksStatus,
 		},
+		"set_sleep": {
+			Def: ToolDef{
+				Type: "function",
+				Function: FunctionDef{
+					Name:        "set_sleep",
+					Description: "Retune the selected agent's C2 beacon interval and jitter at runtime. At least one of interval or jitter must be set. Bounds are interval 1-86400 seconds and jitter 0-100 percent. Returns the job ID and the submitted profile.",
+					Parameters: ObjectSchema(map[string]any{
+						"interval": IntegerProp("Beacon interval in seconds (1-86400)"),
+						"jitter":   IntegerProp("Jitter percentage (0-100)"),
+					}),
+				},
+			},
+			Destructive: true,
+			Run:         a.setSleep,
+		},
 		"set_debug": {
 			Def: ToolDef{
 				Type: "function",
@@ -347,6 +362,51 @@ func (a *Actions) tun2socksStop(ctx context.Context, raw json.RawMessage) (any, 
 
 func (a *Actions) tun2socksStatus(ctx context.Context, _ json.RawMessage) (any, error) {
 	return map[string]any{"instances": a.Executor.Tun2SocksStatus(ctx)}, nil
+}
+
+func (a *Actions) setSleep(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		Interval *int `json:"interval"`
+		Jitter   *int `json:"jitter"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, fmt.Errorf("parse arguments: %w", err)
+	}
+	if args.Interval == nil && args.Jitter == nil {
+		return nil, fmt.Errorf("set interval and/or jitter")
+	}
+	if args.Interval != nil && (*args.Interval < 1 || *args.Interval > 86400) {
+		return nil, fmt.Errorf("interval must be between 1 and 86400 seconds")
+	}
+	if args.Jitter != nil && (*args.Jitter < 0 || *args.Jitter > 100) {
+		return nil, fmt.Errorf("jitter must be between 0 and 100 percent")
+	}
+	target := a.Target()
+	if target == nil {
+		return nil, fmt.Errorf("no active target")
+	}
+	cmd := def.C2CmdSetSleep
+	if args.Interval != nil {
+		cmd += fmt.Sprintf(" --interval %d", *args.Interval)
+	}
+	if args.Jitter != nil {
+		cmd += fmt.Sprintf(" --jitter %d", *args.Jitter)
+	}
+	review := controlReview("retunes the agent beacon interval and jitter, changing detection exposure")
+	return a.runControl(ctx, "set_sleep", target, review, func() (map[string]any, error) {
+		jobID, err := a.Executor.RunBuiltin(ctx, target, cmd)
+		if err != nil {
+			return nil, err
+		}
+		result := map[string]any{"job_id": jobID, "command": cmd}
+		if args.Interval != nil {
+			result["interval"] = *args.Interval
+		}
+		if args.Jitter != nil {
+			result["jitter"] = *args.Jitter
+		}
+		return result, nil
+	})
 }
 
 func (a *Actions) setDebug(ctx context.Context, raw json.RawMessage) (any, error) {

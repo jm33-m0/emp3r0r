@@ -22,6 +22,17 @@ func encodeDents(t *testing.T, dents []util.Dentry) string {
 	return string(raw)
 }
 
+func TestRemoteDirCompletionDisabledByDefault(t *testing.T) {
+	t.Setenv(remoteCompletionEnv, "")
+	if remoteDirCompletionEnabled() {
+		t.Fatal("remote directory completion must be disabled by default")
+	}
+	t.Setenv(remoteCompletionEnv, "true")
+	if !remoteDirCompletionEnabled() {
+		t.Fatal("remote directory completion explicit opt-in was ignored")
+	}
+}
+
 func TestRemoteDirListing(t *testing.T) {
 	tests := []struct {
 		name   string
