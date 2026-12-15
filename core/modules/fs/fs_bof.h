@@ -18,6 +18,7 @@
 #define _LARGEFILE64_SOURCE 1
 #endif
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@
 #define FS_PATH_MAX 4096
 
 #ifdef _WIN32
+#include "../../c_agent/include/host_bridge.h"
 #include <windows.h>
 __declspec(dllimport) void BeaconOutput(int type, const char *data, int len);
 #else
@@ -75,7 +77,7 @@ static inline int fs_lstat_path(const char *path, fs_stat_t *st) {
 #endif
 
 extern void BeaconOutput(int type, const char *data, int len);
-/* Host primitives from the agent's BOF bridge; present on Linux only. */
+/* Host primitives from the agent's BOF bridge. */
 extern int ReadFile(const char *path, unsigned char **out, unsigned long *len,
                     char *err, int err_cap);
 #endif
@@ -109,7 +111,7 @@ static inline void fs_data_parse(fs_datap *parser, char *buffer, int size) {
 static inline char *fs_data_extract(fs_datap *parser, int *size) {
   if (size != NULL)
     *size = 0;
-  if (parser == NULL || parser->length < 4)
+  if (parser == NULL || parser->buffer == NULL || parser->length < 4)
     return NULL;
   int n = 0;
   memcpy(&n, parser->buffer, 4);
@@ -125,14 +127,25 @@ static inline char *fs_data_extract(fs_datap *parser, int *size) {
   return out;
 }
 
+static inline void fs_beacon_output(int type, const void *data, size_t len) {
+  if (data == NULL || len == 0)
+    return;
+  const unsigned char *p = (const unsigned char *)data;
+  while (len > 0) {
+    size_t n = len > (size_t)INT_MAX ? (size_t)INT_MAX : len;
+    BeaconOutput(type, (const char *)p, (int)n);
+    p += n;
+    len -= n;
+  }
+}
+
 static inline void fs_out(const void *data, size_t len) {
-  if (data != NULL && len != 0)
-    BeaconOutput(FS_CALLBACK_OUTPUT, (const char *)data, (int)len);
+  fs_beacon_output(FS_CALLBACK_OUTPUT, data, len);
 }
 
 static inline void fs_error(const char *msg) {
   if (msg != NULL)
-    BeaconOutput(FS_CALLBACK_ERROR, msg, (int)strlen(msg));
+    fs_beacon_output(FS_CALLBACK_ERROR, msg, strlen(msg));
 }
 
 static inline void fs_reply(const char *fmt, ...) {
@@ -229,19 +242,23 @@ static inline CborError fs_cbor_filestat(CborEncoder *parent, const char *name,
 /* ---- Filesystem helpers -------------------------------------------------- */
 
 /* Go's FileMode.String(): special bits are a prefix, then rwx triples. */
-static inline void fs_mode_string(uint32_t mode, char out[12]) {
+static inline void fs_mode_string(uint32_t mode, char *out, size_t cap) {
   static const char specials[12] = {'d', 'a', 'l', 'T', 'L', 'D',
                                     'p', 'S', 'u', 'g', 'c', 't'};
   static const char rwx[9] = {'r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'};
-  int w = 0;
+  if (out == NULL || cap == 0)
+    return;
+  size_t w = 0;
   for (int i = 0; i < 12; i++) {
-    if (mode & (1u << (31 - i)))
+    if ((mode & (1u << (31 - i))) != 0 && w + 1 < cap)
       out[w++] = specials[i];
   }
-  if (w == 0)
+  if (w == 0 && w + 1 < cap)
     out[w++] = '-';
-  for (int i = 0; i < 9; i++)
-    out[w++] = (mode & (1u << (8 - i))) ? rwx[i] : '-';
+  for (int i = 0; i < 9; i++) {
+    if (w + 1 < cap)
+      out[w++] = (mode & (1u << (8 - i))) != 0 ? rwx[i] : '-';
+  }
   out[w] = '\0';
 }
 
@@ -287,6 +304,8 @@ static inline uint32_t fs_go_mode_from_stat(const fs_stat_t *st) {
  * trimmed. Local time is used. */
 static inline void fs_date_string(int64_t seconds, long nanos, char *out,
                                   size_t cap) {
+  if (out == NULL || cap == 0)
+    return;
   time_t t = (time_t)seconds;
   struct tm tm;
 #ifdef _WIN32
@@ -310,7 +329,7 @@ static inline void fs_date_string(int64_t seconds, long nanos, char *out,
     return;
   }
   char frac[10];
-  snprintf(frac, sizeof(frac), "%09ld", nanos);
+  snprintf(frac, sizeof(frac), "%09u", (unsigned int)nanos);
   size_t n = strlen(frac);
   while (n > 0 && frac[n - 1] == '0')
     frac[--n] = '\0';
@@ -335,34 +354,68 @@ static inline int fs_is_mem_path(const char *path) {
   return path != NULL && strncmp(path, "memfs://", 8) == 0;
 }
 
+/* HostReadFile allocates from the agent heap; buffers read from disk come from
+ * the BOF's own CRT. Release each with its matching allocator. */
+static inline void fs_release_file(const char *path, void *ptr) {
+  if (ptr == NULL)
+    return;
 #ifdef _WIN32
-static inline int64_t fs_filetime_to_unix(FILETIME ft) {
+  if (fs_is_mem_path(path)) {
+    HostFree(ptr);
+    return;
+  }
+#else
+  (void)path;
+#endif
+  free(ptr);
+}
+
+#ifdef _WIN32
+static inline void fs_filetime_to_unix_time(FILETIME ft, int64_t *seconds,
+                                            long *nanos) {
+  if (seconds != NULL)
+    *seconds = 0;
+  if (nanos != NULL)
+    *nanos = 0;
   uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
   if (t < 116444736000000000ull)
-    return 0;
-  return (int64_t)((t - 116444736000000000ull) / 10000000ull);
+    return;
+  t -= 116444736000000000ull;
+  if (seconds != NULL)
+    *seconds = (int64_t)(t / 10000000ull);
+  if (nanos != NULL)
+    *nanos = (long)((t % 10000000ull) * 100ull);
 }
 #endif
 
-/* Read a whole file. Linux uses the agent bridge so memfs paths work; Windows
- * reads the disk directly. Returns 0 on success. */
+/* Read a whole file. Both platforms use the agent bridge for memfs paths and
+ * read disk paths directly. Returns 0 on success. */
 static inline int fs_read_file(const char *path, unsigned char **out,
                                size_t *len) {
+  if (out == NULL || len == NULL)
+    return -1;
   *out = NULL;
   *len = 0;
-#ifndef _WIN32
+  if (path == NULL || path[0] == '\0')
+    return -1;
   if (fs_is_mem_path(path)) {
     unsigned long n = 0;
     char err[160] = {0};
     unsigned char *data = NULL;
+#ifdef _WIN32
+    int st = HostReadFile(path, &data, &n, err, (int)sizeof(err));
+#else
     int st = ReadFile(path, &data, &n, err, (int)sizeof(err));
-    if (st != 0 || data == NULL)
+#endif
+    if (st != 0 || data == NULL) {
+      if (data != NULL)
+        fs_release_file(path, data);
       return -1;
+    }
     *out = data;
     *len = (size_t)n;
     return 0;
   }
-#endif
   FILE *f = fopen(path, "rb");
   if (f == NULL)
     return -1;
@@ -374,6 +427,11 @@ static inline int fs_read_file(const char *path, unsigned char **out,
   }
   for (;;) {
     if (used == cap) {
+      if (cap > SIZE_MAX / 2) {
+        free(buf);
+        fclose(f);
+        return -1;
+      }
       size_t next = cap * 2;
       unsigned char *p = (unsigned char *)realloc(buf, next);
       if (p == NULL) {
@@ -480,13 +538,15 @@ static inline int fs_rm_rf(const char *path) {
 }
 
 static inline int fs_copy_file(const char *src, const char *dst) {
+  if (src == NULL || dst == NULL)
+    return -1;
   unsigned char *data = NULL;
   size_t len = 0;
   if (fs_read_file(src, &data, &len) != 0)
     return -1;
   FILE *f = fopen(dst, "wb");
   if (f == NULL) {
-    free(data);
+    fs_release_file(src, data);
     return -1;
   }
   int rc = 0;
@@ -498,7 +558,7 @@ static inline int fs_copy_file(const char *src, const char *dst) {
   if (rc == 0)
     chmod(dst, 0755);
 #endif
-  free(data);
+  fs_release_file(src, data);
   return rc;
 }
 

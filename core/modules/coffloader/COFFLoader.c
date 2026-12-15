@@ -235,6 +235,16 @@ void *process_symbol(char *symbolstring)
 #endif
 
     strncpy(localcopy, symbolstring, sizeof(localcopy) - 1);
+#if defined(_WIN32)
+    {
+        const char *host_symbol = symbolstring;
+        if (starts_with(symbolstring, PREPENDSYMBOLVALUE))
+            host_symbol = symbolstring + strlen(PREPENDSYMBOLVALUE);
+        functionaddress = beacon_host_lookup(host_symbol);
+        if (functionaddress != NULL)
+            return functionaddress;
+    }
+#endif
     if (starts_with(symbolstring, PREPENDSYMBOLVALUE "Beacon") || starts_with(symbolstring, PREPENDSYMBOLVALUE "toWideChar") ||
         starts_with(symbolstring, PREPENDSYMBOLVALUE "GetProcAddress") || starts_with(symbolstring, PREPENDSYMBOLVALUE "LoadLibraryA") ||
         starts_with(symbolstring, PREPENDSYMBOLVALUE "GetModuleHandleA") || starts_with(symbolstring, PREPENDSYMBOLVALUE "FreeLibrary") ||

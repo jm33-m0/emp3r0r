@@ -76,6 +76,11 @@ c2_status c2_memfile_read_alloc(const c2_memfile *m, c2_str key, uint8_t **out,
                                 size_t *out_len);
 
 int c2_memfile_has(const c2_memfile *m, c2_str key);
+/* Iterate keys under path (or all keys for memfs:///) and report plaintext
+ * sizes. fn returns 0 to continue or nonzero to stop with C2_ERR_PROTO. */
+typedef int (*c2_memfile_list_fn)(void *ctx, const char *key, size_t plain_len);
+c2_status c2_memfile_list(const c2_memfile *m, const char *path,
+                          c2_memfile_list_fn fn, void *ctx);
 c2_status c2_memfile_remove(c2_memfile *m, c2_str key);
 size_t c2_memfile_count(const c2_memfile *m);
 const char *c2_memfile_key_at(const c2_memfile *m, size_t i);

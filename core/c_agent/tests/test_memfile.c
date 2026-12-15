@@ -133,6 +133,58 @@ static void test_key_normalization(void) {
   CHECK(!c2_memfile_is_path(NULL));
 }
 
+typedef struct {
+  int count;
+  int saw_mod;
+  int saw_group_a;
+  int saw_group_b;
+  size_t mod_len;
+} list_state;
+
+static int list_visit(void *vctx, const char *key, size_t plain_len) {
+  list_state *s = (list_state *)vctx;
+  s->count++;
+  if (strcmp(key, "memfs:///mod.bin") == 0) {
+    s->saw_mod = 1;
+    s->mod_len = plain_len;
+  } else if (strcmp(key, "memfs:///group/a.txt") == 0) {
+    s->saw_group_a = 1;
+  } else if (strcmp(key, "memfs:///group/b.txt") == 0) {
+    s->saw_group_b = 1;
+  }
+  return 0;
+}
+
+static void test_list(c2_crypto_backend *be) {
+  c2_memfile m;
+  c2_memfile_init(&m, be, c2_str_lit("list-key"), 0);
+  const uint8_t body[] = "hello memfs";
+  CHECK_EQ_LONG(c2_memfile_write(&m, c2_str_lit("memfs:///mod.bin"), body,
+                                 sizeof(body) - 1),
+                0);
+  CHECK_EQ_LONG(
+      c2_memfile_write(&m, c2_str_lit("memfs:///group/a.txt"), body, 3), 0);
+  CHECK_EQ_LONG(
+      c2_memfile_write(&m, c2_str_lit("memfs:///group/b.txt"), body, 4), 0);
+
+  list_state all = {0};
+  CHECK_EQ_LONG(c2_memfile_list(&m, "memfs:///", list_visit, &all), 0);
+  CHECK_EQ_LONG(all.count, 3);
+  CHECK(all.saw_mod && all.saw_group_a && all.saw_group_b);
+  CHECK_EQ_LONG(all.mod_len, sizeof(body) - 1);
+
+  list_state group = {0};
+  CHECK_EQ_LONG(c2_memfile_list(&m, "memfs:///group", list_visit, &group), 0);
+  CHECK_EQ_LONG(group.count, 2);
+  CHECK(group.saw_group_a && group.saw_group_b && !group.saw_mod);
+
+  list_state none = {0};
+  CHECK_EQ_LONG(c2_memfile_list(&m, "memfs:///missing", list_visit, &none), 0);
+  CHECK_EQ_LONG(none.count, 0);
+  CHECK(c2_memfile_list(&m, "/tmp/not-memfs", list_visit, &none) != 0);
+  c2_memfile_free(&m);
+}
+
 int main(void) {
   /* Key normalization needs no crypto backend. */
   test_key_normalization();
@@ -146,6 +198,7 @@ int main(void) {
   test_roundtrip_with_encryption(be);
   test_roundtrip_without_encryption(be);
   test_budget(be);
+  test_list(be);
   c2_crypto_close(be);
   TEST_DONE();
 }

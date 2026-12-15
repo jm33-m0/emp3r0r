@@ -7,6 +7,9 @@
  * Built off of the beacon.h file provided to build for CS.
  */
 #ifndef BEACON_COMPATIBILITY_H_
+#define BEACON_COMPATIBILITY_H_
+#include <windows.h>
+#include "../../c_agent/include/host_bridge.h"
 /* Structures as is in beacon.h */
 extern unsigned char *InternalFunctions[30][2];
 typedef struct
@@ -64,4 +67,5 @@ BOOL toWideChar(char *src, wchar_t *dst, int max);
 uint32_t swap_endianess(uint32_t indata);
 
 char *BeaconGetOutputData(int *outsize);
+void *beacon_host_lookup(const char *name);
 #endif

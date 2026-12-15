@@ -57,6 +57,11 @@ typedef int (*c2_bof_sha256_fn)(void *ctx, const uint8_t *data, size_t len,
  * threaded. */
 typedef int (*c2_bof_relay_fn)(void *ctx, const char *token, int fd,
                                int idle_seconds, char *err, int err_cap);
+typedef int (*c2_bof_list_cb)(void *cbctx, const char *name, uint64_t size,
+                              int is_dir);
+typedef int (*c2_bof_list_fn)(void *ctx, const char *path, c2_bof_list_cb cb,
+                             void *cbctx, char *err, int err_cap);
+typedef void (*c2_bof_release_fn)(void *ctx, void *ptr);
 typedef struct {
   void *ctx;
   c2_bof_read_fn read;
@@ -64,6 +69,8 @@ typedef struct {
   c2_bof_upload_fn upload;
   c2_bof_sha256_fn sha256;
   c2_bof_relay_fn relay;
+  c2_bof_list_fn list;
+  c2_bof_release_fn release;
 } c2_bof_host;
 
 /*

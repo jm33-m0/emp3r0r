@@ -12,6 +12,7 @@
 typedef struct {
   char *name;
   int is_dir;
+  int is_mem;
   int64_t size;
   int64_t mtime;
   long nsec;
@@ -23,6 +24,12 @@ static void ls_entry_free(ls_entry *e) {
     free(e->name);
     e->name = NULL;
   }
+}
+
+static void ls_clear(ls_entry *entries, size_t count) {
+  for (size_t i = 0; i < count; i++)
+    ls_entry_free(&entries[i]);
+  free(entries);
 }
 
 static char *ls_name_dup(const char *name) {
@@ -43,8 +50,12 @@ static int ls_cmp_entry(const void *a, const void *b) {
 #ifndef _WIN32
 static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
                      const char *name, const fs_stat_t *st) {
+  if (name == NULL)
+    return -1;
   if (*count == *cap) {
     size_t next = *cap == 0 ? 32 : *cap * 2;
+    if (next < *cap || next > SIZE_MAX / sizeof(**entries))
+      return -1;
     ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
     if (p == NULL)
       return -1;
@@ -68,6 +79,8 @@ static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
 static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   *entries = NULL;
   *count = 0;
+  if (dir == NULL)
+    return -1;
   fs_stat_t st;
   if (fs_stat_path(dir, &st) != 0)
     return -1;
@@ -103,9 +116,7 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   }
   closedir(d);
   if (rc != 0) {
-    for (size_t i = 0; i < *count; i++)
-      ls_entry_free(&(*entries)[i]);
-    free(*entries);
+    ls_clear(*entries, *count);
     *entries = NULL;
     *count = 0;
     return -1;
@@ -114,10 +125,14 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
 }
 #else
 static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
-                     const char *name, int is_dir, int64_t size, int64_t mtime,
-                     long nsec, uint32_t mode) {
+                     const char *name, int is_dir, int is_mem, int64_t size,
+                     int64_t mtime, long nsec, uint32_t mode) {
+  if (name == NULL)
+    return -1;
   if (*count == *cap) {
     size_t next = *cap == 0 ? 32 : *cap * 2;
+    if (next < *cap || next > SIZE_MAX / sizeof(**entries))
+      return -1;
     ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
     if (p == NULL)
       return -1;
@@ -130,6 +145,7 @@ static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
   if (e->name == NULL)
     return -1;
   e->is_dir = is_dir;
+  e->is_mem = is_mem;
   e->size = size;
   e->mtime = mtime;
   e->nsec = nsec;
@@ -138,28 +154,58 @@ static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
   return 0;
 }
 
+typedef struct {
+  ls_entry *entries;
+  size_t count;
+  size_t cap;
+  int failed;
+} ls_mem_ctx;
+
+static int ls_mem_cb(void *vctx, const char *name, uint64_t size, int is_dir) {
+  ls_mem_ctx *ctx = (ls_mem_ctx *)vctx;
+  int64_t plain_size = size > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)size;
+  if (ls_append(&ctx->entries, &ctx->count, &ctx->cap, name, is_dir, 1,
+                plain_size, 0, 0, 0600) != 0) {
+    ctx->failed = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int ls_collect_mem(const char *dir, ls_entry **entries, size_t *count) {
+  ls_mem_ctx ctx = {0};
+  char err[160] = {0};
+  if (HostListDir(dir, ls_mem_cb, &ctx, err, (int)sizeof(err)) != 0 ||
+      ctx.failed) {
+    ls_clear(ctx.entries, ctx.count);
+    return -1;
+  }
+  *entries = ctx.entries;
+  *count = ctx.count;
+  return 0;
+}
+
 static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   *entries = NULL;
   *count = 0;
-  DWORD attr = GetFileAttributesA(dir);
-  if (attr == INVALID_FILE_ATTRIBUTES)
+  if (dir == NULL)
     return -1;
+  if (fs_is_mem_path(dir))
+    return ls_collect_mem(dir, entries, count);
 
   WIN32_FILE_ATTRIBUTE_DATA data;
   if (!GetFileAttributesExA(dir, GetFileExInfoStandard, &data))
     return -1;
+  DWORD attr = data.dwFileAttributes;
 
   if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
     size_t cap = 0;
     int64_t size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-    uint64_t ft = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
-                  data.ftLastWriteTime.dwLowDateTime;
-    int64_t mtime = ft < 116444736000000000ull
-                        ? 0
-                        : (int64_t)((ft - 116444736000000000ull) / 10000000ull);
-    long nsec = (long)((ft % 10000000ull) * 100ull);
+    int64_t mtime = 0;
+    long nsec = 0;
+    fs_filetime_to_unix_time(data.ftLastWriteTime, &mtime, &nsec);
     uint32_t mode = (attr & FILE_ATTRIBUTE_READONLY) ? 0444u : 0666u;
-    return ls_append(entries, count, &cap, fs_base_name(dir), 0, size, mtime,
+    return ls_append(entries, count, &cap, fs_base_name(dir), 0, 0, size, mtime,
                      nsec, mode);
   }
 
@@ -184,23 +230,18 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
     if (is_dir)
       mode |= FS_GO_MODE_DIR;
     int64_t size = ((int64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-    uint64_t ft = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
-                  fd.ftLastWriteTime.dwLowDateTime;
-    int64_t mtime = ft < 116444736000000000ull
-                        ? 0
-                        : (int64_t)((ft - 116444736000000000ull) / 10000000ull);
-    long nsec = (long)((ft % 10000000ull) * 100ull);
-    if (ls_append(entries, count, &cap, fd.cFileName, is_dir, size, mtime, nsec,
-                  mode) != 0) {
+    int64_t mtime = 0;
+    long nsec = 0;
+    fs_filetime_to_unix_time(fd.ftLastWriteTime, &mtime, &nsec);
+    if (ls_append(entries, count, &cap, fd.cFileName, is_dir, 0, size, mtime,
+                  nsec, mode) != 0) {
       rc = -1;
       break;
     }
   } while (FindNextFileA(h, &fd));
   FindClose(h);
   if (rc != 0) {
-    for (size_t i = 0; i < *count; i++)
-      ls_entry_free(&(*entries)[i]);
-    free(*entries);
+    ls_clear(*entries, *count);
     *entries = NULL;
     *count = 0;
     return -1;
@@ -238,9 +279,7 @@ void go(char *args, int len) {
 
   uint8_t *buf = (uint8_t *)malloc(LS_BUF_CAP);
   if (buf == NULL) {
-    for (size_t i = 0; i < count; i++)
-      ls_entry_free(&entries[i]);
-    free(entries);
+    ls_clear(entries, count);
     fs_error("ls failed\n");
     return;
   }
@@ -252,14 +291,19 @@ void go(char *args, int len) {
       err = CborErrorInternalError;
       break;
     }
-    char sizebuf[48], date[80], perm[12];
+    char sizebuf[48], date[80], perm[32];
     snprintf(sizebuf, sizeof(sizebuf), "%lld bytes",
              (long long)entries[i].size);
-    fs_date_string(entries[i].mtime, entries[i].nsec, date, sizeof(date));
-    fs_mode_string(entries[i].mode, perm);
-    err =
-        fs_cbor_dentry(&array, entries[i].name,
-                       entries[i].is_dir ? "dir" : "file", sizebuf, date, perm);
+    if (entries[i].is_mem) {
+      err = fs_cbor_dentry(&array, entries[i].name, "file (mem)", sizebuf,
+                           "N/A", "-rw-------");
+    } else {
+      fs_date_string(entries[i].mtime, entries[i].nsec, date, sizeof(date));
+      fs_mode_string(entries[i].mode, perm, sizeof(perm));
+      err = fs_cbor_dentry(&array, entries[i].name,
+                           entries[i].is_dir ? "dir" : "file", sizebuf, date,
+                           perm);
+    }
   }
   if (err == CborNoError)
     err = cbor_encoder_close_container(&root, &array);
@@ -268,8 +312,6 @@ void go(char *args, int len) {
   else
     fs_error("ls failed\n");
 
-  for (size_t i = 0; i < count; i++)
-    ls_entry_free(&entries[i]);
-  free(entries);
+  ls_clear(entries, count);
   free(buf);
 }

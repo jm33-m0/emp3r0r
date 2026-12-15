@@ -2,8 +2,8 @@
  * cat.c — read a file as a BOF.
  *
  * The rendering matches util.DumpFile: text is printed up to the truncation
- * limit, anything else becomes a hex dump. Linux reads through the agent
- * bridge so memfs keys work; Windows reads the disk directly.
+ * limit, anything else becomes a hex dump. Memfs keys are read through the
+ * agent bridge on both Linux and Windows.
  */
 
 #include "fs_bof.h"
@@ -16,6 +16,8 @@ static int looks_text(const unsigned char *data, size_t len) {
   size_t limit = len < CAT_TEXT_CHECK ? len : CAT_TEXT_CHECK;
   if (limit == 0)
     return 1;
+  if (data == NULL)
+    return 0;
   size_t non_print = 0;
   for (size_t i = 0; i < limit; i++) {
     unsigned char b = data[i];
@@ -27,6 +29,8 @@ static int looks_text(const unsigned char *data, size_t len) {
 }
 
 static void dump_hex(const unsigned char *data, size_t len) {
+  if (data == NULL)
+    return;
   char line[128];
   for (size_t off = 0; off < len; off += CAT_HEX_LINE) {
     if (off >= CAT_TRUNCATE_LIMIT) {
@@ -36,23 +40,33 @@ static void dump_hex(const unsigned char *data, size_t len) {
     size_t n = len - off;
     if (n > CAT_HEX_LINE)
       n = CAT_HEX_LINE;
-    int pos = snprintf(line, sizeof(line), "%08zx: ", off);
-    for (size_t i = 0; i < CAT_HEX_LINE; i++) {
-      if (i < n)
-        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%02x ",
-                        data[off + i]);
-      else
-        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "   ");
+    size_t pos = 0;
+    int wrote = snprintf(line, sizeof(line), "%08zx: ", off);
+    if (wrote < 0 || (size_t)wrote >= sizeof(line))
+      continue;
+    pos = (size_t)wrote;
+    for (size_t i = 0; i < CAT_HEX_LINE && pos < sizeof(line) - 4; i++) {
+      if (i < n) {
+        wrote =
+            snprintf(line + pos, sizeof(line) - pos, "%02x ", data[off + i]);
+      } else {
+        wrote = snprintf(line + pos, sizeof(line) - pos, "   ");
+      }
+      if (wrote < 0 || pos + (size_t)wrote >= sizeof(line) - 2)
+        break;
+      pos += (size_t)wrote;
       if (i == 7)
         line[pos++] = ' ';
     }
+    if (pos + 1 + n + 1 > sizeof(line))
+      continue;
     line[pos++] = ' ';
     for (size_t i = 0; i < n; i++) {
       unsigned char c = data[off + i];
       line[pos++] = (c >= 32 && c <= 126) ? (char)c : '.';
     }
     line[pos++] = '\n';
-    fs_out(line, (size_t)pos);
+    fs_out(line, pos);
   }
 }
 
@@ -75,7 +89,9 @@ void go(char *args, int len) {
 
   unsigned char *data = NULL;
   size_t size = 0;
-  if (fs_read_file(name, &data, &size) != 0) {
+  if (fs_read_file(name, &data, &size) != 0 || data == NULL) {
+    if (data != NULL)
+      fs_release_file(name, data);
     fs_error("read failed\n");
     return;
   }
@@ -88,5 +104,5 @@ void go(char *args, int len) {
   } else {
     dump_hex(data, size);
   }
-  free(data);
+  fs_release_file(name, data);
 }

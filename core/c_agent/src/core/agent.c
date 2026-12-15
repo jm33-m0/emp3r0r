@@ -516,6 +516,21 @@ static c2_status load_dependency(c2_memfile *mem, const char *module,
 }
 #endif
 
+#if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
+static c2_bof_host agent_bof_host(c2_bof_host_ctx *host_ctx) {
+  return (c2_bof_host){
+      .ctx = host_ctx,
+      .read = c2_bof_host_read,
+      .write = c2_bof_host_write,
+      .upload = c2_bof_host_upload,
+      .sha256 = c2_bof_host_sha256,
+      .relay = c2_bof_host_relay,
+      .list = c2_bof_host_list,
+      .release = c2_bof_host_release,
+  };
+}
+#endif
+
 #if C2_AGENT_ENABLE_BOF
 /* Run one BOF object already in memory through the platform's loader
  * dependency. `tokens` are the packed-arg tokens c2_bof_pack_args consumes. */
@@ -548,9 +563,7 @@ static void execute_bof(c2_agent_session *s, c2_memfile *mem,
   size_t result_len = 0;
   c2_status st = C2_OK;
   c2_bof_host_ctx host_ctx = {s, mem};
-  c2_bof_host host = {&host_ctx,          c2_bof_host_read,
-                      c2_bof_host_write,  c2_bof_host_upload,
-                      c2_bof_host_sha256, c2_bof_host_relay};
+  c2_bof_host host = agent_bof_host(&host_ctx);
   if (packed == NULL) {
     st = C2_ERR_NOMEM;
   } else if (tokenc > 0) {
@@ -613,9 +626,7 @@ static void execute_rv(c2_agent_session *s, c2_memfile *mem,
 
   char *result = NULL;
   c2_bof_host_ctx host_ctx = {s, mem};
-  c2_bof_host host = {&host_ctx,          c2_bof_host_read,
-                      c2_bof_host_write,  c2_bof_host_upload,
-                      c2_bof_host_sha256, c2_bof_host_relay};
+  c2_bof_host host = agent_bof_host(&host_ctx);
   c2_status st = c2_rv_run(loader, loader_len, image, image_len, bof_args,
                            bof_len, &host, &result);
   if (st == C2_OK && result != NULL) {

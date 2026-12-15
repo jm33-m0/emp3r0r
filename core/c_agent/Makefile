@@ -1004,7 +1004,8 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
       $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
       $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
-      $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds
+      $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds \
+      $(BUILD)/fuzz_host_bridge $(BUILD)/fuzz_fs_bof
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -1086,6 +1087,18 @@ $(BUILD)/fuzz_bof: fuzz/fuzz_bof.c $(FUZZ_DRIVER) src/platform/linux/bof.c \
 	$(HOSTCC) $(FUZZ_CFLAGS) -DELFLOAD_NO_EXEC \
 		-DFUZZ_BOF_LOADER='"$(BUILD)/coffloader_linux.so"' \
 		$< $(FUZZ_DRIVER) src/platform/linux/bof.c src/platform/linux/image.c src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
+
+$(BUILD)/fuzz_host_bridge: fuzz/fuzz_host_bridge.c $(FUZZ_DRIVER) \
+                          src/core/bof_host.c src/core/memfile.c \
+                          $(GZIP_SRC) $(EXTRA_SRC) src/core/crypto.c \
+                          src/core/common.c $(STUB_SRC) fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Itests $< $(FUZZ_DRIVER) src/core/bof_host.c \
+		src/core/memfile.c $(GZIP_SRC) $(EXTRA_SRC) src/core/crypto.c \
+		src/core/common.c $(STUB_SRC) -o $@
+
+$(BUILD)/fuzz_fs_bof: fuzz/fuzz_fs_bof.c $(FUZZ_DRIVER) fuzz/fuzz_common.h \
+                      | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) -o $@
 
 $(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c \
                     $(BUILD)/rv_bof_exec fuzz/fuzz_common.h include/rvvm_abi.h \

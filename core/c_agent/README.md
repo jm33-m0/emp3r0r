@@ -135,7 +135,11 @@ entry with the token and target. See
 [`docs/socks5_bof.md`](../../docs/socks5_bof.md).
 
 The BOF host bridge exposes `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`,
-`RelaySocket`. `UploadFile` streams the named file through the FTP
+`RelaySocket`, `ListDir`, and `Free`. On Windows the COFF loader exposes the
+same primitives as `HostReadFile`, `HostWriteFile`, `HostUploadFile`,
+`HostSha256Hex`, `HostRelaySocket`, `HostListDir`, and `HostFree` because the
+unprefixed `ReadFile` and `WriteFile` names collide with Kernel32 imports.
+`UploadFile` streams the named file through the FTP
 route in chunks, so the `get_file` BOF never holds the file in memory; the same
 BOF runs as an RV32 guest, with the primitives forwarded through the `rvvm_linux`
 syscall gate. `RelaySocket` is the one host primitive that outlives the BOF call: it takes an

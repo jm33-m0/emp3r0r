@@ -24,6 +24,148 @@
 #define X64PATH "sysnative"
 #endif
 
+static void *host_ctx;
+static host_read_fn host_read;
+static host_write_fn host_write;
+static host_upload_fn host_upload;
+static host_sha256_fn host_sha256;
+static host_relay_fn host_relay;
+static host_list_fn host_list;
+static host_free_fn host_free;
+
+C2_HOST_BRIDGE_EXPORT void C2_HOST_CDECL SetHostBridge(
+    void *ctx, host_read_fn read, host_write_fn write, host_upload_fn upload,
+    host_sha256_fn sha256, host_relay_fn relay, host_list_fn list,
+    host_free_fn free_fn)
+{
+    host_ctx = ctx;
+    host_read = read;
+    host_write = write;
+    host_upload = upload;
+    host_sha256 = sha256;
+    host_relay = relay;
+    host_list = list;
+    host_free = free_fn;
+}
+
+int HostReadFile(const char *path, unsigned char **out, unsigned long *len,
+                 char *err, int err_cap)
+{
+    if (host_read == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "ReadFile unavailable");
+        return -9;
+    }
+    if (out == NULL || len == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "invalid argument");
+        return -9;
+    }
+    *out = NULL;
+    *len = 0;
+    return host_read(host_ctx, path, out, len, err, err_cap);
+}
+
+int HostWriteFile(const char *path, const unsigned char *data,
+                  unsigned long len, char *err, int err_cap)
+{
+    if (host_write == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "WriteFile unavailable");
+        return -9;
+    }
+    if (len > 0 && data == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "invalid argument");
+        return -9;
+    }
+    return host_write(host_ctx, path, data, len, err, err_cap);
+}
+
+int HostUploadFile(const char *token, const char *path, unsigned long offset,
+                   char *err, int err_cap)
+{
+    if (host_upload == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "UploadFile unavailable");
+        return -9;
+    }
+    return host_upload(host_ctx, token, path, offset, err, err_cap);
+}
+
+int HostSha256Hex(const unsigned char *data, unsigned long len, char *hex,
+                  unsigned long hex_cap, char *err, int err_cap)
+{
+    if (host_sha256 == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "Sha256Hex unavailable");
+        return -9;
+    }
+    if ((len > 0 && data == NULL) || hex == NULL || hex_cap == 0)
+    {
+        host_bridge_set_error(err, err_cap, "invalid argument");
+        return -9;
+    }
+    return host_sha256(host_ctx, data, len, hex, hex_cap, err, err_cap);
+}
+
+int HostRelaySocket(const char *token, int fd, int idle_seconds, char *err,
+                    int err_cap)
+{
+    if (host_relay == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "RelaySocket unavailable");
+        return -9;
+    }
+    return host_relay(host_ctx, token, fd, idle_seconds, err, err_cap);
+}
+
+int HostListDir(const char *path, host_list_cb cb, void *cbctx, char *err,
+                int err_cap)
+{
+    if (host_list == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "ListDir unavailable");
+        return -9;
+    }
+    if (cb == NULL)
+    {
+        host_bridge_set_error(err, err_cap, "invalid argument");
+        return -9;
+    }
+    return host_list(host_ctx, path, cb, cbctx, err, err_cap);
+}
+
+void HostFree(void *ptr)
+{
+    if (ptr != NULL && host_free != NULL)
+        host_free(host_ctx, ptr);
+}
+
+void *beacon_host_lookup(const char *name)
+{
+    static const struct
+    {
+        const char *name;
+        void *fn;
+    } host_apis[] = {
+        {"HostReadFile", (void *)HostReadFile},
+        {"HostWriteFile", (void *)HostWriteFile},
+        {"HostUploadFile", (void *)HostUploadFile},
+        {"HostSha256Hex", (void *)HostSha256Hex},
+        {"HostRelaySocket", (void *)HostRelaySocket},
+        {"HostListDir", (void *)HostListDir},
+        {"HostFree", (void *)HostFree},
+    };
+    size_t i;
+    if (name == NULL)
+        return NULL;
+    for (i = 0; i < sizeof(host_apis) / sizeof(host_apis[0]); i++)
+        if (strcmp(name, host_apis[i].name) == 0)
+            return host_apis[i].fn;
+    return NULL;
+}
+
 /* Data Parsing */
 unsigned char *InternalFunctions[30][2] = {
     {(unsigned char *)"BeaconDataParse", (unsigned char *)BeaconDataParse},

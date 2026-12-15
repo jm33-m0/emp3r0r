@@ -28,7 +28,7 @@ void go(char *args, int len) {
   uint8_t buf[1024];
   fs_cbor w;
   fs_cbor_init(&w, buf, sizeof(buf));
-  char perm[12];
+  char perm[32];
 
 #ifdef _WIN32
   WIN32_FILE_ATTRIBUTE_DATA data;
@@ -41,7 +41,7 @@ void go(char *args, int len) {
       is_dir
           ? 0777
           : ((data.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666);
-  fs_mode_string((is_dir ? FS_GO_MODE_DIR : 0) | mode, perm);
+  fs_mode_string((is_dir ? FS_GO_MODE_DIR : 0) | mode, perm, sizeof(perm));
   int64_t size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
   w.err = fs_cbor_filestat(&w.root, fs_base_name(name), perm, "N/A", size);
 #else
@@ -50,7 +50,7 @@ void go(char *args, int len) {
     fs_error("stat failed\n");
     return;
   }
-  fs_mode_string(fs_go_mode_from_stat(&st), perm);
+  fs_mode_string(fs_go_mode_from_stat(&st), perm, sizeof(perm));
   w.err = fs_cbor_filestat(&w.root, fs_base_name(name), perm, "N/A",
                            (int64_t)st.st_size);
 #endif

@@ -86,3 +86,7 @@ An example of how to run a BOF is below.
 COFFLoader64.exe go test64.out
 COFFLoader64.exe go ..\CS-Situational-Awareness-BOF\SA\whoami\whoami.x64.o
 ```
+
+## Host bridge
+
+`SetHostBridge` installs callbacks for `HostReadFile`, `HostWriteFile`, `HostUploadFile`, `HostSha256Hex`, `HostRelaySocket`, `HostListDir`, and `HostFree` before `LoadAndRun`. A BOF that calls one of these symbols without an installed callback receives `-9`.

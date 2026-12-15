@@ -52,6 +52,8 @@ static void set_too_large_err(char *err, int err_cap) {
 static c2_status read_disk(const char *path, uint8_t **out, size_t *out_len) {
   *out = NULL;
   *out_len = 0;
+  if (path == NULL)
+    return C2_ERR_ARG;
   c2_fs_stat sb;
   if (c2_fs_stat_path(path, &sb) != C2_OK || !sb.is_regular)
     return C2_ERR_IO;
@@ -81,6 +83,8 @@ static c2_status read_mem(c2_memfile *mem, const char *path, uint8_t **out,
                           size_t *out_len) {
   *out = NULL;
   *out_len = 0;
+  if (mem == NULL)
+    return C2_ERR_ARG;
   char key[C2_PATH_MAX];
   size_t key_len = c2_memfile_path_key(path, key, sizeof(key));
   if (key_len == 0)
@@ -170,6 +174,12 @@ typedef struct {
 
 static c2_status mem_chunk(void *vctx, uint8_t *out, size_t cap, size_t *len) {
   mem_reader *r = (mem_reader *)vctx;
+  if (r == NULL || len == NULL || (cap > 0 && out == NULL))
+    return C2_ERR_ARG;
+  if (r->off >= r->len) {
+    *len = 0;
+    return C2_OK;
+  }
   size_t n = r->len - r->off;
   if (n > cap)
     n = cap;
@@ -210,7 +220,7 @@ static int bof_upload_impl(void *vctx, const char *token, const char *path,
       c2_err_set(err, err_cap, "offset past end of file");
       return C2_ERR_ARG;
     }
-    mem_reader r = {data + offset, len - (size_t)offset, 0};
+    mem_reader r = {data + (size_t)offset, len - (size_t)offset, 0};
     st = c2_session_upload_stream(ctx->s, tok, mem_chunk, &r);
     free(data);
     if (st != C2_OK) {
@@ -302,6 +312,54 @@ int c2_bof_host_upload(void *vctx, const char *token, const char *path,
   int rc = bof_upload_impl(vctx, token, path, offset, err, err_cap);
   bof_op_leave();
   return rc;
+}
+
+typedef struct {
+  c2_bof_list_cb cb;
+  void *cbctx;
+} bof_list_adapter;
+
+static int bof_list_visit(void *vctx, const char *key, size_t plain_len) {
+  bof_list_adapter *a = (bof_list_adapter *)vctx;
+  if (a == NULL || a->cb == NULL || key == NULL)
+    return 1;
+  return a->cb(a->cbctx, key, (uint64_t)plain_len, 0);
+}
+
+static int bof_list_impl(void *vctx, const char *path, c2_bof_list_cb cb,
+                         void *cbctx, char *err, int err_cap) {
+  c2_bof_host_ctx *ctx = (c2_bof_host_ctx *)vctx;
+  if (ctx == NULL || ctx->mem == NULL || path == NULL || path[0] == '\0' ||
+      cb == NULL) {
+    c2_err_set(err, err_cap, "invalid argument");
+    return C2_ERR_ARG;
+  }
+  if (!c2_memfile_is_path(path)) {
+    c2_err_set(err, err_cap, "not a memfs path");
+    return C2_ERR_ARG;
+  }
+  bof_list_adapter a = {cb, cbctx};
+  c2_status st = c2_memfile_list(ctx->mem, path, bof_list_visit, &a);
+  if (st != C2_OK)
+    set_status_err(err, err_cap, st);
+  return (int)st;
+}
+
+int c2_bof_host_list(void *vctx, const char *path, c2_bof_list_cb cb,
+                     void *cbctx, char *err, int err_cap) {
+  bof_op_enter();
+  int rc = bof_list_impl(vctx, path, cb, cbctx, err, err_cap);
+  bof_op_leave();
+  return rc;
+}
+
+void c2_bof_host_release(void *vctx, void *ptr) {
+  (void)vctx;
+  if (ptr == NULL)
+    return;
+  bof_op_enter();
+  free(ptr);
+  bof_op_leave();
 }
 
 int c2_bof_host_sha256(void *vctx, const uint8_t *data, size_t len, char *hex,

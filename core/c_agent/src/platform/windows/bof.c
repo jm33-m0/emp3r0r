@@ -14,8 +14,10 @@
 
 #include "bof.h"
 
+#include "host_bridge.h"
 #include "platform.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,12 +28,115 @@ typedef int(__cdecl *load_and_run_fn)(char *buffer, uint32_t size,
                                       int(__cdecl *callback)(char *, int));
 typedef const char *(__cdecl *last_error_fn)(void);
 
+typedef struct {
+  const c2_bof_host *host;
+} win_bof_host_ctx;
+
+static const c2_bof_host *win_host_of(void *vctx) {
+  const win_bof_host_ctx *ctx = (const win_bof_host_ctx *)vctx;
+  return ctx != NULL ? ctx->host : NULL;
+}
+
+static int win_host_read(void *vctx, const char *path, unsigned char **out,
+                         unsigned long *len, char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->read == NULL) {
+    host_bridge_set_error(err, err_cap, "ReadFile unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  if (out == NULL || len == NULL) {
+    host_bridge_set_error(err, err_cap, "invalid argument");
+    return C2_ERR_ARG;
+  }
+  *out = NULL;
+  *len = 0;
+  uint8_t *buf = NULL;
+  size_t n = 0;
+  int rc = host->read(host->ctx, path, &buf, &n, err, err_cap);
+  if (rc != 0) {
+    free(buf);
+    return rc;
+  }
+  if (n > (size_t)ULONG_MAX) {
+    free(buf);
+    host_bridge_set_error(err, err_cap, "file too large");
+    return C2_ERR_OVERFLOW;
+  }
+  *out = (unsigned char *)buf;
+  *len = (unsigned long)n;
+  return C2_OK;
+}
+
+static int win_host_write(void *vctx, const char *path,
+                          const unsigned char *data, unsigned long len,
+                          char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->write == NULL) {
+    host_bridge_set_error(err, err_cap, "WriteFile unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  return host->write(host->ctx, path, data, (size_t)len, err, err_cap);
+}
+
+static int win_host_upload(void *vctx, const char *token, const char *path,
+                           unsigned long offset, char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->upload == NULL) {
+    host_bridge_set_error(err, err_cap, "UploadFile unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  return host->upload(host->ctx, token, path, offset, err, err_cap);
+}
+
+static int win_host_sha256(void *vctx, const unsigned char *data,
+                           unsigned long len, char *hex, unsigned long hex_cap,
+                           char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->sha256 == NULL) {
+    host_bridge_set_error(err, err_cap, "Sha256Hex unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  return host->sha256(host->ctx, data, (size_t)len, hex, (size_t)hex_cap, err,
+                      err_cap);
+}
+
+static int win_host_relay(void *vctx, const char *token, int fd,
+                          int idle_seconds, char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->relay == NULL) {
+    host_bridge_set_error(err, err_cap, "RelaySocket unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  return host->relay(host->ctx, token, fd, idle_seconds, err, err_cap);
+}
+
+static int win_host_list(void *vctx, const char *path, host_list_cb cb,
+                         void *cbctx, char *err, int err_cap) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (host == NULL || host->list == NULL) {
+    host_bridge_set_error(err, err_cap, "ListDir unavailable");
+    return C2_ERR_UNSUPPORTED;
+  }
+  if (cb == NULL) {
+    host_bridge_set_error(err, err_cap, "invalid argument");
+    return C2_ERR_ARG;
+  }
+  return host->list(host->ctx, path, cb, cbctx, err, err_cap);
+}
+
+static void win_host_release(void *vctx, void *ptr) {
+  const c2_bof_host *host = win_host_of(vctx);
+  if (ptr != NULL && host != NULL && host->release != NULL)
+    host->release(host->ctx, ptr);
+}
+
 /* LoadAndRun's callback has no user data, and a BOF runs synchronously on the
  * agent's main thread. One accumulator is therefore enough. */
 static uint8_t *g_output;
 static size_t g_output_len;
 static size_t g_output_cap;
 static int g_output_overflow;
+static int g_output_oom;
 
 static int __cdecl collect_output(char *data, int size) {
   if (data == NULL || size <= 0)
@@ -42,12 +147,24 @@ static int __cdecl collect_output(char *data, int size) {
     return 0;
   }
   if (g_output_len + n + 1 > g_output_cap) {
+    size_t need = g_output_len + n + 1;
     size_t cap = g_output_cap != 0 ? g_output_cap : 4096;
-    while (cap < g_output_len + n + 1)
+    while (cap < need) {
+      if (cap > (C2_BOF_OUTPUT_MAX + 1) / 2) {
+        cap = C2_BOF_OUTPUT_MAX + 1;
+        break;
+      }
       cap *= 2;
-    uint8_t *p = (uint8_t *)realloc(g_output, cap);
-    if (p == NULL)
+    }
+    if (cap < need) {
+      g_output_oom = 1;
       return 0;
+    }
+    uint8_t *p = (uint8_t *)realloc(g_output, cap);
+    if (p == NULL) {
+      g_output_oom = 1;
+      return 0;
+    }
     g_output = p;
     g_output_cap = cap;
   }
@@ -89,7 +206,6 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
                          const char *export_name, const uint8_t *args,
                          size_t args_len, const c2_bof_host *host, char **out,
                          size_t *out_len) {
-  (void)host;
   if (loader_dll == NULL || loader_len == 0 || bof == NULL || bof_len == 0 ||
       out == NULL)
     return C2_ERR_ARG;
@@ -103,8 +219,13 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
 
   const char *entry =
       (export_name != NULL && export_name[0] != '\0') ? export_name : "go";
-  size_t entry_raw = strlen(entry) + 1;
-  size_t entry_len = (entry_raw + 3u) & ~3u;
+  size_t entry_strlen = strlen(entry);
+  if (entry_strlen >= UINT32_MAX - 4u)
+    return C2_ERR_OVERFLOW;
+  size_t entry_raw = entry_strlen + 1;
+  size_t entry_len = (entry_raw + 3u) & ~(size_t)3u;
+  if (entry_len > UINT32_MAX - 4u || entry_len > SIZE_MAX - 8)
+    return C2_ERR_OVERFLOW;
 
   /* An empty argument list still travels as a length-prefixed empty blob. */
   static const uint8_t empty_args[4] = {0, 0, 0, 0};
@@ -113,7 +234,15 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
     args_len = sizeof(empty_args);
   }
 
-  size_t total = 4 + (4 + entry_len) + (4 + bof_len) + (4 + args_len);
+  size_t total = 8 + entry_len;
+  if (total > SIZE_MAX - 4 || bof_len > SIZE_MAX - total - 4)
+    return C2_ERR_OVERFLOW;
+  total += 4 + bof_len;
+  if (total > SIZE_MAX - 4 || args_len > SIZE_MAX - total - 4)
+    return C2_ERR_OVERFLOW;
+  total += 4 + args_len;
+  if (total > UINT32_MAX)
+    return C2_ERR_OVERFLOW;
   uint8_t *buf = (uint8_t *)calloc(1, total);
   if (buf == NULL)
     return C2_ERR_NOMEM;
@@ -140,12 +269,23 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
     return C2_ERR_UNSUPPORTED;
   }
 
+  win_bof_host_ctx bridge_ctx = {host};
+  if (host != NULL) {
+    host_set_bridge_fn set_host =
+        (host_set_bridge_fn)c2_module_sym(mod, "SetHostBridge");
+    if (set_host != NULL)
+      set_host(&bridge_ctx, win_host_read, win_host_write, win_host_upload,
+               win_host_sha256, win_host_relay, win_host_list,
+               win_host_release);
+  }
+
   /* Both exports are resolved; hide the on-disk image metadata before the
    * loader runs. Its code and data are unaffected. */
   c2_module_hide(mod);
 
   g_output_len = 0;
   g_output_overflow = 0;
+  g_output_oom = 0;
   int rc = run((char *)buf, (uint32_t)total, collect_output);
   /* LastErrorSymbol points into the loader image: copy it before unmapping. */
   char error[256];
@@ -179,6 +319,11 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
              error[0] != '\0' ? error : "no error text");
     g_output_len = 0;
     return bof_fail(C2_ERR_PROTO, out, out_len, msg);
+  }
+  if (g_output_oom) {
+    free(copy);
+    g_output_len = 0;
+    return C2_ERR_NOMEM;
   }
   if (copy == NULL) {
     g_output_len = 0;

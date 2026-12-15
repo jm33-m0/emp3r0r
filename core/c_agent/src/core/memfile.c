@@ -18,8 +18,14 @@ static const uint8_t memfs_prefix[] = {0x37, 0x3f, 0x37, 0x3c, 0x29,
                                        0x60, 0x75, 0x75, 0x75};
 
 static int key_eq(const char *stored, c2_str key) {
+  if (stored == NULL)
+    return 0;
   size_t n = strlen(stored);
-  return n == key.len && (n == 0 || memcmp(stored, key.ptr, n) == 0);
+  if (n != key.len)
+    return 0;
+  if (n == 0)
+    return 1;
+  return key.ptr != NULL && memcmp(stored, key.ptr, n) == 0;
 }
 
 static c2_memfile_entry *entry_find(c2_memfile *m, c2_str key) {
@@ -124,7 +130,7 @@ c2_status c2_memfile_write(c2_memfile *m, c2_str key, const uint8_t *data,
                            size_t len) {
   if (m == NULL || m->be == NULL)
     return C2_ERR_ARG;
-  if (key.len == 0 || key.ptr == NULL)
+  if (key.len == 0 || key.ptr == NULL || key.len == SIZE_MAX)
     return C2_ERR_ARG;
   if (len > 0 && data == NULL)
     return C2_ERR_ARG;
@@ -164,7 +170,10 @@ c2_status c2_memfile_write(c2_memfile *m, c2_str key, const uint8_t *data,
 
   c2_memfile_entry *e = entry_find(m, key);
   size_t old_len = e ? e->blob_len : 0;
-  if (m->bytes - old_len + blob_len > m->max_bytes) {
+  if (old_len > m->bytes)
+    old_len = m->bytes;
+  size_t base = m->bytes - old_len;
+  if (base > m->max_bytes || blob_len > m->max_bytes - base) {
     free(blob);
     return C2_ERR_NOMEM; /* over budget: never grow past the cap */
   }
@@ -181,6 +190,10 @@ c2_status c2_memfile_write(c2_memfile *m, c2_str key, const uint8_t *data,
 
   if (m->count == m->cap) {
     size_t cap = m->cap ? m->cap * 2 : 8;
+    if (cap < m->cap || cap > SIZE_MAX / sizeof(*m->entries)) {
+      free(blob);
+      return C2_ERR_NOMEM;
+    }
     c2_memfile_entry *ne =
         (c2_memfile_entry *)realloc(m->entries, cap * sizeof(*ne));
     if (ne == NULL) {
@@ -208,10 +221,10 @@ c2_status c2_memfile_write(c2_memfile *m, c2_str key, const uint8_t *data,
 
 c2_status c2_memfile_read(const c2_memfile *m, c2_str key, uint8_t *out,
                           size_t out_cap, size_t *out_len) {
-  if (m == NULL || out == NULL)
+  if (m == NULL || out == NULL || out_len == NULL)
     return C2_ERR_ARG;
   const c2_memfile_entry *e = entry_find_const(m, key);
-  if (e == NULL)
+  if (e == NULL || e->blob == NULL || e->blob_len == 0)
     return C2_ERR_PROTO; /* not found */
 
   const uint8_t *gz = e->blob;
@@ -245,16 +258,20 @@ c2_status c2_memfile_read_alloc(const c2_memfile *m, c2_str key, uint8_t **out,
                                 size_t *out_len) {
   if (m == NULL || out == NULL || out_len == NULL)
     return C2_ERR_ARG;
+  *out = NULL;
+  *out_len = 0;
   const c2_memfile_entry *e = entry_find_const(m, key);
   if (e == NULL)
     return C2_ERR_PROTO;
 
-  /* The plaintext size is not known up front (it is inside the compressed
-   * stream), so grow until it fits. We wrote the entry ourselves, so a failure
-   * before the cap is a size mismatch, not corruption. */
-  size_t cap = e->blob_len * 4;
+  /* The stored plaintext size is the first useful bound; grow for corrupt or
+   * older entries. We wrote the entry ourselves, so a failure before the cap
+   * is a size mismatch, not corruption. */
+  size_t cap = e->plain_len;
   if (cap < 4096)
     cap = 4096;
+  if (cap > C2_MEMFILE_DEFAULT_MAX_BYTES)
+    cap = C2_MEMFILE_DEFAULT_MAX_BYTES;
   for (;;) {
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (buf == NULL)
@@ -271,7 +288,10 @@ c2_status c2_memfile_read_alloc(const c2_memfile *m, c2_str key, uint8_t **out,
      * otherwise spin allocating up to the ceiling before failing. */
     if (st != C2_ERR_NOMEM || cap >= C2_MEMFILE_DEFAULT_MAX_BYTES)
       return st;
-    cap *= 2;
+    if (cap > C2_MEMFILE_DEFAULT_MAX_BYTES / 2)
+      cap = C2_MEMFILE_DEFAULT_MAX_BYTES;
+    else
+      cap *= 2;
   }
 }
 
@@ -285,10 +305,14 @@ c2_status c2_memfile_remove(c2_memfile *m, c2_str key) {
   for (size_t i = 0; i < m->count; i++) {
     if (!key_eq(m->entries[i].key, key))
       continue;
-    c2_secure_zero(m->entries[i].blob, m->entries[i].blob_len);
+    if (m->entries[i].blob != NULL)
+      c2_secure_zero(m->entries[i].blob, m->entries[i].blob_len);
+    if (m->entries[i].blob_len <= m->bytes)
+      m->bytes -= m->entries[i].blob_len;
+    else
+      m->bytes = 0;
     free(m->entries[i].blob);
     free(m->entries[i].key);
-    m->bytes -= m->entries[i].blob_len;
     for (size_t j = i + 1; j < m->count; j++)
       m->entries[j - 1] = m->entries[j];
     m->count--;
@@ -311,6 +335,47 @@ size_t c2_memfile_plain_len_at(const c2_memfile *m, size_t i) {
   if (m == NULL || i >= m->count)
     return 0;
   return m->entries[i].plain_len;
+}
+
+c2_status c2_memfile_list(const c2_memfile *m, const char *path,
+                          c2_memfile_list_fn fn, void *ctx) {
+  if (m == NULL || path == NULL || fn == NULL || !c2_memfile_is_path(path))
+    return C2_ERR_ARG;
+  char root[16];
+  size_t root_len = c2_memfile_prefix(root, sizeof(root));
+  if (root_len <= 1)
+    return C2_ERR_UNSUPPORTED;
+
+  /* Skip the scheme ("memfs://") and any leading slashes. The canonical
+   * prefix in root ends with '/', so a non-root query matches "<root><sub>/". */
+  const char *after = path + (root_len - 1);
+  while (*after == '/')
+    after++;
+  size_t rest_len = strlen(after);
+  while (rest_len > 0 && after[rest_len - 1] == '/')
+    rest_len--;
+
+  char filter[4096];
+  size_t filter_len = 0;
+  if (rest_len > 0) {
+    if (root_len >= sizeof(filter) || rest_len > sizeof(filter) - root_len - 1)
+      return C2_ERR_ARG;
+    memcpy(filter, root, root_len);
+    memcpy(filter + root_len, after, rest_len);
+    filter[root_len + rest_len] = '/';
+    filter_len = root_len + rest_len + 1;
+  }
+
+  for (size_t i = 0; i < m->count; i++) {
+    const char *key = m->entries[i].key;
+    if (key == NULL)
+      continue;
+    if (filter_len > 0 && strncmp(key, filter, filter_len) != 0)
+      continue;
+    if (fn(ctx, key, m->entries[i].plain_len) != 0)
+      return C2_ERR_PROTO;
+  }
+  return C2_OK;
 }
 
 size_t c2_memfile_bytes(const c2_memfile *m) {

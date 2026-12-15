@@ -4,12 +4,15 @@
 /*
  * bof_host.h — the host primitives a BOF can reach at runtime.
  *
- * The loader resolves `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`,
- * `RelaySocket` through these callbacks, which back them with the agent's
+ * The loader resolves `ReadFile`/`HostReadFile`, `WriteFile`/`HostWriteFile`,
+ * `UploadFile`/`HostUploadFile`, `Sha256Hex`/`HostSha256Hex`,
+ * `RelaySocket`/`HostRelaySocket`, `ListDir`/`HostListDir`, and
+ * `Free`/`HostFree` through these callbacks, which back them with the agent's
  * memfs, the disk and the C2 session. A BOF never sees a file descriptor, a
  * socket or a key.
  */
 
+#include "bof.h"
 #include "common.h"
 #include "memfile.h"
 #include "transport.h"
@@ -33,6 +36,9 @@ int c2_bof_host_sha256(void *vctx, const uint8_t *data, size_t len, char *hex,
                        size_t hex_cap, char *err, int err_cap);
 int c2_bof_host_relay(void *vctx, const char *token, int fd, int idle_seconds,
                       char *err, int err_cap);
+int c2_bof_host_list(void *vctx, const char *path, c2_bof_list_cb cb,
+                     void *cbctx, char *err, int err_cap);
+void c2_bof_host_release(void *vctx, void *ptr);
 /* Reap finished relay managers and report whether any BOF work is still
  * running. Returns 1 when a relay manager or a synchronous host call is live,
  * 0 when the agent owns no other thread and no host call is in flight. */
