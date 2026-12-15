@@ -72,6 +72,29 @@ func TestLooksLikeLDAP(t *testing.T) {
 	}
 }
 
+func TestSummarizeLDAPTrustWithoutObjectClass(t *testing.T) {
+	const trustOnly = `--------------------
+trustPartner: external.local
+trustDirection: 3
+trustAttributes: 8
+`
+	if !looksLikeLDAP(trustOnly) {
+		t.Fatal("trust-only LDAP output was not detected as LDAP")
+	}
+	summary, ok := summarizeLDAP(trustOnly, false).(map[string]any)
+	if !ok {
+		t.Fatal("summary is not a map")
+	}
+	trusts, ok := summary["trusts"].([]ldapTrust)
+	if !ok || len(trusts) != 1 {
+		t.Fatalf("trusts = %#v", summary["trusts"])
+	}
+	if trusts[0].Partner != "external.local" || trusts[0].Direction != "bidirectional" ||
+		!strings.Contains(trusts[0].Attributes, "forest-transitive") {
+		t.Fatalf("unexpected trust: %+v", trusts[0])
+	}
+}
+
 func TestSummarizeLDAPExtractsFindings(t *testing.T) {
 	summary, ok := summarizeLDAP(ldapFixture, false).(map[string]any)
 	if !ok {

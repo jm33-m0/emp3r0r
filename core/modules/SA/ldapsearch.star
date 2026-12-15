@@ -196,13 +196,8 @@ def ldap_search(ldap_filter, ldap_attributes, results_count, scope_of_search, ho
         return
     print("[+] Successfully bound to LDAP server")
 
-    # Scope mapping
-    if scope_of_search == 1:
-        scope = 0
-    elif scope_of_search == 2:
-        scope = 1
-    else:
-        scope = 2  # SUBTREE default
+    # Scope mapping: 0=BASE, 1=ONELEVEL, 2=SUBTREE
+    scope = scope_of_search if scope_of_search in (0, 1, 2) else 2
 
     print("[*] Filter: " + ldap_filter)
 
@@ -369,7 +364,7 @@ def main(*args):
     f = args[0] if len(args) > 0 else "(objectclass=*)"
     a = args[1] if len(args) > 1 else ""
     c = int(args[2]) if len(args) > 2 else 0
-    s = int(args[3]) if len(args) > 3 else 3
+    s = int(args[3]) if len(args) > 3 else 2
     h = args[4] if len(args) > 4 else ""
     d = args[5] if len(args) > 5 else ""
     l = args[6] if len(args) > 6 else False

@@ -136,8 +136,11 @@ func (e ldapEntry) hasClass(name string) bool {
 }
 
 func looksLikeLDAP(out string) bool {
-	if strings.Contains(out, "--------------------") && strings.Contains(strings.ToLower(out), "objectclass:") {
-		return true
+	if strings.Contains(out, "--------------------") {
+		lower := strings.ToLower(out)
+		if strings.Contains(lower, "objectclass:") || strings.Contains(lower, "trustpartner:") {
+			return true
+		}
 	}
 	// A single entry without the separator still looks like LDAP when it has
 	// several attribute lines.
@@ -188,7 +191,7 @@ func summarizeLDAP(out string, truncated bool) any {
 		for name := range e.attrs {
 			attrs[name] = struct{}{}
 		}
-		if e.hasClass("trusteddomain") {
+		if e.hasClass("trusteddomain") || e.first("trustPartner") != "" {
 			trusts = append(trusts, ldapTrust{
 				DN:         e.first("distinguishedName"),
 				Partner:    e.first("trustPartner"),

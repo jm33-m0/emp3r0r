@@ -13,6 +13,10 @@ def read_uint32(addr, offset):
     d = win_read_mem(addr + offset, 4)
     return d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24)
 
+def write_ptr(addr, offset, val):
+    write_uint32(addr, offset, val & 0xFFFFFFFF)
+    write_uint32(addr, offset + 4, (val >> 32) & 0xFFFFFFFF)
+
 def read_ptr(addr, offset):
     d = win_read_mem(addr + offset, 8)
     return (
@@ -50,8 +54,37 @@ def utf16_ptr(s):
     write_byte(p, len(s) * 2 + 1, 0)
     return p
 
+def resolve_server(domain=None):
+    if not domain:
+        return 0
+    domain_ptr = utf16_ptr(domain)
+    info_ptr = win_alloc(8)
+    write_ptr(info_ptr, 0, 0)
+    res = win_call(
+        "netapi32.dll",
+        "DsGetDcNameW",
+        0,
+        domain_ptr,
+        0,
+        0,
+        0x40000010,  # DS_RETURN_DNS_NAME | DS_DIRECTORY_SERVICE_REQUIRED
+        info_ptr,
+    )
+    win_free(domain_ptr)
+    server = ""
+    if res["r1"] == 0:
+        info = read_ptr(info_ptr, 0)
+        if info != 0:
+            name = read_wstring(read_ptr(info, 0))
+            server = name[2:] if name[:2] == "\\\\" else name
+            win_call("netapi32.dll", "NetApiBufferFree", info)
+    win_free(info_ptr)
+    if server:
+        return utf16_ptr(server)
+    return utf16_ptr(domain)
+
 def list_domain_groups(domain=None):
-    domain_ptr = utf16_ptr(domain) if domain else 0
+    domain_ptr = resolve_server(domain)
     buf_ptr = win_alloc(8)
     read_ptr_mem = win_alloc(4)
     total_ptr_mem = win_alloc(4)
@@ -106,7 +139,7 @@ def list_group_users(group_name, domain=None):
         print("[-] Group name required")
         return "Fail"
 
-    domain_ptr = utf16_ptr(domain) if domain else 0
+    domain_ptr = resolve_server(domain)
     group_ptr = utf16_ptr(group_name)
     buf_ptr = win_alloc(8)
     read_ptr_mem = win_alloc(4)
