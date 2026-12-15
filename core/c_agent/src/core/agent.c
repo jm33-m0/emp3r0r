@@ -285,7 +285,7 @@ static void run_download(c2_agent_session *s, c2_memfile *mem,
   }
 
   if (memfs_dest) {
-    obuf_append_lit(out, "uploaded\n");
+    obuf_append_lit(out, "downloaded\n");
     return;
   }
   obuf_printf(out, "%s uploaded, sha256sum: %s\n", dest, got);
