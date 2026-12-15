@@ -584,6 +584,7 @@ BOF_HELLO_DIR = ../modules/hello_linux
 XFER_BOF_DIR = ../modules/file_transfer_bof
 SOCKS5_BOF_DIR = ../modules/socks5
 EXEC_BOF_DIR = ../modules/exec
+CIFS_BOF_DIR = ../modules/cifs
 ifneq ($(wildcard $(BOF_MODULE_DIR)/loader_linux.c),)
   BOF_TEST = $(BUILD)/test_bof $(BUILD)/test_elfload
   BOF_FUZZ = $(BUILD)/fuzz_bof
@@ -596,6 +597,9 @@ ifneq ($(wildcard $(SOCKS5_BOF_DIR)/socks5.c),)
 endif
 ifneq ($(wildcard $(EXEC_BOF_DIR)/exec.c),)
   EXEC_BOF_TEST = $(BUILD)/test_exec_bof
+endif
+ifneq ($(wildcard $(CIFS_BOF_DIR)/cifs_url.h),)
+  CIFS_URL_TEST = $(BUILD)/test_cifs_url
 endif
 
 # RV32 interpreter test: build the real rvvm_linux module and the guest
@@ -630,6 +634,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_fs_cmds $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
+      $(BUILD)/test_win_bof $(CIFS_URL_TEST) \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
       $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
@@ -647,6 +652,14 @@ $(BUILD)/test_pe_export: tests/test_pe_export.c tests/test.h \
                          src/platform/windows/pe_export.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
 		src/platform/windows/pe_export.c -o $@
+
+$(BUILD)/test_win_bof: tests/test_win_bof.c tests/test.h \
+                       src/platform/windows/bof.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/windows/bof.c -o $@
+
+$(BUILD)/test_cifs_url: tests/test_cifs_url.c tests/test.h \
+                        $(CIFS_BOF_DIR)/cifs_url.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
 
 $(BUILD)/test_strings: tests/test_strings.c src/freestanding/strings.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/strings.c -o $@

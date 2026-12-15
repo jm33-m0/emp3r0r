@@ -24,9 +24,10 @@
 
 #define C2_BOF_OUTPUT_MAX (64u * 1024u * 1024u)
 
-typedef int(__cdecl *load_and_run_fn)(char *buffer, uint32_t size,
-                                      int(__cdecl *callback)(char *, int));
-typedef const char *(__cdecl *last_error_fn)(void);
+typedef int(C2_HOST_CDECL *load_and_run_fn)(char *buffer, uint32_t size,
+                                            int(C2_HOST_CDECL *callback)(char *,
+                                                                         int));
+typedef const char *(C2_HOST_CDECL *last_error_fn)(void);
 
 typedef struct {
   const c2_bof_host *host;
@@ -138,7 +139,7 @@ static size_t g_output_cap;
 static int g_output_overflow;
 static int g_output_oom;
 
-static int __cdecl collect_output(char *data, int size) {
+static int C2_HOST_CDECL collect_output(char *data, int size) {
   if (data == NULL || size <= 0)
     return 0;
   size_t n = (size_t)size;
@@ -269,18 +270,20 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
     return C2_ERR_UNSUPPORTED;
   }
 
+  host_set_bridge_fn set_host =
+      (host_set_bridge_fn)c2_module_sym(mod, "SetHostBridge");
   win_bof_host_ctx bridge_ctx = {host};
-  if (host != NULL) {
-    host_set_bridge_fn set_host =
-        (host_set_bridge_fn)c2_module_sym(mod, "SetHostBridge");
-    if (set_host != NULL)
+  if (set_host != NULL) {
+    if (host != NULL)
       set_host(&bridge_ctx, win_host_read, win_host_write, win_host_upload,
                win_host_sha256, win_host_relay, win_host_list,
                win_host_release);
+    else
+      set_host(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   }
 
-  /* Both exports are resolved; hide the on-disk image metadata before the
-   * loader runs. Its code and data are unaffected. */
+  /* Exports are resolved; hide the on-disk image metadata before the loader
+   * runs. Its code and data are unaffected. */
   c2_module_hide(mod);
 
   g_output_len = 0;
@@ -295,6 +298,9 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
     if (message != NULL && message[0] != '\0')
       snprintf(error, sizeof(error), "%s", message);
   }
+  /* Drop the stack-local bridge_ctx pointer before releasing the loader. */
+  if (set_host != NULL)
+    set_host(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   c2_module_free(mod);
   free(buf);
 
@@ -314,7 +320,7 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
 
   if (rc != 0) {
     free(copy);
-    char msg[160];
+    char msg[sizeof(error) + 32];
     snprintf(msg, sizeof(msg), "BOF loader rc=%d: %s", rc,
              error[0] != '\0' ? error : "no error text");
     g_output_len = 0;

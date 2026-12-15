@@ -20,6 +20,8 @@
 #include <wchar.h>
 #include <windows.h>
 
+#include "cifs_url.h"
+
 #define CIFS_CALLBACK_OUTPUT 0x0
 #define CIFS_CALLBACK_ERROR 0x0d
 
@@ -560,61 +562,12 @@ static __attribute__((noinline)) int cifs_http_get(const char *url,
                                                    int err_cap) {
   *out = NULL;
   *out_len = 0;
-  int secure = 0;
-  const char *p = NULL;
-  if (strncmp(url, "http://", 7) == 0)
-    p = url + 7;
-  else if (strncmp(url, "https://", 8) == 0) {
-    secure = 1;
-    p = url + 8;
-  } else {
-    snprintf(err, (size_t)err_cap, "not an http(s) URL");
+  cifs_http_url parsed_url;
+  if (cifs_parse_http_url(url, &parsed_url, err, err_cap) != 0)
     return -1;
-  }
-  const char *slash = strchr(p, '/');
-  const char *host_end = slash != NULL ? slash : p + strlen(p);
-  const char *colon = NULL;
-  for (const char *q = p; q < host_end; q++) {
-    if (*q == ':') {
-      colon = q;
-      break;
-    }
-  }
-  size_t host_len =
-      colon != NULL ? (size_t)(colon - p) : (size_t)(host_end - p);
-  if (host_len == 0 || host_len > 1024) {
-    snprintf(err, (size_t)err_cap, "invalid URL host");
-    return -1;
-  }
-  char host[1025];
-  memcpy(host, p, host_len);
-  host[host_len] = '\0';
-  INTERNET_PORT port = secure ? 443 : 80;
-  if (colon != NULL) {
-    const char *ps = colon + 1;
-    size_t plen = strlen(ps);
-    long parsed = 0;
-    if (plen == 0 || plen > 5) {
-      snprintf(err, (size_t)err_cap, "invalid URL port");
-      return -1;
-    }
-    for (size_t i = 0; i < plen; i++) {
-      if (ps[i] < '0' || ps[i] > '9') {
-        snprintf(err, (size_t)err_cap, "invalid URL port");
-        return -1;
-      }
-      parsed = parsed * 10 + (ps[i] - '0');
-    }
-    if (parsed < 1 || parsed > 65535) {
-      snprintf(err, (size_t)err_cap, "invalid URL port");
-      return -1;
-    }
-    port = (INTERNET_PORT)parsed;
-  }
-  const char *path = slash != NULL ? slash : "/";
 
-  wchar_t *whost = cifs_wide(host);
-  wchar_t *wpath = cifs_wide(path);
+  wchar_t *whost = cifs_wide(parsed_url.host);
+  wchar_t *wpath = cifs_wide(parsed_url.path);
   if (whost == NULL || wpath == NULL) {
     snprintf(err, (size_t)err_cap, "cannot encode URL");
     free(whost);
@@ -635,14 +588,16 @@ static __attribute__((noinline)) int cifs_http_get(const char *url,
     goto done;
   }
   WINHTTP$WinHttpSetTimeouts(session, 10000, 10000, 10000, 30000);
-  connect = WINHTTP$WinHttpConnect(session, whost, port, 0);
+  connect =
+      WINHTTP$WinHttpConnect(session, whost, (INTERNET_PORT)parsed_url.port, 0);
   if (connect == NULL) {
     snprintf(err, (size_t)err_cap, "WinHttpConnect failed: %lu",
              (unsigned long)KERNEL32$GetLastError());
     goto done;
   }
-  request = WINHTTP$WinHttpOpenRequest(connect, L"GET", wpath, NULL, NULL, NULL,
-                                       secure ? CIFS_WINHTTP_FLAG_SECURE : 0);
+  request = WINHTTP$WinHttpOpenRequest(
+      connect, L"GET", wpath, NULL, NULL, NULL,
+      parsed_url.secure ? CIFS_WINHTTP_FLAG_SECURE : 0);
   if (request == NULL) {
     snprintf(err, (size_t)err_cap, "WinHttpOpenRequest failed: %lu",
              (unsigned long)KERNEL32$GetLastError());

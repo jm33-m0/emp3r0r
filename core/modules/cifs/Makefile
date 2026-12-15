@@ -20,11 +20,11 @@ WINDOWS_OBJS = $(foreach c,$(COMMANDS),cifs_$(c)_windows_amd64.o \
 
 all: $(WINDOWS_OBJS)
 
-cifs_%_windows_amd64.o: %.c cifs_bof.h
+cifs_%_windows_amd64.o: %.c cifs_bof.h cifs_url.h
 	$(BOF_CC) -target $(WINDOWS_AMD64) $(CFLAGS) -o $@ $<
 	objcopy --strip-debug $@
 
-cifs_%_windows_386.o: %.c cifs_bof.h
+cifs_%_windows_386.o: %.c cifs_bof.h cifs_url.h
 	$(BOF_CC) -target $(WINDOWS_386) $(CFLAGS) -o $@ $<
 	objcopy --strip-debug $@
 
