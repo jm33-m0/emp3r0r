@@ -67,13 +67,16 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "[!] select module: %v\n", err)
 			return 1
 		}
+		// bofrunner always executes a COFF payload, so use the C variant when
+		// the manifest also ships a Starlark implementation.
+		moduleConfig = moduleConfig.ForAgent("c")
 	} else if argsArg == "" && bofArg != "" {
 		// No typed -args: borrow the manifest shipped next to the BOF when
 		// one exists, so --<param> flags work without an explicit -config.
 		if path, err := modconfig.FindConfigFile(bofArg); err == nil {
 			if configs, rerr := modconfig.ReadConfigs(path); rerr == nil {
 				if selected, serr := modconfig.SelectModule(configs, moduleName, filepath.Base(bofArg)); serr == nil {
-					configPath, moduleConfig = path, selected
+					configPath, moduleConfig = path, selected.ForAgent("c")
 				}
 			}
 		}

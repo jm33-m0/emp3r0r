@@ -13,6 +13,10 @@ BOF_CC = zig cc
 BOF_ZIG_TARGET ?= x86_64-linux-gnu.2.17
 CFLAGS = -O2 -fPIC -c -fno-stack-protector -fno-sanitize=all \
          -fvisibility=hidden
+WIN_CFLAGS = -O2 -c -fno-stack-protector -fno-sanitize=all \
+             -mno-stack-arg-probe -fno-stack-check \
+             -fno-asynchronous-unwind-tables -fno-unwind-tables \
+             -fvisibility=hidden
 
 RV_CC = zig cc
 RV_TARGET ?= riscv32-linux-musl
@@ -24,12 +28,13 @@ RV_CFLAGS = -target $(RV_TARGET) -mcpu=generic_rv32 -O2 -g0 -fno-pic \
 SOURCE = socks5.c
 TARGET = socks5.o
 RV_TARGET_OBJ = socks5.rv.o
+WINDOWS_OBJS = socks5_windows_amd64.o socks5_windows_386.o
 
 # A failed objcopy (for example a wrong architecture) must not leave a partial
 # object behind for the next run to package.
 .DELETE_ON_ERROR:
 
-all: $(TARGET) $(RV_TARGET_OBJ)
+all: $(TARGET) $(RV_TARGET_OBJ) $(WINDOWS_OBJS)
 
 $(TARGET): $(SOURCE)
 	$(BOF_CC) -target $(BOF_ZIG_TARGET) $(CFLAGS) -o $@ $<
@@ -38,5 +43,13 @@ $(TARGET): $(SOURCE)
 $(RV_TARGET_OBJ): $(SOURCE)
 	$(RV_CC) $(RV_CFLAGS) -c -o $@ $<
 
+socks5_windows_amd64.o: socks5_windows.c
+	$(BOF_CC) -target x86_64-windows-gnu $(WIN_CFLAGS) -o $@ $<
+	objcopy --strip-debug $@
+
+socks5_windows_386.o: socks5_windows.c
+	$(BOF_CC) -target x86-windows-gnu $(WIN_CFLAGS) -o $@ $<
+	objcopy --strip-debug $@
+
 clean:
-	rm -f $(TARGET) $(RV_TARGET_OBJ)
+	rm -f $(TARGET) $(RV_TARGET_OBJ) $(WINDOWS_OBJS)

@@ -66,25 +66,29 @@ func ReadConfigs(file string) (configs []*def.ModuleConfig, err error) {
 	}
 
 	type agentConfigJSON struct {
-		Exec  string   `json:"exec"`
-		Files []string `json:"files"`
-		Type  string   `json:"type"`
+		Exec         string   `json:"exec"`
+		Files        []string `json:"files"`
+		Type         string   `json:"type"`
+		CoffExport   string   `json:"coff_export"`
+		DllEntry     string   `json:"dll_entry"`
+		DllFileParam string   `json:"dll_file_param"`
 	}
 
 	type moduleConfigJSON struct {
-		Name         string          `json:"name"`
-		Build        string          `json:"build"`
-		Author       string          `json:"author"`
-		Date         string          `json:"date"`
-		Comment      string          `json:"comment"`
-		IsLocal      bool            `json:"is_local"`
-		Platform     string          `json:"platform"`
-		Detection    bool            `json:"detection"`
-		Path         string          `json:"path"`
-		AgentConfig  agentConfigJSON `json:"agent_config"`
-		Parameters   []optionJSON    `json:"parameters"`
-		Invocation   invocationJSON  `json:"invocation"`
-		Dependencies []string        `json:"dependencies"`
+		Name         string                     `json:"name"`
+		Build        string                     `json:"build"`
+		Author       string                     `json:"author"`
+		Date         string                     `json:"date"`
+		Comment      string                     `json:"comment"`
+		IsLocal      bool                       `json:"is_local"`
+		Platform     string                     `json:"platform"`
+		Detection    bool                       `json:"detection"`
+		Path         string                     `json:"path"`
+		AgentConfig  agentConfigJSON            `json:"agent_config"`
+		AgentConfigs map[string]agentConfigJSON `json:"agent_configs"`
+		Parameters   []optionJSON               `json:"parameters"`
+		Invocation   invocationJSON             `json:"invocation"`
+		Dependencies []string                   `json:"dependencies"`
 		// ModuleFilesMemFS uploads and caches all companion files in
 		// encrypted memfs so multi-file starlark modules can read them via
 		// read_file("memfs:///...").
@@ -266,6 +270,77 @@ func ReadConfigs(file string) (configs []*def.ModuleConfig, err error) {
 				})
 			}
 			config.Invocation.Coff = &coff
+		}
+
+		// Implementation-specific payloads. A module may ship a Starlark
+		// implementation for Go agents and a BOF implementation for C agents
+		// under the same name; the dispatcher selects one by AgentImpl.
+		if len(raw.AgentConfigs) > 0 {
+			config.AgentVariants = make(map[string]def.AgentModuleVariant, len(raw.AgentConfigs))
+			seenImpl := make(map[string]bool, len(raw.AgentConfigs))
+			for impl, vac := range raw.AgentConfigs {
+				key := strings.ToLower(strings.TrimSpace(impl))
+				if seenImpl[key] {
+					return nil, fmt.Errorf("module %q: duplicate agent_configs entry %q", config.Name, key)
+				}
+				seenImpl[key] = true
+				if key != "go" && key != "c" {
+					return nil, fmt.Errorf("module %q: unsupported agent_configs key %q (supported: go, c)", config.Name, impl)
+				}
+				if !config.IsLocal {
+					switch strings.ToLower(strings.TrimSpace(vac.Type)) {
+					case "coff", "starlark", "dll", "so":
+					default:
+						return nil, fmt.Errorf("module %q: agent_configs[%s] has unsupported type %q (supported: coff, starlark, dll, so)", config.Name, key, vac.Type)
+					}
+				}
+				variant := def.AgentModuleVariant{
+					AgentConfig: def.AgentModuleConfig{
+						Exec:  vac.Exec,
+						Files: vac.Files,
+						Type:  vac.Type,
+					},
+				}
+				vIsCOFF := strings.EqualFold(vac.Type, "coff")
+				vIsDLL := strings.EqualFold(vac.Type, "dll")
+				variant.DllEntry = vac.DllEntry
+				variant.DllFileParam = vac.DllFileParam
+				if vIsDLL {
+					if variant.DllEntry == "" {
+						variant.DllEntry = raw.Invocation.DllEntry
+					}
+					if variant.DllEntry == "" {
+						variant.DllEntry = "go"
+					}
+					if variant.DllFileParam == "" {
+						variant.DllFileParam = raw.Invocation.DllFileParam
+					}
+					if variant.DllFileParam == "" {
+						variant.DllFileParam = "file"
+					}
+				}
+				vExport := vac.CoffExport
+				if vExport == "" {
+					vExport = raw.Invocation.CoffExport
+				}
+				if vIsDLL {
+					vExport = variant.DllEntry
+				}
+				if (vIsCOFF || vIsDLL) && vExport != "" {
+					vcoff := def.CoffInvocation{Export: vExport}
+					for _, p := range raw.Parameters {
+						if p.Name == "" {
+							continue
+						}
+						if vIsDLL && variant.DllFileParam != "" && p.Name == variant.DllFileParam {
+							continue
+						}
+						vcoff.Args = append(vcoff.Args, def.CoffArgSpec{Param: p.Name})
+					}
+					variant.Coff = &vcoff
+				}
+				config.AgentVariants[key] = variant
+			}
 		}
 
 		// BOF modules map their loader as an in-memory dependency: the
@@ -693,7 +768,11 @@ func SelectModule(configs []*def.ModuleConfig, name, payloadName string) (*def.M
 			if config == nil {
 				continue
 			}
-			for _, file := range config.AgentConfig.Files {
+			files := append([]string(nil), config.AgentConfig.Files...)
+			for _, variant := range config.AgentVariants {
+				files = append(files, variant.AgentConfig.Files...)
+			}
+			for _, file := range files {
 				if strings.EqualFold(filepath.Base(file), base) {
 					matches = append(matches, config)
 					break

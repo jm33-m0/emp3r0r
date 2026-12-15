@@ -93,9 +93,26 @@ func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 	}
 }
 
-// cAgentSourceDir is the on-demand C agent source shipped with the operator kit
-// (core/build.py copies core/c_agent to <prefix>/lib/emp3r0r/c_agent).
+// cAgentSourceDir resolves the editable C agent source tree. The workspace copy
+// wins so local edits affect the next build; the read-only installed copy is the
+// fallback.
 func cAgentSourceDir() string {
+	candidates := []string{
+		filepath.Join(live.EmpWorkSpace, "c_agent"),
+		filepath.Join(live.EmpDataDir, "c_agent"),
+	}
+	for _, dir := range candidates {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, "Makefile")); err == nil && info.Mode().IsRegular() {
+			if info, err := os.Stat(filepath.Join(dir, "src")); err == nil && info.IsDir() {
+				if info, err := os.Stat(filepath.Join(dir, "include")); err == nil && info.IsDir() {
+					return dir
+				}
+			}
+		}
+	}
 	return filepath.Join(live.EmpDataDir, "c_agent")
 }
 

@@ -99,10 +99,11 @@ func ValidateModuleTarget(target *def.Emp3r0rAgent, mod *def.ModuleConfig) error
 	if target == nil || mod == nil || !strings.EqualFold(target.AgentImpl, "c") {
 		return nil
 	}
-	if strings.EqualFold(strings.TrimSpace(mod.AgentConfig.Type), "coff") {
+	effective := mod.ForAgent(target.AgentImpl)
+	if strings.EqualFold(strings.TrimSpace(effective.AgentConfig.Type), "coff") {
 		return nil
 	}
-	return fmt.Errorf("module %q uses type %q; C agents only run coff BOF modules", mod.Name, mod.AgentConfig.Type)
+	return fmt.Errorf("module %q uses type %q; C agents only run coff BOF modules", effective.Name, effective.AgentConfig.Type)
 }
 
 // dispatchModuleJob is DispatchModule with a caller-chosen job name and the
@@ -121,6 +122,7 @@ func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, fla
 	if mod.IsLocal {
 		return "", fmt.Errorf("module %q runs on the C2 and has no target output", moduleName)
 	}
+	mod = mod.ForAgent(target.AgentImpl)
 	if err := ValidateModuleTarget(target, mod); err != nil {
 		return "", err
 	}

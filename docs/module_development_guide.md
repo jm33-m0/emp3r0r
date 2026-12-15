@@ -199,7 +199,8 @@ A manifest is a single module object or an array of module objects.
 | `dependencies`       | no                    | Other modules whose DLL/SO payloads must be hosted for the target architecture before dispatch (see §8). Windows `coff` modules get `coffloader` added automatically.                                                          |
 | `module_files_memfs` | no                    | `starlark` only: upload every file in `agent_config.files` except the entry script to encrypted memfs and expose the paths to the script as `module_files`.                                                                    |
 | `parameters`         | no                    | Command options (see below).                                                                                                                                                                                                   |
-| `agent_config`       | agent modules         | Payload configuration.                                                                                                                                                                                                         |
+| `agent_config`       | agent modules         | Default payload configuration.                                                                                                                                                                                                 |
+| `agent_configs`      | no                    | Per-agent-implementation payload overrides keyed by `go` or `c`; a missing key falls back to `agent_config`.                                                                                                                    |
 | `invocation`         | no                    | How parameters become argv / BOF / DLL calls.                                                                                                                                                                                  |
 
 ### `agent_config`
@@ -209,6 +210,22 @@ A manifest is a single module object or an array of module objects.
 | `type`  | `coff`, `starlark`, `dll`, `rv`, or `so`. A manifest with any other type (or an empty type on a non-local module) is rejected at load time.                                                                                                                |
 | `files` | Payload files, relative to the module directory. For `starlark`, `files[0]` is the entry script. For `coff`/`dll`/`so`, list per-architecture variants (`.x64.o`/`.x86.o`, `x64.dll`/`x86.dll`, `libbpf.so`); the C2 selects by the agent's architecture. A BOF recompiled with `--riscv` is architecture-independent; the module build emits `.rv.o`, which the C2 links with RV32 musl into `.rv`, and `riscv_libraries` lists RV32 static libraries linked into it. |
 | `exec`  | Only meaningful for built-in Go modules, which use `"built-in"`. Custom modules may omit it; the entry is `files[0]`.                                                                                                                                     |
+
+### `agent_configs`
+
+`agent_configs` optionally maps an agent implementation (`go` or `c`) to its own payload. The dispatcher resolves the active target's `AgentImpl` before validation, invocation packing, dependency hosting, and file selection, so one module name can expose a Starlark implementation to Go agents and a BOF implementation to C agents. A target implementation with no matching entry falls back to `agent_config`, and an empty `AgentImpl` is treated as `go` for older Go agents. Each variant accepts `type`, `exec`, `files`, and optional `coff_export`, `dll_entry`, and `dll_file_param`; the module's shared `parameters` and `invocation.argv` remain common to both implementations.
+
+```json
+{
+  "name": "cifs_upload",
+  "agent_config": {"type": "starlark", "exec": "cifs.star", "files": ["cifs.star"]},
+  "agent_configs": {
+    "go": {"type": "starlark", "exec": "cifs.star", "files": ["cifs.star"]},
+    "c": {"type": "coff", "files": ["cifs_upload_windows_amd64.o", "cifs_upload_windows_386.o"]}
+  },
+  "invocation": {"argv": [{"literal": "upload"}], "coff_export": "go"}
+}
+```
 
 ### Help and examples
 

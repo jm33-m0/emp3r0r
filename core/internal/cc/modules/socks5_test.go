@@ -101,3 +101,73 @@ func TestHostSocks5RelayForGoAgent(t *testing.T) {
 		}
 	}
 }
+
+// TestHostSocks5RelayForWindowsCAgent covers the Windows BOF path: a Windows
+// C agent fetches socks5.<arch>.gz and the COFFLoader DLL by stable name.
+func TestHostSocks5RelayForWindowsCAgent(t *testing.T) {
+	stubRemoteDownloads(t)
+	origRoot := paths.WWWRoot
+	paths.WWWRoot = t.TempDir()
+	t.Cleanup(func() {
+		paths.WWWRoot = origRoot
+		for _, name := range []string{"socks5.amd64.gz", "coffloader.amd64.gz"} {
+			network.WWWDownloads.Delete(network.LocalWWWDownloadKey(name))
+		}
+	})
+	for _, name := range []string{ModSocks5, "coffloader"} {
+		name := name
+		orig, had := def.GetModule(name)
+		t.Cleanup(func() {
+			if had {
+				def.Modules.Store(name, orig)
+			} else {
+				def.Modules.Delete(name)
+			}
+		})
+	}
+	socksDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(socksDir, "socks5_windows_amd64.o"), []byte("win-socks5"), 0o600); err != nil {
+		t.Fatalf("write relay: %v", err)
+	}
+	def.Modules.Store(ModSocks5, &def.ModuleConfig{
+		Name:        ModSocks5,
+		Platform:    "Linux",
+		Path:        socksDir,
+		AgentConfig: def.AgentModuleConfig{Type: "coff", Files: []string{"socks5.o"}},
+	})
+	depDir := t.TempDir()
+	for _, f := range []string{"COFFLoader.x64.dll", "COFFLoader.x86.dll"} {
+		if err := os.WriteFile(filepath.Join(depDir, f), []byte(f), 0o600); err != nil {
+			t.Fatalf("write loader: %v", err)
+		}
+	}
+	def.Modules.Store("coffloader", &def.ModuleConfig{
+		Name:        "coffloader",
+		Platform:    "Windows",
+		Path:        depDir,
+		AgentConfig: def.AgentModuleConfig{Type: "dll", Files: []string{"COFFLoader.x64.dll", "COFFLoader.x86.dll"}},
+	})
+
+	agent := &def.Emp3r0rAgent{
+		UUID: "44444444-4444-4444-8444-444444444444", Tag: "socks5-c-win",
+		GOOS: "windows", GOArch: "amd64", AgentImpl: "c",
+	}
+	if !CanRunSocks5BOF(agent) {
+		t.Fatal("CanRunSocks5BOF rejected a Windows C agent")
+	}
+	if err := HostSocks5Relay(agent); err != nil {
+		t.Fatalf("HostSocks5Relay: %v", err)
+	}
+	for _, name := range []string{"socks5.amd64.gz", "coffloader.amd64.gz"} {
+		val, ok := network.WWWDownloads.Load(network.LocalWWWDownloadKey(name))
+		if !ok {
+			t.Fatalf("%s was not registered for the Windows agent", name)
+		}
+		if got := val.(*network.WWWDownload).AgentUUID; got != agent.UUID {
+			t.Fatalf("%s is registered for %q, want %q", name, got, agent.UUID)
+		}
+		if _, err := os.Stat(filepath.Join(paths.WWWRoot, name)); err != nil {
+			t.Fatalf("%s was not written to the WWW root: %v", name, err)
+		}
+	}
+}

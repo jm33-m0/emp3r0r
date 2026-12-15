@@ -5,10 +5,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-target=socks5.o
 if [[ "${EMP3R0R_BOF_ARCH:-}" == "riscv32" ]]; then
-	target=socks5.rv.o
+	make clean
+	exec make socks5.rv.o
 fi
 
 make clean
-exec make "$target"
+exec make socks5.o socks5_windows_amd64.o socks5_windows_386.o

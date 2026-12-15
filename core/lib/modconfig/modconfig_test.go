@@ -448,3 +448,76 @@ func TestReadConfigsInternalParameterIsNeverRequired(t *testing.T) {
 		t.Error("operator-facing parameter lost its required flag")
 	}
 }
+
+func TestReadConfigsSelectsAgentVariant(t *testing.T) {
+	path := writeConfig(t, `{
+		"name": "dual_payload",
+		"platform": "Windows",
+		"agent_config": {"type": "starlark", "exec": "run.star", "files": ["run.star"]},
+		"agent_configs": {
+			"go": {"type": "starlark", "exec": "run.star", "files": ["run.star"]},
+			"c": {"type": "coff", "files": ["probe.x64.o", "probe.x86.o"]}
+		},
+		"parameters": [
+			{"name": "value", "description": "value", "type": "cstr", "default": "v"}
+		],
+		"invocation": {"coff_export": "go"}
+	}`)
+	configs, err := ReadConfigs(path)
+	if err != nil {
+		t.Fatalf("ReadConfigs: %v", err)
+	}
+	cfg := configs[0]
+
+	goView := cfg.ForAgent("go")
+	if goView.AgentConfig.Type != "starlark" || len(goView.AgentConfig.Files) != 1 || goView.AgentConfig.Files[0] != "run.star" {
+		t.Fatalf("go variant = %+v", goView.AgentConfig)
+	}
+	if goView.Invocation.Coff != nil {
+		t.Fatalf("go starlark variant unexpectedly has COFF invocation: %+v", goView.Invocation.Coff)
+	}
+	for _, dep := range goView.Dependencies {
+		if dep == "coffloader" {
+			t.Fatalf("go starlark variant depends on coffloader: %v", goView.Dependencies)
+		}
+	}
+	goInv, err := ResolveInvocation(goView, map[string]string{"value": "x"})
+	if err != nil {
+		t.Fatalf("resolve go variant: %v", err)
+	}
+	if len(goInv.Argv) != 1 || goInv.Argv[0] != "x" || goInv.Coff != nil {
+		t.Fatalf("go invocation = %+v", goInv)
+	}
+
+	cView := cfg.ForAgent("c")
+	if cView.AgentConfig.Type != "coff" || len(cView.AgentConfig.Files) != 2 || cView.AgentConfig.Files[0] != "probe.x64.o" {
+		t.Fatalf("c variant = %+v", cView.AgentConfig)
+	}
+	if cView.Invocation.Coff == nil || cView.Invocation.Coff.Export != "go" || len(cView.Invocation.Coff.Args) != 1 {
+		t.Fatalf("c COFF invocation = %+v", cView.Invocation.Coff)
+	}
+	foundLoader := false
+	for _, dep := range cView.Dependencies {
+		if dep == "coffloader" {
+			foundLoader = true
+		}
+	}
+	if !foundLoader {
+		t.Fatalf("c coff variant dependencies = %v, want coffloader", cView.Dependencies)
+	}
+	cInv, err := ResolveInvocation(cView, map[string]string{"value": "x"})
+	if err != nil {
+		t.Fatalf("resolve c variant: %v", err)
+	}
+	if cInv.Coff == nil || len(cInv.Coff.Args) != 1 || cInv.Coff.Args[0].WireType != "z" || cInv.Coff.Args[0].Value != "x" {
+		t.Fatalf("c invocation = %+v", cInv)
+	}
+
+	// Selection returns a view; the registered manifest stays intact.
+	if cfg.AgentConfig.Type != "starlark" || len(cfg.Dependencies) != 0 {
+		t.Fatalf("selection mutated the original module: %+v", cfg)
+	}
+	if unknown := cfg.ForAgent("other"); unknown.AgentConfig.Type != "starlark" {
+		t.Fatalf("unknown impl fell back to %q, want base starlark", unknown.AgentConfig.Type)
+	}
+}

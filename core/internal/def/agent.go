@@ -169,5 +169,6 @@ func (a *Emp3r0rAgent) CheckinFields() map[uint64]any {
 	if a.OfflineGrace != 0 {
 		fields[44] = a.OfflineGrace
 	}
+	putStr(45, a.AgentImpl)
 	return fields
 }

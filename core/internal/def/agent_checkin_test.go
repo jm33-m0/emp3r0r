@@ -19,6 +19,7 @@ func TestCheckinFieldsOmitServerState(t *testing.T) {
 		P2PRelayPort: "1234",
 		GOArch:       "amd64",
 		P2PTransport: "direct",
+		AgentImpl:    "go",
 	}
 	fields := agent.CheckinFields()
 
@@ -27,7 +28,7 @@ func TestCheckinFieldsOmitServerState(t *testing.T) {
 			t.Errorf("check-in body still carries retired key %d", retired)
 		}
 	}
-	for _, wanted := range []uint64{2, 3, 29, 37, 38, 41, 42} {
+	for _, wanted := range []uint64{2, 3, 29, 37, 38, 41, 42, 45} {
 		if _, ok := fields[wanted]; !ok {
 			t.Errorf("check-in body is missing key %d", wanted)
 		}

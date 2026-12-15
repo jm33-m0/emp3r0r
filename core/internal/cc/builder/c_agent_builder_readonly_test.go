@@ -12,6 +12,25 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
+func TestCAgentSourceDirPrefersWorkspace(t *testing.T) {
+	oldWS, oldData := live.EmpWorkSpace, live.EmpDataDir
+	live.EmpWorkSpace, live.EmpDataDir = t.TempDir(), t.TempDir()
+	t.Cleanup(func() { live.EmpWorkSpace, live.EmpDataDir = oldWS, oldData })
+	dir := filepath.Join(live.EmpWorkSpace, "c_agent")
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "include"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := cAgentSourceDir(); got != dir {
+		t.Fatalf("source dir = %q, want %q", got, dir)
+	}
+}
+
 // TestGenerateCAgentReadOnlySource pins that the on-demand build works when the
 // installed source tree is read-only (e.g. under /usr): the builder must stage
 // a writable copy instead of writing into the install prefix.

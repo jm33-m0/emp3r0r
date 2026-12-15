@@ -82,6 +82,10 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 		return ""
 	}
 
+	// Select the payload prepared for this agent implementation: a module may
+	// ship a Starlark version for Go agents and a COFF/BOF version for C agents.
+	config = config.ForAgent(ctx.Target.AgentImpl)
+
 	// where to download the module, can be from C2 or peer agents
 	peerIP := getPeerIP(ctx.Flags)
 

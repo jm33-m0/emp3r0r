@@ -182,20 +182,88 @@ type AgentModuleConfig struct {
 	Type  string   `cbor:"3,keyasint"` // "coff", "starlark", "dll", or "go" (built-in)
 }
 
+// AgentModuleVariant is one implementation-specific payload for a module.
+// AgentVariants keys are AgentImpl values ("go", "c"); a module without a
+// matching variant falls back to AgentConfig. Coff and the DLL fields are
+// derived from the manifest at load time so selecting a variant is a plain
+// map lookup at dispatch time.
+type AgentModuleVariant struct {
+	AgentConfig  AgentModuleConfig `cbor:"1,keyasint"`
+	Coff         *CoffInvocation   `cbor:"2,keyasint,omitempty"`
+	DllEntry     string            `cbor:"3,keyasint,omitempty"`
+	DllFileParam string            `cbor:"4,keyasint,omitempty"`
+}
+
+// ForAgent returns the module view for the target agent implementation. When
+// the manifest provides a variant for impl it is returned as a shallow copy
+// with its payload, invocation and loader dependency selected; otherwise the
+// module itself is returned unchanged.
+func (m *ModuleConfig) ForAgent(impl string) *ModuleConfig {
+	if m == nil || len(m.AgentVariants) == 0 {
+		return m
+	}
+	key := strings.ToLower(strings.TrimSpace(impl))
+	if key == "" {
+		key = "go"
+	}
+	variant, ok := m.AgentVariants[key]
+	if !ok {
+		return m
+	}
+	cp := *m
+	cp.AgentConfig = variant.AgentConfig
+	cp.Invocation = m.Invocation
+	cp.Invocation.Coff = variant.Coff
+	if variant.DllEntry != "" {
+		cp.Invocation.DllEntry = variant.DllEntry
+	}
+	if variant.DllFileParam != "" {
+		cp.Invocation.DllFileParam = variant.DllFileParam
+	}
+	deps := append([]string(nil), m.Dependencies...)
+	if strings.EqualFold(variant.AgentConfig.Type, "coff") {
+		loader := ""
+		switch {
+		case IsWindowsPlatform(cp.Platform):
+			loader = "coffloader"
+		case IsLinuxPlatform(cp.Platform):
+			loader = "coffloader_linux"
+		}
+		if loader != "" {
+			found := false
+			for _, dep := range deps {
+				if strings.EqualFold(dep, loader) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				deps = append(deps, loader)
+			}
+		}
+	}
+	cp.Dependencies = deps
+	return &cp
+}
+
 // ModuleConfig stores the complete module config data
 type ModuleConfig struct {
-	Name         string            `cbor:"1,keyasint"`  // Display name
-	Build        string            `cbor:"2,keyasint"`  // C2 build command
-	Author       string            `cbor:"3,keyasint"`  // Author
-	Date         string            `cbor:"4,keyasint"`  // Module date
-	Comment      string            `cbor:"5,keyasint"`  // One-line description
-	IsLocal      bool              `cbor:"6,keyasint"`  // C2-only module; Build names its command
-	Platform     string            `cbor:"7,keyasint"`  // Target OS: linux, windows, or generic
-	Path         string            `cbor:"8,keyasint"`  // Module directory
-	Options      ModOptions        `cbor:"10,keyasint"` // Console flags
-	AgentConfig  AgentModuleConfig `cbor:"11,keyasint"` // Configuration for agent side
-	Invocation   InvocationSpec    `cbor:"12,keyasint"` // how to turn options into argv/BOF/DLL arguments
-	Dependencies []string          `cbor:"13,keyasint"` // module names that must be loaded before this one (e.g. "coffloader")
+	Name        string            `cbor:"1,keyasint"`  // Display name
+	Build       string            `cbor:"2,keyasint"`  // C2 build command
+	Author      string            `cbor:"3,keyasint"`  // Author
+	Date        string            `cbor:"4,keyasint"`  // Module date
+	Comment     string            `cbor:"5,keyasint"`  // One-line description
+	IsLocal     bool              `cbor:"6,keyasint"`  // C2-only module; Build names its command
+	Platform    string            `cbor:"7,keyasint"`  // Target OS: linux, windows, or generic
+	Path        string            `cbor:"8,keyasint"`  // Module directory
+	Options     ModOptions        `cbor:"10,keyasint"` // Console flags
+	AgentConfig AgentModuleConfig `cbor:"11,keyasint"` // Configuration for agent side
+	// AgentVariants overrides AgentConfig per agent implementation ("go", "c").
+	// When a module ships both a Starlark and a BOF payload, Go agents get the
+	// Starlark variant and C agents get the COFF variant.
+	AgentVariants map[string]AgentModuleVariant `cbor:"29,keyasint,omitempty"`
+	Invocation    InvocationSpec                `cbor:"12,keyasint"` // how to turn options into argv/BOF/DLL arguments
+	Dependencies  []string                      `cbor:"13,keyasint"` // module names that must be loaded before this one (e.g. "coffloader")
 
 	// ModuleFilesMemFS uploads and caches every module file in encrypted
 	// memfs (memfs:///) so multi-file starlark modules can read their companion
@@ -522,7 +590,7 @@ func InjectTokenOption(mod *ModuleConfig) {
 		return
 	}
 
-	if !tokenContextType(mod.AgentConfig.Type) {
+	if !moduleHasAgentType(mod, tokenContextType) {
 		return
 	}
 
@@ -565,7 +633,9 @@ func tokenContextType(t string) bool {
 // set, the C2 recompiles the BOF for RV32 and runs it in the interpreter
 // dependency instead of the native loader. Module-declared options always win.
 func InjectRiscvOption(mod *ModuleConfig) {
-	if mod == nil || mod.IsLocal || !strings.EqualFold(mod.AgentConfig.Type, "coff") {
+	if mod == nil || mod.IsLocal || !moduleHasAgentType(mod, func(t string) bool {
+		return strings.EqualFold(strings.TrimSpace(t), "coff")
+	}) {
 		return
 	}
 	if mod.Options == nil {
@@ -581,6 +651,23 @@ func InjectRiscvOption(mod *ModuleConfig) {
 		Type: "bool",
 	}
 	markOptionInjected(mod.Name, "riscv")
+}
+
+// moduleHasAgentType reports whether the default payload or any
+// implementation-specific variant matches pred.
+func moduleHasAgentType(mod *ModuleConfig, pred func(string) bool) bool {
+	if mod == nil || pred == nil {
+		return false
+	}
+	if pred(mod.AgentConfig.Type) {
+		return true
+	}
+	for _, variant := range mod.AgentVariants {
+		if pred(variant.AgentConfig.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 // injectedOptions tracks which options InjectTokenOption added per module, so
