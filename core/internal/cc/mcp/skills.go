@@ -38,8 +38,9 @@ Common mistakes
 - Reading core/modules or ~/.emp3r0r/modules for flags. Use module_help.
 - Running build.sh, make, donut, or malasada. Use generate, generate_c, or
   run_module.
-- Passing an agent DLL to loader_windows. Pass the Donut shellcode_file from a
-  Windows generate call.
+- Passing an agent DLL to loader_windows. Run run_module donut (or
+  crystal_pack) on the Windows PE first, and pass the shellcode .bin from its
+  result.
 - Passing a C agent .so or executable to stager_linux. Pass the .bin from
   generate_c format=shellcode, or set the download listener options.
 - Hardcoding cc=127.0.0.1. Omit cc and let the configured address apply.
@@ -178,10 +179,11 @@ Linux C agent
   libcurl when HTTP/HTTPS is wanted. That is not an operator-host concern.
 
 Windows loader
-- generate with type=windows_dll or windows_executable and keep
-  shellcode_file; run_module loader_windows with that file. module_help
-  loader_windows returns the formats, process, injection, and masking
-  options. Never pass the DLL itself.
+- generate or generate_c produces a Windows PE for type=windows_dll or
+  windows_executable. Run run_module donut (or crystal_pack) on that PE to get
+  the shellcode .bin; run_module loader_windows with that shellcode file.
+  module_help loader_windows returns the formats, process, injection, and
+  masking options. Never pass the DLL itself.
 
 C2 address and certificates
 - Changing the C2 address makes the built-in TLS/QUIC certificate cover the new

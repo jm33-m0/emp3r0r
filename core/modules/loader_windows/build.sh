@@ -19,7 +19,7 @@
 #   dll      DLL exporting Run() for in-memory or normal loading
 #
 # In every on-disk container the RC4-encrypted shellcode is appended past
-# SizeOfImage as wrapped base64 with an OVL1 trailer (see overlay.c), so the
+# SizeOfImage as wrapped base64 with an OVL2 trailer (see overlay.c), so the
 # mapped section table carries no high-entropy payload blob; the container
 # reads its own file at run time (overlay_read.c). A DLL that may be mapped
 # from memory cannot read its own file, so --format dll keeps the ciphertext in
@@ -58,7 +58,7 @@ strip_image() {
 }
 
 # overlay_image appends the RC4 ciphertext to the final image as 76-column
-# base64 text plus a 20-byte OVL1 trailer, past SizeOfImage, and re-stamps the
+# base64 text plus a blob index and OVL2 trailer, past SizeOfImage, and re-stamps the
 # PE checksum. The running container reads its own file and decodes it, so the
 # mapped section table carries no high-entropy payload blob. It runs after
 # scrub/identity; a container that may be mapped from memory keeps its payload
