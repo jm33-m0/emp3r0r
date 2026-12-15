@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/agent/base/c2transport"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
@@ -126,6 +127,46 @@ func TestUploadModuleFilesEmptyInvocation(t *testing.T) {
 	if fetched != 0 {
 		t.Fatalf("expected no fetch, got %d", fetched)
 	}
+}
+
+func TestModuleHandlerSerializesDispatch(t *testing.T) {
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstDone := make(chan struct{})
+	go func() {
+		_ = runSerializedModule(func() string {
+			close(firstEntered)
+			<-releaseFirst
+			return ""
+		})
+		close(firstDone)
+	}()
+	<-firstEntered
+
+	secondEntered := make(chan struct{})
+	secondDone := make(chan struct{})
+	go func() {
+		_ = runSerializedModule(func() string {
+			close(secondEntered)
+			return ""
+		})
+		close(secondDone)
+	}()
+
+	select {
+	case <-secondEntered:
+		close(releaseFirst)
+		t.Fatal("second module entered while first was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseFirst)
+	select {
+	case <-secondEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second module did not resume after the first completed")
+	}
+	<-firstDone
+	<-secondDone
 }
 
 func TestModuleHandlerMultiFileStarlark(t *testing.T) {

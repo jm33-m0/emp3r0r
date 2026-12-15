@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
@@ -23,6 +24,17 @@ var fetchFile = c2transport.FetchFile
 // downloadDependency fetches a dependency's compressed hosted archive. It is a
 // variable so tests can stub the transport.
 var downloadDependency = c2transport.DownloadViaC2
+
+// moduleDispatchMu serializes payload execution on the agent. Concurrent BOF
+// runs share loader hooks and token state, and concurrent Starlark runs share
+// the script engine; the C agent serializes dispatch the same way.
+var moduleDispatchMu sync.Mutex
+
+func runSerializedModule(fn func() string) string {
+	moduleDispatchMu.Lock()
+	defer moduleDispatchMu.Unlock()
+	return fn()
+}
 
 // ModuleRunOption configures one module execution.
 type ModuleRunOption func(*moduleRunConfig)
@@ -110,6 +122,12 @@ func fetchDependency(name, checksum string) ([]byte, error) {
 
 // ModuleHandler downloads and runs modules from C2 using resolved, typed invocation data
 func ModuleHandler(peerIP, file_to_download, payload_type, modName, checksum string, invocation def.ResolvedInvocation, opts ...ModuleRunOption) (out string) {
+	return runSerializedModule(func() string {
+		return moduleHandler(peerIP, file_to_download, payload_type, modName, checksum, invocation, opts...)
+	})
+}
+
+func moduleHandler(peerIP, file_to_download, payload_type, modName, checksum string, invocation def.ResolvedInvocation, opts ...ModuleRunOption) (out string) {
 	// Canonicalize module names for download/cache keys across all module types.
 	modName = strings.ToLower(modName)
 
