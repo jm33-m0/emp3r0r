@@ -191,6 +191,37 @@ func TestSaveConfigJSON(t *testing.T) {
 	}
 }
 
+func TestLoadConfigForHostsUsesFirstHost(t *testing.T) {
+	oldCfg := live.GetRuntimeConfig()
+	oldConfigFile := live.EmpConfigFile
+	oldCAKey, oldCACrt := transport.CaKeyFile, transport.CaCrtFile
+	t.Cleanup(func() {
+		live.SetRuntimeConfig(oldCfg)
+		live.EmpConfigFile = oldConfigFile
+		transport.CaKeyFile = oldCAKey
+		transport.CaCrtFile = oldCACrt
+	})
+
+	dir := t.TempDir()
+	live.EmpConfigFile = dir + "/emp3r0r.json"
+	live.SetRuntimeConfig(&def.Config{})
+	transport.CaKeyFile = dir + "/ca-key.pem"
+	transport.CaCrtFile = dir + "/ca-crt.pem"
+	if _, err := transport.GenCerts(nil, transport.CaCrtFile, transport.CaKeyFile, "", "", true); err != nil {
+		t.Fatalf("GenCerts: %v", err)
+	}
+
+	if err := LoadConfigForHosts("192.168.57.1 192.168.100.24"); err != nil {
+		t.Fatalf("LoadConfigForHosts: %v", err)
+	}
+	if got := live.GetRuntimeConfig().CCAddress; got != "192.168.57.1" {
+		t.Fatalf("CCAddress = %q, want first C2 host", got)
+	}
+	if got := live.GetRuntimeConfig().CCHost; got != "192.168.57.1" {
+		t.Fatalf("CCHost = %q, want first C2 host", got)
+	}
+}
+
 func TestSaveAndLoadConfigJSON(t *testing.T) {
 	// Initialize RuntimeConfig
 	live.SetRuntimeConfig(&def.Config{

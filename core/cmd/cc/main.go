@@ -128,7 +128,7 @@ func main() {
 	serverCmd.Flags().IntVar(&opts.c2_operator_server_port, "operator-port", operatorDefaultPort, "Operator server port to listen on")
 	serverCmd.Flags().IntVar(&opts.c2_http_port, "http-port", 0, "C2 HTTP server port to listen on")
 	serverCmd.Flags().IntVar(&opts.c2_h2_port, "h2-port", 0, "C2 HTTP/2 stream (h2conn) server port to listen on")
-	serverCmd.Flags().StringVar(&opts.c2_hosts, "c2-hosts", "", "C2 hosts to generate cert for, separated by whitespace")
+	serverCmd.Flags().StringVar(&opts.c2_hosts, "c2-hosts", "", "C2 hosts to generate cert for, separated by whitespace; the first host is the initial configured C2 address")
 	serverCmd.Flags().StringSliceVar(&opts.operator_names, "operators", nil, "Operator names to create on the first run (comma-separated, repeatable, or positional); a single integer N creates operator-1..N")
 	serverCmd.Flags().StringSliceVar(&opts.append_operator_names, "add-operator", nil, "Operator names to append to the existing WireGuard config and keep the current ones")
 	serverCmd.MarkFlagsMutuallyExclusive("operators", "add-operator")
@@ -500,7 +500,7 @@ func runServerMode(opts *Options) {
 	if err != nil {
 		logging.Fatalf("Failed to init certs and config: %v", err)
 	}
-	err = config.LoadConfig()
+	err = config.LoadConfigForHosts(opts.c2_hosts)
 	if err != nil {
 		logging.Fatalf("Failed to load config: %v", err)
 	}

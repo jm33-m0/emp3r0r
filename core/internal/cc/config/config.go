@@ -308,8 +308,22 @@ func GenC2Certs(hosts_str string) error {
 	return nil
 }
 
-// LoadConfig load config JSON file
+// LoadConfig load config JSON file.
 func LoadConfig() error {
+	return loadConfig(def.Localhost)
+}
+
+// LoadConfigForHosts loads the config JSON, or initializes it from the first
+// host in a whitespace-separated C2 host list when the config does not exist.
+func LoadConfigForHosts(hosts string) error {
+	defaultHost := def.Localhost
+	if fields := strings.Fields(hosts); len(fields) > 0 {
+		defaultHost = fields[0]
+	}
+	return loadConfig(defaultHost)
+}
+
+func loadConfig(defaultHost string) error {
 	err := LoadCACrt2RuntimeConfig()
 	if err != nil {
 		return fmt.Errorf("failed to load CA to RuntimeConfig: %v", err)
@@ -318,6 +332,5 @@ func LoadConfig() error {
 	if util.IsFileExist(live.EmpConfigFile) {
 		return ReadJSONConfig(nil, nil)
 	}
-	// init config file using the first host name
-	return InitConfigFile(def.Localhost)
+	return InitConfigFile(defaultHost)
 }
