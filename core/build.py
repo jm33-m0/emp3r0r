@@ -1874,10 +1874,12 @@ def do_install(prefix: str, temp_dir: pathlib.Path, core_dir: pathlib.Path) -> N
                 copy_function=copy2_atomic,
             )
         if (temp_dir / "modules").is_dir():
+            modules_dir = data_dir / "modules"
+            if modules_dir.exists():
+                shutil.rmtree(modules_dir)
             shutil.copytree(
                 temp_dir / "modules",
-                data_dir / "modules",
-                dirs_exist_ok=True,
+                modules_dir,
                 copy_function=copy2_atomic,
             )
         if (temp_dir / "c_agent").is_dir():

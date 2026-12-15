@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
@@ -204,8 +205,13 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 		}
 		logging.Infof("Module output:\n%s", out)
 		logGeneratedPayloads(out)
-	} else if moduleFilesMissing(config) && util.IsFileExist(filepath.Join(config.Path, "make_all.sh")) {
-		logging.Infof("Building missing payloads for %s...", config.Name)
+	} else if util.IsFileExist(filepath.Join(config.Path, "make_all.sh")) && (moduleFilesMissing(config) || moduleFilesStale(config)) {
+		if moduleFilesStale(config) {
+			logging.Infof("Rebuilding stale payloads for %s...", config.Name)
+			removeStalePayloads(config)
+		} else {
+			logging.Infof("Building missing payloads for %s...", config.Name)
+		}
 		out, err := build_make_all(config)
 		if err != nil {
 			logging.Errorf("Build module %s: %v", config.Name, err)
@@ -229,6 +235,97 @@ func moduleFilesMissing(config *def.ModuleConfig) bool {
 		}
 	}
 	return false
+}
+
+// moduleFilesStale reports whether any existing declared payload is older than
+// the newest source or build input, so a previously installed artifact cannot
+// shadow a newer build script or source tree.
+func moduleFilesStale(config *def.ModuleConfig) bool {
+	newest, err := newestModuleInputTime(config)
+	if err != nil || newest.IsZero() {
+		return false
+	}
+	for _, file := range config.AgentConfig.Files {
+		path, err := moduleFilePath(config.Path, file)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.ModTime().Before(newest) {
+			return true
+		}
+	}
+	return false
+}
+
+func newestModuleInputTime(config *def.ModuleConfig) (time.Time, error) {
+	payloads := make(map[string]struct{}, len(config.AgentConfig.Files))
+	for _, file := range config.AgentConfig.Files {
+		path, err := moduleFilePath(config.Path, file)
+		if err == nil {
+			payloads[filepath.Clean(path)] = struct{}{}
+		}
+	}
+	var newest time.Time
+	err := filepath.Walk(config.Path, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.IsDir() {
+			if info.Name() == ".git" || info.Name() == ".module-toolchain" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if _, ok := payloads[filepath.Clean(path)]; ok {
+			return nil
+		}
+		if !isModuleBuildInput(info.Name()) {
+			return nil
+		}
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+		return nil
+	})
+	return newest, err
+}
+
+func isModuleBuildInput(name string) bool {
+	switch strings.ToLower(name) {
+	case "config.json", "make_all.sh", "makefile", "gnumakefile":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".s", ".asm", ".def", ".rc", ".sh":
+		return true
+	}
+	return false
+}
+
+// removeStalePayloads deletes existing declared payloads before a stale
+// make_all.sh build so make cannot keep the old outputs when only config or
+// build inputs changed.
+func removeStalePayloads(config *def.ModuleConfig) {
+	for _, file := range config.AgentConfig.Files {
+		path, err := moduleFilePath(config.Path, file)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			logging.Warningf("%s: remove stale payload %s: %v", config.Name, file, err)
+		}
+	}
 }
 
 // build_make_all builds a module suite on demand. Multi-BOF suites ship a
