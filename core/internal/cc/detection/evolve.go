@@ -482,7 +482,7 @@ func (e *evolver) peValidationPolicy() PEValidationPolicy {
 type AgentBuildOptions struct {
 	Type     string
 	Runtime  string // go|c; never inferred from the platform
-	Kind     string // exe|dll|so
+	Kind     string // exe|dll|so|pico
 	Arch     string
 	Platform string
 	// SourceDir is the beacon source tree the runtime expects.
@@ -503,9 +503,9 @@ type AgentBuildOptions struct {
 }
 
 // AgentBuildResult is the freshly generated agent artifact and the blob the
-// payload module embeds. For Windows, ArtifactPath is the EXE or DLL and
-// ShellcodePath is the producer output. For Linux, ArtifactPath and
-// ShellcodePath are the C agent PIC.
+// payload module embeds. For Windows, ArtifactPath is the EXE, DLL, or PICO and
+// ShellcodePath is the producer output (the PICO itself needs no producer). For
+// Linux, ArtifactPath and ShellcodePath are the C agent PIC.
 type AgentBuildResult struct {
 	ArtifactPath  string
 	ShellcodePath string

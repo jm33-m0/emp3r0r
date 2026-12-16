@@ -10,9 +10,10 @@ import (
 // Beacon kinds. They describe the artefact shape, not the runtime: both the Go
 // and the C agent can build an EXE, a DLL, or a shared object.
 const (
-	BeaconKindEXE = "exe"
-	BeaconKindDLL = "dll"
-	BeaconKindSO  = "so"
+	BeaconKindEXE  = "exe"
+	BeaconKindDLL  = "dll"
+	BeaconKindSO   = "so"
+	BeaconKindPICO = "pico"
 )
 
 // BeaconRuntimes lists the agent implementations a beacon stage can use.
@@ -26,12 +27,14 @@ func BeaconPayloadType(platform, kind string) (string, error) {
 		return PayloadTypeWindowsExecutable, nil
 	case "windows|" + BeaconKindDLL:
 		return PayloadTypeWindowsDLL, nil
+	case "windows|" + BeaconKindPICO:
+		return PayloadTypeWindowsPICO, nil
 	case "linux|" + BeaconKindEXE:
 		return PayloadTypeLinuxExecutable, nil
 	case "linux|" + BeaconKindSO:
 		return PayloadTypeLinuxSO, nil
 	}
-	return "", fmt.Errorf("unsupported beacon %s/%s (Windows: exe, dll; Linux: exe, so)", platform, kind)
+	return "", fmt.Errorf("unsupported beacon %s/%s (Windows: exe, dll, pico; Linux: exe, so)", platform, kind)
 }
 
 // BeaconKindForPayloadType is the inverse of BeaconPayloadType.
@@ -39,6 +42,8 @@ func BeaconKindForPayloadType(payloadType string) string {
 	switch payloadType {
 	case PayloadTypeWindowsDLL:
 		return BeaconKindDLL
+	case PayloadTypeWindowsPICO:
+		return BeaconKindPICO
 	case PayloadTypeLinuxSO:
 		return BeaconKindSO
 	case PayloadTypeWindowsExecutable, PayloadTypeLinuxExecutable:
@@ -53,7 +58,7 @@ func BeaconKindForPayloadType(payloadType string) string {
 type BeaconBuildOptions struct {
 	Runtime   string // go|c
 	Platform  string // windows|linux
-	Kind      string // exe|dll|so
+	Kind      string // exe|dll|so|pico
 	Arch      string
 	SourceDir string
 	Config    AgentConfig
@@ -77,6 +82,14 @@ func BuildBeacon(opts BeaconBuildOptions) (*BuildAgentResult, error) {
 	payloadType, err := BeaconPayloadType(platform, kind)
 	if err != nil {
 		return nil, err
+	}
+	if kind == BeaconKindPICO {
+		if runtime != "c" {
+			return nil, fmt.Errorf("beacon kind %s is C-only", BeaconKindPICO)
+		}
+		if arch != "amd64" {
+			return nil, fmt.Errorf("beacon kind %s is amd64-only", BeaconKindPICO)
+		}
 	}
 
 	var result *BuildAgentResult

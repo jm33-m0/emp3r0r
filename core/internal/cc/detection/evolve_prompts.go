@@ -225,8 +225,9 @@ const edrVerdictPrompt = `EDR verdict:
 - If an edit removed the static finding but the score still exceeds the threshold, change the artifact shape or PE features, not the encoding again.`
 
 const goAgentPrompt = `Agent source:
-- go_agent is a separate writable root. Transport, syscalls, strings, anti-debug, and memory behavior live there, not in the active payload module. Payload entrypoints are cmd/agent and internal/agent; internal/cc is C2/operator code and is not part of the agent build.
-- Map the root with SourceTree, edit with EditSource/SourceWrite/SourceMultiEdit/SourceDelete/SourceMove, then BuildBeacon. BuildBeacon tags select the exact Go feature set (omit for the configured set, [] for the slim agent); the active payload module owns loading, injection, and the wrapper.`
+- The loop exposes its agent tree as a writable root: go_agent for the Go runtime and c_agent for the C runtime. Transport, syscalls, strings, anti-debug, and memory behavior live there, not in the active payload module. For Go, payload entrypoints are cmd/agent and internal/agent; internal/cc is C2/operator code and is not part of the agent build.
+- Map the root with SourceTree, edit with EditSource/SourceWrite/SourceMultiEdit/SourceDelete/SourceMove, then BuildBeacon. BuildBeacon tags select the exact Go feature set (omit for the configured set, [] for the slim agent); the active payload module owns loading, injection, and any wrapper.
+- A C beacon with kind=pico is already position-independent shellcode. It has no producer stage; after BuildBeacon, build the payload module or measure the round directly.`
 
 const plannerIntro = `You are the planner and coordinator of an autonomous detection loop for the emp3r0r payload. You do not edit source, build, or detonate. You read evidence and direct one worker. The brief states one Objective for the run; that objective is exclusive, and another stage's policy is background, not a second goal.
 
@@ -298,8 +299,18 @@ func plannerRulesFor(dynamic, edr bool) string {
 // editorSystemPrompt mirrors plannerSystemPrompt: stage sections follow the
 // configured stage set, and EDR policy is absent unless the edr stage runs.
 func editorSystemPrompt(stages []string) string {
+	return editorSystemPromptFor(stages, true)
+}
+
+// editorSystemPromptFor omits the producer contract when the loop has no
+// producer stage, as with a raw shellcode or a self-contained PICO.
+func editorSystemPromptFor(stages []string, hasProducer bool) string {
 	static, dynamic, edr := promptStages(stages)
-	parts := []string{editorIntro, goAgentPrompt, dataPolicyFor(edr), knowledgePrompt, producerContractPrompt, buildOptionsPrompt}
+	parts := []string{editorIntro, goAgentPrompt, dataPolicyFor(edr), knowledgePrompt}
+	if hasProducer {
+		parts = append(parts, producerContractPrompt)
+	}
+	parts = append(parts, buildOptionsPrompt)
 	parts = append(parts, stageSections(static, dynamic, edr)...)
 	parts = append(parts, editorWorkLoopFor(static))
 	return composePrompt(parts...)
@@ -318,9 +329,9 @@ func editorWorkLoopFor(static bool) string {
 		"1. Read the planner brief and the dossier. Inspect the relevant source and trace each finding to its cause; check RedEdr and type='analysis' analyzers before declaring a finding resolved. For a known rule, call LoopMemory with rule=<exact rule> and reuse a winning note and example edit; do not repeat a variant that recorded losses or a worse endpoint score.",
 		"2. Apply every edit the change needs. EditSource replaces exact text (replace_all for repeats), SourceMultiEdit does several replacements in one file, SourceWrite creates or replaces a file, SourceMove renames or moves, SourceDelete removes. There is no edit limit: a redesign that adds, removes, splits, merges, or replaces files is one change. Do not settle for renaming, reordering, or hiding the same behavior; update every default that controls it. Use module=<name> to edit a producer or read a dependency. Call RevertToPayload first when the planner asks for a revert. The trait note persists as the technique recipe: state what changed, the rule it targets, and the detail a later round needs.",
 		"3. Build options are part of the design. Call BuildOptions with no options to see declared values, then set the option the hypothesis needs. A producer or build-option change is not a trait: the round cannot compose or score it, so plan the payload module's own source." + staticFix,
-		"4. Edit the configured producer and call BuildShellcode with its declared options; the host fills input and output. Producer options persist and survive rotation; Crystal Palace link_options are build options, not a source redesign.",
-		"5. BuildBeacon rebuilds the beacon from the editable agent root. runtime selects go or c, kind selects dll, exe, or so; the host rejects a source tree that does not match. BuildShellcode takes no input argument; the host fills it from the active beacon. Never shrink the shellcode or build a wrapper that skips the payload. Call Pipeline when the active stage or next legal call is unclear.",
-		"6. Every dynamic round needs a fresh agent identity and shellcode. The host rotates them before reuse; never reuse a shellcode that a previous round ran.",
+		"4. If a producer is configured, edit it and call BuildShellcode with its declared options; the host fills input and output. Producer options persist and survive rotation; Crystal Palace link_options are build options, not a source redesign. A raw shellcode or a PICO beacon has no producer stage: skip this step.",
+		"5. BuildBeacon rebuilds the beacon from the editable agent root. runtime selects go or c; kind selects dll, exe, so, or pico (PICO requires runtime=c). The host rejects a source tree that does not match. BuildShellcode takes no input argument; the host fills it from the active beacon. Never shrink the shellcode or build a wrapper that skips the payload. Call Pipeline when the active stage or next legal call is unclear.",
+		"6. Every dynamic round needs a fresh agent identity and shellcode. The host rotates generated beacons before reuse; an operator-supplied raw shellcode is reused unchanged.",
 		"7. Follow the Round protocol below: declare one trait per technique and call RoundEvaluate once with one falsifiable prediction.",
 		"8. After the round: the host restores the live source from the champion, a rejected candidate is never merged, and an accepted candidate may become the new champion. Do not change detection code to repair an execution failure; fix the execution cause first.",
 		"9. ComparePayloads the previous and new payloads. A coverage gap is not comparable and is not clean.",

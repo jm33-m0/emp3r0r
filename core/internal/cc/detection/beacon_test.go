@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -85,6 +86,24 @@ func TestResolveBeaconDetectsRuntimeAndKind(t *testing.T) {
 	}
 	if plan.Kind != "exe" || plan.AgentType() != "windows_executable" {
 		t.Fatalf("plan = %+v", plan)
+	}
+}
+
+func TestResolveBeaconPICO(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	plan, err := ResolveBeacon("windows", "", builder.BeaconKindPICO, cTree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "c" || plan.Kind != builder.BeaconKindPICO || plan.AgentType() != builder.PayloadTypeWindowsPICO {
+		t.Fatalf("plan = %+v", plan)
+	}
+	if _, err := ResolveBeacon("linux", "c", builder.BeaconKindPICO, cTree, ""); err == nil {
+		t.Fatal("a Linux PICO was accepted")
+	}
+	goTree := writeGoBeaconTree(t)
+	if _, err := ResolveBeacon("windows", "go", builder.BeaconKindPICO, goTree, ""); err == nil {
+		t.Fatal("a Go PICO was accepted")
 	}
 }
 

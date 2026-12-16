@@ -107,7 +107,10 @@ For `loader_windows` the loop builds a real Windows agent artifact and, when
 (Crystal Palace PICO) when that module can link on this host, otherwise with
 `donut` (which also accepts a DLL). Pass `--agent-type windows_executable` to
 build an EXE; `crystal_pack` accepts only a DLL, so an EXE is wrapped with
-`donut`. Agent generation and single-UUID verification use the console's
+`donut`. Pass `--agent-type windows_pico` to build the C agent as a
+self-contained Crystal Palace PICO: the artifact is already position-independent
+shellcode, so no producer runs. An operator-supplied `--shellcode` also needs
+no producer. Agent generation and single-UUID verification use the console's
 existing C2 connection.
 
 For `stager_linux` the loop builds a fresh C agent shared object from the
@@ -192,7 +195,9 @@ The loop then runs:
 `--shellcode` accepts any x64 position-independent shellcode, so a Crystal
 Palace/Crystal-Kit PICO from `crystal_pack` can replace the generated Donut
 shellcode. Norma can change the loader, wrapper, injection path, or shellcode
-producer when telemetry points at that design.
+producer when telemetry points at that design. A raw shellcode is reused
+unchanged; the loop does not require a producer or rotate an agent identity it
+does not own.
 
 ### Workers
 
@@ -295,7 +300,7 @@ LitterBox, so a host-side build is no longer a trust boundary.
 
 ### Producers
 
-For Windows, `--producer name` selects an installed shellcode producer module and `--producer name=dir` points at an uninstalled tree. The installed `donut` and `crystal_pack` modules are added automatically. For `stager_linux`, the shipped `malasada` module is always used; `--producer` is rejected and there is no producer path to configure. The model may read and edit a producer's source (`EditSource module=donut` or `module=malasada`), then call `BuildShellcode`. The `donut` module rebuilds its x86/x64 loader stubs and
+For Windows, `--producer name` selects an installed shellcode producer module and `--producer name=dir` points at an uninstalled tree. The installed `donut` and `crystal_pack` modules are added automatically when the loop needs to generate and wrap an agent; `windows_pico` and an operator-supplied `--shellcode` need no producer, so no defaults are added. For `stager_linux`, the shipped `malasada` module is always used; `--producer` is rejected and there is no producer path to configure. The model may read and edit a producer's source (`EditSource module=donut` or `module=malasada`), then call `BuildShellcode`. The `donut` module rebuilds its x86/x64 loader stubs and
 generator from `core/modules/donut/src` on every build, so loader edits take
 effect in the generated shellcode. `crystal_pack` rebuilds the runtime loader
 objects from `core/modules/Crystal-Kit/postex-loader/src` on every build, using
@@ -318,7 +323,7 @@ For Windows PE artifacts, the host parses the built image before detonation: hea
 
 `crystal_pack` declares `link_options`, a space-separated list of Crystal Palace BTF transforms (`+optimize`, `+disco`, `+gofirst`, `+mutate`, `+shatter`, `+blockparty`, `+regdance`, `+relax`, `+unwind`). `build.sh` copies both specs into a temporary tree and inserts the selected options before each export, so the inner PICO and the outer loader both receive the linker's transforms without editing `loader.spec` or `pico.spec`. The Makefile and `common.mk` compile flags are correctness fixes and are not an evasion surface.
 
-`BuildBeacon` rebuilds the beacon without wrapping it. `runtime` selects `go` or `c`, and `kind` selects `dll`, `exe`, or `so` for the platform; the two axes are independent, and the source tree decides which runtime can build. On Windows the default is `kind=dll`; on Linux it is `kind=so`. `arch=amd64`. For a Go beacon, an optional `tags` array carries the exact feature set (for example `["with_mesh","with_kcp"]`); omit it to derive the tags from the operator transport and pass `[]` for the slim agent. An explicit set must include the tags the configured transport requires. The C2 address, UUID, signature, and output path always come from the operator configuration. The result is the beacon artifact as `artifact_path` plus `runtime`, `kind`, `agent_uuid`, and the effective `build_tags`. Call `BuildShellcode` with only `producer` and its options; the host fills the input from the active beacon artifact. `detect_loop --agent-tags` sets the initial agent's exact tag set and the set reused by automatic rotation.
+`BuildBeacon` rebuilds the beacon without wrapping it. `runtime` selects `go` or `c`, and `kind` selects `dll`, `exe`, `so`, or `pico` for the platform; the two axes are independent, and the source tree decides which runtime can build. `pico` is Windows C-only and produces a self-contained PIC payload, so it becomes the active shellcode without a producer or `BuildShellcode`. On Windows the default is `kind=dll`; on Linux it is `kind=so`. `arch=amd64`. For a Go beacon, an optional `tags` array carries the exact feature set (for example `["with_mesh","with_kcp"]`); omit it to derive the tags from the operator transport and pass `[]` for the slim agent. An explicit set must include the tags the configured transport requires. The C2 address, UUID, signature, and output path always come from the operator configuration. The result is the beacon artifact as `artifact_path` plus `runtime`, `kind`, `agent_uuid`, and the effective `build_tags`. Call `BuildShellcode` with only `producer` and its options; the host fills the input from the active beacon artifact. `detect_loop --agent-tags` sets the initial agent's exact tag set and the set reused by automatic rotation.
 
 A producer edit and a producer swap are different mechanisms. `producer` edits
 the current producer's source. `producer-swap` changes the wrapper itself and

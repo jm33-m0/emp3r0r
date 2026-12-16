@@ -22,6 +22,7 @@ const (
 	PayloadTypeLinuxExecutable   = "linux_executable"
 	PayloadTypeWindowsExecutable = "windows_executable"
 	PayloadTypeWindowsDLL        = "windows_dll"
+	PayloadTypeWindowsPICO       = "windows_pico"
 	PayloadTypeLinuxSO           = "linux_so"
 )
 
@@ -37,7 +38,7 @@ var PayloadTypeList = []string{
 // features (e.g. the SMB transport) at generation time.
 func PayloadGOOS(payloadType string) string {
 	switch payloadType {
-	case PayloadTypeWindowsExecutable, PayloadTypeWindowsDLL:
+	case PayloadTypeWindowsExecutable, PayloadTypeWindowsDLL, PayloadTypeWindowsPICO:
 		return "windows"
 	default:
 		return "linux"
@@ -81,6 +82,8 @@ func IsArchValid(payloadType, archChoice string) bool {
 		list = ArchListWindows
 	case PayloadTypeWindowsDLL:
 		list = ArchListWindowsDLL
+	case PayloadTypeWindowsPICO:
+		list = []string{"amd64"}
 	case PayloadTypeLinuxSO:
 		list = ArchListLinuxSO
 	default:

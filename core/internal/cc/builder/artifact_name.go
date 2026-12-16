@@ -107,6 +107,8 @@ func payloadKind(payloadType string) string {
 		return "so"
 	case PayloadTypeWindowsDLL:
 		return "dll"
+	case PayloadTypeWindowsPICO:
+		return "pico"
 	default:
 		return "exe"
 	}
@@ -119,6 +121,8 @@ func payloadExtension(payloadType string) string {
 		return ".exe"
 	case PayloadTypeWindowsDLL:
 		return ".dll"
+	case PayloadTypeWindowsPICO:
+		return ".pico.bin"
 	case PayloadTypeLinuxSO:
 		return ".so"
 	default:

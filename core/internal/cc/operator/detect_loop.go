@@ -56,8 +56,9 @@ config.json declares "detection": true.
 
 The command generates a real agent when --shellcode is omitted, then starts the
 loop. For loader_windows it builds a Go Windows agent and wraps it with a
-shellcode producer; for stager_linux it builds the C agent PIC from the editable
-c_agent tree and embeds it in an executable stager. The loop builds the module
+shellcode producer, unless the agent type is windows_pico: a PICO is already the
+shellcode and needs no producer. For stager_linux it builds the C agent PIC from
+the editable c_agent tree and embeds it in an executable stager. The loop builds the module
 from --module-dir, detonates it in LitterBox (Windows) or PenguinBox (Linux), and
 runs three Norma workers: a planner that chooses one mechanism, its technique, and
 one prediction,
@@ -79,15 +80,17 @@ uses the shipped malasada module; --producer paths are Windows-only. It does
 not use the Windows guest-SSH debugger.
 
 --shellcode accepts any x64 position-independent shellcode for loader_windows,
-or the C agent PIC for stager_linux. Without it, the loop generates the matching
-agent. Windows builds a windows_dll agent by default and wraps it with
-crystal_pack when the Crystal Palace distribution, Java, and its build toolchain
-are installed, and with donut otherwise. Donut also wraps a DLL. Pass
---agent-type windows_executable to build an EXE instead; crystal_pack accepts
-only a DLL, so an EXE uses donut. A Linux loop always uses --agent-type
-linux_so. Norma can
-change the loader, wrapper, injection path, Windows shellcode producer, stager,
-or C agent when telemetry points at that design.
+or the C agent PIC for stager_linux; a supplied shellcode needs no producer.
+Without it, the loop generates the matching agent. Windows builds a windows_dll
+agent by default and wraps it with crystal_pack when the Crystal Palace
+distribution, Java, and its build toolchain are installed, and with donut
+otherwise. Donut also wraps a DLL. Pass --agent-type windows_executable to build
+an EXE instead; crystal_pack accepts only a DLL, so an EXE uses donut. Pass
+--agent-type windows_pico to build the C agent as a self-contained Crystal
+Palace PICO; it is already shellcode, so no producer runs. A Linux loop always
+uses --agent-type linux_so. Norma can change the loader, wrapper, injection
+path, Windows shellcode producer, stager, or C agent when telemetry points at
+that design.
 
 The loop imports every saved LitterBox analyzer result: RedEdr, Moneta,
 pe-sieve, HollowsHunter, HSB, Patriot, Blender, YARA, CheckPlz, HolyGrail, and
@@ -162,9 +165,9 @@ Set the model through the environment:
 func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("module", "", "Payload module; default: derived from --module-dir or the sole installed detection module")
 	cmd.Flags().String("module-dir", "", "Module source directory (default: the installed module path)")
-	cmd.Flags().String("agent-source-dir", "", "Editable agent source: c_agent for stager_linux, go_agent for loader_windows (default: the platform sibling)")
+	cmd.Flags().String("agent-source-dir", "", "Editable agent source: c_agent for stager_linux and windows_pico, go_agent for Windows Go agents (default: the platform sibling)")
 	cmd.Flags().String("shellcode", "", "Windows x64 PIC shellcode or the Linux C agent PIC; generated when omitted")
-	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto (windows_dll), windows_dll, windows_executable, or linux_so")
+	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto (windows_dll), windows_dll, windows_executable, windows_pico, or linux_so")
 	cmd.Flags().String("agent-runtime", "auto", "Beacon runtime: auto, go, or c; auto reads the source tree")
 	cmd.Flags().String("arch", "amd64", "Agent architecture")
 	cmd.Flags().String("agent-glibc", "2.17", "Linux C agent oldest glibc ABI: 2.17 or 2.34")
@@ -213,7 +216,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 
 	_ = cmd.RegisterFlagCompletionFunc("inject", completeFlagValues("self", "apc", "ct"))
 	_ = cmd.RegisterFlagCompletionFunc("format", completeFlagValues("exe", "dll", "service"))
-	_ = cmd.RegisterFlagCompletionFunc("agent-type", completeFlagValues("auto", builder.PayloadTypeWindowsExecutable, builder.PayloadTypeWindowsDLL, "linux_so"))
+	_ = cmd.RegisterFlagCompletionFunc("agent-type", completeFlagValues("auto", builder.PayloadTypeWindowsExecutable, builder.PayloadTypeWindowsDLL, builder.PayloadTypeWindowsPICO, "linux_so"))
 	_ = cmd.RegisterFlagCompletionFunc("agent-runtime", completeFlagValues("auto", "go", "c"))
 	_ = cmd.RegisterFlagCompletionFunc("agent-tags", completeFlagValues(builder.AllAgentTags()...))
 	_ = cmd.RegisterFlagCompletionFunc("arch", completeFlagValues("amd64"))
@@ -863,7 +866,10 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		}
 		opts.Producers = []string{producer + "=" + producerDir}
 	} else {
-		if len(opts.Producers) == 0 {
+		// A raw shellcode or a self-contained PICO already is the payload,
+		// so discovering producers would only add an unused build stage.
+		if len(opts.Producers) == 0 && strings.TrimSpace(opts.Shellcode) == "" &&
+			detection.BeaconKindFromType(opts.AgentType) != builder.BeaconKindPICO {
 			for name, dir := range detection.DefaultProducerDirs(opts.Platform) {
 				opts.Producers = append(opts.Producers, name+"="+dir)
 			}
@@ -941,7 +947,11 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 			opts.AgentUUID = agentUUID
 			opts.Shellcode = generated
 			saveLoopManifest(loopID, loopID, 1, "running", opts, run)
-			logf("generated %s shellcode: %s", producer, shellcode)
+			label := producer
+			if label == "" {
+				label = agentType
+			}
+			logf("generated %s shellcode: %s", label, shellcode)
 		}
 		opts.Shellcode = shellcode
 		runDetectLoop(run, opts, shellcode, loopID, 1, 3)
@@ -1022,6 +1032,14 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 		}
 		producer, _ := detection.SoleProducer(opts.Platform)
 		return pic, result.ArtifactPath, producer, plan.AgentType(), result.AgentUUID, nil
+	}
+
+	if plan.Kind == builder.BeaconKindPICO {
+		shellcode := strings.TrimSpace(result.ShellcodePath)
+		if shellcode == "" {
+			shellcode = result.ArtifactPath
+		}
+		return shellcode, result.ArtifactPath, "", plan.AgentType(), result.AgentUUID, nil
 	}
 
 	producers, err := detection.ParseProducerDirs(opts.Producers)

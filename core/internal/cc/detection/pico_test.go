@@ -1,0 +1,214 @@
+package detection
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+func writePayloadFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat("P", 40000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
+	dir := t.TempDir()
+	oldShellcode := filepath.Join(dir, "old.bin")
+	pico := filepath.Join(dir, "agent.pico.bin")
+	writePayloadFile(t, oldShellcode)
+	writePayloadFile(t, pico)
+
+	e := &evolver{
+		shellcode: oldShellcode,
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
+			AgentType: builder.PayloadTypeWindowsPICO, AgentKind: builder.BeaconKindPICO,
+			AgentRuntime: "c", AgentArch: "amd64",
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" {
+					return nil, os.ErrInvalid
+				}
+				return &AgentBuildResult{
+					ArtifactPath: pico, ShellcodePath: pico,
+					Type: opts.Type, Kind: opts.Kind, Runtime: opts.Runtime,
+					Platform: opts.Platform, Arch: opts.Arch, AgentUUID: "new-uuid",
+				}, nil
+			},
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+
+	result, err := e.buildBeaconTool().Call(context.Background(),
+		json.RawMessage(`{"runtime":"c","kind":"pico"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Fatalf("tool error: %s", result.Flatten())
+	}
+	if e.shellcode != pico || !e.shellcodeGenerated {
+		t.Fatalf("PICO shellcode = %q generated=%v", e.shellcode, e.shellcodeGenerated)
+	}
+	if e.agentArtifact != pico || e.agentNeedsWrap.Load() {
+		t.Fatalf("artifact = %q needs-wrap=%v", e.agentArtifact, e.agentNeedsWrap.Load())
+	}
+	if e.activeProducer != "" {
+		t.Fatalf("active producer = %q, want none", e.activeProducer)
+	}
+	if !strings.Contains(result.Flatten(), "no producer runs") {
+		t.Fatalf("result does not explain the producerless build: %s", result.Flatten())
+	}
+}
+
+func TestRotateAgentPICOWithoutProducer(t *testing.T) {
+	base := t.TempDir()
+	storeRoot := filepath.Join(base, "detection")
+	oldArtifact := filepath.Join(base, "old.pico.bin")
+	oldShellcode := filepath.Join(base, "old-shellcode.bin")
+	newPico := filepath.Join(base, "new.pico.bin")
+	writePayloadFile(t, oldArtifact)
+	writePayloadFile(t, oldShellcode)
+	writePayloadFile(t, newPico)
+
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "loader_windows", ModuleDir: base,
+			StoreRoot: storeRoot, AgentType: builder.PayloadTypeWindowsPICO,
+			AgentKind: builder.BeaconKindPICO, AgentRuntime: "c", AgentArch: "amd64",
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" {
+					return nil, os.ErrInvalid
+				}
+				return &AgentBuildResult{
+					ArtifactPath: newPico, ShellcodePath: newPico,
+					Type: opts.Type, Kind: opts.Kind, Runtime: opts.Runtime,
+					Platform: opts.Platform, Arch: opts.Arch, AgentUUID: "new-uuid",
+				}, nil
+			},
+		},
+		logf:                      func(logging.Class, string, ...any) {},
+		shellcode:                 oldShellcode,
+		shellcodeGenerated:        true,
+		initialShellcodeGenerated: true,
+		agentArtifact:             oldArtifact,
+		expectedAgentUUID:         "old-uuid",
+	}
+	e.testedShellcodes.Store(oldShellcode, struct{}{})
+	e.testedAgentUUIDs.Store("old-uuid", struct{}{})
+
+	if err := e.ensureFreshAgent(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.agentArtifact != newPico || e.shellcode != newPico {
+		t.Fatalf("rotation did not activate the new PICO: artifact=%q shellcode=%q", e.agentArtifact, e.shellcode)
+	}
+	if e.expectedAgentUUID != "new-uuid" || e.cfg.AgentRuntime != "c" {
+		t.Fatalf("rotation state = uuid %q runtime %q", e.expectedAgentUUID, e.cfg.AgentRuntime)
+	}
+	if e.activeProducer != "" || e.agentNeedsWrap.Load() {
+		t.Fatalf("PICO rotation left producer=%q needs-wrap=%v", e.activeProducer, e.agentNeedsWrap.Load())
+	}
+	if _, err := os.Stat(oldArtifact); !os.IsNotExist(err) {
+		t.Fatalf("old PICO artifact still exists: %v", err)
+	}
+}
+
+func TestEnsureFreshAgentReusesOperatorShellcode(t *testing.T) {
+	raw := filepath.Join(t.TempDir(), "raw.bin")
+	writePayloadFile(t, raw)
+	e := &evolver{
+		shellcode: raw,
+		cfg:       EvolveConfig{LoopID: "loop", Module: "loader_windows"},
+		logf:      func(logging.Class, string, ...any) {},
+	}
+	e.testedShellcodes.Store(raw, struct{}{})
+	if err := e.ensureFreshAgent(context.Background()); err != nil {
+		t.Fatalf("raw shellcode was not reusable: %v", err)
+	}
+	if e.shellcode != raw {
+		t.Fatalf("raw shellcode changed: %q", e.shellcode)
+	}
+}
+
+func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
+	dir := t.TempDir()
+	oldShellcode := filepath.Join(dir, "old.bin")
+	oldArtifact := filepath.Join(dir, "old.dll")
+	pico := filepath.Join(dir, "agent.pico.bin")
+	outside := filepath.Join(t.TempDir(), "outside.bin")
+	writePayloadFile(t, oldShellcode)
+	writePayloadFile(t, oldArtifact)
+	writePayloadFile(t, pico)
+	writePayloadFile(t, outside)
+
+	e := &evolver{
+		shellcode:     oldShellcode,
+		agentArtifact: oldArtifact,
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
+			AgentType: builder.PayloadTypeWindowsDLL, AgentKind: builder.BeaconKindDLL,
+			AgentRuntime: "c", AgentArch: "amd64",
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				return &AgentBuildResult{
+					ArtifactPath: pico, ShellcodePath: outside,
+					Type: opts.Type, Kind: opts.Kind, Runtime: opts.Runtime,
+					Platform: opts.Platform, Arch: opts.Arch, AgentUUID: "new-uuid",
+				}, nil
+			},
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+
+	result, err := e.buildBeaconTool().Call(context.Background(),
+		json.RawMessage(`{"runtime":"c","kind":"pico"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError || !strings.Contains(result.Flatten(), "outside the active payload directory") {
+		t.Fatalf("expected containment error, got %q", result.Flatten())
+	}
+	if e.agentArtifact != oldArtifact || e.shellcode != oldShellcode {
+		t.Fatalf("state mutated on failed validation: artifact=%q shellcode=%q", e.agentArtifact, e.shellcode)
+	}
+	if e.cfg.AgentType != builder.PayloadTypeWindowsDLL || e.cfg.AgentKind != builder.BeaconKindDLL {
+		t.Fatalf("config mutated on failed validation: type=%q kind=%q", e.cfg.AgentType, e.cfg.AgentKind)
+	}
+}
+
+func TestCleanupAgentArtifactPreservesBaselineShellcode(t *testing.T) {
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "pico.bin")
+	writePayloadFile(t, payload)
+	summary, err := json.Marshal(cycleSummary{Shellcode: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg:           EvolveConfig{StoreRoot: filepath.Join(dir, "detection")},
+		agentArtifact: filepath.Join(dir, "other.pico.bin"),
+		bestEDR:       &Cycle{Summary: string(summary)},
+		logf:          func(logging.Class, string, ...any) {},
+	}
+	e.cleanupAgentArtifact(payload)
+	if _, err := os.Stat(payload); err != nil {
+		t.Fatalf("baseline shellcode was deleted: %v", err)
+	}
+}
+
+func TestEnsureFreshAgentRejectsEmptyShellcode(t *testing.T) {
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: "loop", Module: "loader_windows"},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	if err := e.ensureFreshAgent(context.Background()); err == nil {
+		t.Fatal("empty shellcode was accepted without a builder")
+	}
+}

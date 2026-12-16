@@ -56,7 +56,7 @@ func BeaconKindFromType(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "auto":
 		return ""
-	case builder.BeaconKindEXE, builder.BeaconKindDLL, builder.BeaconKindSO:
+	case builder.BeaconKindEXE, builder.BeaconKindDLL, builder.BeaconKindSO, builder.BeaconKindPICO:
 		return strings.ToLower(strings.TrimSpace(value))
 	}
 	return builder.BeaconKindForPayloadType(strings.ToLower(strings.TrimSpace(value)))
@@ -83,9 +83,12 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 		runtime = detected
 	}
 	if runtime == "" {
-		if platform == platformWindows {
+		switch {
+		case kind == builder.BeaconKindPICO:
+			runtime = "c"
+		case platform == platformWindows:
 			runtime = "go"
-		} else {
+		default:
 			runtime = "c"
 		}
 	}
@@ -144,6 +147,14 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 	}
 	if kind == builder.BeaconKindDLL && platform == platformLinux {
 		return BeaconPlan{}, fmt.Errorf("a Linux beacon cannot be a DLL; use so or exe")
+	}
+	if kind == builder.BeaconKindPICO {
+		if platform != platformWindows {
+			return BeaconPlan{}, fmt.Errorf("a %s beacon is Windows-only", builder.BeaconKindPICO)
+		}
+		if runtime != "c" {
+			return BeaconPlan{}, fmt.Errorf("a %s beacon requires the C agent runtime", builder.BeaconKindPICO)
+		}
 	}
 
 	return BeaconPlan{
@@ -262,7 +273,7 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 		Arch: arch, Platform: plan.Platform,
 		AgentUUID: result.AgentUUID, SHA256: artifact.SHA256, Size: artifact.Size,
 	}
-	if plan.Platform == platformWindows {
+	if plan.Platform == platformWindows && plan.Kind != builder.BeaconKindPICO {
 		built.ShellcodePath = ""
 	}
 	return built, nil

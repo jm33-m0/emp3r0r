@@ -20,11 +20,28 @@ func TestPayloadGOOS(t *testing.T) {
 		PayloadTypeLinuxSO:           "linux",
 		PayloadTypeWindowsExecutable: "windows",
 		PayloadTypeWindowsDLL:        "windows",
+		PayloadTypeWindowsPICO:       "windows",
 	}
 	for payloadType, want := range cases {
 		if got := PayloadGOOS(payloadType); got != want {
 			t.Errorf("PayloadGOOS(%q) = %q, want %q", payloadType, got, want)
 		}
+	}
+}
+
+func TestBeaconPICOPayloadType(t *testing.T) {
+	payloadType, err := BeaconPayloadType("windows", BeaconKindPICO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payloadType != PayloadTypeWindowsPICO {
+		t.Fatalf("windows/pico = %q, want %q", payloadType, PayloadTypeWindowsPICO)
+	}
+	if got := BeaconKindForPayloadType(payloadType); got != BeaconKindPICO {
+		t.Fatalf("kind for %q = %q, want %q", payloadType, got, BeaconKindPICO)
+	}
+	if _, err := BeaconPayloadType("linux", BeaconKindPICO); err == nil {
+		t.Fatal("linux/pico was accepted")
 	}
 }
 

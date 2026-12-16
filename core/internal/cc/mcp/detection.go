@@ -152,7 +152,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_src":            StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
 						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux."),
 						"agent_uuid":           StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
-						"agent_type":           StringProp("Beacon artefact kind for rotation: windows_dll (default), windows_executable, or linux_so."),
+						"agent_type":           StringProp("Beacon artefact kind for rotation: windows_dll (default), windows_executable, windows_pico, or linux_so."),
 						"agent_runtime":        StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
 						"arch":                 StringProp("Agent architecture for rotation. Default amd64."),
 						"agent_glibc":          StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
@@ -1050,7 +1050,10 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		if err != nil {
 			return nil, err
 		}
-		if len(producers) == 0 {
+		// A raw shellcode or PICO artifact is already the payload; do not add
+		// producer defaults that the loop would never run.
+		if len(producers) == 0 && strings.TrimSpace(args.Shellcode) == "" &&
+			detection.BeaconKindFromType(args.AgentType) != builder.BeaconKindPICO {
 			producers = detection.DefaultProducerDirs(platform)
 		}
 	}

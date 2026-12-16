@@ -21,7 +21,7 @@ import (
 // names the implementation and the shape.
 func (e *evolver) buildBeaconTool() tool.CoreTool {
 	platform := e.platform()
-	kinds := []string{builder.BeaconKindDLL, builder.BeaconKindEXE}
+	kinds := []string{builder.BeaconKindDLL, builder.BeaconKindEXE, builder.BeaconKindPICO}
 	if platform == platformLinux {
 		kinds = []string{builder.BeaconKindSO, builder.BeaconKindEXE}
 	}
@@ -39,12 +39,11 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 	}
 	description := "Build a fresh beacon from the editable agent source root, without wrapping it in shellcode or running a producer. " +
 		"The host fills the C2 address, a new UUID, the signature, and the output path. " +
-		"kind selects the artefact: dll, exe, or so (so on Linux, dll on Windows); runtime selects go or c. " +
-		"Both runtimes support every kind their platform allows. " +
+		"kind selects the artefact: dll, exe, pico (Windows), or so (Linux); runtime selects go or c. " +
+		"pico requires the C runtime and is already PIC shellcode, so no BuildShellcode call follows. " +
 		"Every dynamic cycle needs a fresh UUID: the C2 rejects a repeated UUID with a new key as a TOFU key rotation. " +
-		"The previous test agent is forgotten automatically. " +
-		"Call BuildShellcode next; it consumes this artifact without an input argument."
-	prompt := "Build a fresh beacon (dll/exe/so) from the editable agent source."
+		"The previous test agent is forgotten automatically."
+	prompt := "Build a fresh beacon (dll/exe/pico/so) from the editable agent source."
 	return tool.Build(tool.Spec{
 		Name:        toolBuildBeacon,
 		Description: description,
@@ -128,6 +127,9 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 			if !slices.Contains(kinds, kind) {
 				return tool.Errorf(fmt.Sprintf("kind must be one of %s on this platform", strings.Join(kinds, ", "))), nil
 			}
+			if kind == builder.BeaconKindPICO && runtime != "c" {
+				return tool.Errorf("kind=pico requires runtime=c"), nil
+			}
 			payloadType, err := builder.BeaconPayloadType(platform, kind)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
@@ -210,6 +212,9 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 			if info.Size() < minAgentShellcodeBytes {
 				return tool.Errorf(fmt.Sprintf("beacon artifact is only %d bytes; the agent payload is missing", info.Size())), nil
 			}
+			if kind == builder.BeaconKindPICO && info.Size() > maxProducerShellcodeBytes {
+				return tool.Errorf(fmt.Sprintf("beacon artifact is %d bytes; limit is %d", info.Size(), maxProducerShellcodeBytes)), nil
+			}
 			if err := ensureWithin(e.payloadDir(), artifact); err != nil {
 				return tool.Errorf("beacon artifact is outside the active payload directory"), nil
 			}
@@ -217,7 +222,34 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("inspect beacon artifact: %v", err)), nil
 			}
+			picoShellcode := ""
+			if kind == builder.BeaconKindPICO {
+				// Validate the PICO shellcode completely before mutating any
+				// evolver state.
+				picoShellcode = strings.TrimSpace(result.ShellcodePath)
+				if picoShellcode == "" {
+					picoShellcode = artifact
+				}
+				picoShellcode, err = filepath.Abs(picoShellcode)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("resolve PICO shellcode: %v", err)), nil
+				}
+				shellInfo, statErr := os.Stat(picoShellcode)
+				if statErr != nil || !shellInfo.Mode().IsRegular() {
+					return tool.Errorf(fmt.Sprintf("PICO shellcode %q is not a regular file", picoShellcode)), nil
+				}
+				if shellInfo.Size() < minAgentShellcodeBytes {
+					return tool.Errorf(fmt.Sprintf("PICO shellcode is only %d bytes; the agent payload is missing", shellInfo.Size())), nil
+				}
+				if shellInfo.Size() > maxProducerShellcodeBytes {
+					return tool.Errorf(fmt.Sprintf("PICO shellcode is %d bytes; limit is %d", shellInfo.Size(), maxProducerShellcodeBytes)), nil
+				}
+				if err := ensureWithin(e.payloadDir(), picoShellcode); err != nil {
+					return tool.Errorf("PICO shellcode is outside the active payload directory"), nil
+				}
+			}
 			oldArtifact := e.agentArtifact
+			oldShellcode := e.shellcode
 			e.agentArtifact = artifact
 			e.cfg.AgentType = payloadType
 			e.cfg.AgentRuntime = runtime
@@ -227,7 +259,17 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 				e.cfg.AgentTags = buildTags
 			}
 			e.agentSourceDirty.Store(false)
-			e.agentNeedsWrap.Store(true)
+			if kind == builder.BeaconKindPICO {
+				// A PICO is already position-independent shellcode: it becomes
+				// the active payload without a producer or a wrap step.
+				e.shellcode = picoShellcode
+				e.shellcodeGenerated = true
+				e.activeProducer = ""
+				e.agentNeedsWrap.Store(false)
+				e.cleanupShellcode(oldShellcode)
+			} else {
+				e.agentNeedsWrap.Store(true)
+			}
 			if platform == platformLinux {
 				e.agentGlibc, e.agentDynload, e.agentLibc = glibc, dynload, libc
 				e.cfg.AgentGlibc, e.cfg.AgentDynload, e.cfg.AgentLibc = glibc, dynload, libc
@@ -262,6 +304,11 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 				"size":          inspect.Size,
 				"message":       "the beacon is built but not wrapped; call BuildShellcode without an input argument. The new shellcode becomes active.",
 				"next":          map[string]any{"tool": toolBuildShellcode, "reason": "wrap the active beacon"},
+			}
+			if kind == builder.BeaconKindPICO {
+				out["shellcode_path"] = e.shellcode
+				out["message"] = "the PICO is already PIC shellcode and is active; no producer runs. Build the carrier or measure the round."
+				out["next"] = map[string]any{"tool": toolBuildPayload, "reason": "build the carrier with the active PICO"}
 			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil

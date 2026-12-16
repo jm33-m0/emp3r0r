@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -64,6 +65,28 @@ func cycleShellcode(cycle *Cycle) string {
 	return strings.TrimSpace(summary.Shellcode)
 }
 
+// protectedPayloadPath reports whether a file is an operator input, an active
+// payload, or a restore baseline. A PICO artifact and its shellcode share one
+// path, so artifact cleanup must honor the same protections as shellcode cleanup.
+func (e *evolver) protectedPayloadPath(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return true
+	}
+	if path == strings.TrimSpace(e.agentArtifact) || path == strings.TrimSpace(e.shellcode) {
+		return true
+	}
+	if path == strings.TrimSpace(e.preservedShellcode) {
+		return true
+	}
+	for _, baseline := range []*Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison} {
+		if cycleShellcode(baseline) == path {
+			return true
+		}
+	}
+	return path == strings.TrimSpace(e.cfg.Shellcode) && !e.initialShellcodeGenerated
+}
+
 // cleanupShellcode removes a superseded shellcode unless the operator supplied
 // it explicitly or it belongs to a payload a gate can restore. Both the last
 // executing payload and the best endpoint score are restore targets; a blocked
@@ -73,15 +96,7 @@ func (e *evolver) cleanupShellcode(path string) {
 	if path == "" || path == strings.TrimSpace(e.shellcode) {
 		return
 	}
-	if path == strings.TrimSpace(e.preservedShellcode) {
-		return
-	}
-	for _, baseline := range []*Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison} {
-		if cycleShellcode(baseline) == path {
-			return
-		}
-	}
-	if path == strings.TrimSpace(e.cfg.Shellcode) && !e.initialShellcodeGenerated {
+	if e.protectedPayloadPath(path) {
 		return
 	}
 	e.cleanupGeneratedFile(path)
@@ -90,6 +105,9 @@ func (e *evolver) cleanupShellcode(path string) {
 func (e *evolver) cleanupAgentArtifact(path string) {
 	path = strings.TrimSpace(path)
 	if path == "" || path == strings.TrimSpace(e.agentArtifact) {
+		return
+	}
+	if e.protectedPayloadPath(path) {
 		return
 	}
 	e.cleanupGeneratedFile(path)
@@ -115,6 +133,17 @@ func (e *evolver) ensureFreshAgent(ctx context.Context) error {
 	_, shellUsed := e.testedShellcodes.Load(shellcode)
 	_, uuidUsed := e.testedAgentUUIDs.Load(uuid)
 	fresh := shellcode != "" && !shellUsed && !uuidUsed && !e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load()
+	// An operator-supplied raw shellcode has no loop-owned agent identity to
+	// rotate. Reuse it instead of requiring a producer the operator does not
+	// have; a generated beacon still rotates through the configured builder.
+	if !fresh && shellcode != "" && !e.shellcodeGenerated && !e.initialShellcodeGenerated &&
+		strings.TrimSpace(e.expectedAgentUUID) == "" &&
+		!e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load() {
+		if e.logf != nil {
+			e.logClass(logging.ClassCycle, "reusing operator-supplied shellcode %s", shellcode)
+		}
+		return nil
+	}
 	if e.cfg.BuildAgent == nil {
 		if fresh {
 			return nil
@@ -134,6 +163,9 @@ func (e *evolver) rotationAgentType() string {
 	if e.platform() == platformLinux {
 		return "linux_so"
 	}
+	if e.picoBeacon() {
+		return builder.PayloadTypeWindowsPICO
+	}
 	if e.producerRequiresDLL(e.activeProducer) {
 		return "windows_dll"
 	}
@@ -144,7 +176,24 @@ func (e *evolver) rotationAgentType() string {
 	return agentType
 }
 
+// picoBeacon reports whether the active beacon is a self-contained Windows PICO
+// whose artifact is already shellcode.
+func (e *evolver) picoBeacon() bool {
+	return e != nil &&
+		(strings.EqualFold(strings.TrimSpace(e.cfg.AgentKind), builder.BeaconKindPICO) ||
+			strings.EqualFold(strings.TrimSpace(e.cfg.AgentType), builder.PayloadTypeWindowsPICO))
+}
+
+// hasProducerPipeline reports whether a shellcode producer is part of the
+// active pipeline. A PICO or operator-supplied shellcode has none.
+func (e *evolver) hasProducerPipeline() bool {
+	return e != nil && (strings.TrimSpace(e.activeProducer) != "" || len(e.producerNames()) > 0)
+}
+
 func (e *evolver) rotationProducer(agentType string) string {
+	if e.picoBeacon() {
+		return ""
+	}
 	if e.platform() == platformLinux {
 		if names := e.producerNames(); len(names) > 0 {
 			return names[0]
@@ -216,22 +265,63 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 		e.cleanupAgentArtifact(artifactPath)
 		return fmt.Errorf("rotate agent: artifact is only %d bytes; the agent payload is missing", info.Size())
 	}
+	if (e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO)) && info.Size() > maxProducerShellcodeBytes {
+		e.cleanupAgentArtifact(artifactPath)
+		return fmt.Errorf("rotate agent: PICO artifact is %d bytes; limit is %d", info.Size(), maxProducerShellcodeBytes)
+	}
 	if root := e.artifactRoot(); root != "" {
 		if err := ensureWithin(root, artifactPath); err != nil {
 			e.cleanupAgentArtifact(artifactPath)
 			return fmt.Errorf("rotate agent: artifact is outside the operator workspace")
 		}
 	}
-	producer := e.rotationProducer(agentType)
-	if producer == "" {
-		e.cleanupAgentArtifact(artifactPath)
-		return fmt.Errorf("rotate agent: no shellcode producer is configured")
-	}
-	e.agentArtifact = artifactPath
-	if _, _, _, err := e.buildShellcodeWithProducer(ctx, producer, nil, "agent rotation"); err != nil {
-		e.agentArtifact = oldArtifact
-		e.cleanupAgentArtifact(artifactPath)
-		return fmt.Errorf("rotate agent shellcode: %w", err)
+	producer := ""
+	if e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO) {
+		shellcodePath := strings.TrimSpace(result.ShellcodePath)
+		if shellcodePath == "" {
+			shellcodePath = artifactPath
+		}
+		shellcodePath, err = filepath.Abs(shellcodePath)
+		if err != nil {
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent: resolve PICO shellcode: %w", err)
+		}
+		shellInfo, statErr := os.Stat(shellcodePath)
+		if statErr != nil || !shellInfo.Mode().IsRegular() {
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent: PICO shellcode %s is not a regular file", shellcodePath)
+		}
+		if shellInfo.Size() < minAgentShellcodeBytes {
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent: PICO shellcode is only %d bytes; the agent payload is missing", shellInfo.Size())
+		}
+		if shellInfo.Size() > maxProducerShellcodeBytes {
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent: PICO shellcode is %d bytes; limit is %d", shellInfo.Size(), maxProducerShellcodeBytes)
+		}
+		if root := e.artifactRoot(); root != "" {
+			if err := ensureWithin(root, shellcodePath); err != nil {
+				e.cleanupAgentArtifact(artifactPath)
+				return fmt.Errorf("rotate agent: PICO shellcode is outside the operator workspace")
+			}
+		}
+		e.agentArtifact = artifactPath
+		e.shellcode = shellcodePath
+		e.shellcodeGenerated = true
+		e.activeProducer = ""
+		e.agentNeedsWrap.Store(false)
+	} else {
+		producer = e.rotationProducer(agentType)
+		if producer == "" {
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent: no shellcode producer is configured")
+		}
+		e.agentArtifact = artifactPath
+		if _, _, _, err := e.buildShellcodeWithProducer(ctx, producer, nil, "agent rotation"); err != nil {
+			e.agentArtifact = oldArtifact
+			e.cleanupAgentArtifact(artifactPath)
+			return fmt.Errorf("rotate agent shellcode: %w", err)
+		}
 	}
 	e.agentSourceDirty.Store(false)
 	e.expectedAgentUUID = newUUID
@@ -239,6 +329,9 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	e.cfg.AgentType = agentType
 	e.cfg.AgentKind = BeaconKindFromType(agentType)
 	e.cfg.AgentArch = arch
+	if e.picoBeacon() {
+		e.cfg.AgentRuntime = "c"
+	}
 	if oldUUID != "" {
 		if err := e.forgetAgent(ctx, oldUUID); err != nil {
 			e.logClass(logging.ClassWarning, "rotate agent: forget %s: %v", oldUUID, err)
@@ -253,6 +346,8 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 		fmt.Sprintf("rotation type=%s arch=%s artifact=%s", agentType, arch, artifactPath))
 	if producer != "" {
 		e.logClass(logging.ClassCycle, "rotated test agent to %s (producer %s)", newUUID, producer)
+	} else if e.picoBeacon() {
+		e.logClass(logging.ClassCycle, "rotated test agent to %s (PICO shellcode)", newUUID)
 	} else {
 		e.logClass(logging.ClassCycle, "rotated test agent to %s", newUUID)
 	}
