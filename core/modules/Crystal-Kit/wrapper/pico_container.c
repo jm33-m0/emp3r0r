@@ -12,6 +12,9 @@
 
 #define PICO_HEADER_SIZE 16u
 
+_Static_assert(sizeof(uintptr_t) == 8,
+               "pico_container requires a 64-bit uintptr_t");
+
 #define PICO_INST_COMPLETE 0
 #define PICO_INST_PATCH 1
 #define PICO_INST_COPY 2
@@ -148,14 +151,14 @@ int pico_container_parse(const uint8_t *blob, size_t size, pico_header *out) {
     }
     case PICO_INST_LL:
     case PICO_INST_GPA:
-      if (len < 5 || memchr(d + 4, 0, (size_t)len - 4) == NULL)
+      if (len < 5 || d[4] == 0 || memchr(d + 4, 0, (size_t)len - 4) == NULL)
         return 0;
       break;
     case PICO_INST_EXPORT: {
       if (len < 12)
         return 0;
       int32_t offset = rd32sle(d + 8);
-      if (offset < 0 || offset > h.code_length)
+      if (offset < 0 || offset >= h.code_length)
         return 0;
       break;
     }
@@ -168,17 +171,48 @@ int pico_container_parse(const uint8_t *blob, size_t size, pico_header *out) {
 }
 
 int pico_container_looks_like(const uint8_t *blob, size_t size) {
-  if (blob == NULL || size < PICO_HEADER_SIZE)
+  if (blob == NULL || size < PICO_HEADER_SIZE + 4u)
     return 0;
   int32_t code_length = rd32sle(blob);
   int32_t data_length = rd32sle(blob + 4);
   int32_t rsrc_offset = rd32sle(blob + 8);
   int32_t entry_address = rd32sle(blob + 12);
-  if (code_length <= 0 || data_length < 0 || rsrc_offset < 16 ||
+  if (code_length <= 0 || data_length < 0 ||
+      rsrc_offset < (int32_t)(PICO_HEADER_SIZE + 4u) ||
+      (uint64_t)rsrc_offset > (uint64_t)size ||
       (uint64_t)rsrc_offset > PICO_CONTAINER_MAX_IMAGE_BYTES ||
       entry_address < 0 || entry_address >= code_length)
     return 0;
-  return 1;
+  if ((uint64_t)code_length + (uint64_t)data_length >
+      PICO_CONTAINER_MAX_IMAGE_BYTES)
+    return 0;
+
+  uint8_t type = blob[PICO_HEADER_SIZE];
+  uint8_t option = blob[PICO_HEADER_SIZE + 1u];
+  uint16_t len = rd16le(blob + PICO_HEADER_SIZE + 2u);
+  if (type > PICO_INST_EXPORT || len < 4u ||
+      (uint64_t)PICO_HEADER_SIZE + (uint64_t)len > (uint64_t)rsrc_offset)
+    return 0;
+  switch (type) {
+  case PICO_INST_COMPLETE:
+    return len == 4u && (uint64_t)rsrc_offset == PICO_HEADER_SIZE + 4u;
+  case PICO_INST_PATCH:
+    return len >= 8u && option <= PICO_PATCH_BASE_BASE;
+  case PICO_INST_COPY:
+    return len >= 16u &&
+           (option == PICO_CONTEXT_CODE || option == PICO_CONTEXT_DATA);
+  case PICO_INST_LL:
+  case PICO_INST_GPA:
+    return len >= 5u;
+  case PICO_INST_PATCH_DIFF:
+    return len >= 8u;
+  case PICO_INST_PATCH_FUNC:
+    return len >= 8u && option <= 2u;
+  case PICO_INST_EXPORT:
+    return len >= 12u;
+  default:
+    return 0;
+  }
 }
 
 int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
@@ -272,7 +306,7 @@ int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
       have_address = 0;
       break;
     case PICO_INST_GPA:
-      if (ops == NULL || ops->get_proc == NULL)
+      if (ops == NULL || ops->get_proc == NULL || module == 0)
         return -1;
       address = ops->get_proc(module, (const char *)(d + 4), ops->ctx);
       if (address == 0)

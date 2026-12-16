@@ -21,6 +21,10 @@
 #define COFF_SYMBOL_SIZE 18u
 #define COFF_STATIC 3u
 
+static int16_t rd16s(const unsigned char *p) {
+  return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
 static uint32_t rd32(const unsigned char *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
          ((uint32_t)p[3] << 24);
@@ -133,8 +137,11 @@ int coff_unique_rewrite(const unsigned char *image, size_t image_len,
       return -1;
     }
 
-    int skip = (name_len == 0 || name[0] == '.' ||
-                (name_len == 8 && memcmp(name, "@feat.00", 8) == 0));
+    uint32_t value = rd32(old_sym + 8);
+    int16_t secnum = rd16s(old_sym + 12);
+    /* Skip undefined, absolute, and debug symbols (secnum <= 0) as well as
+     * section definition records (aux_count > 0 && value == 0). */
+    int skip = (name_len == 0 || secnum <= 0 || (naux > 0 && value == 0));
     if (scl == COFF_STATIC && !skip) {
       if (name_len > SIZE_MAX - 2 || prefix_len > SIZE_MAX - name_len - 2) {
         free(strings);

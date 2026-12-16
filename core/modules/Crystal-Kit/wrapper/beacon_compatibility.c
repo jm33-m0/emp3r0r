@@ -185,7 +185,7 @@ void BeaconFormatReset(formatp *format) {
 
   memset(format->original, 0, (size_t)format->size);
   format->buffer = format->original;
-  format->length = format->size;
+  format->length = 0;
 }
 
 void BeaconFormatFree(formatp *format) {
@@ -270,7 +270,7 @@ char *BeaconFormatToString(formatp *format, int *size) {
 
 void BeaconFormatInt(formatp *format, int value) {
   if (format == NULL || format->original == NULL || format->buffer == NULL ||
-      format->size <= 0) {
+      format->size <= 0 || format->length < 0 || format->length > INT_MAX - 4) {
     return;
   }
 
@@ -434,7 +434,7 @@ void BeaconCleanupProcess(PROCESS_INFORMATION *pInfo) {
 }
 
 BOOL toWideChar(char *src, wchar_t *dst, int max) {
-  if (src == NULL || dst == NULL || max <= (int)sizeof(wchar_t)) {
+  if (src == NULL || dst == NULL || max < (int)sizeof(wchar_t)) {
     return FALSE;
   }
   return MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, src, -1, dst,

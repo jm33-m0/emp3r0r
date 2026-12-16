@@ -446,6 +446,10 @@ func TestCAgentBuildEnvFiltersCredentials(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-test-secret")
 	t.Setenv("EMP3R0R_DETECTION_GUEST_SSH_KEY", "/tmp/secret-key")
 	t.Setenv("ZIG_GLOBAL_CACHE_DIR", "/tmp/zig-cache")
+	t.Setenv("JAVA", "/opt/jre/bin/java")
+	t.Setenv("JAVA_HOME", "/opt/jre")
+	t.Setenv("EMP3R0R_PREFIX", "/opt/emp")
+	t.Setenv("PREFIX", "/usr/local")
 
 	env := cAgentBuildEnv()
 	for _, forbidden := range []string{"OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "EMP3R0R_DETECTION_GUEST_SSH_KEY"} {
@@ -453,8 +457,101 @@ func TestCAgentBuildEnvFiltersCredentials(t *testing.T) {
 			t.Fatalf("cAgentBuildEnv leaked %s", forbidden)
 		}
 	}
-	if got, ok := lookupEnv(env, "ZIG_GLOBAL_CACHE_DIR"); !ok || got != "/tmp/zig-cache" {
-		t.Fatalf("ZIG_GLOBAL_CACHE_DIR = %q (ok=%v), want /tmp/zig-cache", got, ok)
+	for k, want := range map[string]string{
+		"ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",
+		"JAVA":                 "/opt/jre/bin/java",
+		"JAVA_HOME":            "/opt/jre",
+		"EMP3R0R_PREFIX":       "/opt/emp",
+		"PREFIX":               "/usr/local",
+	} {
+		if got, ok := lookupEnv(env, k); !ok || got != want {
+			t.Fatalf("%s = %q (ok=%v), want %q", k, got, ok, want)
+		}
+	}
+}
+
+func TestStageCAgentSourceFallsBackToDataDirForCrystalPalace(t *testing.T) {
+	origData, origWS := live.EmpDataDir, live.EmpWorkSpace
+	t.Cleanup(func() {
+		live.EmpDataDir, live.EmpWorkSpace = origData, origWS
+	})
+
+	ws := t.TempDir()
+	dataDir := t.TempDir()
+	live.EmpWorkSpace = ws
+	live.EmpDataDir = dataDir
+
+	// Editable workspace c_agent tree without a sibling modules/ directory.
+	srcDir := filepath.Join(ws, "c_agent")
+	for _, sub := range []string{"src", "include", "vendor", "tools", "pico"} {
+		if err := os.MkdirAll(filepath.Join(srcDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "Makefile"), []byte("all:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put crystalpalace.jar and smw only in the installed data dir.
+	jarSrc := filepath.Join(dataDir, "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
+	if err := os.MkdirAll(filepath.Dir(jarSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jarSrc, []byte("jar-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	smwSrc := filepath.Join(dataDir, "modules", "common", "smw", "smw.h")
+	if err := os.MkdirAll(filepath.Dir(smwSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(smwSrc, []byte("/* smw */\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	workRoot := t.TempDir()
+	dstDir := filepath.Join(workRoot, "c_agent")
+	if err := stageCAgentSource(srcDir, dstDir); err != nil {
+		t.Fatalf("stageCAgentSource: %v", err)
+	}
+	stagedJar := filepath.Join(workRoot, "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
+	if data, err := os.ReadFile(stagedJar); err != nil || string(data) != "jar-bytes" {
+		t.Fatalf("staged crystalpalace.jar = %q, err=%v", data, err)
+	}
+	stagedSmw := filepath.Join(workRoot, "modules", "common", "smw", "smw.h")
+	if !util.IsFileExist(stagedSmw) {
+		t.Fatalf("staged smw.h missing at %s", stagedSmw)
+	}
+}
+
+func TestReadCAgentSpecFile(t *testing.T) {
+	dir := t.TempDir()
+
+	validPath := filepath.Join(dir, "valid.spec")
+	if err := os.WriteFile(validPath, []byte("x64:\n    export\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readCAgentSpecFile(validPath)
+	if err != nil {
+		t.Fatalf("readCAgentSpecFile(valid): %v", err)
+	}
+	if string(got) != "x64:\n    export\n" {
+		t.Fatalf("spec content = %q", got)
+	}
+
+	if _, err := readCAgentSpecFile(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("directory error = %v", err)
+	}
+
+	oversizedPath := filepath.Join(dir, "oversized.spec")
+	if err := os.WriteFile(oversizedPath, bytes.Repeat([]byte("a"), maxCAgentSpecBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCAgentSpecFile(oversizedPath); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized error = %v", err)
+	}
+
+	if _, err := readCAgentSpecFile(filepath.Join(dir, "missing.spec")); err == nil || !strings.Contains(err.Error(), "read PICO spec") {
+		t.Fatalf("missing error = %v", err)
 	}
 }
 

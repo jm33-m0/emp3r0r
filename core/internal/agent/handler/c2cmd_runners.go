@@ -96,7 +96,7 @@ func runSetSleep(cmd *cobra.Command, _ []string) {
 	}
 	if interval < 1 || interval > 86400 || jitter < 0 || jitter > 100 {
 		c2transport.NotifyC2(cmd,
-			"invalid beacon profile: interval must be 1-86400, jitter 0-100")
+			"invalid profile: interval must be 1-86400, jitter 0-100")
 		return
 	}
 	common.SetPollTiming(interval, jitter)

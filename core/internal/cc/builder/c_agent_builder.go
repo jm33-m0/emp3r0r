@@ -3,6 +3,7 @@ package builder
 import (
 	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +120,30 @@ func cAgentSourceDir() string {
 	return filepath.Join(live.EmpDataDir, "c_agent")
 }
 
+// cAgentModuleAsset resolves a module asset needed during C agent staging.
+// Check relative to srcDir first, then the workspace and installed data
+// directory so editable workspace builds still find installed assets such as
+// crystalpalace.jar.
+func cAgentModuleAsset(srcDir string, rel ...string) string {
+	bases := []string{
+		filepath.Join(srcDir, "..", "modules"),
+	}
+	if strings.TrimSpace(live.EmpWorkSpace) != "" {
+		bases = append(bases, filepath.Join(live.EmpWorkSpace, "modules"))
+	}
+	if strings.TrimSpace(live.EmpDataDir) != "" {
+		bases = append(bases, filepath.Join(live.EmpDataDir, "modules"))
+	}
+	for _, base := range bases {
+		parts := append([]string{base}, rel...)
+		candidate := filepath.Join(parts...)
+		if util.IsExist(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
 // stageCAgentSource copies the parts of the installed C agent tree the Makefile
 // needs into a writable directory. Only the build inputs are copied, so no
 // stale build/ output can leak into the new build.
@@ -138,8 +163,7 @@ func stageCAgentSource(srcDir, dstDir string) error {
 	// Windows stack-spoofing providers live in modules/common so the loader
 	// and every payload share one implementation. Keep the relative path the
 	// Makefile uses when the agent is built from its own source tree.
-	smwSrc := filepath.Join(srcDir, "..", "modules", "common", "smw")
-	if util.IsExist(smwSrc) {
+	if smwSrc := cAgentModuleAsset(srcDir, "common", "smw"); smwSrc != "" {
 		smwDst := filepath.Join(dstDir, "..", "modules", "common", "smw")
 		if err := copyStageSource(smwSrc, smwDst); err != nil {
 			return fmt.Errorf("stage C agent smw: %w", err)
@@ -147,8 +171,7 @@ func stageCAgentSource(srcDir, dstDir string) error {
 	}
 	// Direct PICO builds link with the bundled Crystal Palace jar copied into
 	// the module tree by the installer.
-	cpJar := filepath.Join(srcDir, "..", "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
-	if util.IsExist(cpJar) {
+	if cpJar := cAgentModuleAsset(srcDir, "Crystal-Kit", "crystalpalace", "crystalpalace.jar"); cpJar != "" {
 		cpDst := filepath.Join(dstDir, "..", "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
 		if err := os.MkdirAll(filepath.Dir(cpDst), 0o755); err != nil {
 			return fmt.Errorf("stage Crystal Palace dir: %w", err)
@@ -347,12 +370,44 @@ func cAgentBuildArgs(srcDir, configSrc string, p CAgentProviders) []string {
 // invoked on an editable C agent source tree.
 func cAgentBuildEnv() []string {
 	env := minimalBuildEnv()
-	for _, key := range []string{"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "XDG_CACHE_HOME", "DEBUG"} {
+	for _, key := range []string{
+		"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "XDG_CACHE_HOME", "DEBUG",
+		"JAVA", "JAVA_HOME", "EMP3R0R_PREFIX", "PREFIX",
+	} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = setEnv(env, key, value)
 		}
 	}
 	return env
+}
+
+// readCAgentSpecFile validates and reads a custom PICO spec from one open file
+// handle so the size and regular-file checks cannot race with the read.
+func readCAgentSpecFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read PICO spec %q: %w", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read PICO spec %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("PICO spec %q is not a regular file", path)
+	}
+	if info.Size() > maxCAgentSpecBytes {
+		return nil, fmt.Errorf("PICO spec %q exceeds %d bytes", path, maxCAgentSpecBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxCAgentSpecBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read PICO spec %q: %w", path, err)
+	}
+	if len(data) > maxCAgentSpecBytes {
+		return nil, fmt.Errorf("PICO spec %q exceeds %d bytes", path, maxCAgentSpecBytes)
+	}
+	return data, nil
 }
 
 // cAgentTransportForEndpoint keeps the selected provider consistent with the
@@ -394,19 +449,10 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 	}
 	var customSpec []byte
 	if providers.Spec != "" {
-		info, err := os.Stat(providers.Spec)
+		var err error
+		customSpec, err = readCAgentSpecFile(providers.Spec)
 		if err != nil {
-			return nil, fmt.Errorf("read PICO spec %q: %w", providers.Spec, err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("PICO spec %q is not a regular file", providers.Spec)
-		}
-		if info.Size() > maxCAgentSpecBytes {
-			return nil, fmt.Errorf("PICO spec %q exceeds %d bytes", providers.Spec, maxCAgentSpecBytes)
-		}
-		customSpec, err = os.ReadFile(providers.Spec)
-		if err != nil {
-			return nil, fmt.Errorf("read PICO spec %q: %w", providers.Spec, err)
+			return nil, err
 		}
 	}
 	if err := MakeConfig(opts); err != nil {

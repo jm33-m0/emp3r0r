@@ -10,9 +10,7 @@ It provides two modules:
 | `crystal_pack` | local (C2) | Convert a Windows DLL into Crystal Palace PICO shellcode |
 | `crystal_kit`  | agent (`dll`) | Run a PICO blob in memory on the agent, then unload |
 
-The Windows C agent also builds a Crystal Palace PICO directly with
-`generate_c --type windows_gnu --format pico`; `crystal_kit` loads that
-container without going through `crystal_pack` or `postex-loader`.
+The Windows C agent also builds a Crystal Palace PICO directly with `generate_c --type windows_gnu --format pico`; `crystal_kit` loads that container without going through `crystal_pack` or `postex-loader`.
 
 Crystal Palace links a Windows PE/DLL into a position-independent code (PICO)
 blob using the bundled `postex-loader` spec, which resolves APIs at runtime via
@@ -59,15 +57,7 @@ loaded in memory by the agent, then unloaded after the job is done.
 int __cdecl LoadAndRun(char *argsBuffer, uint32_t bufferSize, goCallback callback);
 ```
 
-The wrapper accepts both a Crystal Palace container (`crystal_pack` or the C
-agent's direct `format=pico`) and the legacy raw postex-loader PIC. For a
-container it validates the directive stream OBJ_X64_HEADER, allocates the code
-and read-write data regions, applies the `MAGIC2` data and relocation directives
-into the executable region, flips the regions with `VirtualProtect`, and jumps
-to the header's entrypoint. No `PAGE_EXECUTE_READWRITE` mapping is ever held.
-When runtime args are supplied, the wrapper also creates an anonymous pipe and
-hands the packed DLL the write handle, then drains the read end and forwards
-the output through the callback so it appears in the C2 terminal.
+The wrapper accepts both a Crystal Palace container (`crystal_pack` or the C agent's direct `format=pico`) and a raw postex-loader PIC. For a container it validates the directive stream, allocates a page-aligned code region and a read-write data region with `PAGE_READWRITE`, applies copy, import, and relocation directives into both the code and data regions, flips only the code pages to `PAGE_EXECUTE_READ` with `VirtualProtect` while leaving the data region writable, flushes the instruction cache, and jumps to the header's entrypoint. No `PAGE_EXECUTE_READWRITE` mapping is ever held. When runtime args are supplied, the wrapper also creates an anonymous pipe and hands the packed DLL the write handle, then drains the read end and forwards the output through the callback so it appears in the C2 terminal.
 
 ## Build
 

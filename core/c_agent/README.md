@@ -1,13 +1,6 @@
 # emp3r0r C agent
 
-The C agent is the native counterpart of emp3r0r's Go agent for Linux and
-Windows: one hosted binary or PIC shared object (Linux), or an executable,
-DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command
-surface. It builds with the project's pinned `zig` toolchain and, by default,
-links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read
-into memory and mapped by the platform memmod-equivalent loader. Standard
-`dlopen`/`LoadLibraryA` paths are not used for dependencies, and each library is
-unmapped by `c2_lib_close` when its user finishes.
+The C agent is the native counterpart of emp3r0r's Go agent for Linux and Windows: one hosted binary or PIC shared object (Linux), or an executable, DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command surface. It builds with the project's pinned `zig` toolchain and, by default, links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read into memory and mapped by the platform memmod-equivalent loader. Standard `dlopen`/`LoadLibraryA` paths are not used for dependencies, and each library is unmapped by `c2_lib_close` when its user finishes.
 
 ## Design
 
@@ -173,13 +166,7 @@ fetch one by one. The same code serves every platform backend.
 `main`, and `shellcode` is the shared object passed through malasada into raw
 PIC. The shared object keeps a `PT_NOTE` for malasada's stage0 segment.
 
-On Windows, `agent` is a console PE, `dll` is a PE DLL exporting `Run` and
-`main`, and `pico` is a Crystal Palace PICO built directly from relocatable
-COFF objects with entry `go`. `Run` is the in-memory and LoadLibrary entry;
-`main` is the c-shared convention used by producers such as crystal_pack that
-run `DllMain` and then call the exported entry. Both block for the life of the
-agent, so a loader must invoke one of them on its own thread; there is no
-loader-lock work in `DllMain`. `crystal_kit` runs `pico` in memory.
+On Windows, `agent` is a console PE, `dll` is a PE DLL exporting `Run` and `main`, and `pico` is a Crystal Palace PICO built directly from relocatable COFF objects with entry `go`. `Run` is the in-memory and LoadLibrary entry; `main` is the c-shared convention used by producers such as crystal_pack that run `DllMain` and then call the exported entry. Both block for the life of the agent, so a loader must invoke one of them on its own thread; there is no loader-lock work in `DllMain`. `crystal_kit` runs `pico` in memory.
 
 ### Hardening
 
@@ -208,15 +195,7 @@ make -C core/c_agent coverage        # gcov coverage
 `ARCH` selects `amd64`, `386`, `arm`, `arm64`, or `riscv64`; `riscv64`
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
-`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw`
-(default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`,
-`libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP
-verifies an HTTPS peer against the CA embedded in the agent config, not the
-Windows certificate store, so a C2 with a self-signed CA works unchanged. The
-operator builds the executable with
-`generate_c --type windows_gnu --cc <host>`, the DLL with
-`generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO
-with `generate_c --type windows_gnu --cc <host> --format pico`.
+`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw` (default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl

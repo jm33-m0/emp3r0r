@@ -840,7 +840,7 @@ static int module_token_begin(const c2_module_context *ctx, obuf *out) {
 }
 #endif
 
-#if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
+#if C2_AGENT_ENABLE_BOF
 static int module_type_is_object(const char *type) {
   uint32_t h = 2166136261u;
   size_t n = 0;
@@ -857,6 +857,9 @@ static int module_type_is_object(const char *type) {
   }
   return n == 4 && h == 0xec2cdb4fu;
 }
+#endif
+
+#if C2_AGENT_ENABLE_BOF || C2_AGENT_ENABLE_RVVM
 
 /* `!custom_module --mod_name X --type coff --file_to_download Y.gz
  * --checksum <sha256> --invocation <base64 CBOR>`: the C2's module dispatch.

@@ -422,7 +422,7 @@ vendor-mbedtls-x509: $(MBEDTLS_X509_LIB)
 lib: $(BUILD)/libagent.a
 
 $(BUILD):
-	mkdir -p $(BUILD)
+	mkdir -p "$(BUILD)"
 
 $(BUILD)/libagent.a: $(PORTABLE_SRC) $(TINYCBOR_SRC) | $(BUILD)
 	@rm -rf $(BUILD)/lib && mkdir -p $(BUILD)/lib
@@ -497,7 +497,7 @@ STRIP ?= strip
 # result is a Crystal Palace PICO container whose entry is go() and which
 # crystal_kit's LoadAndRun loader runs in memory.
 CRYSTALPALACE_JAR ?= ../modules/Crystal-Kit/crystalpalace/crystalpalace.jar
-JAVA ?= java
+JAVA ?=
 PICO_DIR = $(BUILD)/pico
 PICO_OBJECT_DIR = $(PICO_DIR)/objects
 PICO_MBEDTLS_DIR = $(BUILD)/pico-mbedtls
@@ -512,8 +512,12 @@ PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
                  $(GZIP_SRC) $(CRYPTO_SRC) $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) \
                  src/core/agent.c
 PICO_TRANSPORT_SRC = $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)
+ifeq ($(SPOOF),none)
+PICO_SMW_SRC = src/platform/windows/spoof_none.c
+else
 PICO_SMW_SRC = $(if $(STACKSPOOF_ASM),src/platform/windows/pico_link.c) \
                $(STACKSPOOF_SRC)
+endif
 # Crystal Palace expects flat COFF sections and function symbols, so the PICO
 # objects omit function/data sections; tools/coff_unique.c prefixes local
 # symbols per object because Crystal Palace merges local symbols by name.
@@ -522,26 +526,34 @@ PICO_SMW_SRC = $(if $(STACKSPOOF_ASM),src/platform/windows/pico_link.c) \
 # x86_64-windows still emits aligned SSE moves with -mno-sse2 alone; selected
 # section concatenation does not preserve the 16-byte alignment those moves
 # assume.
-PICO_COMMON_CFLAGS = -std=c11 -O1 -g0 -DNDEBUG \
+PICO_BASE_CFLAGS = -std=c11 -O1 -g0 -DNDEBUG \
+                   -DC2_AGENT_PICO=1 -fno-builtin -fno-jump-tables \
+                   -fno-sanitize=all -mno-sse -mno-sse2 -fno-stack-protector \
+                   -fno-asynchronous-unwind-tables -fno-unwind-tables \
+                   -fno-ident -fno-common -fvisibility=hidden \
+                   -funique-internal-linkage-names -fno-addrsig \
+                   -Wno-inconsistent-dllimport
+# Keep agent-core flags independent of SPOOF so agent.pico.o can be reused
+# across spoofing providers; c2_stackspoof_invoke is always linked from %spoof.
+PICO_COMMON_CFLAGS = $(PICO_BASE_CFLAGS) \
                      -DC2_AGENT_ENABLE_BOF=$(BOF) -DC2_AGENT_ENABLE_RVVM=$(RVVM) \
-                     -DC2_AGENT_PICO=1 -fno-builtin -fno-jump-tables \
-                     -fno-sanitize=all -mno-sse -mno-sse2 -fno-stack-protector \
-                     -fno-asynchronous-unwind-tables -fno-unwind-tables \
-                     -fno-ident -fno-common -fvisibility=hidden \
-                     -funique-internal-linkage-names -fno-addrsig \
-                     -Wno-inconsistent-dllimport $(STACKSPOOF_CFLAGS)
+                     -DC2_AGENT_STACKSPOOF=1
 PICO_USER_CONFIG_CFLAGS = -DMBEDTLS_USER_CONFIG_FILE='"mbedtls_agent_config.h"' \
-                          -I$(CURDIR)/include
+                          -Iinclude
 PICO_CFLAGS = $(PICO_COMMON_CFLAGS) $(PICO_USER_CONFIG_CFLAGS)
-PICO_SMW_CFLAGS = $(PICO_CFLAGS) \
+PICO_SMW_CFLAGS = $(PICO_BASE_CFLAGS) $(PICO_USER_CONFIG_CFLAGS) \
+                  $(STACKSPOOF_CFLAGS) \
                   -Dsilentmoonwalk_spoof_call=c2_frame_dispatch
-PICO_MBEDTLS_CC = $(CC) $(HOSTED_TARGET) $(MBEDTLS_USER_CFLAGS)
-# Key object directories by compile flags so changing BOF/SPOOF/provider flags
-# rebuilds only the affected package instead of reusing stale objects.
-PICO_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
-PICO_AGENT_REL = objects/agent-$(PICO_FLAGS_KEY)
-PICO_TRANSPORT_REL = objects/transport-$(TRANSPORT)-$(PICO_FLAGS_KEY)
-PICO_SPOOF_REL = objects/spoof-$(SPOOF)-$(PICO_FLAGS_KEY)
+PICO_MBEDTLS_CC = $(CC) $(HOSTED_TARGET) \
+                  -DMBEDTLS_USER_CONFIG_FILE='\"mbedtls_agent_config.h\"'
+# Key each package's object directory by only the flags that affect that
+# package, so switching SPOOF or TRANSPORT reuses the compiled agent core.
+PICO_AGENT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(filter-out $(TRANSPORT_CFLAG),$(HOSTED_CFLAGS))|$(GZIP)|$(CRYPTO)' | cksum | cut -d' ' -f1)
+PICO_TRANSPORT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
+PICO_SPOOF_FLAGS_KEY := $(shell printf '%s' '$(PICO_SMW_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
+PICO_AGENT_REL = objects/agent-$(PICO_AGENT_FLAGS_KEY)
+PICO_TRANSPORT_REL = objects/transport-$(TRANSPORT)-$(PICO_TRANSPORT_FLAGS_KEY)
+PICO_SPOOF_REL = objects/spoof-$(SPOOF)-$(PICO_SPOOF_FLAGS_KEY)
 PICO_AGENT_OBJ_DIR = $(PICO_DIR)/$(PICO_AGENT_REL)
 PICO_TRANSPORT_OBJ_DIR = $(PICO_DIR)/$(PICO_TRANSPORT_REL)
 PICO_SPOOF_OBJ_DIR = $(PICO_DIR)/$(PICO_SPOOF_REL)
@@ -555,8 +567,34 @@ PICO_SPOOF_SPEC = $(PICO_DIR)/spoof_$(SPOOF).spec
 PICO_CONFIG_OBJ = $(PICO_DIR)/config.o
 PICO_STAGED_SPEC = $(PICO_DIR)/agent.spec
 
+define PICO_FIND_JAVA
+java_bin="$(JAVA)"; \
+if [ -z "$$java_bin" ] && [ -n "$${JAVA_HOME:-}" ] && [ -x "$$JAVA_HOME/bin/java" ]; then \
+  java_bin="$$JAVA_HOME/bin/java"; \
+fi; \
+if [ -z "$$java_bin" ] && command -v java >/dev/null 2>&1; then \
+  java_bin="$$(command -v java)"; \
+fi; \
+if [ -z "$$java_bin" ]; then \
+  for candidate in \
+    "$${EMP3R0R_PREFIX:-$${PREFIX:-/usr/local}}/lib/emp3r0r/jre/bin/java" \
+    "$$HOME/.emp3r0r/jre/bin/java" \
+    /usr/lib/jvm/*/bin/java \
+    /usr/lib64/jvm/*/bin/java; do \
+    if [ -x "$$candidate" ]; then \
+      java_bin="$$candidate"; \
+      break; \
+    fi; \
+  done; \
+fi; \
+if [ -z "$$java_bin" ] || ! command -v "$$java_bin" >/dev/null 2>&1; then \
+  echo "java not found; install a JRE, set JAVA=/path/to/java, or put one in $$HOME/.emp3r0r/jre" >&2; \
+  exit 1; \
+fi
+endef
+
 $(PICO_UNIQUE): tools/coff_unique.c tools/coff_unique.h | $(BUILD)
-	$(HOSTCC) -O2 -Wall -Wextra -std=c11 -o $@ $<
+	$(HOSTCC) -O2 -Wall -Wextra -std=c11 -o "$@" "$<"
 
 agent: $(BUILD)/agent
 
@@ -623,26 +661,30 @@ $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	  $(EXTRA_LIBS) $(PLATFORM_LIBS)
 	$(PE_IDENTITY) $@
 
-# Build the vendored mbedTLS objects with the PICO flags and extract them for
-# Crystal Palace. The archives stay under the PICO build directory so a Linux
-# or PE build never reuses these objects.
-$(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) $(PICO_UNIQUE) | $(BUILD)
-	@rm -rf $(PICO_MBEDTLS_DIR) && mkdir -p $(PICO_MBEDTLS_DIR)/crypto $(PICO_MBEDTLS_DIR)/x509
-	$(MAKE) -C $(MBEDTLS_DIR)/library clean
-	$(MAKE) -C $(MBEDTLS_DIR)/library CC="$(PICO_MBEDTLS_CC)" CFLAGS="$(PICO_COMMON_CFLAGS)" \
+ifeq ($(ARCH),amd64)
+# Build the vendored mbedTLS objects with the PICO flags in a private copy
+# under $(PICO_MBEDTLS_DIR) so parallel builds never race on $(MBEDTLS_DIR).
+$(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) $(PICO_UNIQUE) Makefile | $(BUILD)
+	@rm -rf "$(PICO_MBEDTLS_DIR)" && mkdir -p "$(PICO_MBEDTLS_DIR)/crypto" "$(PICO_MBEDTLS_DIR)/x509"
+	@cp -R "$(MBEDTLS_DIR)" "$(PICO_MBEDTLS_DIR)/src"
+	@cp include/mbedtls_agent_config.h "$(PICO_MBEDTLS_DIR)/src/include/mbedtls_agent_config.h"
+	@rm -f "$(PICO_MBEDTLS_DIR)/src/library/"*.o "$(PICO_MBEDTLS_DIR)/src/library/"*.a
+	$(MAKE) -C "$(PICO_MBEDTLS_DIR)/src/library" CC="$(PICO_MBEDTLS_CC)" CFLAGS="$(PICO_BASE_CFLAGS)" \
 		libmbedcrypto.a libmbedx509.a
-	@set -e; cd $(PICO_MBEDTLS_DIR)/crypto && $(AR) x $(abspath $(MBEDTLS_DIR)/library/libmbedcrypto.a); \
-	  cd $(abspath $(PICO_MBEDTLS_DIR))/x509 && $(AR) x $(abspath $(MBEDTLS_DIR)/library/libmbedx509.a)
 	@set -e; \
-	for o in $(PICO_MBEDTLS_DIR)/crypto/*.o; do \
+	(cd "$(PICO_MBEDTLS_DIR)/crypto" && $(AR) x ../src/library/libmbedcrypto.a); \
+	(cd "$(PICO_MBEDTLS_DIR)/x509" && $(AR) x ../src/library/libmbedx509.a); \
+	rm -rf "$(PICO_MBEDTLS_DIR)/src"
+	@set -e; \
+	for o in "$(PICO_MBEDTLS_DIR)"/crypto/*.o; do \
 	  h=$$(printf '%s' "$$o" | cksum | cut -d' ' -f1); \
-	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	  "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
 	done; \
-	for o in $(PICO_MBEDTLS_DIR)/x509/*.o; do \
+	for o in "$(PICO_MBEDTLS_DIR)"/x509/*.o; do \
 	  h=$$(printf '%s' "$$o" | cksum | cut -d' ' -f1); \
-	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	  "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
 	done
-	@touch $@
+	@touch "$@"
 
 pico-agent: $(PICO_AGENT_COFF)
 pico-transport: $(PICO_TRANSPORT_SPEC)
@@ -651,7 +693,7 @@ pico-config: $(PICO_CONFIG_OBJ)
 pico: $(BUILD)/agent.pico.bin
 
 $(PICO_DIR):
-	mkdir -p $(PICO_DIR)
+	mkdir -p "$(PICO_DIR)"
 
 FORCE:
 
@@ -659,92 +701,92 @@ FORCE:
 # Config, transport, and stack spoofing stay out so payloads can relink the
 # same agent object with different specs and link-time inputs.
 $(PICO_AGENT_STAMP): $(PICO_AGENT_SRC) $(if $(WINDOWS_ASM_SRC),$(WINDOWS_ASM_SRC)) $(PICO_UNIQUE) Makefile include/mbedtls_agent_config.h | $(PICO_DIR)
-	@rm -rf $(PICO_AGENT_OBJ_DIR) && mkdir -p $(PICO_AGENT_OBJ_DIR)
+	@rm -rf "$(PICO_AGENT_OBJ_DIR)" && mkdir -p "$(PICO_AGENT_OBJ_DIR)"
 	@set -e; for s in $(PICO_AGENT_SRC); do \
-	  o=$(PICO_AGENT_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
-	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  o="$(PICO_AGENT_OBJ_DIR)/$$(echo "$$s" | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o"; \
+	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$s" -o "$$o"; \
 	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
-	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	  "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
 	done
 	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
-	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o; \
-	  $(PICO_UNIQUE) $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u sasm; \
-	  mv $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o; \
+	  $(CC) $(HOSTED_CFLAGS) -c "$(WINDOWS_ASM_SRC)" -o "$(PICO_AGENT_OBJ_DIR)/syscall_amd64.o"; \
+	  "$(PICO_UNIQUE)" "$(PICO_AGENT_OBJ_DIR)/syscall_amd64.o" "$(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u" sasm; \
+	  mv "$(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u" "$(PICO_AGENT_OBJ_DIR)/syscall_amd64.o"; \
 	fi
-	@touch $@
+	@touch "$@"
 
-$(PICO_AGENT_SPEC): $(PICO_AGENT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile | $(PICO_DIR)
+$(PICO_AGENT_SPEC): $(PICO_AGENT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile FORCE | $(PICO_DIR)
 	@set -e; { \
 	  printf 'x64:\n'; \
 	  printf '    load "%s/src_core_agent.o"\n        make coff\n' "$(PICO_AGENT_REL)"; \
-	  for o in $$(ls $(PICO_AGENT_OBJ_DIR) | grep -v '^src_core_agent\.o$$' | sort); do \
+	  for o in $$(LC_ALL=C; cd "$(PICO_AGENT_OBJ_DIR)" && for f in *.o; do [ -f "$$f" ] || continue; [ "$$f" = "src_core_agent.o" ] || printf '%s\n' "$$f"; done); do \
 	    printf '    load "%s/%s"\n        merge\n' "$(PICO_AGENT_REL)" "$$o"; \
 	  done; \
-	  for o in $$(ls $(PICO_MBEDTLS_DIR)/crypto | sort); do \
+	  for o in $$(LC_ALL=C; cd "$(PICO_MBEDTLS_DIR)/crypto" && for f in *.o; do [ -f "$$f" ] || continue; printf '%s\n' "$$f"; done); do \
 	    printf '    load "../pico-mbedtls/crypto/%s"\n        merge\n' "$$o"; \
 	  done; \
 	  printf '    export\n'; \
-	} > $@
+	} > "$@.tmp"
+	@cmp -s "$@.tmp" "$@" && rm -f "$@.tmp" || mv "$@.tmp" "$@"
 
 $(PICO_AGENT_COFF): $(PICO_AGENT_SPEC) $(PICO_AGENT_STAMP) $(PICO_MBEDTLS_STAMP) $(PICO_UNIQUE) | $(BUILD)
 	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
-	@command -v "$(JAVA)" >/dev/null 2>&1 || { echo "java not found; install a JRE or set JAVA=/path/to/java" >&2; exit 1; }
-	@rm -f "$@"
-	@$(JAVA) -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_AGENT_SPEC)" x64 "$@"; status=$$?; \
+	@$(PICO_FIND_JAVA); \
+	rm -f "$@"; \
+	"$$java_bin" -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_AGENT_SPEC)" x64 "$@"; status=$$?; \
 	if [ $$status -ne 0 ] || [ ! -f "$@" ]; then echo "Crystal Palace build failed for $@" >&2; exit 1; fi
 
 $(PICO_TRANSPORT_STAMP): $(PICO_TRANSPORT_SRC) $(PICO_UNIQUE) Makefile | $(PICO_DIR)
-	@rm -rf $(PICO_TRANSPORT_OBJ_DIR) && mkdir -p $(PICO_TRANSPORT_OBJ_DIR)
+	@rm -rf "$(PICO_TRANSPORT_OBJ_DIR)" && mkdir -p "$(PICO_TRANSPORT_OBJ_DIR)"
 	@set -e; for s in $(PICO_TRANSPORT_SRC); do \
-	  o=$(PICO_TRANSPORT_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
-	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  o="$(PICO_TRANSPORT_OBJ_DIR)/$$(echo "$$s" | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o"; \
+	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$s" -o "$$o"; \
 	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
-	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	  "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
 	done
-	@touch $@
+	@touch "$@"
 
-$(PICO_TRANSPORT_SPEC): $(PICO_TRANSPORT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile | $(PICO_DIR)
+$(PICO_TRANSPORT_SPEC): $(PICO_TRANSPORT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile FORCE | $(PICO_DIR)
 	@set -e; { \
 	  printf 'x64:\n'; \
-	  for o in $$(ls $(PICO_TRANSPORT_OBJ_DIR) | sort); do \
+	  for o in $$(LC_ALL=C; cd "$(PICO_TRANSPORT_OBJ_DIR)" && for f in *.o; do [ -f "$$f" ] || continue; printf '%s\n' "$$f"; done); do \
 	    printf '    load "%s/%s"\n        merge\n' "$(PICO_TRANSPORT_REL)" "$$o"; \
 	  done; \
 	  if [ "$(TRANSPORT)" = "winhttp" ]; then \
-	    for o in $$(ls $(PICO_MBEDTLS_DIR)/x509 | sort); do \
+	    for o in $$(LC_ALL=C; cd "$(PICO_MBEDTLS_DIR)/x509" && for f in *.o; do [ -f "$$f" ] || continue; printf '%s\n' "$$f"; done); do \
 	      printf '    load "../pico-mbedtls/x509/%s"\n        merge\n' "$$o"; \
 	    done; \
 	  fi; \
-	} > $@
+	} > "$@.tmp"
+	@cmp -s "$@.tmp" "$@" && rm -f "$@.tmp" || mv "$@.tmp" "$@"
 
 $(PICO_SPOOF_STAMP): $(PICO_SMW_SRC) $(if $(STACKSPOOF_ASM),$(STACKSPOOF_ASM)) $(PICO_UNIQUE) Makefile | $(PICO_DIR)
-	@rm -rf $(PICO_SPOOF_OBJ_DIR) && mkdir -p $(PICO_SPOOF_OBJ_DIR)
+	@rm -rf "$(PICO_SPOOF_OBJ_DIR)" && mkdir -p "$(PICO_SPOOF_OBJ_DIR)"
 	@set -e; for s in $(PICO_SMW_SRC); do \
-	  o=$(PICO_SPOOF_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
-	  $(CC) $(WARN) $(PICO_SMW_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  o="$(PICO_SPOOF_OBJ_DIR)/$$(echo "$$s" | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o"; \
+	  $(CC) $(WARN) $(PICO_SMW_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$s" -o "$$o"; \
 	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
-	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	  "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
 	done
 	@if [ -n "$(STACKSPOOF_ASM)" ]; then \
-	  nasm -f bin $(STACKSPOOF_ASM) -o $(PICO_SPOOF_OBJ_DIR)/DesyncSpoofer.x64.bin; \
+	  nasm -f bin "$(STACKSPOOF_ASM)" -o "$(PICO_SPOOF_OBJ_DIR)/DesyncSpoofer.x64.bin"; \
 	fi
-	@touch $@
+	@touch "$@"
 
-$(PICO_SPOOF_SPEC): $(PICO_SPOOF_STAMP) Makefile | $(PICO_DIR)
+$(PICO_SPOOF_SPEC): $(PICO_SPOOF_STAMP) Makefile FORCE | $(PICO_DIR)
 	@set -e; { \
 	  printf 'x64:\n'; \
 	  if [ -n "$(strip $(PICO_SMW_SRC))" ]; then \
 	    for s in $(PICO_SMW_SRC); do \
-	      o=$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
+	      o=$$(echo "$$s" | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
 	      printf '    load "%s/%s"\n        merge\n' "$(PICO_SPOOF_REL)" "$$o"; \
 	    done; \
 	  fi; \
 	  if [ -n "$(strip $(STACKSPOOF_ASM))" ]; then \
 	    printf '    load "%s/DesyncSpoofer.x64.bin"\n        linkfunc "call_frame_entry"\n' "$(PICO_SPOOF_REL)"; \
 	  fi; \
-	  if [ -z "$(strip $(PICO_SMW_SRC))" ] && [ -z "$(strip $(STACKSPOOF_ASM))" ]; then \
-	    printf '    echo "none"\n'; \
-	  fi; \
-	} > $@
+	} > "$@.tmp"
+	@cmp -s "$@.tmp" "$@" && rm -f "$@.tmp" || mv "$@.tmp" "$@"
 
 $(PICO_CONFIG_OBJ): FORCE $(PICO_UNIQUE) | $(PICO_DIR)
 	@set -e; cfg="$(strip $(CONFIG_SRC))"; \
@@ -762,20 +804,24 @@ $(PICO_CONFIG_OBJ): FORCE $(PICO_UNIQUE) | $(PICO_DIR)
 	    echo 'const char c2_build_version[] = "N/A";'; \
 	  } > "$$cfg"; \
 	fi; \
-	$(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$cfg" -o $@
-	@$(PICO_UNIQUE) $@ $@.u scfg; mv $@.u $@
+	$(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$cfg" -o "$@"
+	@"$(PICO_UNIQUE)" "$@" "$@.u" scfg; mv "$@.u" "$@"
 
 $(PICO_STAGED_SPEC): $(PICO_SPEC) FORCE | $(PICO_DIR)
 	@test -f "$(PICO_SPEC)" || { echo "PICO spec not found: $(PICO_SPEC)" >&2; exit 1; }
-	@cmp -s "$(PICO_SPEC)" $@ || cp "$(PICO_SPEC)" $@
+	@cmp -s "$(PICO_SPEC)" "$@" || cp "$(PICO_SPEC)" "$@"
 
 $(BUILD)/agent.pico.bin: $(PICO_STAGED_SPEC) $(PICO_AGENT_COFF) $(PICO_CONFIG_OBJ) $(PICO_TRANSPORT_SPEC) $(PICO_SPOOF_SPEC) $(PICO_UNIQUE) | $(BUILD)
 	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
-	@command -v "$(JAVA)" >/dev/null 2>&1 || { echo "java not found; install a JRE or set JAVA=/path/to/java" >&2; exit 1; }
-	@rm -f "$@"
-	@$(JAVA) -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_STAGED_SPEC)" x64 "$@" \
-	  %transport=transport_$(TRANSPORT).spec %spoof=spoof_$(SPOOF).spec; status=$$?; \
+	@$(PICO_FIND_JAVA); \
+	rm -f "$@"; \
+	"$$java_bin" -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_STAGED_SPEC)" x64 "$@" \
+	  %transport="transport_$(TRANSPORT).spec" %spoof="spoof_$(SPOOF).spec"; status=$$?; \
 	if [ $$status -ne 0 ] || [ ! -f "$@" ]; then echo "Crystal Palace build failed for $@" >&2; exit 1; fi
+else
+pico pico-agent pico-transport pico-spoof pico-config:
+	$(error `pico` targets support only ARCH=amd64, got ARCH=$(ARCH))
+endif
 else
 so: $(BUILD)/agent.so
 
@@ -825,6 +871,10 @@ endif
 ifneq ($(wildcard $(CIFS_BOF_DIR)/cifs_url.h),)
   CIFS_URL_TEST = $(BUILD)/test_cifs_url
 endif
+PICO_WRAPPER_DIR = ../modules/Crystal-Kit/wrapper
+ifneq ($(wildcard $(PICO_WRAPPER_DIR)/pico_container.c),)
+  PICO_CONTAINER_TEST = $(BUILD)/test_pico_container
+endif
 
 # RV32 interpreter test: build the real rvvm_linux module and the guest
 # fixtures with the shipped zig, then run the guests through the module ABI.
@@ -858,7 +908,8 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_fs_cmds $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
-      $(BUILD)/test_win_bof $(CIFS_URL_TEST) \
+      $(BUILD)/test_win_bof $(BUILD)/test_coff_unique $(PICO_CONTAINER_TEST) \
+      $(CIFS_URL_TEST) \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
       $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
@@ -884,6 +935,17 @@ $(BUILD)/test_win_bof: tests/test_win_bof.c tests/test.h \
 $(BUILD)/test_cifs_url: tests/test_cifs_url.c tests/test.h \
                         $(CIFS_BOF_DIR)/cifs_url.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
+
+$(BUILD)/test_coff_unique: tests/test_coff_unique.c tests/test.h \
+                           tools/coff_unique.c tools/coff_unique.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -DCOFF_UNIQUE_NO_MAIN -Itools $< \
+		tools/coff_unique.c -o $@
+
+$(BUILD)/test_pico_container: tests/test_pico_container.c tests/test.h \
+                              $(PICO_WRAPPER_DIR)/pico_container.c \
+                              $(PICO_WRAPPER_DIR)/pico_container.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -I$(PICO_WRAPPER_DIR) $< \
+		$(PICO_WRAPPER_DIR)/pico_container.c -o $@
 
 $(BUILD)/test_strings: tests/test_strings.c src/freestanding/strings.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/strings.c -o $@

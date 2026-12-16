@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
@@ -248,8 +249,13 @@ func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	if _, ok := props["transport"]; !ok {
 		t.Fatal("generate_c schema is missing transport")
 	}
-	if _, ok := props["spec"]; !ok {
+	specProp, ok := props["spec"].(map[string]any)
+	if !ok {
 		t.Fatal("generate_c schema is missing spec")
+	}
+	specDesc, _ := specProp["description"].(string)
+	if !strings.Contains(specDesc, "working directory") || !strings.Contains(specDesc, "inside the spec") {
+		t.Fatalf("generate_c spec description = %q, want operator working directory and inside-spec path clarification", specDesc)
 	}
 	targetType, ok := props["type"].(map[string]any)
 	if !ok {

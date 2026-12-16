@@ -114,7 +114,7 @@ func (a *Actions) generateTools() map[string]Tool {
 						"format":        map[string]any{"type": "string", "enum": builder.CAgentFormats, "description": "Artifact format. Default exe. Windows supports exe, dll, and pico (Crystal Palace container for crystal_kit); Linux exe is a deployable ELF, so is a shared object, and shellcode is glibc+amd64 raw PIC for stager_linux."},
 						"gzip":          map[string]any{"type": "string", "enum": builder.CAgentGzipProviders, "description": "Compression provider. Default miniz."},
 						"transport":     StringProp("Transport provider: http_raw (default), libcurl, libssl, tor, winhttp, or a custom transport_<name>.c provider. Windows supports http_raw and winhttp; libcurl and libssl are Linux-only."),
-						"spec":          StringProp("Custom Crystal Palace PICO spec file. Only valid with type=windows_gnu and format=pico. Relative paths resolve against the generated build/pico directory."),
+						"spec":          StringProp("Custom Crystal Palace PICO spec file path, resolved relative to the operator working directory. Only valid with type=windows_gnu and format=pico. Relative paths inside the spec resolve against the generated build/pico directory."),
 						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Linux oldest glibc ABI. Default 2.17. Ignored for musl and Windows."},
 						"bof":           BooleanProp("Include COFF/BOF support. Default true."),
 						"rvvm":          BooleanProp("Include RISC-V BOF support. Linux only. Default true."),
