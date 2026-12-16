@@ -51,3 +51,6 @@ core/modules/SA/** linguist-vendored
 core/modules/SQL-BOF/** linguist-vendored
 core/modules/C2-Tool-Collection/** linguist-vendored
 core/modules/malasada/** linguist-vendored
+
+# Crystal Palace PICO specification files
+*.spec linguist-language=Text linguist-detectable=false
