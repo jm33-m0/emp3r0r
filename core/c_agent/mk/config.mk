@@ -1,0 +1,365 @@
+# zig is the project's compiler (shipped with emp3r0r, pinned in core/build.py),
+# so it builds the library and agent. `CC = zig cc` (not `?=`) forces it even
+# when the environment exports CC; `make CC=gcc` still overrides.
+#
+# Tests and the fallback fuzz runner also use zig cc, with ASan/UBSan. Use
+# HOSTCC=clang for libFuzzer, or override HOSTCC for a custom test toolchain.
+CC = zig cc
+ZIG ?= zig
+HOSTCC ?= zig cc
+AR ?= ar
+WARN = -Wall -Wextra -Werror -std=c11
+
+# ---- hosted ABI ------------------------------------------------------------
+# PLATFORM selects the OS backend under src/platform/<platform>. The protocol
+# layer in src/core is identical for every platform; only the backend and the
+# link target change.
+PLATFORM ?= linux
+ARCH ?= amd64
+
+ifeq ($(PLATFORM),linux)
+# ARCH selects the target architecture the hosted agent and library are
+# cross-built for. The names are the operator-facing Go-style names; zig uses
+# its own target spelling, mapped below. Only architectures the hosted agent
+# supports are listed.
+ifeq ($(ARCH),amd64)
+  ZIG_ARCH = x86_64
+else ifeq ($(ARCH),386)
+  ZIG_ARCH = x86
+else ifeq ($(ARCH),arm)
+  ZIG_ARCH = arm
+else ifeq ($(ARCH),arm64)
+  ZIG_ARCH = aarch64
+else ifeq ($(ARCH),riscv64)
+  ZIG_ARCH = riscv64
+else
+  $(error unsupported ARCH=$(ARCH); available: amd64, 386, arm, arm64, riscv64)
+endif
+
+# LIBC selects the C library the hosted agent and library link:
+#   glibc (default) : glibc, dynamically linked and pinned to GLIBC_VERSION.
+#   musl            : musl, dynamically linked against zig's bundled musl.
+# Neither is ever linked statically: the agent loads libcrypto/libcurl at
+# runtime through the dep resolver, which needs a dynamic loader and a
+# /proc/self/maps libc segment. zig's musl default is a static binary (no
+# loader, no dlopen), so the musl target adds -dynamic.
+#
+# GLIBC_VERSION pins the oldest glibc ABI to link against; zig then uses its
+# bundled glibc headers/stubs for that version, so the build is host-independent
+# and the binary runs on every glibc at or above it (newer host headers
+# otherwise leak in: newer glibc makes strstr a macro and pulls <strings.h>
+# from <string.h>). It is ignored when LIBC=musl: musl keeps a stable ABI, so
+# the agent runs on any musl host that provides /lib/ld-musl-<arch>.so.1.
+#
+# DYNLOAD_MODE picks which libc symbols the resolver uses at runtime:
+#   libc_dl : __libc_dlopen_mode/__libc_dlsym/__libc_dlclose (glibc < 2.34)
+#   public  : dlopen/dlsym/dlclose (moved into libc.so.6 in glibc 2.34)
+#   auto    : resolve libc_dl, then fall back to the public names
+# musl only exports the public names, so LIBC=musl defaults DYNLOAD_MODE to
+# public.
+LIBC ?= glibc
+ifeq ($(LIBC),musl)
+  DYNLOAD_MODE ?= public
+else
+  DYNLOAD_MODE ?= auto
+endif
+
+ifeq ($(DYNLOAD_MODE),public)
+  DYNLOAD_MODE_CFLAG = -DDYNLOAD_MODE=0
+  GLIBC_VERSION ?= 2.34
+else ifeq ($(DYNLOAD_MODE),auto)
+  DYNLOAD_MODE_CFLAG = -DDYNLOAD_MODE=2
+  GLIBC_VERSION ?= 2.17
+else
+  DYNLOAD_MODE_CFLAG = -DDYNLOAD_MODE=1
+  GLIBC_VERSION ?= 2.17
+endif
+
+# The two glibc knobs are independent: a binary linked for an older ABI still
+# runs on newer glibc, and any symbol set can be paired with any target version.
+# The default glibc pair (2.17 + auto) covers old and current hosts with one
+# binary: auto tries libc_dl and falls back to the public dlopen names.
+
+# musl has no __libc_dlopen_mode/__libc_dlsym/__libc_dlclose: the public
+# dlopen/dlsym/dlclose are exported by the loader/libc segment itself (see
+# dynload_find_libc), so public is the only mode that can work.
+ifeq ($(LIBC),musl)
+  ifneq ($(DYNLOAD_MODE),public)
+    $(error LIBC=musl only supports DYNLOAD_MODE=public, got '$(DYNLOAD_MODE)')
+  endif
+endif
+
+ifeq ($(LIBC),musl)
+  ifeq ($(ARCH),arm)
+    HOSTED_TARGET ?= -target arm-linux-musleabihf -dynamic
+  else
+    HOSTED_TARGET ?= -target $(ZIG_ARCH)-linux-musl -dynamic
+  endif
+else ifeq ($(ARCH),arm)
+  HOSTED_TARGET ?= -target arm-linux-gnueabihf.$(GLIBC_VERSION)
+else
+  HOSTED_TARGET ?= -target $(ZIG_ARCH)-linux-gnu.$(GLIBC_VERSION)
+endif
+
+# zig cannot provide riscv64 glibc at the project's oldest supported ABI.
+ifeq ($(ARCH),riscv64)
+  ifneq ($(LIBC),musl)
+    $(error ARCH=riscv64 requires LIBC=musl: zig has no riscv64 glibc 2.17 target)
+  endif
+endif
+
+HOSTED_CFLAGS = $(HOSTED_TARGET) $(DYNLOAD_MODE_CFLAG)
+PLATFORM_LIBS =
+PLATFORM_LDFLAGS =
+
+else ifeq ($(PLATFORM),windows)
+ifeq ($(ARCH),amd64)
+  ZIG_ARCH = x86_64
+  WINDOWS_MACHINE = X64
+else ifeq ($(ARCH),386)
+  ZIG_ARCH = x86
+  WINDOWS_MACHINE = X86
+else ifeq ($(ARCH),arm64)
+  ZIG_ARCH = aarch64
+  WINDOWS_MACHINE = ARM64
+else
+  $(error unsupported ARCH=$(ARCH) for PLATFORM=windows; available: amd64, 386, arm64)
+endif
+LIBC = none
+GLIBC_VERSION =
+DYNLOAD_MODE_CFLAG =
+HOSTED_TARGET ?= -target $(ZIG_ARCH)-windows-gnu
+HOSTED_CFLAGS = $(HOSTED_TARGET) -D_errno=crt_errno -fno-builtin \
+                -Wno-inconsistent-dllimport
+PLATFORM_LIBS =
+PLATFORM_LDFLAGS =
+# Link with the lld bundled in zig, not the cc driver: the driver always adds
+# /Brepro, which emits a .buildid section and a REPRO debug entry that no
+# release PE should carry. The link pins the timestamp to 0 for a reproducible
+# intermediate; the pe_identity pass then writes the real build epoch, a
+# VERSIONINFO/asInvoker-manifest resource tree, and the final header checksum.
+WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
+                  -STACK:1048576 -TIMESTAMP:0 -RELEASE -NOIMPLIB
+
+# Pluggable call-stack spoofing. The provider is selected at build time and
+# only wraps native calls narrow enough for its synthetic frame; the syscall
+# backend falls back to the plain indirect path for everything else.
+STACKSPOOF_SRC =
+STACKSPOOF_ASM =
+STACKSPOOF_CFLAGS =
+ifeq ($(ARCH),amd64)
+SPOOF ?= smw
+ifeq ($(SPOOF),smw)
+STACKSPOOF_SRC = src/platform/windows/spoof_smw.c \
+                 ../modules/common/smw/SilentMoonwalk.c
+STACKSPOOF_ASM = ../modules/common/smw/DesyncSpoofer.asm
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=1 -DSMW_USE_NDLL \
+                    -I../modules/common -I../modules/common/smw \
+                    -Isrc/platform/windows
+ifeq ($(shell command -v nasm 2>/dev/null),)
+$(error SPOOF=smw requires nasm; install nasm or build with SPOOF=none)
+endif
+else ifeq ($(SPOOF),none)
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=0
+else ifneq ($(wildcard src/platform/windows/spoof_$(SPOOF).c),)
+STACKSPOOF_SRC = src/platform/windows/spoof_$(SPOOF).c
+STACKSPOOF_CFLAGS = -DC2_AGENT_STACKSPOOF=1
+else
+$(error unsupported SPOOF=$(SPOOF) for PLATFORM=windows ARCH=amd64; use smw, none, or a src/platform/windows/spoof_$(SPOOF).c provider)
+endif
+else
+SPOOF ?= none
+ifneq ($(SPOOF),none)
+$(error SPOOF=$(SPOOF) is supported only for PLATFORM=windows ARCH=amd64)
+endif
+endif
+
+else
+$(error unsupported PLATFORM=$(PLATFORM); available: linux, windows)
+endif
+
+# ---- provider selection ----------------------------------------------------
+# CRYPTO:    mbedtls (default, vendored) | openssl (Linux, system libcrypto)
+# GZIP:      miniz (default, vendored) | none
+# TRANSPORT: http_raw (default, raw TCP) | libcurl (HTTP poll via dynload) |
+#            libssl (raw TCP + TLS via dynload) | tor (SOCKS5 duplex stream) |
+#            winhttp (native Windows HTTP/TLS) | transport_<name>.c
+ifeq ($(PLATFORM),windows)
+# Windows uses the vendored mbedTLS; host-specific OpenSSL DLLs are not part of
+# the native Windows build.
+CRYPTO ?= mbedtls
+ifneq ($(CRYPTO),mbedtls)
+  $(error PLATFORM=windows supports only CRYPTO=mbedtls)
+endif
+else
+# The default agent needs no runtime libraries fetched from the host.
+CRYPTO ?= mbedtls
+endif
+GZIP ?= miniz
+TRANSPORT ?= http_raw
+
+CRYPTO_SRC = src/crypto/$(CRYPTO).c
+GZIP_SRC = src/gzip/$(GZIP).c
+TRANSPORT_SRC = src/transport/transport_$(TRANSPORT).c
+# Transports that only supply the HTTP engine reuse the shared http_poll state
+# machine. A fully custom transport implements c2_transport_create() and
+# c2_transport_name() itself and needs no entry here.
+HTTP_POLL_TRANSPORTS := libcurl http_raw libssl winhttp
+TRANSPORT_CFLAG =
+TRANSPORT_SUPPORT_SRC =
+ifneq ($(filter $(TRANSPORT),$(HTTP_POLL_TRANSPORTS)),)
+  TRANSPORT_SUPPORT_SRC = src/transport/http_poll.c
+endif
+ifeq ($(TRANSPORT),libssl)
+  TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
+  TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
+else ifeq ($(TRANSPORT),tor)
+  # Reuse the raw TCP connector for the SOCKS5 proxy; the helper flag omits the
+  # HTTP transport's exported entry points.
+  TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
+  TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
+endif
+HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
+
+# Vendored mbedTLS (self-contained), linked only when CRYPTO=mbedtls. See
+# vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
+MBEDTLS_DIR ?= vendor/mbedtls
+MBEDTLS_INC = -I$(MBEDTLS_DIR)/include
+MBEDTLS_CRYPTO_LIB = $(BUILD)/mbedtls/libmbedcrypto.a
+MBEDTLS_X509_LIB = $(BUILD)/mbedtls/libmbedx509.a
+
+# Vendored miniz amalgamation (MIT), compiled only when GZIP=miniz. See
+# vendor/miniz/README.emp3r0r.md.
+MINIZ_SRC = vendor/miniz/miniz.c
+MINIZ_DEFS = -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ARCHIVE_WRITING_APIS \
+             -DMINIZ_NO_STDIO -DMINIZ_NO_ZLIB_APIS \
+             -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+
+# In-memory module runners. BOF maps the platform loader dependency
+# (coffloader_linux on Linux, the COFFLoader DLL on Windows); RVVM runs RV32IMA
+# guests through the Linux rvvm_linux dependency. Either can be compiled out.
+#
+# BOF=0/RVVM=0 also drops the `bof`/`rv` console commands and the matching
+# `!custom_module` type; unsupported requests fall through to the normal
+# "unsupported command" reply. RVVM is always off on Windows: its syscall gate
+# is Linux-only.
+BOF ?= 1
+RVVM ?= 1
+ifeq ($(PLATFORM),windows)
+  RVVM = 0
+endif
+PLATFORM_DIR = src/platform/$(PLATFORM)
+BOF_SRC =
+RVVM_SRC =
+DOH_SRC =
+ifeq ($(BOF),1)
+  BOF_SRC = $(PLATFORM_DIR)/bof.c
+endif
+ifeq ($(RVVM),1)
+  RVVM_SRC = $(PLATFORM_DIR)/rvvm.c
+endif
+
+# DoH is implemented by the raw-socket transports and by libssl (which reuses
+# the raw HTTP helper). libcurl uses its native CURLOPT_DOH_URL support, so the
+# standalone resolver is not linked in that build.
+ifneq ($(TRANSPORT),libcurl)
+  ifeq ($(PLATFORM),linux)
+    DOH_SRC = $(PLATFORM_DIR)/doh.c
+  endif
+endif
+
+# OS backends. Every platform provides the same files; Linux additionally
+# carries the ELF/loader pair.
+PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
+               $(PLATFORM_DIR)/relay.c $(PLATFORM_DIR)/thread.c \
+               $(PLATFORM_DIR)/sysinfo.c \
+               $(PLATFORM_DIR)/stager_iface.c $(PLATFORM_DIR)/agent_identity.c \
+               $(PLATFORM_DIR)/dynload.c
+ifeq ($(PLATFORM),linux)
+  PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c \
+                  $(PLATFORM_DIR)/dynload_hosted.c
+endif
+ifeq ($(PLATFORM),windows)
+  PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
+                  $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
+                  $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c \
+                  $(PLATFORM_DIR)/token.c
+endif
+ifeq ($(PLATFORM),windows)
+ifeq ($(ARCH),amd64)
+  WINDOWS_ASM_SRC = $(PLATFORM_DIR)/syscall_amd64.S
+endif
+endif
+
+# Windows provides raw WinSock HTTP and native WinHTTP (HTTP and TLS). libcurl,
+# libssl and Tor are POSIX-only.
+ifeq ($(PLATFORM),windows)
+  ifneq ($(filter $(TRANSPORT),libcurl libssl tor),)
+    $(error Windows C agent supports only TRANSPORT=http_raw or winhttp)
+  endif
+else
+  ifeq ($(TRANSPORT),winhttp)
+    $(error TRANSPORT=winhttp is Windows-only)
+  endif
+endif
+
+EXTRA_SRC =
+EXTRA_LIBS =
+EXTRA_INCLUDES =
+# The WinHTTP transport replaces the Windows certificate store with the CA
+# embedded in the agent config, so it verifies the peer chain with the vendored
+# X.509 parser. libmbedx509 precedes libmbedcrypto: the linker scans archives
+# left to right and the X.509 objects reference crypto symbols.
+ifeq ($(TRANSPORT),winhttp)
+  EXTRA_LIBS += $(MBEDTLS_X509_LIB)
+endif
+ifeq ($(CRYPTO),mbedtls)
+  EXTRA_LIBS += $(MBEDTLS_CRYPTO_LIB)
+  EXTRA_INCLUDES += $(MBEDTLS_INC)
+endif
+ifeq ($(GZIP),miniz)
+  EXTRA_SRC += $(MINIZ_SRC)
+endif
+
+# Project headers are found with `-iquote` (quote includes only) and are
+# addressed as "<name>.h" or "util/<name>.h", so a bare <strings.h> from
+# glibc can never be intercepted. Vendor headers keep -I so both "cbor.h" and
+# <cbor.h> work.
+INCLUDES = -iquote include -Ivendor/tinycbor -Ivendor/miniz $(MINIZ_DEFS) \
+           $(EXTRA_INCLUDES)
+
+# Vendored tinycbor (MIT). See vendor/tinycbor/README.md.
+TINYCBOR_SRC = vendor/tinycbor/cborencoder.c \
+               vendor/tinycbor/cborencoder_close_container_checked.c \
+               vendor/tinycbor/cborparser.c \
+               vendor/tinycbor/cborparser_dup_string.c \
+               vendor/tinycbor/cborerrorstrings.c \
+               vendor/tinycbor/cborvalidation.c
+# The agent reaches only the core encoder and parser units; omitting the other
+# four keeps the binary smaller even before --gc-sections.
+TINYCBOR_MIN_SRC = vendor/tinycbor/cborencoder.c vendor/tinycbor/cborparser.c
+
+# Shared protocol/runtime. The OS backends and the platform loader are added by
+# PLATFORM_SRC/BOF_SRC below, so this list is identical for every platform.
+# Freestanding stager helpers under src/freestanding are never part of the
+# hosted agent.
+CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/module_cache.c src/core/crypto.c \
+           src/core/messages.c src/core/agent_info.c src/core/config.c \
+           src/core/secureconn.c src/core/session.c src/core/memfile.c \
+           src/core/bof_host.c src/core/fetch.c src/core/bof_args.c \
+           src/core/module.c src/core/agent_args.c src/core/sysinfo.c
+
+PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
+               $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
+               $(EXTRA_SRC)
+
+BUILD = build
+
+# Shared PE identity writer: a real build epoch, a VERSIONINFO/asInvoker
+# manifest resource tree, and a checksum over the final image. The loader
+# module links the same source into its pack helper; this host tool applies it
+# to the Windows agent artifacts.
+PE_IDENTITY_DIR ?= src/pe_identity
+PE_IDENTITY ?= $(BUILD)/pe_identity
+
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows

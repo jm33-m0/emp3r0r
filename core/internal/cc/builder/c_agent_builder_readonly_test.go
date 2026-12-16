@@ -12,22 +12,45 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
-func TestCAgentSourceDirPrefersWorkspace(t *testing.T) {
-	oldWS, oldData := live.EmpWorkSpace, live.EmpDataDir
-	live.EmpWorkSpace, live.EmpDataDir = t.TempDir(), t.TempDir()
-	t.Cleanup(func() { live.EmpWorkSpace, live.EmpDataDir = oldWS, oldData })
-	dir := filepath.Join(live.EmpWorkSpace, "c_agent")
-	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o700); err != nil {
+func createFakeCAgentTree(t *testing.T, dir string, dirs []string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "include"), 0o700); err != nil {
-		t.Fatal(err)
+	for _, sub := range dirs {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := cAgentSourceDir(); got != dir {
-		t.Fatalf("source dir = %q, want %q", got, dir)
+}
+
+func TestCAgentSourceDirPrefersWorkspace(t *testing.T) {
+	oldWS, oldData := live.EmpWorkSpace, live.EmpDataDir
+	live.EmpWorkSpace, live.EmpDataDir = t.TempDir(), t.TempDir()
+	t.Cleanup(func() { live.EmpWorkSpace, live.EmpDataDir = oldWS, oldData })
+	wsDir := filepath.Join(live.EmpWorkSpace, "c_agent")
+	dataDir := filepath.Join(live.EmpDataDir, "c_agent")
+	createFakeCAgentTree(t, wsDir, cAgentRequiredDirs)
+	createFakeCAgentTree(t, dataDir, cAgentRequiredDirs)
+	if got := cAgentSourceDir(); got != wsDir {
+		t.Fatalf("source dir = %q, want %q", got, wsDir)
+	}
+}
+
+func TestCAgentSourceDirSkipsIncompleteWorkspace(t *testing.T) {
+	oldWS, oldData := live.EmpWorkSpace, live.EmpDataDir
+	live.EmpWorkSpace, live.EmpDataDir = t.TempDir(), t.TempDir()
+	t.Cleanup(func() { live.EmpWorkSpace, live.EmpDataDir = oldWS, oldData })
+	wsDir := filepath.Join(live.EmpWorkSpace, "c_agent")
+	dataDir := filepath.Join(live.EmpDataDir, "c_agent")
+	// Pre-refactor workspace copy without mk/, vendor/, tools/, or pico/.
+	createFakeCAgentTree(t, wsDir, []string{"src", "include"})
+	createFakeCAgentTree(t, dataDir, cAgentRequiredDirs)
+	if got := cAgentSourceDir(); got != dataDir {
+		t.Fatalf("source dir = %q, want fallback %q", got, dataDir)
 	}
 }
 

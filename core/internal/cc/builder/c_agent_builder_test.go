@@ -483,7 +483,7 @@ func TestStageCAgentSourceFallsBackToDataDirForCrystalPalace(t *testing.T) {
 
 	// Editable workspace c_agent tree without a sibling modules/ directory.
 	srcDir := filepath.Join(ws, "c_agent")
-	for _, sub := range []string{"src", "include", "vendor", "tools", "pico"} {
+	for _, sub := range []string{"mk", "src", "include", "vendor", "tools", "pico"} {
 		if err := os.MkdirAll(filepath.Join(srcDir, sub), 0o755); err != nil {
 			t.Fatal(err)
 		}

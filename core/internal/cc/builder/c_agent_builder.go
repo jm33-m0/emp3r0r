@@ -97,6 +97,29 @@ func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 	}
 }
 
+// cAgentRequiredDirs lists the subdirectories that every usable C agent source
+// tree must provide alongside Makefile. Both cAgentSourceDir and
+// stageCAgentSource check this list so an incomplete workspace copy falls back
+// instead of failing at staging time.
+var cAgentRequiredDirs = []string{"mk", "src", "include", "vendor", "tools", "pico"}
+
+func isValidCAgentSourceDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "Makefile"))
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	for _, sub := range cAgentRequiredDirs {
+		info, err := os.Stat(filepath.Join(dir, sub))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 // cAgentSourceDir resolves the editable C agent source tree. The workspace copy
 // wins so local edits affect the next build; the read-only installed copy is the
 // fallback.
@@ -106,15 +129,8 @@ func cAgentSourceDir() string {
 		filepath.Join(live.EmpDataDir, "c_agent"),
 	}
 	for _, dir := range candidates {
-		if strings.TrimSpace(dir) == "" {
-			continue
-		}
-		if info, err := os.Stat(filepath.Join(dir, "Makefile")); err == nil && info.Mode().IsRegular() {
-			if info, err := os.Stat(filepath.Join(dir, "src")); err == nil && info.IsDir() {
-				if info, err := os.Stat(filepath.Join(dir, "include")); err == nil && info.IsDir() {
-					return dir
-				}
-			}
+		if isValidCAgentSourceDir(dir) {
+			return dir
 		}
 	}
 	return filepath.Join(live.EmpDataDir, "c_agent")
@@ -151,7 +167,8 @@ func stageCAgentSource(srcDir, dstDir string) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dstDir, err)
 	}
-	for _, name := range []string{"Makefile", "src", "include", "vendor", "tools", "pico"} {
+	required := append([]string{"Makefile"}, cAgentRequiredDirs...)
+	for _, name := range required {
 		src := filepath.Join(srcDir, name)
 		if !util.IsExist(src) {
 			return fmt.Errorf("c agent source %s is missing %s (rebuild the operator kit)", srcDir, name)
