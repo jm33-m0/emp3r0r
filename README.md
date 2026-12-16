@@ -112,13 +112,14 @@ The agent's sleep mask lives in the stager. While it sleeps, the stager flips th
 
 #### C agent
 
-The [C agent](./core/c_agent/) is deliberately thin: a C2 beacon with no built-in features. It implements only file I/O, network I/O, and `dynload` helpers that resolve code already present on the host. Everything else arrives as [BOF modules](#compiled-modules), and both the native BOF loader (`coffloader_linux`) and the [RV32IMA interpreter](./docs/rvvm.md) (`rvvm_linux`) are dependency modules mapped from memory at run time instead of being linked in.
+The [C agent](./core/c_agent/) is deliberately thin: a C2 beacon with no built-in features. It implements only file I/O, network I/O, and `dynload` helpers that resolve code already present on the host. Everything else arrives as [BOF modules](#compiled-modules), and both the native BOF loader (`coffloader_linux`) and the [RV32IMA interpreter](./docs/rvvm.md) (`rvvm_linux`) are dependency modules mapped from memory at run time instead of being linked in. On Windows it also builds as a modular [Crystal Palace PICO](./core/c_agent/pico/agent.spec) payload with editable provider specs.
 
 Operators generate it with `generate_c`:
 
 ```bash
 generate_c --type linux_glibc --arch amd64 --cc your.domain.com
 generate_c --type linux_glibc --arch amd64 --cc your.domain.com --interval 60 --jitter 50 --poll-window 5 --offline-grace 0
+generate_c --type windows_gnu --arch amd64 --format pico --cc your.domain.com
 ```
 
 ### Network movement
