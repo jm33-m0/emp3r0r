@@ -100,7 +100,7 @@ func runSetSleep(cmd *cobra.Command, _ []string) {
 		return
 	}
 	common.SetPollTiming(interval, jitter)
-	c2transport.NotifyC2(cmd, "beacon profile updated: interval=%ds jitter=%d%%",
+	c2transport.NotifyC2(cmd, "profile updated: interval=%ds jitter=%d%%",
 		interval, jitter)
 }
 

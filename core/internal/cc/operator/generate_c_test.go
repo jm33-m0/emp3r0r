@@ -26,7 +26,7 @@ func TestGenerateCmdDoesNotOfferCAgent(t *testing.T) {
 
 func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	cmd := gen_c_cmd()
-	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "transport-option", "crypto", "format", "gzip", "transport", "glibc-version", "bof", "rvvm", "interval", "jitter", "poll-window", "offline-grace"} {
+	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "transport-option", "crypto", "format", "gzip", "transport", "spec", "glibc-version", "bof", "rvvm", "interval", "jitter", "poll-window", "offline-grace"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("generate_c: missing flag --%s", name)
 		}
@@ -116,7 +116,7 @@ func TestGenerateCAgentHelpGroupsEveryFlag(t *testing.T) {
 			t.Errorf("generate_c help is missing %q:\n%s", group, help)
 		}
 	}
-	for _, flag := range []string{"type", "format", "crypto", "transport", "cc", "interval", "poll-window"} {
+	for _, flag := range []string{"type", "format", "crypto", "transport", "spec", "cc", "interval", "poll-window"} {
 		if !strings.Contains(help, "--"+flag) {
 			t.Errorf("generate_c help is missing --%s", flag)
 		}

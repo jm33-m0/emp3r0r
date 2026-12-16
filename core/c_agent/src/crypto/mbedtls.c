@@ -29,7 +29,19 @@
 #include <mbedtls/md.h>
 #include <mbedtls/md5.h>
 #include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_time.h>
 #include <mbedtls/sha256.h>
+
+#ifdef C2_AGENT_PICO
+/* mbedtls maps its Win32 clock onto GetSystemTimeAsFileTime; a Crystal Palace
+ * PICO imports APIs by name, so use the agent's runtime-resolved monotonic
+ * clock instead. */
+extern uint64_t c2_platform_monotonic_ms(void);
+
+mbedtls_ms_time_t mbedtls_ms_time(void) {
+  return (mbedtls_ms_time_t)c2_platform_monotonic_ms();
+}
+#endif
 
 typedef struct {
   mbedtls_entropy_context entropy;

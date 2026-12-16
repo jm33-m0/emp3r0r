@@ -152,7 +152,7 @@ int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
   if (idle_seconds > C2_RELAY_IDLE_MAX_S)
     idle_seconds = C2_RELAY_IDLE_MAX_S;
   if (ensure_winsock() != 0) {
-    c2_err_set(err, err_cap, "winsock unavailable");
+    c2_err_set(err, err_cap, "socket support unavailable");
     return C2_ERR_UNSUPPORTED;
   }
 

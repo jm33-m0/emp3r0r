@@ -159,9 +159,9 @@ Agent builds
   get the raw PIC for stager_linux.
 - generate_c builds the C agent. type selects the target: linux_glibc,
   linux_musl, or windows_gnu. arch selects the architecture; format selects
-  exe, dll, so, or shellcode. Windows supports exe and dll; shellcode is
-  Linux glibc/amd64 only and runs the editable malasada producer. It does not
-  need a target.
+  exe, dll, pico, so, or shellcode. Windows supports exe, dll, and pico;
+  shellcode is Linux glibc/amd64 only and runs the editable malasada producer.
+  It does not need a target.
 - Omit cc to use the C2 address configured on this operator. Never substitute
   127.0.0.1 or an example address. Pass cc only when the operator asks for a
   different address. The result reports the address used. If the operator has
@@ -184,6 +184,10 @@ Windows loader
   the shellcode .bin; run_module loader_windows with that shellcode file.
   module_help loader_windows returns the formats, process, injection, and
   masking options. Never pass the DLL itself.
+- generate_c with type=windows_gnu, format=pico builds a Crystal Palace PICO
+  container directly; pass it to crystal_kit instead of wrapping a DLL with
+  crystal_pack. Pass spec=<path> to link with a custom Crystal Palace spec
+  instead of the editable default pico/agent.spec.
 
 C2 address and certificates
 - Changing the C2 address makes the built-in TLS/QUIC certificate cover the new

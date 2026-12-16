@@ -250,7 +250,7 @@ int c2_win_token_context_begin(const char *token, const char *user,
     return 0;
 
   if (c2_win_api_ensure(C2_WIN_API_ADVAPI32) != 0) {
-    set_err(err, err_cap, "advapi32 unavailable");
+    set_err(err, err_cap, "token support unavailable");
     return -1;
   }
 

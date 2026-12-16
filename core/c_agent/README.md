@@ -1,8 +1,8 @@
 # emp3r0r C agent
 
 The C agent is the native counterpart of emp3r0r's Go agent for Linux and
-Windows: one hosted binary or PIC shared object (Linux), or an executable or
-DLL (Windows), speaking the same CBOR C2 protocol and running the same command
+Windows: one hosted binary or PIC shared object (Linux), or an executable,
+DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command
 surface. It builds with the project's pinned `zig` toolchain and, by default,
 links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read
 into memory and mapped by the platform memmod-equivalent loader. Standard
@@ -173,11 +173,13 @@ fetch one by one. The same code serves every platform backend.
 `main`, and `shellcode` is the shared object passed through malasada into raw
 PIC. The shared object keeps a `PT_NOTE` for malasada's stage0 segment.
 
-On Windows, `agent` is a console PE and `dll` is a PE DLL exporting `Run` and
-`main`. `Run` is the in-memory and LoadLibrary entry; `main` is the c-shared
-convention used by producers such as crystal_pack that run `DllMain` and then
-call the exported entry. Both block for the life of the agent, so a loader must
-invoke one of them on its own thread; there is no loader-lock work in `DllMain`.
+On Windows, `agent` is a console PE, `dll` is a PE DLL exporting `Run` and
+`main`, and `pico` is a Crystal Palace PICO built directly from relocatable
+COFF objects with entry `go`. `Run` is the in-memory and LoadLibrary entry;
+`main` is the c-shared convention used by producers such as crystal_pack that
+run `DllMain` and then call the exported entry. Both block for the life of the
+agent, so a loader must invoke one of them on its own thread; there is no
+loader-lock work in `DllMain`. `crystal_kit` runs `pico` in memory.
 
 ### Hardening
 
@@ -212,8 +214,9 @@ requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; t
 verifies an HTTPS peer against the CA embedded in the agent config, not the
 Windows certificate store, so a C2 with a self-signed CA works unchanged. The
 operator builds the executable with
-`generate_c --type windows_gnu --cc <host>`, or the DLL with
-`generate_c --type windows_gnu --cc <host> --format dll`.
+`generate_c --type windows_gnu --cc <host>`, the DLL with
+`generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO
+with `generate_c --type windows_gnu --cc <host> --format pico`.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
@@ -222,13 +225,17 @@ make -C core/c_agent agent BOF=0 RVVM=0
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 SPOOF=smw
 make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none
+make -C core/c_agent pico-agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=smw
+make -C core/c_agent pico PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none
+make -C core/c_agent pico PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp PICO_SPEC=/path/to/custom.spec
 make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 
+`pico-agent` builds the reusable relinkable agent COFF at `build/pico/agent.pico.o` from the agent core, platform, gzip, crypto, tinycbor, and vendored mbedTLS crypto objects while leaving `c2_embedded_config*`, `c2_config_key*`, `c2_magic_string*`, `c2_build_version`, `c2_transport_create`, and `c2_stackspoof_invoke` undefined for link time. The transport package (`build/pico/transport_<name>.spec`) and stack-spoofing package (`build/pico/spoof_<name>.spec`) are independent Crystal Palace fragments loaded with `run %transport` and `run %spoof`; the encrypted config is a separate `build/pico/config.o` link input compiled from `CONFIG_SRC`. `pico` stages the editable default spec `pico/agent.spec` (or the `PICO_SPEC` file) as `build/pico/agent.spec` and links those pieces into `build/agent.pico.bin`. `generate_c ... --format pico --spec /path/to/custom.spec` stages the same custom spec and passes the package variables to Crystal Palace. Because Crystal Palace merges objects into one symbol namespace, `tools/coff_unique.c` prefixes each object's file-scope static symbols before linking; this also separates clang-generated static tables such as the SHA-256 and SHA-512 `K` arrays. It needs Java for Crystal Palace; `crystal_kit` runs the PICO in memory.
+
 ### Config embedding
 
-The operator renders the encrypted CBOR config into a C translation unit and
-passes it as `CONFIG_SRC`:
+The operator renders the encrypted CBOR config into a C translation unit and passes it as `CONFIG_SRC`:
 
 ```sh
 make -C core/c_agent agent CONFIG_SRC=/path/to/config_embedded.c

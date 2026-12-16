@@ -52,7 +52,7 @@ func TestCAgentBuildArgs(t *testing.T) {
 func TestCAgentBuildArgsOmitsEmptyProviders(t *testing.T) {
 	args := cAgentBuildArgs("/src", "/cfg", CAgentProviders{})
 	joined := strings.Join(args, " ")
-	for _, unwanted := range []string{"ARCH=", "CRYPTO=", "GZIP=", "TRANSPORT=", "DYNLOAD_MODE=", "GLIBC_VERSION=", "LIBC=", "BOF=", "RVVM="} {
+	for _, unwanted := range []string{"ARCH=", "CRYPTO=", "GZIP=", "TRANSPORT=", "DYNLOAD_MODE=", "GLIBC_VERSION=", "LIBC=", "BOF=", "RVVM=", "PICO_SPEC="} {
 		if strings.Contains(joined, unwanted) {
 			t.Errorf("empty provider should be omitted, got %q", joined)
 		}
@@ -68,11 +68,23 @@ func TestCAgentBuildArgsCustomTransport(t *testing.T) {
 	}
 }
 
+func TestCAgentBuildArgsCustomSpec(t *testing.T) {
+	args := cAgentBuildArgs("/src", "/cfg", CAgentProviders{
+		Platform: "windows",
+		Format:   "pico",
+		Spec:     "build/user.spec",
+	})
+	if !strings.Contains(strings.Join(args, " "), "PICO_SPEC=build/user.spec") {
+		t.Fatalf("custom PICO spec missing from build args: %v", args)
+	}
+}
+
 func TestCAgentBuildTarget(t *testing.T) {
 	for format, want := range map[string]string{
 		"":          "agent",
 		"exe":       "agent",
 		"dll":       "dll",
+		"pico":      "pico",
 		"so":        "so",
 		"shellcode": "so",
 	} {
@@ -115,6 +127,9 @@ func TestValidateCAgentProviders(t *testing.T) {
 		{Libc: "musl", Dynload: "auto"},
 		{Format: "elf"},
 		{Format: "dll"},
+		{Format: "exe", Spec: "custom.spec"},
+		{Platform: "windows", Format: "exe", Spec: "custom.spec"},
+		{Platform: "linux", Format: "pico", Spec: "custom.spec"},
 		{Libc: "musl", Format: "shellcode"},
 		{Arch: "arm64", Format: "shellcode"},
 		{Libc: "glibc", Arch: "riscv64"},
@@ -376,6 +391,56 @@ func hasElfSymbol(syms []elf.Symbol, name string) bool {
 	return false
 }
 
+func TestGenerateCAgentWindowsPicoWithSpec(t *testing.T) {
+	setupCAgentBuildEnv(t)
+	if _, err := exec.LookPath("java"); err != nil {
+		t.Skip("java is required to link a PICO")
+	}
+	jar := filepath.Join(live.EmpDataDir, "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
+	if !util.IsFileExist(jar) {
+		t.Skip("crystalpalace.jar not available")
+	}
+	specPath := filepath.Join(t.TempDir(), "custom.spec")
+	spec := []byte("x64:\n" +
+		"    load \"agent.pico.o\"\n" +
+		"        make object\n" +
+		"    load \"config.o\"\n" +
+		"        merge\n" +
+		"    run %transport\n" +
+		"    run %spoof\n" +
+		"    echo \"custom spec\"\n" +
+		"    export\n")
+	if err := os.WriteFile(specPath, spec, 0o600); err != nil {
+		t.Fatalf("write spec: %v", err)
+	}
+	res, err := GenerateCAgentWorkflow(AgentConfig{}, CAgentProviders{
+		Platform:  "windows",
+		Format:    "pico",
+		Transport: "winhttp",
+		Spec:      specPath,
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateCAgentWorkflow(pico): %v", err)
+	}
+	if !strings.HasSuffix(res.OutputFile, ".pico.bin") {
+		t.Fatalf("pico output name = %q, want .pico.bin", res.OutputFile)
+	}
+	data, err := os.ReadFile(res.OutputFile)
+	if err != nil {
+		t.Fatalf("read pico: %v", err)
+	}
+	if len(data) < 16 {
+		t.Fatalf("pico too short: %d bytes", len(data))
+	}
+	codeLen := int64(binary.LittleEndian.Uint32(data[0:4]))
+	dataLen := int64(binary.LittleEndian.Uint32(data[4:8]))
+	rsrcOff := int64(binary.LittleEndian.Uint32(data[8:12]))
+	entry := int64(binary.LittleEndian.Uint32(data[12:16]))
+	if codeLen <= 0 || dataLen < 0 || rsrcOff < 16 || rsrcOff > int64(len(data)) || entry < 0 || entry >= codeLen {
+		t.Fatalf("invalid PICO header code=%d data=%d rsrc=%d entry=%d file=%d", codeLen, dataLen, rsrcOff, entry, len(data))
+	}
+}
+
 func TestCAgentBuildEnvFiltersCredentials(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "sk-test-secret")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-test-secret")
@@ -413,6 +478,12 @@ func TestCAgentWindowsProviders(t *testing.T) {
 	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Format: "dll"}); err != nil {
 		t.Fatalf("windows dll rejected: %v", err)
 	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Format: "pico", Arch: "amd64"}); err != nil {
+		t.Fatalf("windows pico rejected: %v", err)
+	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Format: "pico", Arch: "amd64", Spec: "custom.spec"}); err != nil {
+		t.Fatalf("windows pico custom spec rejected: %v", err)
+	}
 	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Transport: "winhttp"}); err != nil {
 		t.Fatalf("windows winhttp rejected: %v", err)
 	}
@@ -420,6 +491,11 @@ func TestCAgentWindowsProviders(t *testing.T) {
 		"11111111-2222-4333-8444-555555555555")
 	if !strings.HasPrefix(dllName, "c_agent_windows_amd64_dll_") || !strings.HasSuffix(dllName, ".dll") {
 		t.Fatalf("windows dll artifact name = %q", dllName)
+	}
+	picoName := cAgentArtifactName(CAgentProviders{Platform: "windows", Format: "pico"}, nil,
+		"11111111-2222-4333-8444-555555555555")
+	if !strings.HasPrefix(picoName, "c_agent_windows_amd64_pico_") || !strings.HasSuffix(picoName, ".pico.bin") {
+		t.Fatalf("windows pico artifact name = %q", picoName)
 	}
 	for _, p := range []CAgentProviders{
 		{Platform: "windows", Format: "so"},
@@ -430,11 +506,25 @@ func TestCAgentWindowsProviders(t *testing.T) {
 		{Platform: "windows", Rvvm: "1"},
 		{Platform: "windows", Libc: "glibc"},
 		{Platform: "windows", Arch: "riscv64"},
+		{Platform: "windows", Format: "pico", Arch: "386"},
+		{Platform: "windows", Format: "pico", Arch: "arm64"},
+		{Platform: "linux", Format: "pico"},
 		{Platform: "linux", Transport: "winhttp"},
 	} {
 		if err := ValidateCAgentProviders(p); err == nil {
 			t.Fatalf("windows providers %+v were accepted", p)
 		}
+	}
+}
+
+func TestGenerateCAgentRejectsMissingPicoSpec(t *testing.T) {
+	_, err := GenerateCAgentWorkflowAt(t.TempDir(), AgentConfig{}, CAgentProviders{
+		Platform: "windows",
+		Format:   "pico",
+		Spec:     filepath.Join(t.TempDir(), "missing.spec"),
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "read PICO spec") {
+		t.Fatalf("missing PICO spec error = %v", err)
 	}
 }
 

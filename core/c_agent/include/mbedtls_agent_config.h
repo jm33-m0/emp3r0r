@@ -15,11 +15,31 @@
  * carrying RFC test vectors and format strings into the shipped image. */
 #undef MBEDTLS_SELF_TEST
 
+/* Error prose and version tables spell out library API names and feature
+ * strings; keep them out of shipped artifacts. */
+#undef MBEDTLS_ERROR_C
+#undef MBEDTLS_ERROR_STRERROR_DUMMY
+#undef MBEDTLS_VERSION_FEATURES
+#undef MBEDTLS_VERSION_C
+
 #if defined(_WIN32)
 #undef MBEDTLS_FS_IO
 #undef MBEDTLS_PSA_ITS_FILE_C
 #undef MBEDTLS_PSA_CRYPTO_STORAGE_C
 #define MBEDTLS_TEST_SW_INET_PTON
+#endif
+
+/*
+ * A Crystal Palace PICO is built from relocatable objects whose calls must
+ * land on symbols. The AES-NI key schedules call local assembly labels, which
+ * the linker cannot resolve as functions, so use the portable AES path in PICO
+ * builds.
+ */
+#if defined(C2_AGENT_PICO)
+#undef MBEDTLS_AESNI_C
+#undef MBEDTLS_PADLOCK_C
+#undef MBEDTLS_TIMING_C
+#define MBEDTLS_PLATFORM_MS_TIME_ALT
 #endif
 
 #endif /* C2_MBEDTLS_AGENT_CONFIG_H */

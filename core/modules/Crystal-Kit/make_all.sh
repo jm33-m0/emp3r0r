@@ -32,7 +32,8 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     echo "[*] Building CrystalKit.x64.dll"
     x86_64-w64-mingw32-gcc -shared -O2 -Wall -ffunction-sections -fdata-sections \
         -Wl,--gc-sections -s $DEBUG_FLAG -DBUILD_DLL \
-        "$HERE/wrapper/crystal-loader.c" "$HERE/wrapper/beacon_compatibility.c" \
+        "$HERE/wrapper/crystal-loader.c" "$HERE/wrapper/pico_container.c" \
+        "$HERE/wrapper/beacon_compatibility.c" \
         -o "$HERE/CrystalKit.x64.dll"
 else
     echo "[!] x86_64-w64-mingw32-gcc not found, skipping CrystalKit.x64.dll"

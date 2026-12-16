@@ -195,8 +195,8 @@ static void put_blob(uint8_t **p, const uint8_t *data, size_t len) {
  * can show the loader error instead of an empty "bof: " banner. */
 static c2_status bof_fail(c2_status status, char **out, size_t *out_len,
                           const char *message) {
-  *out =
-      c2_strdup(message != NULL && message[0] != '\0' ? message : "BOF failed");
+  *out = c2_strdup(message != NULL && message[0] != '\0' ? message
+                                                         : "module failed");
   if (out_len != NULL)
     *out_len = *out != NULL ? strlen(*out) : 0;
   return status;
@@ -321,7 +321,7 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
   if (rc != 0) {
     free(copy);
     char msg[sizeof(error) + 32];
-    snprintf(msg, sizeof(msg), "BOF loader rc=%d: %s", rc,
+    snprintf(msg, sizeof(msg), "module loader rc=%d: %s", rc,
              error[0] != '\0' ? error : "no error text");
     g_output_len = 0;
     return bof_fail(C2_ERR_PROTO, out, out_len, msg);
@@ -338,7 +338,8 @@ c2_status c2_bof_run_len(const uint8_t *loader_dll, size_t loader_len,
   if (g_output_overflow) {
     free(copy);
     g_output_len = 0;
-    return bof_fail(C2_ERR_OVERFLOW, out, out_len, "BOF output limit exceeded");
+    return bof_fail(C2_ERR_OVERFLOW, out, out_len,
+                    "module output limit exceeded");
   }
   if (out_len != NULL)
     *out_len = g_output_len;

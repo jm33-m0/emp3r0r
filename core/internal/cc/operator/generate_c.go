@@ -29,8 +29,12 @@ func gen_c_cmd() *cobra.Command {
 --type selects the target type, not the libc: linux_glibc (default),
 linux_musl, or windows_gnu. The type chooses the OS, libc ABI and toolchain;
 --arch selects the architecture. Linux builds exe, so, or shellcode. Windows
-builds a hosted exe or a DLL exporting Run; the DLL entry blocks for the life
-of the agent, so the loader must call it on its own thread.
+builds a hosted exe, a DLL exporting Run, or a Crystal Palace PICO container
+(--format pico) that crystal_kit runs in memory. The DLL and PICO entries block
+for the life of the agent, so the loader must call one of them on its own thread.
+The PICO links a reusable relinkable agent COFF with the encrypted config,
+selected transport package, and stack-spoofing package through an editable
+Crystal Palace spec (--spec, default PICO spec pico/agent.spec).
 
 The default http_poll transport dials the plain HTTP listener on --cc-http-port
 when --cc is a bare hostname. With an explicit https:// URL it uses TLS through
@@ -52,6 +56,8 @@ Examples:
   generate_c --cc c2.example.com --type linux_musl --arch arm64
   generate_c --cc c2.example.com --type windows_gnu --arch amd64
   generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format dll
+  generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format pico
+  generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format pico --spec ./custom.spec
   generate_c --cc https://front.example.com --type linux_glibc --arch amd64 --transport libssl
   generate_c --cc https://c2.example.com:8443 --type linux_glibc --arch amd64 --transport libcurl
   generate_c --cc https://c2.example.com:8443 --type windows_gnu --arch amd64 --transport winhttp
@@ -63,11 +69,12 @@ Examples:
 
 	cmd.Flags().StringP("type", "t", builder.CAgentTargets[0], fmt.Sprintf("Target type, available: %v", builder.CAgentTargets))
 	cmd.Flags().StringP("arch", "a", builder.CAgentArches[0], fmt.Sprintf("Target architecture, available: %v (Windows: amd64, 386, arm64)", builder.CAgentArches))
-	cmd.Flags().String("format", builder.CAgentFormats[0], fmt.Sprintf("Output format, available: %v (Windows: exe or dll; Linux: exe, so or shellcode)", builder.CAgentFormats))
+	cmd.Flags().String("format", builder.CAgentFormats[0], fmt.Sprintf("Output format, available: %v (Windows: exe, dll or pico; Linux: exe, so or shellcode)", builder.CAgentFormats))
 
 	cmd.Flags().String("crypto", builder.CAgentCryptoProviders[0], fmt.Sprintf("Crypto provider, available: %v (Windows: mbedtls)", builder.CAgentCryptoProviders))
 	cmd.Flags().String("gzip", builder.CAgentGzipProviders[0], fmt.Sprintf("Compression provider, available: %v", builder.CAgentGzipProviders))
 	cmd.Flags().Bool("bof", true, "Include COFF/BOF support (--bof=false compiles it out)")
+	cmd.Flags().String("spec", "", "Custom Crystal Palace PICO spec file (Windows --format pico only; default pico/agent.spec)")
 
 	cmd.Flags().String("glibc-version", builder.CAgentGlibcVersions[0], fmt.Sprintf("Linux oldest glibc ABI to link against, available: %v", builder.CAgentGlibcVersions))
 	cmd.Flags().Bool("rvvm", true, "Include RISC-V BOF support (Linux only; --rvvm=false compiles it out)")
@@ -84,7 +91,7 @@ Examples:
 	cmd.Flags().Int("offline-grace", 0, "Seconds a sleeping agent stays listed before removal (0 derives from interval and poll window)")
 
 	addFlagToGroup(cmd, "Target Options", "type", "arch", "format")
-	addFlagToGroup(cmd, "Build Options", "crypto", "gzip", "bof")
+	addFlagToGroup(cmd, "Build Options", "crypto", "gzip", "bof", "spec")
 	addFlagToGroup(cmd, "Linux Options", "glibc-version", "rvvm")
 	addFlagToGroup(cmd, "C2 Options", "cc", "cc-http-port", "doh", "transport", "transport-option")
 	addFlagToGroup(cmd, "Beaconing Options", "interval", "jitter", "poll-window", "offline-grace")
@@ -111,6 +118,7 @@ Examples:
 		"cc-http-port":  carapace.ActionValues(c2PortCompletions()...),
 		"doh":           carapace.ActionValues("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://9.9.9.9/dns-query"),
 		"transport":     carapace.ActionValues(builder.CAgentTransportProviders...),
+		"spec":          carapace.ActionFiles(),
 		"interval":      carapace.ActionValues("30", "60", "120", "300"),
 		"jitter":        carapace.ActionValues("0", "20", "50"),
 		"poll-window":   carapace.ActionValues("1", "5", "10", "30"),
@@ -199,6 +207,7 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		Format:    format,
 		Bof:       builder.BoolProvider(flagBool(cmd, "bof")),
 		Rvvm:      builder.BoolProvider(rvvm),
+		Spec:      flagString(cmd, "spec"),
 	}
 	if providers.Format == "shellcode" {
 		providers.Format = "so"

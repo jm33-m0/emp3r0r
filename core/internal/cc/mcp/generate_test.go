@@ -201,6 +201,36 @@ func TestNewCBuildSpecRejectsBadTiming(t *testing.T) {
 	}
 }
 
+func TestNewCBuildSpecCustomPicoSpec(t *testing.T) {
+	spec, err := newCBuildSpec(cGenerateArgs{
+		CC:     new("c2.example.com"),
+		Type:   "windows_gnu",
+		Format: "pico",
+		Spec:   new("custom.spec"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Providers.Spec != "custom.spec" || spec.Flags["spec"] != "custom.spec" {
+		t.Fatalf("spec = %q flags = %q", spec.Providers.Spec, spec.Flags["spec"])
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{
+		CC:     new("c2.example.com"),
+		Type:   "windows_gnu",
+		Format: "exe",
+		Spec:   new("custom.spec"),
+	}); err == nil {
+		t.Fatal("spec accepted for non-pico format")
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{
+		CC:   new("c2.example.com"),
+		Type: "linux_glibc",
+		Spec: new("custom.spec"),
+	}); err == nil {
+		t.Fatal("spec accepted for Linux target")
+	}
+}
+
 func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	actions := &Actions{}
 	tools := actions.Tools()
@@ -217,6 +247,9 @@ func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	props := tools["generate_c"].Def.Function.Parameters["properties"].(map[string]any)
 	if _, ok := props["transport"]; !ok {
 		t.Fatal("generate_c schema is missing transport")
+	}
+	if _, ok := props["spec"]; !ok {
+		t.Fatal("generate_c schema is missing spec")
 	}
 	targetType, ok := props["type"].(map[string]any)
 	if !ok {

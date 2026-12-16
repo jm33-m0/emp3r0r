@@ -193,6 +193,19 @@ int strncmp(const char *a, const char *b, size_t n) {
   return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
+char *strncpy(char *dst, const char *src, size_t n) {
+  size_t i = 0;
+  while (i < n && src[i] != '\0') {
+    dst[i] = src[i];
+    i++;
+  }
+  while (i < n) {
+    dst[i] = '\0';
+    i++;
+  }
+  return dst;
+}
+
 char *strchr(const char *s, int c) {
   for (;; s++) {
     if (*s == (char)c)
@@ -787,6 +800,7 @@ long long __moddi3(long long n, long long d) {
 }
 #endif
 
+#ifndef C2_AGENT_PICO
 static BOOL WINAPI crt_write_file(HANDLE file, LPCVOID buffer, DWORD count,
                                   LPDWORD written, LPOVERLAPPED overlap) {
   return c2_wa.write_file(file, buffer, count, written, overlap);
@@ -817,6 +831,7 @@ __asm__(".section .data\n"
         ".globl __imp__MoveFileExA@12\n"
         "__imp__MoveFileExA@12: .long _crt_move_file@12\n");
 #endif
+#endif /* !C2_AGENT_PICO */
 
 /* ------------------------------------------------------------------------- */
 /* Compiler/runtime helpers                                                   */

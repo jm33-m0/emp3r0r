@@ -296,11 +296,7 @@ are added when enabled. The C agent uses the `c_agent_linux_...` prefix.
 
 ### Native C agent
 
-The native C agent currently targets Linux only. It has its own `generate_c`
-command, built on demand from `core/c_agent` with a per-build config key (the
-`MagicString` remains the check-in PSK). `--type` selects the target type (OS
-and libc ABI) rather than a Go payload type, and `--arch` selects a C toolchain
-target:
+The native C agent targets Linux and Windows. It has its own `generate_c` command, built on demand from `core/c_agent` with a per-build config key (the `MagicString` remains the check-in PSK). `--type` selects the target type (OS and libc ABI) rather than a Go payload type, and `--arch` selects a C toolchain target:
 
 ```bash
 generate_c --type linux_glibc --arch amd64 --cc your.domain.com
@@ -321,6 +317,9 @@ generate_c --type linux_musl --arch arm64 --cc your.domain.com
 # shellcode builds the shared object and runs the editable malasada producer
 generate_c --cc your.domain.com --format so
 generate_c --cc your.domain.com --format shellcode
+# Windows Crystal Palace PICO; --spec overrides the editable default pico/agent.spec
+generate_c --type windows_gnu --arch amd64 --cc your.domain.com --format pico
+generate_c --type windows_gnu --arch amd64 --cc your.domain.com --format pico --spec /path/to/custom.spec
 # beacon cadence: awake poll window and self-reported offline grace
 generate_c --cc your.domain.com --interval 60 --jitter 50 --poll-window 5 --offline-grace 0
 ```

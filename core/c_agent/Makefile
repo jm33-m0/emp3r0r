@@ -386,7 +386,7 @@ PE_IDENTITY ?= $(BUILD)/pe_identity
 $(PE_IDENTITY): $(PE_IDENTITY_DIR)/pe_identity.c $(PE_IDENTITY_DIR)/pe_identity.h | $(BUILD)
 	$(HOSTCC) -O2 -Wall -I$(PE_IDENTITY_DIR) -DPE_IDENTITY_CLI -o $@ $(PE_IDENTITY_DIR)/pe_identity.c
 
-.PHONY: all lib agent so dll test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
 
 all: lib
 
@@ -491,6 +491,73 @@ endif
 # binutils strip; it is best-effort so the build still works without it.
 STRIP ?= strip
 
+# ---- Windows PICO (Crystal Palace) -----------------------------------------
+# A Windows PICO builds the agent as relocatable COFF objects and links them
+# directly with Crystal Palace instead of building a PE and wrapping it. The
+# result is a Crystal Palace PICO container whose entry is go() and which
+# crystal_kit's LoadAndRun loader runs in memory.
+CRYSTALPALACE_JAR ?= ../modules/Crystal-Kit/crystalpalace/crystalpalace.jar
+JAVA ?= java
+PICO_DIR = $(BUILD)/pico
+PICO_OBJECT_DIR = $(PICO_DIR)/objects
+PICO_MBEDTLS_DIR = $(BUILD)/pico-mbedtls
+PICO_MBEDTLS_STAMP = $(PICO_MBEDTLS_DIR)/.built
+PICO_UNIQUE = $(BUILD)/coff_unique
+PICO_SPEC ?= pico/agent.spec
+# Mirror CrystalC2: the agent core is a reusable relinkable COFF, while
+# transport, stack spoofing, and the encrypted config are link-time inputs.
+# The selected transport and spoof packages are spec fragments loaded with
+# `run %transport` and `run %spoof`; the top-level spec is editable.
+PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
+                 $(GZIP_SRC) $(CRYPTO_SRC) $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) \
+                 src/core/agent.c
+PICO_TRANSPORT_SRC = $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)
+PICO_SMW_SRC = $(if $(STACKSPOOF_ASM),src/platform/windows/pico_link.c) \
+               $(STACKSPOOF_SRC)
+# Crystal Palace expects flat COFF sections and function symbols, so the PICO
+# objects omit function/data sections; tools/coff_unique.c prefixes local
+# symbols per object because Crystal Palace merges local symbols by name.
+# -O1 keeps the instruction forms Crystal Palace's transform pipeline accepts.
+# -mno-sse is required in addition to -mno-sse2 because clang on
+# x86_64-windows still emits aligned SSE moves with -mno-sse2 alone; selected
+# section concatenation does not preserve the 16-byte alignment those moves
+# assume.
+PICO_COMMON_CFLAGS = -std=c11 -O1 -g0 -DNDEBUG \
+                     -DC2_AGENT_ENABLE_BOF=$(BOF) -DC2_AGENT_ENABLE_RVVM=$(RVVM) \
+                     -DC2_AGENT_PICO=1 -fno-builtin -fno-jump-tables \
+                     -fno-sanitize=all -mno-sse -mno-sse2 -fno-stack-protector \
+                     -fno-asynchronous-unwind-tables -fno-unwind-tables \
+                     -fno-ident -fno-common -fvisibility=hidden \
+                     -funique-internal-linkage-names -fno-addrsig \
+                     -Wno-inconsistent-dllimport $(STACKSPOOF_CFLAGS)
+PICO_USER_CONFIG_CFLAGS = -DMBEDTLS_USER_CONFIG_FILE='"mbedtls_agent_config.h"' \
+                          -I$(CURDIR)/include
+PICO_CFLAGS = $(PICO_COMMON_CFLAGS) $(PICO_USER_CONFIG_CFLAGS)
+PICO_SMW_CFLAGS = $(PICO_CFLAGS) \
+                  -Dsilentmoonwalk_spoof_call=c2_frame_dispatch
+PICO_MBEDTLS_CC = $(CC) $(HOSTED_TARGET) $(MBEDTLS_USER_CFLAGS)
+# Key object directories by compile flags so changing BOF/SPOOF/provider flags
+# rebuilds only the affected package instead of reusing stale objects.
+PICO_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
+PICO_AGENT_REL = objects/agent-$(PICO_FLAGS_KEY)
+PICO_TRANSPORT_REL = objects/transport-$(TRANSPORT)-$(PICO_FLAGS_KEY)
+PICO_SPOOF_REL = objects/spoof-$(SPOOF)-$(PICO_FLAGS_KEY)
+PICO_AGENT_OBJ_DIR = $(PICO_DIR)/$(PICO_AGENT_REL)
+PICO_TRANSPORT_OBJ_DIR = $(PICO_DIR)/$(PICO_TRANSPORT_REL)
+PICO_SPOOF_OBJ_DIR = $(PICO_DIR)/$(PICO_SPOOF_REL)
+PICO_AGENT_STAMP = $(PICO_AGENT_OBJ_DIR)/.built
+PICO_TRANSPORT_STAMP = $(PICO_TRANSPORT_OBJ_DIR)/.built
+PICO_SPOOF_STAMP = $(PICO_SPOOF_OBJ_DIR)/.built
+PICO_AGENT_COFF = $(PICO_DIR)/agent.pico.o
+PICO_AGENT_SPEC = $(PICO_DIR)/agent-core.spec
+PICO_TRANSPORT_SPEC = $(PICO_DIR)/transport_$(TRANSPORT).spec
+PICO_SPOOF_SPEC = $(PICO_DIR)/spoof_$(SPOOF).spec
+PICO_CONFIG_OBJ = $(PICO_DIR)/config.o
+PICO_STAGED_SPEC = $(PICO_DIR)/agent.spec
+
+$(PICO_UNIQUE): tools/coff_unique.c tools/coff_unique.h | $(BUILD)
+	$(HOSTCC) -O2 -Wall -Wextra -std=c11 -o $@ $<
+
 agent: $(BUILD)/agent
 
 ifeq ($(PLATFORM),windows)
@@ -555,6 +622,160 @@ $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	  -ENTRY:DllMainCRTStartup -OUT:$@ $(WINDOWS_AGENT_OBJ)/*.o \
 	  $(EXTRA_LIBS) $(PLATFORM_LIBS)
 	$(PE_IDENTITY) $@
+
+# Build the vendored mbedTLS objects with the PICO flags and extract them for
+# Crystal Palace. The archives stay under the PICO build directory so a Linux
+# or PE build never reuses these objects.
+$(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) $(PICO_UNIQUE) | $(BUILD)
+	@rm -rf $(PICO_MBEDTLS_DIR) && mkdir -p $(PICO_MBEDTLS_DIR)/crypto $(PICO_MBEDTLS_DIR)/x509
+	$(MAKE) -C $(MBEDTLS_DIR)/library clean
+	$(MAKE) -C $(MBEDTLS_DIR)/library CC="$(PICO_MBEDTLS_CC)" CFLAGS="$(PICO_COMMON_CFLAGS)" \
+		libmbedcrypto.a libmbedx509.a
+	@set -e; cd $(PICO_MBEDTLS_DIR)/crypto && $(AR) x $(abspath $(MBEDTLS_DIR)/library/libmbedcrypto.a); \
+	  cd $(abspath $(PICO_MBEDTLS_DIR))/x509 && $(AR) x $(abspath $(MBEDTLS_DIR)/library/libmbedx509.a)
+	@set -e; \
+	for o in $(PICO_MBEDTLS_DIR)/crypto/*.o; do \
+	  h=$$(printf '%s' "$$o" | cksum | cut -d' ' -f1); \
+	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	done; \
+	for o in $(PICO_MBEDTLS_DIR)/x509/*.o; do \
+	  h=$$(printf '%s' "$$o" | cksum | cut -d' ' -f1); \
+	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	done
+	@touch $@
+
+pico-agent: $(PICO_AGENT_COFF)
+pico-transport: $(PICO_TRANSPORT_SPEC)
+pico-spoof: $(PICO_SPOOF_SPEC)
+pico-config: $(PICO_CONFIG_OBJ)
+pico: $(BUILD)/agent.pico.bin
+
+$(PICO_DIR):
+	mkdir -p $(PICO_DIR)
+
+FORCE:
+
+# Reusable relinkable agent COFF: core, platform, gzip, crypto and tinycbor.
+# Config, transport, and stack spoofing stay out so payloads can relink the
+# same agent object with different specs and link-time inputs.
+$(PICO_AGENT_STAMP): $(PICO_AGENT_SRC) $(if $(WINDOWS_ASM_SRC),$(WINDOWS_ASM_SRC)) $(PICO_UNIQUE) Makefile include/mbedtls_agent_config.h | $(PICO_DIR)
+	@rm -rf $(PICO_AGENT_OBJ_DIR) && mkdir -p $(PICO_AGENT_OBJ_DIR)
+	@set -e; for s in $(PICO_AGENT_SRC); do \
+	  o=$(PICO_AGENT_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
+	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
+	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	done
+	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
+	  $(CC) $(HOSTED_CFLAGS) -c $(WINDOWS_ASM_SRC) -o $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o; \
+	  $(PICO_UNIQUE) $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u sasm; \
+	  mv $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o.u $(PICO_AGENT_OBJ_DIR)/syscall_amd64.o; \
+	fi
+	@touch $@
+
+$(PICO_AGENT_SPEC): $(PICO_AGENT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile | $(PICO_DIR)
+	@set -e; { \
+	  printf 'x64:\n'; \
+	  printf '    load "%s/src_core_agent.o"\n        make coff\n' "$(PICO_AGENT_REL)"; \
+	  for o in $$(ls $(PICO_AGENT_OBJ_DIR) | grep -v '^src_core_agent\.o$$' | sort); do \
+	    printf '    load "%s/%s"\n        merge\n' "$(PICO_AGENT_REL)" "$$o"; \
+	  done; \
+	  for o in $$(ls $(PICO_MBEDTLS_DIR)/crypto | sort); do \
+	    printf '    load "../pico-mbedtls/crypto/%s"\n        merge\n' "$$o"; \
+	  done; \
+	  printf '    export\n'; \
+	} > $@
+
+$(PICO_AGENT_COFF): $(PICO_AGENT_SPEC) $(PICO_AGENT_STAMP) $(PICO_MBEDTLS_STAMP) $(PICO_UNIQUE) | $(BUILD)
+	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
+	@command -v "$(JAVA)" >/dev/null 2>&1 || { echo "java not found; install a JRE or set JAVA=/path/to/java" >&2; exit 1; }
+	@rm -f "$@"
+	@$(JAVA) -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_AGENT_SPEC)" x64 "$@"; status=$$?; \
+	if [ $$status -ne 0 ] || [ ! -f "$@" ]; then echo "Crystal Palace build failed for $@" >&2; exit 1; fi
+
+$(PICO_TRANSPORT_STAMP): $(PICO_TRANSPORT_SRC) $(PICO_UNIQUE) Makefile | $(PICO_DIR)
+	@rm -rf $(PICO_TRANSPORT_OBJ_DIR) && mkdir -p $(PICO_TRANSPORT_OBJ_DIR)
+	@set -e; for s in $(PICO_TRANSPORT_SRC); do \
+	  o=$(PICO_TRANSPORT_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
+	  $(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
+	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	done
+	@touch $@
+
+$(PICO_TRANSPORT_SPEC): $(PICO_TRANSPORT_STAMP) $(PICO_MBEDTLS_STAMP) Makefile | $(PICO_DIR)
+	@set -e; { \
+	  printf 'x64:\n'; \
+	  for o in $$(ls $(PICO_TRANSPORT_OBJ_DIR) | sort); do \
+	    printf '    load "%s/%s"\n        merge\n' "$(PICO_TRANSPORT_REL)" "$$o"; \
+	  done; \
+	  if [ "$(TRANSPORT)" = "winhttp" ]; then \
+	    for o in $$(ls $(PICO_MBEDTLS_DIR)/x509 | sort); do \
+	      printf '    load "../pico-mbedtls/x509/%s"\n        merge\n' "$$o"; \
+	    done; \
+	  fi; \
+	} > $@
+
+$(PICO_SPOOF_STAMP): $(PICO_SMW_SRC) $(if $(STACKSPOOF_ASM),$(STACKSPOOF_ASM)) $(PICO_UNIQUE) Makefile | $(PICO_DIR)
+	@rm -rf $(PICO_SPOOF_OBJ_DIR) && mkdir -p $(PICO_SPOOF_OBJ_DIR)
+	@set -e; for s in $(PICO_SMW_SRC); do \
+	  o=$(PICO_SPOOF_OBJ_DIR)/$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
+	  $(CC) $(WARN) $(PICO_SMW_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
+	  h=$$(printf '%s' "$$s" | cksum | cut -d' ' -f1); \
+	  $(PICO_UNIQUE) $$o $$o.u "s$$h"; mv $$o.u $$o; \
+	done
+	@if [ -n "$(STACKSPOOF_ASM)" ]; then \
+	  nasm -f bin $(STACKSPOOF_ASM) -o $(PICO_SPOOF_OBJ_DIR)/DesyncSpoofer.x64.bin; \
+	fi
+	@touch $@
+
+$(PICO_SPOOF_SPEC): $(PICO_SPOOF_STAMP) Makefile | $(PICO_DIR)
+	@set -e; { \
+	  printf 'x64:\n'; \
+	  if [ -n "$(strip $(PICO_SMW_SRC))" ]; then \
+	    for s in $(PICO_SMW_SRC); do \
+	      o=$$(echo $$s | sed 's|^\.\./|modules/|; s|/|_|g; s|\.c$$||').o; \
+	      printf '    load "%s/%s"\n        merge\n' "$(PICO_SPOOF_REL)" "$$o"; \
+	    done; \
+	  fi; \
+	  if [ -n "$(strip $(STACKSPOOF_ASM))" ]; then \
+	    printf '    load "%s/DesyncSpoofer.x64.bin"\n        linkfunc "call_frame_entry"\n' "$(PICO_SPOOF_REL)"; \
+	  fi; \
+	  if [ -z "$(strip $(PICO_SMW_SRC))" ] && [ -z "$(strip $(STACKSPOOF_ASM))" ]; then \
+	    printf '    echo "none"\n'; \
+	  fi; \
+	} > $@
+
+$(PICO_CONFIG_OBJ): FORCE $(PICO_UNIQUE) | $(PICO_DIR)
+	@set -e; cfg="$(strip $(CONFIG_SRC))"; \
+	if [ -z "$$cfg" ]; then \
+	  cfg="$(PICO_DIR)/empty_config.c"; \
+	  { \
+	    echo '#include <stddef.h>'; \
+	    echo '#include <stdint.h>'; \
+	    echo 'const uint8_t c2_embedded_config[] = {0};'; \
+	    echo 'const size_t c2_embedded_config_len = 0;'; \
+	    echo 'const uint8_t c2_magic_string[] = {0};'; \
+	    echo 'const size_t c2_magic_string_len = 0;'; \
+	    echo 'const uint8_t c2_config_key[] = {0};'; \
+	    echo 'const size_t c2_config_key_len = 0;'; \
+	    echo 'const char c2_build_version[] = "N/A";'; \
+	  } > "$$cfg"; \
+	fi; \
+	$(CC) $(WARN) $(PICO_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c "$$cfg" -o $@
+	@$(PICO_UNIQUE) $@ $@.u scfg; mv $@.u $@
+
+$(PICO_STAGED_SPEC): $(PICO_SPEC) FORCE | $(PICO_DIR)
+	@test -f "$(PICO_SPEC)" || { echo "PICO spec not found: $(PICO_SPEC)" >&2; exit 1; }
+	@cmp -s "$(PICO_SPEC)" $@ || cp "$(PICO_SPEC)" $@
+
+$(BUILD)/agent.pico.bin: $(PICO_STAGED_SPEC) $(PICO_AGENT_COFF) $(PICO_CONFIG_OBJ) $(PICO_TRANSPORT_SPEC) $(PICO_SPOOF_SPEC) $(PICO_UNIQUE) | $(BUILD)
+	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
+	@command -v "$(JAVA)" >/dev/null 2>&1 || { echo "java not found; install a JRE or set JAVA=/path/to/java" >&2; exit 1; }
+	@rm -f "$@"
+	@$(JAVA) -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_STAGED_SPEC)" x64 "$@" \
+	  %transport=transport_$(TRANSPORT).spec %spoof=spoof_$(SPOOF).spec; status=$$?; \
+	if [ $$status -ne 0 ] || [ ! -f "$@" ]; then echo "Crystal Palace build failed for $@" >&2; exit 1; fi
 else
 so: $(BUILD)/agent.so
 
@@ -564,6 +785,9 @@ $(BUILD)/agent.so: $(AGENT_SRC) $(EXTRA_LIBS) | $(BUILD)
 
 dll:
 	$(error `dll` is a Windows target; use PLATFORM=windows)
+
+pico pico-agent pico-transport pico-spoof pico-config:
+	$(error `pico` targets are Windows-only; use PLATFORM=windows)
 endif
 
 ifeq ($(PLATFORM),linux)
@@ -1018,7 +1242,8 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
       $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
       $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds \
-      $(BUILD)/fuzz_host_bridge $(BUILD)/fuzz_fs_bof
+      $(BUILD)/fuzz_host_bridge $(BUILD)/fuzz_fs_bof $(BUILD)/fuzz_pico \
+      $(BUILD)/fuzz_coff_unique
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -1112,6 +1337,19 @@ $(BUILD)/fuzz_host_bridge: fuzz/fuzz_host_bridge.c $(FUZZ_DRIVER) \
 $(BUILD)/fuzz_fs_bof: fuzz/fuzz_fs_bof.c $(FUZZ_DRIVER) fuzz/fuzz_common.h \
                       | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) -o $@
+
+$(BUILD)/fuzz_pico: fuzz/fuzz_pico.c $(FUZZ_DRIVER) \
+                    ../modules/Crystal-Kit/wrapper/pico_container.c \
+                    ../modules/Crystal-Kit/wrapper/pico_container.h \
+                    fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -I../modules/Crystal-Kit/wrapper $< \
+		$(FUZZ_DRIVER) ../modules/Crystal-Kit/wrapper/pico_container.c -o $@
+
+$(BUILD)/fuzz_coff_unique: fuzz/fuzz_coff_unique.c $(FUZZ_DRIVER) \
+                           tools/coff_unique.c tools/coff_unique.h \
+                           fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -DCOFF_UNIQUE_NO_MAIN -Itools $< \
+		$(FUZZ_DRIVER) tools/coff_unique.c -o $@
 
 $(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c \
                     $(BUILD)/rv_bof_exec fuzz/fuzz_common.h include/rvvm_abi.h \

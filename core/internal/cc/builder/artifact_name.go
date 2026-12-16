@@ -366,6 +366,10 @@ func cAgentArtifactName(providers CAgentProviders, runtimeConfig *def.Config, ag
 		if p.Platform == "windows" {
 			ext = ".dll"
 		}
+	case "pico":
+		if p.Platform == "windows" {
+			ext = ".pico.bin"
+		}
 	}
 	return artifactJoin(parts...) + ext
 }

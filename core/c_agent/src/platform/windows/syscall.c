@@ -28,8 +28,13 @@
 #include <stdint.h>
 
 /* Image base symbol the PE linker provides; VirtualQuery on it reports whether
- * this module's pages are still backed by a file. */
+ * this module's pages are still backed by a file. A PICO has no PE image base,
+ * so its zeroed placeholder keeps the disk-backed check false. */
+#if defined(C2_AGENT_PICO)
+IMAGE_DOS_HEADER __ImageBase;
+#else
 extern IMAGE_DOS_HEADER __ImageBase;
+#endif
 
 #if defined(_M_X64) || defined(__x86_64__)
 extern uint32_t c2_nt_invoke(uint32_t ssn, void *gadget, const uint64_t *args,

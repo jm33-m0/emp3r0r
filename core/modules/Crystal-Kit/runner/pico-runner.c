@@ -4,7 +4,7 @@
  *
  * Build (single self-contained exe, no DLL needed):
  *   x86_64-w64-mingw32-gcc -O2 -Wall -DBUILD_DLL \
- *       pico-runner.c ../wrapper/crystal-loader.c \
+ *       pico-runner.c ../wrapper/crystal-loader.c ../wrapper/pico_container.c \
  *       ../wrapper/beacon_compatibility.c -o pico-runner.exe
  *
  * Usage:

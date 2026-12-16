@@ -7,9 +7,11 @@
  * Built off of the beacon.h file provided to build for CS.
  */
 // clang-format off
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdarg.h>
 // clang-format on
 #ifdef _WIN32
@@ -83,16 +85,18 @@ int beacon_compatibility_size = 0;
 int beacon_compatibility_offset = 0;
 
 void BeaconDataParse(datap *parser, char *buffer, int size) {
-  if (parser == NULL || buffer == NULL) {
+  if (parser == NULL) {
     return;
   }
-
+  memset(parser, 0, sizeof(*parser));
   parser->original = buffer;
   parser->buffer = buffer;
+  if (buffer == NULL || size < 4) {
+    return;
+  }
   parser->length = size - 4;
   parser->size = size - 4;
   parser->buffer += 4;
-  return;
 }
 
 int BeaconDataInt(datap *parser) {
@@ -134,28 +138,22 @@ int BeaconDataLength(datap *parser) {
 }
 
 char *BeaconDataExtract(datap *parser, int *size) {
-  if (parser == NULL) {
+  if (parser == NULL || parser->length < 4 || parser->buffer == NULL) {
     return NULL;
   }
 
   uint32_t length = 0;
-  char *outdata = NULL;
-  /*Length prefixed binary blob, going to assume uint32_t for this.*/
-  if (parser->length < 4) {
-    return NULL;
-  }
   memcpy(&length, parser->buffer, 4);
-  parser->buffer += 4;
-
-  outdata = parser->buffer;
-  if (outdata == NULL) {
+  int remaining = parser->length - 4;
+  if (length > (uint32_t)remaining) {
     return NULL;
   }
-  parser->length -= 4;
-  parser->length -= length;
-  parser->buffer += length;
-  if (size != NULL && outdata != NULL) {
-    *size = length;
+  parser->buffer += 4;
+  char *outdata = parser->buffer;
+  parser->buffer += (size_t)length;
+  parser->length = remaining - (int)length;
+  if (size != NULL) {
+    *size = (int)length;
   }
   return outdata;
 }
@@ -166,23 +164,28 @@ void BeaconFormatAlloc(formatp *format, int maxsz) {
   if (format == NULL) {
     return;
   }
-
-  format->original = calloc(maxsz, 1);
-  format->buffer = format->original;
-  format->length = 0;
-  format->size = maxsz;
-  return;
-}
-
-void BeaconFormatReset(formatp *format) {
-  if (format == NULL) {
+  memset(format, 0, sizeof(*format));
+  if (maxsz <= 0) {
     return;
   }
 
-  memset(format->original, 0, format->size);
+  format->original = calloc((size_t)maxsz, 1);
+  if (format->original == NULL) {
+    return;
+  }
+  format->buffer = format->original;
+  format->length = 0;
+  format->size = maxsz;
+}
+
+void BeaconFormatReset(formatp *format) {
+  if (format == NULL || format->original == NULL || format->size <= 0) {
+    return;
+  }
+
+  memset(format->original, 0, (size_t)format->size);
   format->buffer = format->original;
   format->length = format->size;
-  return;
 }
 
 void BeaconFormatFree(formatp *format) {
@@ -200,38 +203,60 @@ void BeaconFormatFree(formatp *format) {
 }
 
 void BeaconFormatAppend(formatp *format, char *text, int len) {
-  if (format == NULL || text == NULL) {
+  if (format == NULL || text == NULL || format->original == NULL ||
+      format->buffer == NULL || format->size <= 0 || len <= 0 ||
+      format->length < 0 || len > INT_MAX - format->length) {
+    return;
+  }
+  uintptr_t orig = (uintptr_t)format->original;
+  uintptr_t buf = (uintptr_t)format->buffer;
+  if (orig > buf || buf - orig > (uintptr_t)format->size) {
+    return;
+  }
+  size_t remaining = (size_t)format->size - (size_t)(buf - orig);
+  if ((size_t)len > remaining) {
     return;
   }
 
-  memcpy(format->buffer, text, len);
+  memcpy(format->buffer, text, (size_t)len);
   format->buffer += len;
   format->length += len;
-  return;
 }
 
 void BeaconFormatPrintf(formatp *format, char *fmt, ...) {
-  if (format == NULL || fmt == NULL) {
+  if (format == NULL || fmt == NULL || format->original == NULL ||
+      format->buffer == NULL || format->size <= 0) {
     return;
   }
 
-  /*Take format string, and sprintf it into here*/
   va_list args;
-  int length = 0;
-
   va_start(args, fmt);
-  length = vsnprintf(NULL, 0, fmt, args);
+  int length = vsnprintf(NULL, 0, fmt, args);
   va_end(args);
-  if (format->length + length + 1 > format->size) {
+  if (length < 0 || length == INT_MAX) {
+    return;
+  }
+  uintptr_t orig = (uintptr_t)format->original;
+  uintptr_t buf = (uintptr_t)format->buffer;
+  if (orig > buf || buf - orig > (uintptr_t)format->size) {
+    return;
+  }
+  if (format->length < 0 || length > INT_MAX - format->length) {
+    return;
+  }
+  size_t remaining = (size_t)format->size - (size_t)(buf - orig);
+  if ((size_t)length + 1 > remaining) {
     return;
   }
 
   va_start(args, fmt);
-  (void)vsnprintf(format->buffer, length + 1, fmt, args);
+  int written = vsnprintf(format->buffer, (size_t)length + 1, fmt, args);
   va_end(args);
+  if (written < 0) {
+    return;
+  }
   format->length += length;
   format->buffer += length;
-  return;
 }
 
 char *BeaconFormatToString(formatp *format, int *size) {
@@ -244,20 +269,25 @@ char *BeaconFormatToString(formatp *format, int *size) {
 }
 
 void BeaconFormatInt(formatp *format, int value) {
-  if (format == NULL) {
+  if (format == NULL || format->original == NULL || format->buffer == NULL ||
+      format->size <= 0) {
     return;
   }
 
-  uint32_t indata = value;
-  uint32_t outdata = 0;
-  if (format->length + 4 > format->size) {
+  uintptr_t orig = (uintptr_t)format->original;
+  uintptr_t buf = (uintptr_t)format->buffer;
+  if (orig > buf || buf - orig > (uintptr_t)format->size) {
     return;
   }
-  outdata = swap_endianess(indata);
+  size_t remaining = (size_t)format->size - (size_t)(buf - orig);
+  if (remaining < 4) {
+    return;
+  }
+  uint32_t indata = (uint32_t)value;
+  uint32_t outdata = swap_endianess(indata);
   memcpy(format->buffer, &outdata, 4);
   format->length += 4;
   format->buffer += 4;
-  return;
 }
 
 /* Main output functions */
@@ -278,40 +308,46 @@ void BeaconPrintf(int type, char *fmt, ...) {
   va_start(args, fmt);
   length = vsnprintf(NULL, 0, fmt, args);
   va_end(args);
+  if (length < 0 || beacon_compatibility_size > INT_MAX - length - 1) {
+    return;
+  }
   tempptr = realloc(beacon_compatibility_output,
-                    beacon_compatibility_size + length + 1);
+                    (size_t)beacon_compatibility_size + (size_t)length + 1);
+  if (tempptr == NULL) {
+    return;
+  }
+  beacon_compatibility_output = tempptr;
+  va_start(args, fmt);
+  length = vsnprintf(beacon_compatibility_output + beacon_compatibility_offset,
+                     (size_t)length + 1, fmt, args);
+  va_end(args);
+  if (length < 0) {
+    return;
+  }
+  beacon_compatibility_size += length;
+  beacon_compatibility_offset += length;
+}
+
+void BeaconOutput(int type, char *data, int len) {
+  if (data == NULL || len < 0 ||
+      beacon_compatibility_size > INT_MAX - len - 1) {
+    return;
+  }
+
+  char *tempptr = realloc(beacon_compatibility_output,
+                          (size_t)beacon_compatibility_size + (size_t)len + 1);
   if (tempptr == NULL) {
     return;
   }
   beacon_compatibility_output = tempptr;
   memset(beacon_compatibility_output + beacon_compatibility_offset, 0,
-         length + 1);
-  va_start(args, fmt);
-  length = vsnprintf(beacon_compatibility_output + beacon_compatibility_offset,
-                     length + 1, fmt, args);
-  beacon_compatibility_size += length;
-  beacon_compatibility_offset += length;
-  va_end(args);
-  return;
-}
-
-void BeaconOutput(int type, char *data, int len) {
-  if (data == NULL) {
-    return;
+         (size_t)len + 1);
+  if (len > 0) {
+    memcpy(beacon_compatibility_output + beacon_compatibility_offset, data,
+           (size_t)len);
   }
-
-  char *tempptr = NULL;
-  tempptr =
-      realloc(beacon_compatibility_output, beacon_compatibility_size + len + 1);
-  beacon_compatibility_output = tempptr;
-  if (tempptr == NULL) {
-    return;
-  }
-  memset(beacon_compatibility_output + beacon_compatibility_offset, 0, len + 1);
-  memcpy(beacon_compatibility_output + beacon_compatibility_offset, data, len);
   beacon_compatibility_size += len;
   beacon_compatibility_offset += len;
-  return;
 }
 
 /* Token Functions */
@@ -398,10 +434,11 @@ void BeaconCleanupProcess(PROCESS_INFORMATION *pInfo) {
 }
 
 BOOL toWideChar(char *src, wchar_t *dst, int max) {
-  if (max < sizeof(wchar_t))
+  if (src == NULL || dst == NULL || max <= (int)sizeof(wchar_t)) {
     return FALSE;
+  }
   return MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, src, -1, dst,
-                             max / sizeof(wchar_t));
+                             max / (int)sizeof(wchar_t));
 }
 
 char *BeaconGetOutputData(int *outsize) {

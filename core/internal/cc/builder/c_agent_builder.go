@@ -41,12 +41,12 @@ var (
 	// without widening what the Go builder accepts.
 	CAgentArches = []string{"amd64", "386", "arm", "arm64", "riscv64"}
 	// CAgentFormats selects the artifact the build prepares: a hosted
-	// executable, a Windows DLL, a shared object (dlopen/injection), or the
-	// shared object that the malasada producer wraps as raw PIC. The builder
-	// never runs the producer itself.
-	CAgentFormats = []string{"exe", "dll", "so", "shellcode"}
+	// executable, a Windows DLL, a Windows Crystal Palace PICO, a shared object
+	// (dlopen/injection), or the shared object that the malasada producer wraps
+	// as raw PIC. The builder never runs the producer itself.
+	CAgentFormats = []string{"exe", "dll", "pico", "so", "shellcode"}
 	// CAgentPlatforms selects the OS backend. Linux keeps the full deliverable
-	// set; Windows supports a hosted executable or a DLL.
+	// set; Windows supports a hosted executable, a DLL, or a direct PICO.
 	CAgentPlatforms = []string{"linux", "windows"}
 )
 
@@ -61,11 +61,14 @@ type CAgentProviders struct {
 	Glibc     string // GLIBC_VERSION=
 	Libc      string // LIBC=
 	Arch      string // ARCH=
-	Format    string // exe|so|shellcode (post-build artifact)
+	Format    string // exe|dll|pico|so|shellcode (post-build artifact)
 	Bof       string // BOF=0|1 (1 keeps the COFF/BOF command surface)
 	Rvvm      string // RVVM=0|1 (1 keeps the RISC-V guest command surface)
 	Spoof     string // SPOOF=smw|none (Windows amd64 stack-spoofing provider)
+	Spec      string // PICO_SPEC= custom Crystal Palace payload spec (Windows PICO only)
 }
+
+const maxCAgentSpecBytes = 1 << 20
 
 // cAgentProviderSpec maps one operator choice to its Makefile variable. A
 // single table drives both validation and the make argument vector, so adding
@@ -123,7 +126,7 @@ func stageCAgentSource(srcDir, dstDir string) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dstDir, err)
 	}
-	for _, name := range []string{"Makefile", "src", "include", "vendor"} {
+	for _, name := range []string{"Makefile", "src", "include", "vendor", "tools", "pico"} {
 		src := filepath.Join(srcDir, name)
 		if !util.IsExist(src) {
 			return fmt.Errorf("c agent source %s is missing %s (rebuild the operator kit)", srcDir, name)
@@ -140,6 +143,18 @@ func stageCAgentSource(srcDir, dstDir string) error {
 		smwDst := filepath.Join(dstDir, "..", "modules", "common", "smw")
 		if err := copyStageSource(smwSrc, smwDst); err != nil {
 			return fmt.Errorf("stage C agent smw: %w", err)
+		}
+	}
+	// Direct PICO builds link with the bundled Crystal Palace jar copied into
+	// the module tree by the installer.
+	cpJar := filepath.Join(srcDir, "..", "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
+	if util.IsExist(cpJar) {
+		cpDst := filepath.Join(dstDir, "..", "modules", "Crystal-Kit", "crystalpalace", "crystalpalace.jar")
+		if err := os.MkdirAll(filepath.Dir(cpDst), 0o755); err != nil {
+			return fmt.Errorf("stage Crystal Palace dir: %w", err)
+		}
+		if err := copyStageSource(cpJar, cpDst); err != nil {
+			return fmt.Errorf("stage Crystal Palace jar: %w", err)
 		}
 	}
 	return nil
@@ -225,14 +240,25 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 	default:
 		return fmt.Errorf("unknown platform %q (available: %v)", platform, CAgentPlatforms)
 	}
+	if p.Spec != "" {
+		if platform != "windows" || p.Format != "pico" {
+			return fmt.Errorf("custom PICO spec is only supported with windows format=pico")
+		}
+		if len(p.Spec) > 4096 || strings.IndexByte(p.Spec, 0) >= 0 {
+			return fmt.Errorf("invalid custom PICO spec path")
+		}
+	}
 	if platform == "windows" {
 		switch p.Arch {
 		case "", "amd64", "386", "arm64":
 		default:
 			return fmt.Errorf("invalid arch %q for windows (available: amd64, 386, arm64)", p.Arch)
 		}
-		if p.Format != "" && p.Format != "exe" && p.Format != "dll" {
-			return fmt.Errorf("windows C agent supports only format=exe or dll, got %q", p.Format)
+		if p.Format != "" && p.Format != "exe" && p.Format != "dll" && p.Format != "pico" {
+			return fmt.Errorf("windows C agent supports only format=exe, dll, or pico, got %q", p.Format)
+		}
+		if p.Format == "pico" && p.Arch != "" && p.Arch != "amd64" {
+			return fmt.Errorf("windows C agent format=pico supports only arch=amd64, got %q", p.Arch)
 		}
 		if p.Libc != "" || p.Dynload != "" || p.Glibc != "" {
 			return fmt.Errorf("windows C agent does not use LIBC, DYNLOAD_MODE, or GLIBC_VERSION")
@@ -260,8 +286,8 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		if p.Format != "" && !slices.Contains(CAgentFormats, p.Format) {
 			return fmt.Errorf("invalid format %q (available: %v)", p.Format, CAgentFormats)
 		}
-		if p.Format == "dll" {
-			return fmt.Errorf("format dll is Windows-only")
+		if p.Format == "dll" || p.Format == "pico" {
+			return fmt.Errorf("format %s is Windows-only", p.Format)
 		}
 		// The malasada stage0 resolves glibc's ld-linux by hardcoded path for
 		// x86_64, so the wrapped PIC is glibc/amd64-only. The shared objects
@@ -290,8 +316,8 @@ func cAgentMakeTarget(format string) string {
 	switch format {
 	case "so", "shellcode":
 		return "so"
-	case "dll":
-		return "dll"
+	case "dll", "pico":
+		return format
 	default:
 		return "agent"
 	}
@@ -310,6 +336,9 @@ func cAgentBuildArgs(srcDir, configSrc string, p CAgentProviders) []string {
 		if spec.value != "" {
 			args = append(args, spec.varname+"="+spec.value)
 		}
+	}
+	if p.Spec != "" {
+		args = append(args, "PICO_SPEC="+p.Spec)
 	}
 	return args
 }
@@ -362,6 +391,23 @@ func GenerateCAgentWorkflow(opts AgentConfig, providers CAgentProviders, signAge
 func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAgentProviders, signAgentFn func(uuid string) (string, error)) (*BuildAgentResult, error) {
 	if err := ValidateCAgentProviders(providers); err != nil {
 		return nil, err
+	}
+	var customSpec []byte
+	if providers.Spec != "" {
+		info, err := os.Stat(providers.Spec)
+		if err != nil {
+			return nil, fmt.Errorf("read PICO spec %q: %w", providers.Spec, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("PICO spec %q is not a regular file", providers.Spec)
+		}
+		if info.Size() > maxCAgentSpecBytes {
+			return nil, fmt.Errorf("PICO spec %q exceeds %d bytes", providers.Spec, maxCAgentSpecBytes)
+		}
+		customSpec, err = os.ReadFile(providers.Spec)
+		if err != nil {
+			return nil, fmt.Errorf("read PICO spec %q: %w", providers.Spec, err)
+		}
 	}
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)
@@ -432,8 +478,18 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		return nil, fmt.Errorf("write config source: %w", err)
 	}
 
+	buildProviders := providers
+	if providers.Spec != "" {
+		if err := os.WriteFile(filepath.Join(buildDir, "user.spec"), customSpec, 0o600); err != nil {
+			return nil, fmt.Errorf("stage PICO spec: %w", err)
+		}
+		// Make runs with buildSrc as its working directory. Keep the staged
+		// spec path relative so directories with spaces remain valid in make.
+		buildProviders.Spec = filepath.ToSlash(filepath.Join("build", "user.spec"))
+	}
+
 	// Build with the pinned zig toolchain the kit ships (the Makefile default).
-	build := exec.Command("make", cAgentBuildArgs(buildSrc, configSrcPath, providers)...)
+	build := exec.Command("make", cAgentBuildArgs(buildSrc, configSrcPath, buildProviders)...)
 	build.Dir = buildSrc
 	build.Env = cAgentBuildEnv()
 	if out, buildErr := build.CombinedOutput(); buildErr != nil {
@@ -453,6 +509,8 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		built = filepath.Join(buildDir, "agent.so")
 	case "dll":
 		built = filepath.Join(buildDir, "agent.dll")
+	case "pico":
+		built = filepath.Join(buildDir, "agent.pico.bin")
 	}
 	if !util.IsFileExist(built) {
 		return nil, fmt.Errorf("build reported success but %s was not produced", built)
