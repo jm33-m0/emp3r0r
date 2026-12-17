@@ -618,16 +618,29 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 	}
 	ordered := make([]CandidateResult, 0, len(result.Candidates))
 	for _, candidate := range result.Candidates {
-		if measuredCandidate(candidate) &&
-			(candidate.Verdict == CandidateVerdictAccepted || candidate.Verdict == CandidateVerdictRejected) {
+		if !measuredCandidate(candidate) {
+			continue
+		}
+		switch candidate.Verdict {
+		case CandidateVerdictAccepted, CandidateVerdictRejected, CandidateVerdictNeutral:
 			ordered = append(ordered, candidate)
 		}
 	}
-	for _, candidate := range result.Candidates {
-		if measuredCandidate(candidate) && candidate.Verdict == CandidateVerdictNeutral {
-			ordered = append(ordered, candidate)
+	verdictOrder := func(verdict CandidateVerdict) int {
+		if verdict == CandidateVerdictNeutral {
+			return 1
 		}
+		return 0
 	}
+	// Smaller trait sets (singles) come before combinations so a synergistic
+	// pair win or conflict loss never overrides a trait's own neutral single.
+	sort.SliceStable(ordered, func(i, j int) bool {
+		li, lj := len(ordered[i].Candidate.TraitNames), len(ordered[j].Candidate.TraitNames)
+		if li != lj {
+			return li < lj
+		}
+		return verdictOrder(ordered[i].Verdict) < verdictOrder(ordered[j].Verdict)
+	})
 	for _, candidate := range ordered {
 		win, loss, neutral := 0, 0, 0
 		switch candidate.Verdict {

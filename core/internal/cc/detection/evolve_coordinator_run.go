@@ -196,8 +196,22 @@ func (c *coordinator) finishTestPlan(ctx context.Context, before int) (map[strin
 	return nil, nil
 }
 
+func (c *coordinator) syncChampionRequires(ctx context.Context) {
+	if c.e.db == nil {
+		return
+	}
+	champion, ok, err := c.e.db.Champion(ctx, c.e.roundLoopID())
+	if err != nil || !ok {
+		return
+	}
+	if _, err := c.e.backfillChampionRequires(ctx, champion); err != nil {
+		c.e.logClass(logging.ClassWarning, "backfill champion requirements: %v", err)
+	}
+}
+
 // the same session, so the planner keeps the evidence it already read.
 func (c *coordinator) plan(ctx context.Context) (plannerPlan, error) {
+	c.syncChampionRequires(ctx)
 	c.refreshKnowledge(ctx, "")
 	ws := c.newWorkerSession(rolePlanner)
 	defer ws.close()
@@ -253,6 +267,7 @@ func (c *coordinator) edit(ctx context.Context, plan plannerPlan) error {
 			c.e.setRoundMechanism(prevMechanism)
 		}
 	}()
+	c.syncChampionRequires(ctx)
 	prompt := c.editorBrief(plan)
 	ws := c.newWorkerSession(roleEditor)
 	defer ws.close()
@@ -299,12 +314,13 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 			c.recordWorkerResult(ctx, roleDebugger, prompt, result, err)
 			return nil, err
 		}
-		diag, parseErr := parseDebugDiagnosis(result.text)
-		if parseErr == nil {
-			parseErr = c.validateDebugDiagnosis(ctx, req, diag)
+		diag, jsonErr := parseDebugDiagnosis(result.text)
+		validationErr := jsonErr
+		if jsonErr == nil {
+			validationErr = c.validateDebugDiagnosis(ctx, req, diag)
 		}
-		c.recordWorkerResult(ctx, roleDebugger, prompt, result, parseErr)
-		if parseErr == nil {
+		c.recordWorkerResult(ctx, roleDebugger, prompt, result, validationErr)
+		if validationErr == nil {
 			if len(req.Targets) > 0 {
 				c.sanitizeCandidateDiagnosis(ctx, &diag)
 			}
@@ -313,14 +329,14 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 				clip(diag.Cause, 200), diag.SourceFixRequired, diag.AgentOnlineAfter)
 			return &diag, nil
 		}
-		c.e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", parseErr)
+		c.e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", validationErr)
 		if attempt >= 1 {
-			return nil, parseErr
+			return nil, validationErr
 		}
-		if _, jsonErr := parseDebugDiagnosis(result.text); jsonErr != nil {
+		if jsonErr != nil {
 			prompt = "Your previous answer was not the required debugger JSON object: " + jsonErr.Error() + ". Return exactly one JSON object now."
 		} else {
-			prompt = "Your previous diagnosis violates the evidence rules: " + parseErr.Error() +
+			prompt = "Your previous diagnosis violates the evidence rules: " + validationErr.Error() +
 				". Re-read the observed trace evidence and return exactly one corrected JSON object."
 		}
 	}

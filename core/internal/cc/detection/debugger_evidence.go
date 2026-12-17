@@ -26,7 +26,7 @@ const (
 )
 
 var (
-	citedElasticRulePattern = regexp.MustCompile(`(?i)(?:behavior:|\brule(?:\s+id)?\s*[:=]?\s*)([0-9a-f]{8})`)
+	citedElasticRulePattern = regexp.MustCompile(`(?i)(?:behavior:|\brule(?:[\s_]+id)?\s*[:=]?\s*)([0-9a-f]{8})`)
 	debuggerEvidenceKinds   = []string{
 		debuggerEvidenceCrash, debuggerEvidenceEDR, debuggerEvidenceNoProcess,
 		debuggerEvidenceConnectivity, debuggerEvidenceGuestInspection,
@@ -76,12 +76,44 @@ func (e *evolver) recordDebuggerGuestExchange(command, output string) {
 	if command == "" {
 		return
 	}
+	output = decodeGuestExecOutput(output)
 	e.debuggerMu.Lock()
 	e.debuggerGuest = append(e.debuggerGuest, debuggerGuestExchange{
 		Command: clipUTF8(command, 4000),
 		Output:  clipUTF8(output, 32<<10),
 	})
 	e.debuggerMu.Unlock()
+}
+
+func decodeGuestExecOutput(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
+		return raw
+	}
+	_, hasStdout := fields["stdout"]
+	_, hasStderr := fields["stderr"]
+	_, hasExit := fields["exit_code"]
+	if !hasStdout && !hasStderr && !hasExit {
+		return raw
+	}
+	var res GuestExecResult
+	if err := json.Unmarshal([]byte(trimmed), &res); err != nil {
+		return raw
+	}
+	switch {
+	case res.Stdout != "" && res.Stderr != "":
+		return res.Stdout + "\n" + res.Stderr
+	case res.Stdout != "":
+		return res.Stdout
+	case res.Stderr != "":
+		return res.Stderr
+	default:
+		return ""
+	}
 }
 
 func (e *evolver) debuggerGuestEvidenceSnapshot() []debuggerGuestExchange {
@@ -101,13 +133,14 @@ func (e *evolver) validateNarrativeRuleClaims(ctx context.Context, text string) 
 		return fmt.Errorf("cannot verify cited Elastic rule ids without the telemetry store")
 	}
 	checked := make(map[string]bool, len(matches))
+	loopIDs := e.observedRuleLoopIDs()
 	for _, match := range matches {
 		id := strings.ToLower(match[1])
 		if checked[id] {
 			continue
 		}
 		checked[id] = true
-		observed, err := e.db.RuleObserved(ctx, id)
+		observed, err := e.ruleObservedInLoop(ctx, loopIDs, id)
 		if err != nil {
 			return fmt.Errorf("verify cited Elastic rule %s: %w", id, err)
 		}
@@ -116,6 +149,33 @@ func (e *evolver) validateNarrativeRuleClaims(ctx context.Context, text string) 
 		}
 	}
 	return nil
+}
+
+func (e *evolver) observedRuleLoopIDs() []string {
+	var ids []string
+	if id := strings.TrimSpace(e.roundLoopID()); id != "" {
+		ids = appendUnique(ids, id)
+	}
+	if id := strings.TrimSpace(e.cfg.LoopID); id != "" {
+		ids = appendUnique(ids, id)
+	}
+	return ids
+}
+
+func (e *evolver) ruleObservedInLoop(ctx context.Context, loopIDs []string, rule string) (bool, error) {
+	if len(loopIDs) == 0 {
+		return e.db.RuleObserved(ctx, "", rule)
+	}
+	for _, loopID := range loopIDs {
+		observed, err := e.db.RuleObserved(ctx, loopID, rule)
+		if err != nil {
+			return false, err
+		}
+		if observed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (c *coordinator) validateDebugDiagnosis(ctx context.Context, req debugRequest, diag debugDiagnosis) error {
@@ -127,19 +187,42 @@ func (c *coordinator) validateDebugDiagnosis(ctx context.Context, req debugReque
 }
 
 func (c *coordinator) debuggerFindings(ctx context.Context, req debugRequest) []Finding {
-	if c.e.db == nil || len(req.Targets) == 0 {
+	if c.e.db == nil {
 		return nil
 	}
-	var findings []Finding
-	seen := make(map[int64]bool, len(req.Targets))
-	for _, target := range req.Targets {
-		if target.TracePK <= 0 || seen[target.TracePK] {
-			continue
+	var traceIDs []int64
+	seen := make(map[int64]bool)
+	addTrace := func(id int64) {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			traceIDs = append(traceIDs, id)
 		}
-		seen[target.TracePK] = true
-		traceFindings, err := c.e.db.Findings(ctx, target.TracePK)
+	}
+	if len(req.Targets) > 0 {
+		for _, target := range req.Targets {
+			addTrace(target.TracePK)
+		}
+	} else {
+		if champion, ok, err := c.e.db.Champion(ctx, c.e.roundLoopID()); err == nil && ok && champion.Candidate > 0 {
+			addTrace(c.e.lastEvaluation(ctx, champion.Candidate).TracePK)
+		}
+		for _, loopID := range c.e.observedRuleLoopIDs() {
+			tracePK, err := c.e.db.LatestLoopTraceID(ctx, loopID)
+			if err != nil {
+				c.e.logClass(logging.ClassWarning, "debugger validation: load latest trace for %s: %v", loopID, err)
+				continue
+			}
+			addTrace(tracePK)
+		}
+		if recent := c.e.recentCycles(1); len(recent) > 0 {
+			addTrace(recent[len(recent)-1].TraceID)
+		}
+	}
+	var findings []Finding
+	for _, tracePK := range traceIDs {
+		traceFindings, err := c.e.db.Findings(ctx, tracePK)
 		if err != nil {
-			c.e.logClass(logging.ClassWarning, "debugger validation: load trace %d findings: %v", target.TracePK, err)
+			c.e.logClass(logging.ClassWarning, "debugger validation: load trace %d findings: %v", tracePK, err)
 			continue
 		}
 		findings = append(findings, traceFindings...)
@@ -236,14 +319,19 @@ func validateDebuggerEvidence(diag debugDiagnosis, exchanges []debuggerGuestExch
 }
 
 func requireRecordedCommand(command string, exchanges []debuggerGuestExchange, requireOutput bool) error {
-	exchange, ok := matchDebuggerExchange(command, exchanges)
-	if !ok {
+	matches := matchingDebuggerExchanges(command, exchanges)
+	if len(matches) == 0 {
 		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
 	}
-	if requireOutput && strings.TrimSpace(exchange.Output) == "" {
-		return fmt.Errorf("debugger_evidence.command has no recorded GuestSSH exec output for this diagnosis")
+	if !requireOutput {
+		return nil
 	}
-	return nil
+	for _, exchange := range matches {
+		if strings.TrimSpace(exchange.Output) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("debugger_evidence.command has no recorded GuestSSH exec output for this diagnosis")
 }
 
 func validateCrashAnalysisEvidence(evidence debuggerEvidence, exchanges []debuggerGuestExchange) error {
@@ -255,20 +343,34 @@ func validateCrashAnalysisEvidence(evidence debuggerEvidence, exchanges []debugg
 		return fmt.Errorf("debugger_evidence.command does not invoke the declared crash-analysis tool %q", evidence.Tool)
 	}
 	stack := nonBlank(evidence.Stack)
-	if strings.TrimSpace(evidence.DumpPath) == "" {
-		return fmt.Errorf("debugger_evidence.kind=%s requires dump_path from the captured crash dump", debuggerEvidenceCrash)
+	dumpPath := strings.TrimSpace(evidence.DumpPath)
+	if dumpPath == "" && commandUsesDumpFlag(evidence.Command) {
+		return fmt.Errorf("debugger_evidence.kind=%s requires dump_path when analyzing a crash dump", debuggerEvidenceCrash)
 	}
 	if strings.TrimSpace(evidence.ExceptionCode) == "" || strings.TrimSpace(evidence.FaultingModule) == "" || len(stack) == 0 {
 		return fmt.Errorf("debugger_evidence.kind=%s requires exception_code, faulting_module, and a non-empty stack", debuggerEvidenceCrash)
 	}
-	exchange, ok := matchDebuggerExchange(evidence.Command, exchanges)
-	if !ok {
+	matches := matchingDebuggerExchanges(evidence.Command, exchanges)
+	if len(matches) == 0 {
 		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
 	}
-	output := strings.ToLower(exchange.Output)
-	if !exchangesContain(exchanges, evidence.DumpPath) {
+	if dumpPath != "" && !exchangesContain(exchanges, dumpPath) {
 		return fmt.Errorf("debugger_evidence.dump_path %q does not appear in any recorded debugger command or output", evidence.DumpPath)
 	}
+	var firstErr error
+	for _, exchange := range matches {
+		err := verifyCrashOutput(evidence, stack, strings.ToLower(exchange.Output))
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func verifyCrashOutput(evidence debuggerEvidence, stack []string, output string) error {
 	if code := normalizeExceptionCode(evidence.ExceptionCode); code == "" || !strings.Contains(output, code) {
 		return fmt.Errorf("debugger_evidence.exception_code %q does not appear in the recorded command output", evidence.ExceptionCode)
 	}
@@ -283,18 +385,28 @@ func validateCrashAnalysisEvidence(evidence debuggerEvidence, exchanges []debugg
 	return nil
 }
 
-func matchDebuggerExchange(command string, exchanges []debuggerGuestExchange) (debuggerGuestExchange, bool) {
-	needle := normalizeDebuggerCommand(command)
-	if needle == "" {
-		return debuggerGuestExchange{}, false
-	}
-	for _, exchange := range exchanges {
-		recorded := normalizeDebuggerCommand(exchange.Command)
-		if recorded == needle || (len(needle) >= minDebuggerCommandMatch && strings.Contains(recorded, needle)) {
-			return exchange, true
+func commandUsesDumpFlag(command string) bool {
+	for _, token := range strings.Fields(strings.ToLower(command)) {
+		if token == "-z" || token == "/z" {
+			return true
 		}
 	}
-	return debuggerGuestExchange{}, false
+	return false
+}
+
+func matchingDebuggerExchanges(command string, exchanges []debuggerGuestExchange) []debuggerGuestExchange {
+	needle := normalizeDebuggerCommand(command)
+	if needle == "" {
+		return nil
+	}
+	var matches []debuggerGuestExchange
+	for i := len(exchanges) - 1; i >= 0; i-- {
+		recorded := normalizeDebuggerCommand(exchanges[i].Command)
+		if recorded == needle || (len(needle) >= minDebuggerCommandMatch && strings.Contains(recorded, needle)) {
+			matches = append(matches, exchanges[i])
+		}
+	}
+	return matches
 }
 
 func exchangesContain(exchanges []debuggerGuestExchange, needle string) bool {

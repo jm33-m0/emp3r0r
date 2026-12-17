@@ -724,24 +724,40 @@ func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 				}
 			}
 			docs := methodologyDocInfos(e.platform())
-			found := false
-			for i := range stats.Notebooks {
-				if stats.Notebooks[i].Notebook == "methodology" {
-					stats.Notebooks[i].Documents += len(docs)
-					stats.Notebooks[i].Summaries += len(docs)
-					stats.Notebooks[i].Contents += len(docs)
-					found = true
-					break
+			existingRefs := make(map[string]struct{})
+			if e.knowledge != nil {
+				if existing, err := e.knowledge.List(ctx, "methodology", 200); err == nil {
+					for _, doc := range existing {
+						existingRefs[doc.DocRef] = struct{}{}
+					}
 				}
 			}
-			if !found {
-				stats.Notebooks = append(stats.Notebooks, KnowledgeNotebook{
-					Notebook: "methodology", Documents: len(docs), Summaries: len(docs), Contents: len(docs),
-				})
+			added := 0
+			for _, doc := range docs {
+				if _, dup := existingRefs[doc.DocRef]; !dup {
+					added++
+				}
 			}
-			stats.Documents += len(docs)
-			stats.Summaries += len(docs)
-			stats.Contents += len(docs)
+			if added > 0 {
+				found := false
+				for i := range stats.Notebooks {
+					if stats.Notebooks[i].Notebook == "methodology" {
+						stats.Notebooks[i].Documents += added
+						stats.Notebooks[i].Summaries += added
+						stats.Notebooks[i].Contents += added
+						found = true
+						break
+					}
+				}
+				if !found {
+					stats.Notebooks = append(stats.Notebooks, KnowledgeNotebook{
+						Notebook: "methodology", Documents: added, Summaries: added, Contents: added,
+					})
+				}
+				stats.Documents += added
+				stats.Summaries += added
+				stats.Contents += added
+			}
 			slices.SortFunc(stats.Notebooks, func(a, b KnowledgeNotebook) int {
 				return strings.Compare(a.Notebook, b.Notebook)
 			})

@@ -227,30 +227,26 @@ func (x traitExtraction) checkShadowedBuildOptions() error {
 		return nil
 	}
 	baseline := loopWorkDir(x.storeRoot, x.loopID, "baseline")
-	before, err := moduleOptions(baseline, x.root.Name)
-	if err != nil {
-		return nil
-	}
-	after, err := moduleOptions(x.liveDir, x.root.Name)
-	if err != nil {
-		return nil
-	}
-	for name, active := range x.buildOptions {
-		key := strings.ToLower(strings.TrimSpace(name))
-		active = strings.TrimSpace(active)
-		if active == "" {
-			continue
+	before, errBeforeOpts := moduleOptions(baseline, x.root.Name)
+	after, errAfterOpts := moduleOptions(x.liveDir, x.root.Name)
+	if errBeforeOpts == nil && errAfterOpts == nil {
+		for name, active := range x.buildOptions {
+			key := strings.ToLower(strings.TrimSpace(name))
+			active = strings.TrimSpace(active)
+			if active == "" {
+				continue
+			}
+			oldOpt, newOpt := before[key], after[key]
+			if oldOpt == nil || newOpt == nil {
+				continue
+			}
+			oldDefault := strings.TrimSpace(oldOpt.Val)
+			newDefault := strings.TrimSpace(newOpt.Val)
+			if strings.EqualFold(oldDefault, newDefault) || strings.EqualFold(newDefault, active) {
+				continue
+			}
+			return fmt.Errorf("trait edits config.json default for %s to %q while the active build option passes %s=%q and shadows it; leave module option defaults unchanged or set %s=%q with BuildOptions", key, newDefault, key, active, key, newDefault)
 		}
-		oldOpt, newOpt := before[key], after[key]
-		if oldOpt == nil || newOpt == nil {
-			continue
-		}
-		oldDefault := strings.TrimSpace(oldOpt.Val)
-		newDefault := strings.TrimSpace(newOpt.Val)
-		if strings.EqualFold(oldDefault, newDefault) || strings.EqualFold(newDefault, active) {
-			continue
-		}
-		return fmt.Errorf("trait edits config.json default for %s to %q while the active build option passes %s=%q and shadows it; leave module option defaults unchanged or set %s=%q with BuildOptions", key, newDefault, key, active, key, newDefault)
 	}
 	beforeScript, errBefore := os.ReadFile(filepath.Join(baseline, "build.sh"))
 	afterScript, errAfter := os.ReadFile(filepath.Join(x.liveDir, "build.sh"))
@@ -276,14 +272,74 @@ func (x traitExtraction) checkShadowedBuildOptions() error {
 
 func shellDefaultValue(script []byte, name string) (string, bool) {
 	prefix := name + "="
-	for _, line := range strings.Split(string(script), "\n") {
-		line = strings.TrimSpace(line)
+	for _, rawLine := range strings.Split(string(script), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
+			line = strings.TrimSpace(line[len("export"):])
+		}
 		if !strings.HasPrefix(line, prefix) {
 			continue
 		}
-		value := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		rawVal := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		value := stripShellComment(rawVal)
 		value = strings.Trim(value, `"'`)
+		if strings.HasPrefix(value, "$") && !strings.HasPrefix(value, "${") {
+			continue
+		}
+		if expanded, ok := parseShellDefaultExpansion(value, name); ok {
+			value = expanded
+		}
 		return value, true
+	}
+	return "", false
+}
+
+func stripShellComment(value string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && quote != '\'' {
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '#' && (i == 0 || value[i-1] == ' ' || value[i-1] == '\t') {
+			return strings.TrimSpace(value[:i])
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+func parseShellDefaultExpansion(value, name string) (string, bool) {
+	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
+		return "", false
+	}
+	inner := value[2 : len(value)-1]
+	if !strings.HasPrefix(inner, name) {
+		return "", false
+	}
+	rest := inner[len(name):]
+	for _, op := range []string{":-", "-", ":=", "="} {
+		if strings.HasPrefix(rest, op) {
+			return strings.Trim(strings.TrimSpace(rest[len(op):]), `"'`), true
+		}
 	}
 	return "", false
 }

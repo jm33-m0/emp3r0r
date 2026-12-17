@@ -489,14 +489,38 @@ SELECT c.loop_id, c.round AS iteration,
        COALESCE(t.run_id, '') AS run_id,
        e.ml_score AS score,
        CASE WHEN e.detection_high <> 0 THEN 'high' ELSE '' END AS level,
-       CASE WHEN json_valid(e.findings) THEN json_array_length(e.findings) ELSE 0 END AS findings,
-       0 AS verdicts,
+       CASE WHEN json_valid(e.findings) AND json_type(e.findings) = 'array' THEN json_array_length(e.findings) ELSE 0 END AS findings,
+       CASE
+           WHEN e.trace_pk > 0 AND EXISTS (SELECT 1 FROM findings f WHERE f.trace_pk = e.trace_pk) THEN (
+               SELECT COUNT(*) FROM findings f
+               WHERE f.trace_pk = e.trace_pk
+                 AND f.signal <> 'baseline'
+                 AND (f.severity IN ('high', 'critical') OR f.stage = 'edr')
+           )
+           WHEN e.detection_high <> 0 THEN 1
+           ELSE 0
+       END AS verdicts,
        e.trace_pk AS trace_id,
        e.verified AS executed,
        e.execution AS execution,
        NULL AS agent_online,
        0 AS network_events,
-       e.findings AS summary,
+       json_object(
+           'loop_id', c.loop_id,
+           'iteration', c.round,
+           'run_id', COALESCE(t.run_id, ''),
+           'sha256', REPLACE(e.artifact_sha256, 'sha256:', ''),
+           'score', e.ml_score,
+           'level', CASE WHEN e.detection_high <> 0 THEN 'high' ELSE '' END,
+           'findings', CASE WHEN json_valid(e.findings) AND json_type(e.findings) = 'array' THEN json_array_length(e.findings) ELSE 0 END,
+           'trace_id', e.trace_pk,
+           'executed', CASE WHEN e.verified <> 0 THEN json('true') ELSE json('false') END,
+           'execution', e.execution,
+           'ml_model', e.ml_model,
+           'ml_score', e.ml_score,
+           'ml_threshold', e.ml_threshold,
+           'top_findings', CASE WHEN json_valid(e.findings) AND json_type(e.findings) = 'array' THEN json(e.findings) ELSE json('[]') END
+       ) AS summary,
        e.created_at
 FROM loop_evaluations e
 JOIN loop_candidates c ON c.id = e.candidate_id

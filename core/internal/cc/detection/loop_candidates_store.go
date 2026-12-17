@@ -358,6 +358,8 @@ func (t *TelemetryDB) ExecutionEnablerTraits(ctx context.Context, loopID string)
 		SELECT c.trait_names
 		FROM loop_candidates c
 		WHERE c.loop_id = ? AND c.state = 'evaluated'
+		  AND json_type(c.trait_names) = 'array'
+		  AND json_array_length(c.trait_names) > 0
 		  AND EXISTS (
 			SELECT 1 FROM loop_evaluations e
 			WHERE e.candidate_id = c.id

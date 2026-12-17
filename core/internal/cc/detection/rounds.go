@@ -376,6 +376,9 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 		referenceMeasured(baseline, r.requireUsableExecution) &&
 		baselineComparable(state, baseline.Candidate) {
 		applyChampionMeasurement(&state, baseline)
+		if state.Execution == executionVerified {
+			state.Requires = nil
+		}
 	}
 	if err := r.applyTraitVerdicts(ctx, &state, result, dropped); err != nil {
 		return base, err
@@ -506,12 +509,16 @@ func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state *ChampionSta
 // would be stopped before it executes; these traits must be composed into the
 // next candidate until a verified candidate carries them.
 func executionRequires(base ChampionState, result RoundResult) []string {
-	requires := append([]string(nil), base.Requires...)
-	if base.Execution != executionBlocked && !base.High {
-		return requires
+	if base.Execution != executionBlocked {
+		if base.Execution == executionVerified {
+			return nil
+		}
+		return pruneRequires(base.Requires, base.Traits)
 	}
+	var best []string
+	bestRank := -1
 	for _, candidate := range result.Candidates {
-		if candidate.Candidate.State == CandidateStateInvalid || len(candidate.Candidate.TraitNames) == 0 {
+		if candidate.Candidate.State == CandidateStateInvalid || candidate.DetectionHigh || len(candidate.Candidate.TraitNames) == 0 {
 			continue
 		}
 		switch candidate.Execution {
@@ -519,14 +526,20 @@ func executionRequires(base ChampionState, result RoundResult) []string {
 		default:
 			continue
 		}
-		for _, name := range candidate.Candidate.TraitNames {
-			if slices.Contains(base.Traits, name) {
-				continue
-			}
-			requires = appendUnique(requires, name)
+		traits := pruneRequires(candidate.Candidate.TraitNames, base.Traits)
+		if len(traits) == 0 {
+			continue
+		}
+		rank := executionRank(candidate.Execution)
+		if len(best) == 0 || len(traits) < len(best) || (len(traits) == len(best) && rank >= bestRank) {
+			best = traits
+			bestRank = rank
 		}
 	}
-	return requires
+	if len(best) > 0 {
+		return best
+	}
+	return pruneRequires(base.Requires, base.Traits)
 }
 
 func pruneRequires(requires, traits []string) []string {

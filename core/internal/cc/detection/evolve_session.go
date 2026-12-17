@@ -110,11 +110,13 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 	idleTimeout := c.idleTimeout(ws.role)
 	emptyTurns := 0
 	restarts := 0
-	for attempt := 0; ; attempt++ {
+	providerErrors := 0
+	for {
 		c.e.sessions.Add(1)
 		sessionCtx, cancel := context.WithCancel(ctx)
 		var sessionExpired, idleExpired atomic.Bool
 		c.e.deadlineHit.Store(false)
+		c.e.operatorInterrupt.Store(false)
 		started := time.Now()
 		c.e.lastToolCall.Store(started.UnixNano())
 		watchdogDone := make(chan struct{})
@@ -179,16 +181,17 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			err = result.err
 		}
 		if err != nil {
-			if ws.role == roleDebugger && attempt >= 2 {
+			if ws.role == roleDebugger && providerErrors >= 2 {
 				return result, fmt.Errorf("debugger session failed: %w", err)
 			}
 			restarts++
 			if restarts > maxSessionRestarts {
 				return result, fmt.Errorf("%w: %v", errSessionRestarts, err)
 			}
-			if !c.e.recover(ctx, attempt, ws.role.label()+" session", err) {
+			if !c.e.recover(ctx, providerErrors, ws.role.label()+" session", err) {
 				return result, ctx.Err()
 			}
+			providerErrors++
 			prompt = resume("provider")
 			continue
 		}
@@ -219,13 +222,13 @@ func (c *coordinator) interruptOnOperatorPrompt(done <-chan struct{}, cancel con
 	go func() {
 		defer close(finished)
 		for {
+			if queue.Len() > 0 {
+				break
+			}
 			select {
 			case <-queue.Wake():
 			case <-done:
 				return
-			}
-			if queue.Len() > 0 {
-				break
 			}
 		}
 		if !c.waitToolsIdle(done) {
@@ -251,8 +254,9 @@ func (c *coordinator) cancelOnToolsIdle(done <-chan struct{}, cancel context.Can
 		}
 		c.e.toolGate.Lock()
 		if c.e.activeTools.Load() == 0 {
-			c.e.toolGate.Unlock()
+			c.e.operatorInterrupt.Store(true)
 			cancel()
+			c.e.toolGate.Unlock()
 			return
 		}
 		c.e.toolGate.Unlock()
@@ -358,7 +362,7 @@ func (c *coordinator) settlementFor(role evolveRole) *harness.Settlement {
 		}
 	case roleDebugger:
 		return &harness.Settlement{
-			Prompt:   "The debugger budget is exhausted. Return exactly one debugger JSON object now with the cause, evidence, guest actions, and whether the agent is online.",
+			Prompt:   "The debugger budget is exhausted. Return exactly one debugger JSON object now with cause, evidence, debugger_evidence (kind, tool, command, and crash fields when applicable), guest_actions, agent_online_after, source_fix_required, and confidence.",
 			MaxTurns: 2, DisabledTools: []string{toolGuestSSH, toolAgentStatus, toolRunModule, toolCleanupAgent},
 		}
 	}

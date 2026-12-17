@@ -260,45 +260,90 @@ func (e *evolver) linkCombinationEdits(ctx context.Context, combinationID int64,
 	}
 }
 
-// knownBadCandidateError rejects a planned candidate whose exact trait set is
-// already recorded as a measured regression in LoopMemory. The planner may
-// still test a new combination that includes one of those traits.
-func (e *evolver) knownBadCandidateError(ctx context.Context, planned []plannedCandidate) error {
-	if e == nil || e.db == nil || e.db.db == nil || len(planned) == 0 {
-		return nil
+// knownBadCombinations loads trait sets whose net LoopMemory record for the
+// active module and mechanism has more losses than wins.
+func (e *evolver) knownBadCombinations(ctx context.Context) (map[string]string, error) {
+	if e == nil || e.db == nil || e.db.db == nil {
+		return nil, nil
 	}
+	module := strings.TrimSpace(e.cfg.Module)
+	mechanism := strings.TrimSpace(e.currentRoundMechanism())
 	rows, err := e.db.db.QueryContext(ctx, `
-		SELECT mechanism, module, traits, wins, losses
+		SELECT traits, SUM(wins), SUM(losses), MAX(mechanism)
 		FROM loop_memory_combinations
-		WHERE losses > wins
-		ORDER BY updated_at DESC LIMIT 500`)
+		WHERE (? = '' OR module = ?)
+		  AND (? = '' OR mechanism = ?)
+		GROUP BY traits
+		HAVING SUM(losses) > SUM(wins)
+		ORDER BY MAX(updated_at) DESC LIMIT 500`,
+		module, module, mechanism, mechanism)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("query known-bad combinations: %w", err)
 	}
 	defer rows.Close()
 	bad := map[string]string{}
 	for rows.Next() {
-		var mechanism, module, traits string
+		var traits, mech string
 		var wins, losses int
-		if err := rows.Scan(&mechanism, &module, &traits, &wins, &losses); err != nil {
-			return nil
+		if err := rows.Scan(&traits, &wins, &losses, &mech); err != nil {
+			return nil, fmt.Errorf("scan known-bad combination: %w", err)
 		}
 		names := canonicalTraitNames(decodeStored[[]string](traits))
 		if len(names) < 2 {
 			continue
 		}
-		bad[traitSetKey(names)] = fmt.Sprintf("%s: %d loss(es)/%d win(s)", mechanism, losses, wins)
+		bad[traitSetKey(names)] = fmt.Sprintf("%s: %d loss(es)/%d win(s)", mech, losses, wins)
 	}
 	if err := rows.Err(); err != nil {
-		return nil
+		return nil, fmt.Errorf("iterate known-bad combinations: %w", err)
 	}
+	return bad, nil
+}
+
+// filterKnownBadCandidates drops auto-generated candidates that repeat a
+// known-bad combination and rejects explicit known-bad candidates or rounds
+// where no valid candidate remains.
+func (e *evolver) filterKnownBadCandidates(ctx context.Context, planned []plannedCandidate, generated bool) ([]plannedCandidate, error) {
+	if len(planned) == 0 {
+		return planned, nil
+	}
+	bad, err := e.knownBadCombinations(ctx)
+	if err != nil {
+		e.logClass(logging.ClassWarning, "known-bad combination lookup failed: %v", err)
+		return nil, err
+	}
+	if len(bad) == 0 {
+		return planned, nil
+	}
+	kept := make([]plannedCandidate, 0, len(planned))
+	var firstBadName, firstBadDetail string
 	for _, plan := range planned {
 		key := traitSetKey(canonicalTraitNames(plan.Traits))
-		if detail, ok := bad[key]; ok {
-			return fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", plan.Name, detail)
+		detail, isBad := bad[key]
+		if !isBad {
+			kept = append(kept, plan)
+			continue
+		}
+		if !generated {
+			return nil, fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", plan.Name, detail)
+		}
+		if firstBadName == "" {
+			firstBadName = plan.Name
+			firstBadDetail = detail
 		}
 	}
-	return nil
+	if len(kept) == 0 {
+		return nil, fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", firstBadName, firstBadDetail)
+	}
+	return kept, nil
+}
+
+// knownBadCandidateError rejects a planned candidate whose exact trait set is
+// already recorded as a measured regression in LoopMemory. The planner may
+// still test a new combination that includes one of those traits.
+func (e *evolver) knownBadCandidateError(ctx context.Context, planned []plannedCandidate) error {
+	_, err := e.filterKnownBadCandidates(ctx, planned, false)
+	return err
 }
 
 // memoryCombinationSearch returns measured combinations for a rule, a free

@@ -208,7 +208,7 @@ func (e *evolver) restoreLiveChampion(ctx context.Context) error {
 	if err := replaceSourceFiles(dir, e.cfg.ModuleDir); err != nil {
 		return err
 	}
-	if champion.Measured {
+	if champion.Measured || champion.Candidate > 0 {
 		e.replaceBuildOptions(champion.BuildOptions)
 		if e.activeProducer != "" {
 			e.replaceProducerOptions(e.activeProducer, champion.ProducerOptions)

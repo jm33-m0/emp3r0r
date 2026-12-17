@@ -553,8 +553,8 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 		for _, tech := range techniques {
 			if tech.Name == name {
 				found = true
-				if tech.Wins != 1 || tech.Losses != 0 {
-					t.Fatalf("%s = %d wins/%d losses, want 1 win/0 losses", name, tech.Wins, tech.Losses)
+				if tech.Wins != 0 || tech.Losses != 0 || tech.Neutral != 1 {
+					t.Fatalf("%s = %d wins/%d losses/%d neutral, want 0/0/1 (neutral single, not pair win)", name, tech.Wins, tech.Losses, tech.Neutral)
 				}
 			}
 		}

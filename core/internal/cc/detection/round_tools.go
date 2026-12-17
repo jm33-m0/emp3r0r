@@ -146,7 +146,6 @@ func roundEvaluateSchema() map[string]any {
 			"note":       map[string]any{"type": "string", "description": "One falsifiable prediction for this round."},
 			"prediction": map[string]any{"type": "string", "description": "The observable that would prove or disprove the round."},
 		},
-		"required": []string{"traits"},
 	}
 }
 
@@ -236,8 +235,9 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 	if !ok {
 		return failure, nil
 	}
-	if err := e.knownBadCandidateError(ctx, planned); err != nil {
-		return tool.Errorf(err.Error()), nil
+	planned, err = e.filterKnownBadCandidates(ctx, planned, len(args.Candidates) == 0)
+	if err != nil {
+		return toolFailure(err), nil
 	}
 	if e.dynamicEnabled() {
 		if _, err := e.waitSandbox(ctx); err != nil {
@@ -312,6 +312,9 @@ func planRoundEvaluateCandidates(traits []Trait, specs []traitSpec, requested []
 	requires := traitRequirements(specs)
 	generated := len(requested) == 0
 	planned := roundCandidatePlans(traits, requested)
+	if generated {
+		planned = appendRequiredTuplePlans(traits, planned, requires)
+	}
 	valid := make([]plannedCandidate, 0, len(planned))
 	for _, plan := range planned {
 		for _, name := range plan.Traits {
@@ -333,6 +336,63 @@ func planRoundEvaluateCandidates(traits []Trait, specs []traitSpec, requested []
 		return nil, tool.Errorf("no generated candidate satisfies the declared trait prerequisites; name candidates explicitly with their prerequisites"), false
 	}
 	return valid, tool.Result{}, true
+}
+
+// appendRequiredTuplePlans adds prerequisite-closed tuples when generated
+// singles and pairs are too small to satisfy multi-trait prerequisites.
+func appendRequiredTuplePlans(traits []Trait, planned []plannedCandidate, requires map[string][]string) []plannedCandidate {
+	if len(requires) == 0 {
+		return planned
+	}
+	seen := make(map[string]struct{}, len(planned))
+	for _, plan := range planned {
+		seen[traitSetKey(plan.Traits)] = struct{}{}
+	}
+	baseCount := len(planned)
+	for i := 0; i < baseCount; i++ {
+		closed := closeTraitRequirements(traits, planned[i].Traits, requires)
+		if len(closed) <= len(planned[i].Traits) || len(closed) > MaxTraitsPerCandidate {
+			continue
+		}
+		key := traitSetKey(closed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		if len(planned) >= maxPlannedCandidates {
+			break
+		}
+		seen[key] = struct{}{}
+		planned = append(planned, plannedCandidate{Name: strings.Join(closed, "+"), Traits: closed})
+	}
+	return planned
+}
+
+func closeTraitRequirements(traits []Trait, seed []string, requires map[string][]string) []string {
+	needed := make(map[string]struct{}, len(seed))
+	queue := make([]string, 0, len(seed))
+	for _, name := range seed {
+		if _, ok := needed[name]; !ok {
+			needed[name] = struct{}{}
+			queue = append(queue, name)
+		}
+	}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		for _, req := range requires[name] {
+			if _, ok := needed[req]; !ok {
+				needed[req] = struct{}{}
+				queue = append(queue, req)
+			}
+		}
+	}
+	ordered := make([]string, 0, len(needed))
+	for _, trait := range traits {
+		if _, ok := needed[trait.Name]; ok {
+			ordered = append(ordered, trait.Name)
+		}
+	}
+	return ordered
 }
 
 func roundCandidatePlans(traits []Trait, requested [][]string) []plannedCandidate {
@@ -532,7 +592,7 @@ type roundStateGuard struct {
 func (e *evolver) snapshotRoundState(payload sourceRoot, champion ChampionState) roundStateGuard {
 	opts := e.buildOptionsSnapshot()
 	prodOpts := e.activeProducerOptions()
-	if champion.Measured {
+	if champion.Measured || champion.Candidate > 0 {
 		// Restore to the champion's option set, not the editor's pre-round
 		// mutations; otherwise a rejected or unpromoted option change leaks
 		// into every later round.

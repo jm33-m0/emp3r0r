@@ -613,20 +613,21 @@ type evolver struct {
 	// executionCheckTimeout overrides PayloadVerifyTimeout in tests.
 	executionCheckTimeout time.Duration
 
-	baseLoopID      string
-	attempt         int
-	globalUsed      int
-	priorCycles     []Cycle
-	priorAnswer     map[string]any
-	pendingEdits    []EditRecord
-	priorLastGood   *Cycle
-	priorSourceHash string
-	sourceTreeHash  string
-	lastToolCall    atomic.Int64
-	activeTools     atomic.Int32
-	toolIdleMu      sync.Mutex
-	toolIdleCh      chan struct{}
-	deadlineHit     atomic.Bool
+	baseLoopID        string
+	attempt           int
+	globalUsed        int
+	priorCycles       []Cycle
+	priorAnswer       map[string]any
+	pendingEdits      []EditRecord
+	priorLastGood     *Cycle
+	priorSourceHash   string
+	sourceTreeHash    string
+	lastToolCall      atomic.Int64
+	activeTools       atomic.Int32
+	toolIdleMu        sync.Mutex
+	toolIdleCh        chan struct{}
+	deadlineHit       atomic.Bool
+	operatorInterrupt atomic.Bool
 	// preservedShellcode is the shellcode of the last payload whose agent
 	// checked in. Rotation must not delete it: the execution gate restores it
 	// when a later cycle never runs.

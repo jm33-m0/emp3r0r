@@ -171,12 +171,12 @@ func (c *coordinator) plannerBriefHistory(w *coordinatorBriefBuilder) {
 // them yet. It runs before worker briefs so the planner and editor see the
 // prerequisites from the start of the round.
 func (e *evolver) backfillChampionRequires(ctx context.Context, champion ChampionState) (ChampionState, error) {
-	if e.db == nil || len(champion.Requires) > 0 || (champion.Execution != executionBlocked && !champion.High) {
+	if e.db == nil || len(champion.Requires) > 0 || champion.Execution != executionBlocked {
 		return champion, nil
 	}
 	enablers, err := e.db.ExecutionEnablerTraits(ctx, e.roundLoopID())
 	if err != nil {
-		return champion, nil
+		return champion, fmt.Errorf("load execution enabler traits: %w", err)
 	}
 	requires := pruneRequires(enablers, champion.Traits)
 	if len(requires) == 0 {
@@ -199,11 +199,14 @@ func (e *evolver) championRequirementBrief() string {
 	if err != nil || !ok {
 		return ""
 	}
-	champion, err = e.backfillChampionRequires(ctx, champion)
-	if err != nil {
-		return ""
-	}
 	requires := pruneRequires(champion.Requires, champion.Traits)
+	if len(requires) == 0 && champion.Execution == executionBlocked {
+		enablers, err := e.db.ExecutionEnablerTraits(ctx, e.roundLoopID())
+		if err != nil {
+			return ""
+		}
+		requires = pruneRequires(enablers, champion.Traits)
+	}
 	if len(requires) == 0 {
 		return ""
 	}
@@ -219,7 +222,7 @@ func (e *evolver) championRequirementBrief() string {
 				details = append(details, "effect: "+trait.EffectClass)
 			}
 			if trait.Note != "" {
-				details = append(details, "note: "+clip(strings.Join(strings.Fields(trait.Note), " "), 240))
+				details = append(details, "note: "+clip(sanitizeLine(trait.Note), 240))
 			}
 			if len(details) > 0 {
 				description += " (" + strings.Join(details, "; ") + ")"

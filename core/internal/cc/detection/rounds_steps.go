@@ -535,12 +535,15 @@ func (r *roundEngine) applyBaselineDecision(ctx context.Context, base ChampionSt
 	state.Requires = executionRequires(base, result)
 	if chosen.Summary.N > 0 && baselineComparable(state, chosen.Candidate) {
 		applyChampionMeasurement(&state, chosen)
+		if state.Execution == executionVerified {
+			state.Requires = nil
+		}
 	}
 	// The baseline path keeps the champion, so the round's traits never move
 	// it; their lifecycle still has to follow the decision, or a dropped
 	// trait stays "committed" and later rounds and the report treat it as
 	// live.
-	return r.commitDecision(ctx, state, result, record, dropped, RoundVerdictBaseline, 0)
+	return r.commitDecision(ctx, base, state, result, record, dropped, RoundVerdictBaseline, 0)
 }
 
 // applyOptionDecision promotes a measured build-option candidate. The source
@@ -552,16 +555,26 @@ func (r *roundEngine) applyOptionDecision(ctx context.Context, base ChampionStat
 	}
 	state := base
 	state.Candidate = chosen.Candidate.ID
-	applyChampionMeasurement(&state, chosen)
-	return r.commitDecision(ctx, state, result, record, traitNameSet(decision.Drop), string(chosen.Verdict), chosen.Candidate.ID)
+	state.Measured = chosen.Summary.N > 0
+	state.Score = chosen.Summary.Median
+	state.ScoreModel = chosen.ScoreModel
+	state.Execution = chosen.Execution
+	state.Findings = chosen.Findings
+	state.High = chosen.DetectionHigh
+	state.BuildOptions = maps.Clone(chosen.Candidate.BuildOptions)
+	state.ProducerOptions = maps.Clone(chosen.Candidate.ProducerOptions)
+	if chosen.Execution == executionVerified {
+		state.Requires = nil
+	}
+	return r.commitDecision(ctx, base, state, result, record, traitNameSet(decision.Drop), string(chosen.Verdict), chosen.Candidate.ID)
 }
 
-func (r *roundEngine) commitDecision(ctx context.Context, state ChampionState, result RoundResult, record RoundRecord, dropped map[string]struct{}, verdict string, candidateID int64) (ChampionState, error) {
+func (r *roundEngine) commitDecision(ctx context.Context, base, state ChampionState, result RoundResult, record RoundRecord, dropped map[string]struct{}, verdict string, candidateID int64) (ChampionState, error) {
 	if err := r.applyTraitVerdicts(ctx, &state, result, dropped); err != nil {
-		return state, err
+		return base, err
 	}
 	if err := r.store.SetChampion(ctx, state); err != nil {
-		return state, err
+		return base, err
 	}
 	record.Verdict = verdict
 	record.ChampionAfter = state.CommitSHA
@@ -578,8 +591,10 @@ func (r *roundEngine) applyPromotionDecision(ctx context.Context, base ChampionS
 	if err := checkDecisionTraits(result, chosen, decision, r.decisionTraitNames(ctx)); err != nil {
 		return base, err
 	}
-	if missing := pruneRequires(base.Requires, chosen.Candidate.TraitNames); len(missing) > 0 {
-		return base, fmt.Errorf("candidate %d omits execution prerequisite(s) %s; compose them with the runtime trait", chosen.Candidate.ID, strings.Join(missing, ", "))
+	if chosen.Execution != executionVerified {
+		if missing := pruneRequires(base.Requires, chosen.Candidate.TraitNames); len(missing) > 0 {
+			return base, fmt.Errorf("candidate %d omits execution prerequisite(s) %s; compose them with the runtime trait", chosen.Candidate.ID, strings.Join(missing, ", "))
+		}
 	}
 	commit, err := r.composeChampionMove(ctx, base, result, chosen)
 	if err != nil {
@@ -592,13 +607,20 @@ func (r *roundEngine) applyPromotionDecision(ctx context.Context, base ChampionS
 	carried := roundCarriedTraits(base, chosen)
 	droppedNames := traitNameSet(decision.Drop)
 	carry := roundCarryTraits(base, result, carried, droppedNames)
+	var requires []string
+	if chosen.Execution == executionBlocked {
+		nextBase := base
+		nextBase.Traits = carried
+		nextBase.Execution = chosen.Execution
+		requires = pruneRequires(executionRequires(nextBase, result), carried)
+	}
 	state := ChampionState{
 		LoopID:          r.loopID,
 		CommitSHA:       commit,
 		Candidate:       chosen.Candidate.ID,
 		Traits:          carried,
 		Carry:           carry,
-		Requires:        pruneRequires(executionRequires(base, result), carried),
+		Requires:        requires,
 		Measured:        chosen.Summary.N > 0,
 		Score:           chosen.Summary.Median,
 		ScoreModel:      chosen.ScoreModel,
@@ -611,7 +633,7 @@ func (r *roundEngine) applyPromotionDecision(ctx context.Context, base ChampionS
 	if err := r.rec.TagRound(r.root, result.Round, commit); err != nil {
 		return base, err
 	}
-	return r.commitDecision(ctx, state, result, record, droppedNames, string(chosen.Verdict), chosen.Candidate.ID)
+	return r.commitDecision(ctx, base, state, result, record, droppedNames, string(chosen.Verdict), chosen.Candidate.ID)
 }
 
 func (r *roundEngine) composeChampionMove(ctx context.Context, base ChampionState, result RoundResult, chosen CandidateResult) (string, error) {

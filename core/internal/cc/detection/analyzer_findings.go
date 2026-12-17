@@ -949,7 +949,7 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 func elasticExecStatusFinding(block elasticBlock, profile string) (Finding, bool) {
 	status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
 	message := strings.TrimSpace(block.Execution.Message)
-	if status == "" || status == "killed_by_edr" || status == "ok" || status == "success" || message == "" {
+	if status == "" || (status == "killed_by_edr" && !block.Summary.BlockedByAV) || status == "ok" || status == "success" || message == "" {
 		return Finding{}, false
 	}
 	detail := "Elastic profile " + profile + " reported exec_status=" + status

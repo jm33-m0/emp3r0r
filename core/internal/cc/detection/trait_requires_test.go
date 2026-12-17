@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 func TestChampionRequiresBackfilledBeforeWorkerBriefs(t *testing.T) {
@@ -41,16 +43,28 @@ func TestChampionRequiresBackfilledBeforeWorkerBriefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &evolver{
-		cfg: EvolveConfig{LoopID: loopID, Module: "loader_windows", StoreRoot: t.TempDir()},
-		db:  db,
+		cfg:  EvolveConfig{LoopID: loopID, Module: "loader_windows", StoreRoot: t.TempDir()},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
 	}
 	brief := e.championRequirementBrief()
 	if !strings.Contains(brief, "gate-trait") || !strings.Contains(brief, "gate.h") {
 		t.Fatalf("prerequisite brief = %q, want the trait and its file", brief)
 	}
+	// Formatting the brief must stay read-only without mutating SQLite.
 	stored, ok, err := db.Champion(ctx, loopID)
 	if err != nil || !ok {
 		t.Fatalf("reload champion: %v", err)
+	}
+	if len(stored.Requires) != 0 {
+		t.Fatalf("championRequirementBrief mutated stored requires = %v, want read-only", stored.Requires)
+	}
+	// Coordinator sync before worker briefs persists the backfill.
+	coord := &coordinator{e: e}
+	coord.syncChampionRequires(ctx)
+	stored, ok, err = db.Champion(ctx, loopID)
+	if err != nil || !ok {
+		t.Fatalf("reload champion after sync: %v", err)
 	}
 	if strings.Join(stored.Requires, ",") != "gate-trait" {
 		t.Fatalf("stored champion requires = %v, want gate-trait backfilled before the brief", stored.Requires)

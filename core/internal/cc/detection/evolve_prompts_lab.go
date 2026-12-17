@@ -164,8 +164,9 @@ Work loop:
    is measured this round.
 4. Build options are part of the design. Call BuildOptions with no options to
    see declared values and choices, then set the option the hypothesis needs.
-   The host fills agent-pic and fixes format=executable. A build-option change
-   is not a trait and cannot be composed or scored this round.
+   The host fills agent-pic and fixes format=executable. For a build-option-only
+   change, make no source edit and call RoundEvaluate with no traits and no
+   candidates to measure the build-options candidate against the champion.
 5. Call RoundEvaluate exactly once with one trait per technique: name, files,
    effect_class, and a note, plus one falsifiable prediction for the round. Keep
    each technique's files disjoint and inside the payload module; the host
@@ -214,7 +215,9 @@ Debug discipline:
   in stager_linux or c_agent.
 
 Return exactly one JSON object:
-{"cause":"C agent never connected","evidence":["..."],"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"the PIC uses an address the guest cannot route; change the endpoint or C2 binding","confidence":"high"}`
+{"cause":"C agent never connected","evidence":["..."],"debugger_evidence":{"kind":"connectivity","tool":"bash","command":"ip route; ss -tnp"},"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"the PIC uses an address the guest cannot route; change the endpoint or C2 binding","confidence":"high"}
+
+For crash_analysis use tool gdb or lldb with command, exception_code, faulting_module, stack, and dump_path when analyzing a core dump; the host verifies them against recorded GuestSSH exec output. For a non-crash diagnosis use kind guest_inspection, no_process, connectivity, or edr_prevention with tool and the exact GuestSSH command you ran.`
 
 func (e *evolver) systemPrompt(role evolveRole) string {
 	var prompt string

@@ -299,6 +299,13 @@ func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plann
 }
 
 func (e *evolver) evolveRolesDeadlineBlock(role evolveRole, toolName string) (hook.Result, bool) {
+	if e.operatorInterrupt.Load() {
+		e.logClass(logging.ClassWarning, "%s worker blocked tool %s: an operator prompt interrupted this turn", role.label(), toolName)
+		return hook.Result{
+			Decision: "block",
+			Message:  "an operator prompt interrupted this turn; the loop will continue this session with the new instruction",
+		}, true
+	}
 	if !e.deadlineHit.Load() {
 		return hook.Result{}, false
 	}
@@ -311,7 +318,7 @@ func (e *evolver) evolveRolesDeadlineBlock(role evolveRole, toolName string) (ho
 
 func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
 	return func(_ context.Context, event hook.Event) hook.Result {
-		if role == roleDebugger && event.ToolName == toolGuestSSH {
+		if role == roleDebugger && event.ToolName == toolGuestSSH && !event.IsError {
 			var args struct {
 				Action  string `json:"action"`
 				Command string `json:"command"`
@@ -400,7 +407,7 @@ func (e *evolver) evolveRolesRequiredAnswer(role evolveRole, messages []llm.Mess
 	case roleDebugger:
 		if _, err := parseDebugDiagnosis(text); err != nil {
 			required = "Your answer is not the required debugger JSON object (" + err.Error() + "). " +
-				"Return exactly one JSON object now with cause, evidence, guest_actions, agent_online_after, source_fix_required, and confidence."
+				"Return exactly one JSON object now with cause, evidence, debugger_evidence (kind, tool, command, and crash fields when applicable), guest_actions, agent_online_after, source_fix_required, and confidence."
 		}
 	}
 	return required
