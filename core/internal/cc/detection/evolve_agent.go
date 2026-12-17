@@ -352,8 +352,14 @@ func (e *evolver) rotateAgentCommit(agentType, arch, newUUID string) {
 func (e *evolver) rotateAgentForgetAndCleanup(ctx context.Context, oldUUID, oldArtifact, oldShellcode string) {
 	if oldUUID != "" {
 		if err := e.forgetAgent(ctx, oldUUID); err != nil {
-			e.logClass(logging.ClassWarning, "rotate agent: forget %s: %v", oldUUID, err)
-			e.audit("cleanup_agent_denied", oldUUID, err.Error())
+			if strings.Contains(strings.ToLower(err.Error()), "agent not found") {
+				// A payload blocked before check-in never reached the agent DB;
+				// absence is the expected state, not a failed cleanup.
+				e.audit("cleanup_agent", oldUUID, "agent rotation (not registered)")
+			} else {
+				e.logClass(logging.ClassWarning, "rotate agent: forget %s: %v", oldUUID, err)
+				e.audit("cleanup_agent_denied", oldUUID, err.Error())
+			}
 		} else {
 			e.audit("cleanup_agent", oldUUID, "agent rotation")
 		}

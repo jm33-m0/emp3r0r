@@ -335,6 +335,8 @@ func (c *coordinator) plannerResume(reason string) string {
 		return "The previous planner turn made no tool call. Return one plan now, or action=stop with the final JSON."
 	case "empty":
 		return "Your last turn produced no content and no tool call. Return exactly one planner JSON object now: action=test or action=stop."
+	case "operator":
+		return "The previous planner turn was interrupted by an operator instruction. Follow it and return exactly one JSON plan now."
 	default:
 		return "The previous model call failed. Continue from the evidence in this session and return exactly one JSON plan now."
 	}
@@ -351,6 +353,8 @@ func (c *coordinator) editorResume(reason string) string {
 		return "Your last turn made no tool call. Apply the edit, then call RoundEvaluate once with one trait per technique."
 	case "empty":
 		return "Your last turn produced no content. Finish the edit and call RoundEvaluate once with one trait per technique."
+	case "operator":
+		return "The previous editor turn was interrupted by an operator instruction. Follow it, finish the edit, and call RoundEvaluate once."
 	default:
 		return "Continue from the current source state, finish the edit, and call RoundEvaluate once."
 	}
@@ -364,6 +368,8 @@ func (c *coordinator) debuggerResume(reason string) string {
 		return "The debugger window elapsed. Return exactly one debugger JSON object now."
 	case "idle":
 		return "The previous debugger turn made no tool call. Return the debugger JSON object now."
+	case "operator":
+		return "The previous debugger turn was interrupted by an operator instruction. Follow it and return exactly one debugger JSON object now."
 	default:
 		return "The previous model call failed. Continue from the evidence you gathered and return exactly one debugger JSON object now."
 	}

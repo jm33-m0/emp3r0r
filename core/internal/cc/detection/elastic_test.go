@@ -97,6 +97,21 @@ func TestEDRBlockedExecution(t *testing.T) {
 	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: StageEDR, Tool: "elastic", Status: "completed", Raw: unblocked}}); blocked {
 		t.Fatal("a completed run was reported as blocked")
 	}
+	crashed := json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"killed_by_edr","exit_code":-1073741819},"summary":{"blocked_by_av":false,"high_severity_alerts":0,"total_alerts":2},"alerts":[{"severity":"medium","title":"Process Termination followed by Deletion","details":{"event_action":"deletion","risk_score":47}}]}`)
+	crashStages := []StageResult{{Kind: StageEDR, Tool: "elastic", Status: "completed", Raw: crashed}}
+	if blocked, reason := edrBlockedExecution(crashStages); blocked {
+		t.Fatalf("a killed_by_edr crash without a detection was reported as blocked: %q", reason)
+	}
+	if detected, reason := edrDetection(crashStages); detected {
+		t.Fatalf("a medium cleanup alert was reported as a detection: %q", reason)
+	}
+	var crashBlock elasticBlock
+	if err := json.Unmarshal([]byte(`{"profile":"elastic","execution":{"exec_status":"killed_by_edr","exit_code":-1073741819,"message":"process exited"},"summary":{"blocked_by_av":false}}`), &crashBlock); err != nil {
+		t.Fatal(err)
+	}
+	if finding, ok := elasticExecStatusFinding(crashBlock, "elastic"); ok {
+		t.Fatalf("killed_by_edr produced a finding: %+v", finding)
+	}
 	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: StageEDR, Tool: "elastic", Status: "error", Raw: json.RawMessage(elasticAlertFixture)}}); blocked {
 		t.Fatal("an EDR stage error was reported as a block")
 	}

@@ -23,6 +23,7 @@ type memoryCombination struct {
 	Samples       int             `json:"samples"`
 	Wins          int             `json:"wins"`
 	Losses        int             `json:"losses"`
+	Neutral       int             `json:"neutral,omitempty"`
 	AvgScore      float64         `json:"avg_score"`
 	BestScore     float64         `json:"best_score"`
 	LastLoop      string          `json:"last_loop,omitempty"`
@@ -67,7 +68,7 @@ func canonicalTraitNames(names []string) []string {
 // recordCombinationOutcome stores one measured multi-trait candidate as a
 // first-class combination, linked to its constituent techniques, rule, edits,
 // and evidence, so a pair win is not flattened into independent trait wins.
-func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism string, target memoryFinding, stored map[string]Trait, candidate CandidateResult, win, loss int, now int64) {
+func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism string, target memoryFinding, stored map[string]Trait, candidate CandidateResult, win, loss, neutral int, now int64) {
 	traits := canonicalTraitNames(candidate.Candidate.TraitNames)
 	if len(traits) < 2 {
 		return
@@ -105,13 +106,14 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 	traitsKey := encodeStored(traits)
 	if _, err := e.db.db.ExecContext(ctx, `
 		INSERT INTO loop_memory_combinations
-			(mechanism, module, traits, note, samples, wins, losses, avg_score, best_score, last_score,
+			(mechanism, module, traits, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 			 last_loop, last_iteration, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, module, traits) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
 			losses = losses + excluded.losses,
+			neutral = neutral + excluded.neutral,
 			avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
 			best_score = CASE
 				WHEN excluded.last_score <= 0 THEN best_score
@@ -132,7 +134,7 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
 		mechanism, module, traitsKey, note,
-		win, loss, score, score, score,
+		win, loss, neutral, score, score, score,
 		loopID, round, execution, score, score, now); err != nil {
 		e.logClass(logging.ClassWarning, "round memory: combination %s: %v", strings.Join(traits, "+"), err)
 		return
@@ -258,6 +260,47 @@ func (e *evolver) linkCombinationEdits(ctx context.Context, combinationID int64,
 	}
 }
 
+// knownBadCandidateError rejects a planned candidate whose exact trait set is
+// already recorded as a measured regression in LoopMemory. The planner may
+// still test a new combination that includes one of those traits.
+func (e *evolver) knownBadCandidateError(ctx context.Context, planned []plannedCandidate) error {
+	if e == nil || e.db == nil || e.db.db == nil || len(planned) == 0 {
+		return nil
+	}
+	rows, err := e.db.db.QueryContext(ctx, `
+		SELECT mechanism, module, traits, wins, losses
+		FROM loop_memory_combinations
+		WHERE losses > wins
+		ORDER BY updated_at DESC LIMIT 500`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	bad := map[string]string{}
+	for rows.Next() {
+		var mechanism, module, traits string
+		var wins, losses int
+		if err := rows.Scan(&mechanism, &module, &traits, &wins, &losses); err != nil {
+			return nil
+		}
+		names := canonicalTraitNames(decodeStored[[]string](traits))
+		if len(names) < 2 {
+			continue
+		}
+		bad[traitSetKey(names)] = fmt.Sprintf("%s: %d loss(es)/%d win(s)", mechanism, losses, wins)
+	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
+	for _, plan := range planned {
+		key := traitSetKey(canonicalTraitNames(plan.Traits))
+		if detail, ok := bad[key]; ok {
+			return fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", plan.Name, detail)
+		}
+	}
+	return nil
+}
+
 // memoryCombinationSearch returns measured combinations for a rule, a free
 // text query, or the highest-scoring combinations when neither is given.
 func (e *evolver) memoryCombinationSearch(ctx context.Context, rule, mechanism, query string, limit int) ([]memoryCombination, error) {
@@ -280,7 +323,7 @@ func combinationSearchQuery(rule, mechanism, query string, limit int) (string, [
 	mechanism = strings.TrimSpace(mechanism)
 	query = strings.TrimSpace(query)
 	columns := `c.id, c.mechanism, c.module, c.traits, c.note,
-		c.samples, c.wins, c.losses, c.avg_score, c.best_score,
+		c.samples, c.wins, c.losses, c.neutral, c.avg_score, c.best_score,
 		c.last_loop, c.last_iteration, c.last_execution,
 		c.last_ml_score, c.best_ml_score`
 	var b strings.Builder
@@ -417,7 +460,7 @@ func (e *evolver) scanCombinationRows(ctx context.Context, rows *sql.Rows) ([]me
 		var item memoryCombination
 		var traits string
 		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &item.Note,
-			&item.Samples, &item.Wins, &item.Losses, &item.AvgScore, &item.BestScore,
+			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
 			return nil, err

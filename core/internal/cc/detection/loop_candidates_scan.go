@@ -86,7 +86,7 @@ func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation)
 }
 
 func applyLoadedBaselineMeasurement(champion *ChampionState, candidate Candidate, measured CandidateResult) {
-	if len(candidate.TraitNames) != 0 {
+	if !isBaselineCandidate(candidate) {
 		return
 	}
 	if champion.CommitSHA == "" {

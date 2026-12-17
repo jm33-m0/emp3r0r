@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -116,6 +117,176 @@ func TestOperatorPromptsReachRunningSession(t *testing.T) {
 	}
 	if queue.Len() != 0 {
 		t.Fatalf("prompt was not drained at stop: %d", queue.Len())
+	}
+}
+
+type interruptiblePromptProvider struct {
+	started  chan struct{}
+	requests []string
+}
+
+func (p *interruptiblePromptProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	lastUser := ""
+	for _, message := range req.Messages {
+		if message.Role == llm.RoleUser {
+			lastUser = message.Text()
+		}
+	}
+	p.requests = append(p.requests, lastUser)
+	call := len(p.requests)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if call == 1 {
+			if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+				return
+			}
+			select {
+			case p.started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			yield(llm.StreamEvent{}, ctx.Err())
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "operator prompt applied"}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *interruptiblePromptProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, nil
+}
+
+func TestOperatorPromptInterruptsRunningModelTurn(t *testing.T) {
+	moduleDir := t.TempDir()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,
+			StoreRoot: t.TempDir(), Turns: 4, EditorTimeout: time.Hour,
+			ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+		},
+		db: db, roots: mustRoots(t, moduleDir),
+		operatorPrompts: NewOperatorPromptQueue(),
+		logf:            func(logging.Class, string, ...any) {},
+	}
+	// A completed editor cycle keeps the Stop hook from forcing another turn.
+	e.sessionCycles.Store(1)
+	provider := &interruptiblePromptProvider{started: make(chan struct{}, 1)}
+	c := newCoordinator(e, provider, "scripted", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reasons []string
+	type outcome struct {
+		text string
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		text, err := c.runSession(ctx, roleEditor, "edit now", func(reason string) string {
+			reasons = append(reasons, reason)
+			return "continue from the current source state"
+		})
+		done <- outcome{text: text, err: err}
+	}()
+	select {
+	case <-provider.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("model turn did not start")
+	}
+	if _, err := e.operatorPrompts.Add("switch to the maps consumer"); err != nil {
+		t.Fatal(err)
+	}
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("running model turn did not stop after the operator prompt")
+	}
+	if got.err != nil || got.text != "operator prompt applied" {
+		t.Fatalf("session result = %q err=%v", got.text, got.err)
+	}
+	if len(provider.requests) != 2 {
+		t.Fatalf("provider calls = %d, want an interrupted first turn and a resumed second turn", len(provider.requests))
+	}
+	if !strings.Contains(provider.requests[1], "switch to the maps consumer") {
+		t.Fatalf("resumed turn missed the operator instruction:\n%s", provider.requests[1])
+	}
+	if !strings.Contains(provider.requests[1], "continue from the current source state") {
+		t.Fatalf("resumed turn missed the interruption guidance:\n%s", provider.requests[1])
+	}
+	if len(reasons) != 1 || reasons[0] != "operator" {
+		t.Fatalf("resume reasons = %v, want operator", reasons)
+	}
+}
+
+func TestOperatorPromptWaitsForActiveTool(t *testing.T) {
+	moduleDir := t.TempDir()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,
+			StoreRoot: t.TempDir(), Turns: 4, EditorTimeout: time.Hour,
+			ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+		},
+		db: db, roots: mustRoots(t, moduleDir),
+		operatorPrompts: NewOperatorPromptQueue(),
+		logf:            func(logging.Class, string, ...any) {},
+	}
+	e.sessionCycles.Store(1)
+	provider := &interruptiblePromptProvider{started: make(chan struct{}, 1)}
+	c := newCoordinator(e, provider, "scripted", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		text string
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		text, err := c.runSession(ctx, roleEditor, "edit now", func(reason string) string {
+			return "resume after " + reason
+		})
+		done <- outcome{text: text, err: err}
+	}()
+	select {
+	case <-provider.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("model turn did not start")
+	}
+	e.activeTools.Store(1)
+	if _, err := e.operatorPrompts.Add("do not cut the tool short"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		t.Fatalf("session ended while a tool was active: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	e.evolveRolesReleaseActiveTool()
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not resume after the active tool finished")
+	}
+	if got.err != nil || got.text != "operator prompt applied" {
+		t.Fatalf("session result = %q err=%v", got.text, got.err)
 	}
 }
 

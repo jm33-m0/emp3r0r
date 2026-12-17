@@ -3,6 +3,7 @@ package detection
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
@@ -12,16 +13,18 @@ import (
 const maxOperatorPromptBytes = 4 << 10
 
 // OperatorPromptQueue holds instructions an operator appends while the loop is
-// running. The loop drains it at the next model turn or session start, so a
-// prompt queued mid-session is not held until the next worker session.
+// running. A queued instruction wakes the active model stream so the session
+// can cancel and continue with the operator instruction immediately.
 type OperatorPromptQueue struct {
 	prompts chan string
 	count   atomic.Int64
+	wake    chan struct{}
+	drainMu sync.Mutex
 }
 
 // NewOperatorPromptQueue returns an empty queue.
 func NewOperatorPromptQueue() *OperatorPromptQueue {
-	return &OperatorPromptQueue{prompts: make(chan string, 1024)}
+	return &OperatorPromptQueue{prompts: make(chan string, 1024), wake: make(chan struct{}, 1)}
 }
 
 // Add validates and appends one operator instruction. It returns the number of
@@ -39,10 +42,23 @@ func (q *OperatorPromptQueue) Add(text string) (int, error) {
 	}
 	select {
 	case q.prompts <- text:
-		return int(q.count.Add(1)), nil
+		count := int(q.count.Add(1))
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+		return count, nil
 	default:
 		return 0, fmt.Errorf("operator prompt queue is full")
 	}
+}
+
+// Wake returns a channel that signals when an instruction is queued.
+func (q *OperatorPromptQueue) Wake() <-chan struct{} {
+	if q == nil {
+		return nil
+	}
+	return q.wake
 }
 
 // Len returns the number of waiting instructions.
@@ -58,6 +74,8 @@ func (q *OperatorPromptQueue) Drain() []string {
 	if q == nil {
 		return nil
 	}
+	q.drainMu.Lock()
+	defer q.drainMu.Unlock()
 	var prompts []string
 	for {
 		select {

@@ -353,6 +353,7 @@ type memoryTechnique struct {
 	Samples       int             `json:"samples"`
 	Wins          int             `json:"wins"`
 	Losses        int             `json:"losses"`
+	Neutral       int             `json:"neutral,omitempty"`
 	AvgScore      float64         `json:"avg_score"`
 	BestScore     float64         `json:"best_score"`
 	LastLoop      string          `json:"last_loop,omitempty"`
@@ -494,6 +495,9 @@ func memoryOutcome(technique memoryTechnique) string {
 	if technique.Losses > 0 {
 		parts = append(parts, fmt.Sprintf("%d loss(es)", technique.Losses))
 	}
+	if technique.Neutral > 0 {
+		parts = append(parts, fmt.Sprintf("%d neutral", technique.Neutral))
+	}
 	if technique.LastMLScore > 0 {
 		execution := "endpoint"
 		if technique.LastExecution != "" {
@@ -603,22 +607,36 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 	loopID := e.roundLoopID()
 	now := time.Now().UnixMilli()
 	seen := make(map[string]struct{})
+	// A build, a preflight, or a sandbox run that never produced a usable scan
+	// is not evidence for the trait. Recording it as a loss tells a later
+	// planner the technique was tested and failed, so a family that never ran
+	// looks exhausted. Only a verified execution, a blocked endpoint scan, or
+	// a static-mode scan is a measurement.
+	measuredCandidate := func(candidate CandidateResult) bool {
+		return candidate.Candidate.State != CandidateStateInvalid &&
+			(candidate.Verified || candidate.Execution == executionBlocked || candidate.Execution == executionStatic)
+	}
+	ordered := make([]CandidateResult, 0, len(result.Candidates))
 	for _, candidate := range result.Candidates {
-		// A build, a preflight, or a sandbox run that never produced a usable
-		// scan is not evidence for the trait. Recording it as a loss tells a
-		// later planner the technique was tested and failed, so a family that
-		// never ran looks exhausted. Only a verified execution, a blocked
-		// endpoint scan, or a static-mode scan is a measurement.
-		if candidate.Candidate.State == CandidateStateInvalid ||
-			(!candidate.Verified && candidate.Execution != executionBlocked && candidate.Execution != executionStatic) {
-			continue
+		if measuredCandidate(candidate) &&
+			(candidate.Verdict == CandidateVerdictAccepted || candidate.Verdict == CandidateVerdictRejected) {
+			ordered = append(ordered, candidate)
 		}
-		win, loss := 0, 0
+	}
+	for _, candidate := range result.Candidates {
+		if measuredCandidate(candidate) && candidate.Verdict == CandidateVerdictNeutral {
+			ordered = append(ordered, candidate)
+		}
+	}
+	for _, candidate := range ordered {
+		win, loss, neutral := 0, 0, 0
 		switch candidate.Verdict {
 		case CandidateVerdictAccepted:
 			win = 1
 		case CandidateVerdictRejected:
 			loss = 1
+		case CandidateVerdictNeutral:
+			neutral = 1
 		default:
 			continue
 		}
@@ -638,13 +656,14 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 			name := clipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
 			if _, err := e.db.db.ExecContext(ctx, `
 			INSERT INTO loop_memory_techniques
-				(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score,
+				(mechanism, name, module, files, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 				 last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-			VALUES('round-trait', ?, '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+			VALUES('round-trait', ?, '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
 			ON CONFLICT(mechanism, name) DO UPDATE SET
 				samples = samples + 1,
 				wins = wins + excluded.wins,
 				losses = losses + excluded.losses,
+				neutral = neutral + excluded.neutral,
 				avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
 				last_score = excluded.last_score,
 				note = CASE
@@ -662,7 +681,7 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 					ELSE best_ml_score END,
 				updated_at = excluded.updated_at`,
 				name, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), note,
-				win, loss, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
+				win, loss, neutral, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
 				loopID, result.Round, headerOrNone(candidate.Execution),
 				candidate.Summary.Median, candidate.Summary.Median, now); err != nil {
 				e.logClass(logging.ClassWarning, "round memory: technique %s: %v", traitName, err)
@@ -673,8 +692,8 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result RoundResult) {
 				e.linkRoundTraitEdits(ctx, "round-trait", name, loopID, result.Round, trait)
 			}
 		}
-		if win > 0 || loss > 0 {
-			e.recordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, target, stored, candidate, win, loss, now)
+		if win > 0 || loss > 0 || neutral > 0 {
+			e.recordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, target, stored, candidate, win, loss, neutral, now)
 		}
 	}
 }

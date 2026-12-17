@@ -72,7 +72,7 @@ func memorySearchFilteredSQL(rule, mechanism, query string, limit int) (string, 
 	args = append(args, limit)
 	return `
 			SELECT t.id, t.mechanism, t.name, t.module, t.files, t.note,
-			       t.samples, t.wins, t.losses, t.avg_score, t.best_score,
+			       t.samples, t.wins, t.losses, t.neutral, t.avg_score, t.best_score,
 			       t.last_loop, t.last_iteration, t.last_execution,
 			       t.last_ml_score, t.best_ml_score, l.direction, l.count
 			FROM loop_memory_findings f
@@ -94,7 +94,7 @@ func memorySearchFilteredSQL(rule, mechanism, query string, limit int) (string, 
 // memorySearchAllSQL is the unfiltered highest-scoring technique query.
 const memorySearchAllSQL = `
 			SELECT id, mechanism, name, module, files, note,
-			       samples, wins, losses, avg_score, best_score,
+			       samples, wins, losses, neutral, avg_score, best_score,
 			       last_loop, last_iteration, last_execution,
 			       last_ml_score, best_ml_score, '', 0
 			FROM loop_memory_techniques
@@ -114,7 +114,7 @@ func scanMemorySearchRows(rows *sql.Rows) ([]memoryTechnique, error) {
 	for rows.Next() {
 		var item memoryTechnique
 		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.Module, &item.Files, &item.Note,
-			&item.Samples, &item.Wins, &item.Losses, &item.AvgScore, &item.BestScore,
+			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
 			return nil, err
@@ -369,6 +369,9 @@ func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []
 func memoryCombinationBriefLine(combo memoryCombination) string {
 	line := fmt.Sprintf("- combination `%s` (%s): %d win(s)/%d run(s)",
 		strings.Join(combo.Traits, " + "), combo.Mechanism, combo.Wins, combo.Samples)
+	if combo.Neutral > 0 {
+		line += fmt.Sprintf(", %d neutral", combo.Neutral)
+	}
 	if combo.LastMLScore > 0 {
 		line += fmt.Sprintf("; %s endpoint score %.3f",
 			headerOrNone(combo.LastExecution), combo.LastMLScore)

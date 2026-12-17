@@ -119,9 +119,20 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		c.e.lastToolCall.Store(started.UnixNano())
 		watchdogDone := make(chan struct{})
 		go c.watchdog(sessionCtx, cancel, watchdogDone, hardSession, sessionTimeout, idleTimeout, started, &sessionExpired, &idleExpired)
+		promptDone := make(chan struct{})
+		operatorPrompts, operatorWatchDone := c.interruptOnOperatorPrompt(promptDone, cancel)
 		result, err := ws.prompt(sessionCtx, prompt)
 		close(watchdogDone)
+		close(promptDone)
+		<-operatorWatchDone
 		cancel()
+		var operatorPrompt string
+		if operatorPrompts != nil {
+			select {
+			case operatorPrompt = <-operatorPrompts:
+			default:
+			}
+		}
 		c.e.recordWorkerUsage(ws.role, result)
 		c.e.logClass(logging.ClassLine, "%s session ended: reason=%s turns=%d in=%d out=%d cache_read=%d cache_write=%d",
 			ws.role.label(), headerOrNone(string(result.reason)), result.turns,
@@ -130,6 +141,11 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 
 		if ctx.Err() != nil {
 			return result, ctx.Err()
+		}
+		if operatorPrompt != "" {
+			c.e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.label())
+			prompt = operatorPrompt + "\n\n" + resume("operator")
+			continue
 		}
 
 		var halted string
@@ -152,6 +168,11 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		}
 
 		if err == nil && !result.empty() && result.err == nil {
+			if prompts := c.e.takeOperatorPrompts(); len(prompts) > 0 {
+				c.e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.label())
+				prompt = FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
+				continue
+			}
 			return result, nil
 		}
 		if err == nil {
@@ -180,6 +201,97 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		c.e.logClass(logging.ClassWarning,
 			"%s: empty model turn (%s); asking for the required output", ws.role.label(), headerOrNone(string(result.reason)))
 		prompt = resume("empty")
+	}
+}
+
+// interruptOnOperatorPrompt cancels one active model stream as soon as the
+// operator queues an instruction. It waits for a running tool to finish so a
+// build or detonation is not cut in half, and it sends the drained instruction
+// even when the stream completes concurrently.
+func (c *coordinator) interruptOnOperatorPrompt(done <-chan struct{}, cancel context.CancelFunc) (<-chan string, <-chan struct{}) {
+	finished := make(chan struct{})
+	queue := c.e.operatorPrompts
+	if queue == nil {
+		close(finished)
+		return nil, finished
+	}
+	prompts := make(chan string, 1)
+	go func() {
+		defer close(finished)
+		for {
+			select {
+			case <-queue.Wake():
+			case <-done:
+				return
+			}
+			if queue.Len() > 0 {
+				break
+			}
+		}
+		if !c.waitToolsIdle(done) {
+			return
+		}
+		drained := c.e.takeOperatorPrompts()
+		if len(drained) == 0 {
+			return
+		}
+		select {
+		case prompts <- FormatOperatorPrompts(drained):
+		default:
+		}
+		c.cancelOnToolsIdle(done, cancel)
+	}()
+	return prompts, finished
+}
+
+func (c *coordinator) cancelOnToolsIdle(done <-chan struct{}, cancel context.CancelFunc) {
+	for {
+		if !c.waitToolsIdle(done) {
+			return
+		}
+		c.e.toolGate.Lock()
+		if c.e.activeTools.Load() == 0 {
+			c.e.toolGate.Unlock()
+			cancel()
+			return
+		}
+		c.e.toolGate.Unlock()
+	}
+}
+
+func (c *coordinator) waitToolsIdle(done <-chan struct{}) bool {
+	for c.e.activeTools.Load() > 0 {
+		idle := c.e.toolIdleWait()
+		if c.e.activeTools.Load() == 0 {
+			return true
+		}
+		select {
+		case <-idle:
+		case <-done:
+			return false
+		}
+	}
+	return true
+}
+
+func (e *evolver) toolIdleWait() <-chan struct{} {
+	e.toolIdleMu.Lock()
+	defer e.toolIdleMu.Unlock()
+	if e.toolIdleCh == nil {
+		e.toolIdleCh = make(chan struct{}, 1)
+	}
+	return e.toolIdleCh
+}
+
+func (e *evolver) notifyToolsIdle() {
+	e.toolIdleMu.Lock()
+	defer e.toolIdleMu.Unlock()
+	if e.toolIdleCh == nil {
+		return
+	}
+	select {
+	case e.toolIdleCh <- struct{}{}:
+	default:
 	}
 }
 

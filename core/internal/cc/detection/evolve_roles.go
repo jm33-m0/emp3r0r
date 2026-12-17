@@ -49,16 +49,21 @@ type plannerPlan struct {
 	Final       map[string]any `json:"final,omitempty"`
 }
 
+func (plan plannerPlan) narrative() string {
+	return strings.Join([]string{plan.Reason, plan.Prediction, plan.EditorBrief}, "\n")
+}
+
 // debugDiagnosis is the debugger's structured result. GuestActions is the
 // audit record of what changed inside the sandbox.
 type debugDiagnosis struct {
-	Cause             string   `json:"cause"`
-	Evidence          []string `json:"evidence,omitempty"`
-	GuestActions      []string `json:"guest_actions,omitempty"`
-	AgentOnlineAfter  bool     `json:"agent_online_after,omitempty"`
-	SourceFixRequired bool     `json:"source_fix_required,omitempty"`
-	EditorBrief       string   `json:"editor_brief,omitempty"`
-	Confidence        string   `json:"confidence,omitempty"`
+	Cause             string            `json:"cause"`
+	Evidence          []string          `json:"evidence,omitempty"`
+	DebuggerEvidence  *debuggerEvidence `json:"debugger_evidence,omitempty"`
+	GuestActions      []string          `json:"guest_actions,omitempty"`
+	AgentOnlineAfter  bool              `json:"agent_online_after,omitempty"`
+	SourceFixRequired bool              `json:"source_fix_required,omitempty"`
+	EditorBrief       string            `json:"editor_brief,omitempty"`
+	Confidence        string            `json:"confidence,omitempty"`
 }
 
 // workerRun is one persisted model session. Full prompts and outputs stay in
@@ -306,6 +311,15 @@ func (e *evolver) evolveRolesDeadlineBlock(role evolveRole, toolName string) (ho
 
 func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
 	return func(_ context.Context, event hook.Event) hook.Result {
+		if role == roleDebugger && event.ToolName == toolGuestSSH {
+			var args struct {
+				Action  string `json:"action"`
+				Command string `json:"command"`
+			}
+			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Action), "exec") {
+				e.recordDebuggerGuestExchange(args.Command, string(event.Result))
+			}
+		}
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.toolCalls.Add(1)
 		e.evolveRolesReleaseActiveTool()
@@ -322,8 +336,14 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 func (e *evolver) evolveRolesReleaseActiveTool() {
 	for {
 		active := e.activeTools.Load()
-		if active <= 0 || e.activeTools.CompareAndSwap(active, active-1) {
-			break
+		if active <= 0 {
+			return
+		}
+		if e.activeTools.CompareAndSwap(active, active-1) {
+			if active == 1 {
+				e.notifyToolsIdle()
+			}
+			return
 		}
 	}
 }
@@ -510,6 +530,7 @@ func parseDebugDiagnosis(text string) (debugDiagnosis, error) {
 			}
 		}
 	}
+	diag.DebuggerEvidence = parseDebuggerEvidence(obj["debugger_evidence"])
 	if value, ok := obj["agent_online_after"].(bool); ok {
 		diag.AgentOnlineAfter = value
 	}

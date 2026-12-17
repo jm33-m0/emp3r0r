@@ -35,6 +35,7 @@ func (c *coordinator) plannerBrief(ctx context.Context) string {
 	c.plannerBriefIdentity(w)
 	c.plannerBriefBuild(w, objective)
 	c.plannerBriefBudget(w)
+	c.writeExecutionPrerequisites(w, "Every planned candidate that must run must include these prerequisite traits alongside the new technique; the editor must reproduce their source changes and declare their files.")
 	c.plannerBriefSignals(w)
 	c.plannerBriefDossier(w)
 	c.plannerBriefDiagnosis(w)
@@ -165,6 +166,76 @@ func (c *coordinator) plannerBriefHistory(w *coordinatorBriefBuilder) {
 	}
 }
 
+// backfillChampionRequires derives execution prerequisites from the latest
+// candidate that ran past the static gate when the champion does not have
+// them yet. It runs before worker briefs so the planner and editor see the
+// prerequisites from the start of the round.
+func (e *evolver) backfillChampionRequires(ctx context.Context, champion ChampionState) (ChampionState, error) {
+	if e.db == nil || len(champion.Requires) > 0 || (champion.Execution != executionBlocked && !champion.High) {
+		return champion, nil
+	}
+	enablers, err := e.db.ExecutionEnablerTraits(ctx, e.roundLoopID())
+	if err != nil {
+		return champion, nil
+	}
+	requires := pruneRequires(enablers, champion.Traits)
+	if len(requires) == 0 {
+		return champion, nil
+	}
+	champion.Requires = requires
+	if err := e.db.SetChampion(ctx, champion); err != nil {
+		return champion, fmt.Errorf("persist champion requirements: %w", err)
+	}
+	return champion, nil
+}
+
+func (e *evolver) championRequirementBrief() string {
+	if e.db == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil || !ok {
+		return ""
+	}
+	champion, err = e.backfillChampionRequires(ctx, champion)
+	if err != nil {
+		return ""
+	}
+	requires := pruneRequires(champion.Requires, champion.Traits)
+	if len(requires) == 0 {
+		return ""
+	}
+	descriptions := make([]string, 0, len(requires))
+	for _, name := range requires {
+		description := name
+		if trait, ok, err := e.db.TraitByName(ctx, e.roundLoopID(), name); err == nil && ok {
+			var details []string
+			if len(trait.Files) > 0 {
+				details = append(details, "files: "+strings.Join(trait.Files, ", "))
+			}
+			if trait.EffectClass != "" {
+				details = append(details, "effect: "+trait.EffectClass)
+			}
+			if trait.Note != "" {
+				details = append(details, "note: "+clip(strings.Join(strings.Fields(trait.Note), " "), 240))
+			}
+			if len(details) > 0 {
+				description += " (" + strings.Join(details, "; ") + ")"
+			}
+		}
+		descriptions = append(descriptions, description)
+	}
+	return strings.Join(descriptions, "; ")
+}
+
+func (c *coordinator) writeExecutionPrerequisites(w *coordinatorBriefBuilder, guidance string) {
+	if requires := c.e.championRequirementBrief(); requires != "" {
+		w.printf("Execution prerequisites: %s. %s\n", requires, guidance)
+	}
+}
+
 // retainedStateBrief names the payload whose source tree the next edit will
 // change. Without it the model reads "Baseline" (cycle 1) and believes every
 // earlier win was lost, then re-derives work the host already kept.
@@ -234,6 +305,7 @@ func (c *coordinator) editorBriefPlan(w *coordinatorBriefBuilder, plan plannerPl
 func (c *coordinator) editorBriefEnvironment(w *coordinatorBriefBuilder, objective string) {
 	w.printf("Round budget: %d total; %d used; %d remain\n", c.e.cfg.Iterations, c.e.usedRounds(), max(0, c.e.cfg.Iterations-c.e.usedRounds()))
 	w.printf("Execution gate: %s\n", c.e.executionHint())
+	c.writeExecutionPrerequisites(w, "Include these prerequisite traits, with their own files and source changes, in every candidate that must run; the host rejects a round that omits them.")
 	if agentSource := c.e.agentSourceBrief(); agentSource != "" {
 		w.write(agentSource + "\n")
 	}
@@ -331,7 +403,7 @@ func (c *coordinator) debuggerBriefTargets(w *coordinatorBriefBuilder, req debug
 func (c *coordinator) debuggerBriefLimits(w *coordinatorBriefBuilder, req debugRequest) {
 	w.printf("Host limits: %s; %d debugger turns; %s decision window. ", limitCalls(c.e.cfg.DebuggerToolBudget, "no total tool cap"), c.turns(roleDebugger), c.sessionTimeout(roleDebugger))
 	if len(req.Targets) > 0 {
-		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux) and the failed candidate's trace. Report why it never checked in and the smallest source fix that makes the next round measurable. Do not repeat a command that already failed.")
+		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux) and the failed candidate's trace. If the payload process started and died, capture or run it under cdb/windbg/gdb and analyze the crash (exception code, faulting module, stack) before returning a diagnosis. Report why it never checked in and the smallest source fix that makes the next round measurable. Do not repeat a command that already failed.")
 	} else {
 		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux). This is the final verification pass. Do not repeat a command that already failed.")
 	}

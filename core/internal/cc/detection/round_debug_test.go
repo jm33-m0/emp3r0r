@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -55,12 +56,19 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 		Execution: executionOffline, Verdict: string(CandidateVerdictRejected),
 		TracePK: 42, Artifact: "/work/candidate.exe", ArtifactSHA: "abc",
 	}})
-	provider := scriptedProvider{answer: `{"cause":"the injection thread crashed","evidence":["trace 42 has no agent event"],"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"fix the injection entry","confidence":"high"}`}
+	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
+		"debugger": {
+			toolUseMessage("guest-1", toolGuestSSH, map[string]any{
+				"action": "exec", "command": "Get-Process candidate -ErrorAction SilentlyContinue",
+			}),
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH Get-Process found no candidate process"],"debugger_evidence":{"kind":"guest_inspection","tool":"powershell","command":"Get-Process candidate -ErrorAction SilentlyContinue"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"fix the injection entry","confidence":"medium"}`)}},
+		},
+	}}
 	c := newCoordinator(e, provider, "scripted", "")
 	if err := c.afterRound(ctx); err != nil {
 		t.Fatalf("afterRound: %v", err)
 	}
-	if c.lastDiagnosis == nil || c.lastDiagnosis.Cause != "the injection thread crashed" {
+	if c.lastDiagnosis == nil || c.lastDiagnosis.Cause != "the staging path was missing so the process never started" {
 		t.Fatalf("diagnosis = %+v, want the debugger cause; note=%q", c.lastDiagnosis, c.plannerNote)
 	}
 	if !strings.Contains(c.plannerNote, "candidate 7") || !strings.Contains(c.plannerNote, "fix the injection entry") {
@@ -68,6 +76,9 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	}
 	if !guest.excluded {
 		t.Fatal("the debugger did not prepare the guest staging")
+	}
+	if len(guest.commands) != 1 || guest.commands[0] != "Get-Process candidate -ErrorAction SilentlyContinue" {
+		t.Fatalf("debugger guest commands = %v, want the recorded inspection command", guest.commands)
 	}
 	if targets := e.takeDebugTargets(); len(targets) != 0 {
 		t.Fatalf("targets were not consumed: %+v", targets)

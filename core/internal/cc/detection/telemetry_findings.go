@@ -3,6 +3,7 @@ package detection
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,6 +13,24 @@ import (
 // displayEndpoint formats a captured endpoint without assuming an IP family.
 func displayEndpoint(host string, port int64) string {
 	return host + ":" + strconv.FormatInt(port, 10)
+}
+
+// RuleObserved reports whether any recorded finding carries the given rule
+// fragment. Catalog lookups do not populate findings, so a catalog-only rule
+// is not evidence that it fired.
+func (t *TelemetryDB) RuleObserved(ctx context.Context, rule string) (bool, error) {
+	if t == nil || t.db == nil || strings.TrimSpace(rule) == "" {
+		return false, nil
+	}
+	var found int
+	err := t.db.QueryRowContext(ctx, `
+		SELECT 1 FROM findings
+		WHERE lower(detail) LIKE ? OR lower(rule) LIKE ?
+		LIMIT 1`, "%"+strings.ToLower(rule)+"%", "%"+strings.ToLower(rule)+"%").Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // persistedFindings returns the stored findings for a trace and whether they

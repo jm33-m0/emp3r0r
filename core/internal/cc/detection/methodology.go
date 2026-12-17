@@ -410,6 +410,25 @@ func methodologySearchFor(query string, limit int, platform string) []KnowledgeH
 	return hits
 }
 
+// methodologyDocInfos lists the local methodology entries for KnowledgeList
+// and KnowledgeStats. Methodology is built in, so it is visible even when the
+// external cache is empty or absent.
+func methodologyDocInfos(platform string) []KnowledgeDocInfo {
+	entries := methodologyEntriesFor(platform)
+	out := make([]KnowledgeDocInfo, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, KnowledgeDocInfo{
+			DocRef:   "methodology/" + entry.ID,
+			Notebook: "methodology",
+			Title:    entry.Title,
+			Summary:  true,
+			Content:  true,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DocRef < out[j].DocRef })
+	return out
+}
+
 // methodologyDoc renders one local entry for KnowledgeRead.
 func methodologyDoc(ref string) (KnowledgeDoc, bool) {
 	return methodologyDocFor(ref, "")

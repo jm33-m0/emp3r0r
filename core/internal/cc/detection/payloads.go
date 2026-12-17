@@ -71,13 +71,13 @@ func (t *TelemetryDB) ListPayloads(ctx context.Context, limit int) ([]Payload, e
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT p.id, p.payload_key, p.sha256, p.module, p.label, p.artifact_path,
 		       p.table_name, COALESCE(p.parent_id, 0), p.created_at,
-		       COALESCE((SELECT score FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT level FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), ''),
-		       COALESCE((SELECT findings FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT verdicts FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT trace_id FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT iteration FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT run_id FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), '')
+		       COALESCE((SELECT score FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT level FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), ''),
+		       COALESCE((SELECT findings FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT verdicts FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT trace_id FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT iteration FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT run_id FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), '')
 		FROM payloads p ORDER BY p.id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list payloads: %w", err)
@@ -109,13 +109,13 @@ func (t *TelemetryDB) PayloadByKey(ctx context.Context, key string) (Payload, er
 	row := t.db.QueryRowContext(ctx, `
 		SELECT p.id, p.payload_key, p.sha256, p.module, p.label, p.artifact_path,
 		       p.table_name, COALESCE(p.parent_id, 0), p.created_at,
-		       COALESCE((SELECT score FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT level FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), ''),
-		       COALESCE((SELECT findings FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT verdicts FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT trace_id FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT iteration FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), 0),
-		       COALESCE((SELECT run_id FROM loop_cycles c WHERE c.payload_id = p.id ORDER BY c.id DESC LIMIT 1), '')
+		       COALESCE((SELECT score FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT level FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), ''),
+		       COALESCE((SELECT findings FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT verdicts FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT trace_id FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT iteration FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), 0),
+		       COALESCE((SELECT run_id FROM cycle_history c WHERE c.payload_id = p.id ORDER BY c.created_at DESC, c.iteration DESC LIMIT 1), '')
 		FROM payloads p WHERE p.payload_key = ?`, key)
 	var p Payload
 	var created int64

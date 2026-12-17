@@ -210,17 +210,20 @@ func (c *coordinator) plan(ctx context.Context) (plannerPlan, error) {
 		}
 		plan, parseErr := parsePlannerPlan(result.text)
 		if parseErr == nil {
+			parseErr = c.e.validateNarrativeRuleClaims(ctx, plan.narrative())
+		}
+		if parseErr == nil {
 			c.e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Technique))
 			return plan, nil
 		}
-		c.e.logClass(logging.ClassWarning, "planner answer was not a valid plan: %v", parseErr)
+		c.e.logClass(logging.ClassWarning, "planner answer was rejected: %v", parseErr)
 		if attempt >= maxPlanRetries || c.e.usedRounds() >= c.e.cfg.Iterations {
 			return plannerPlan{Action: "stop", Final: c.planFailureFinal(result.text, parseErr)}, nil
 		}
 		if !c.e.backoff(ctx, attempt, "invalid planner answer") {
 			return plannerPlan{}, ctx.Err()
 		}
-		prompt = "Your previous answer was not the required planner JSON object: " + parseErr.Error() + ". Return exactly one JSON object now; do not call tools."
+		prompt = "Your previous answer was rejected: " + parseErr.Error() + ". Return exactly one valid planner JSON object now; cite only rules observed in findings telemetry."
 	}
 }
 
@@ -277,6 +280,7 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 	if c.e.guest == nil {
 		return nil, fmt.Errorf("guest SSH is not configured")
 	}
+	c.e.resetDebuggerEvidence()
 	var exclusion string
 	status, exclusionErr := c.e.guest.EnsureExclusion(ctx)
 	if exclusionErr != nil {
@@ -296,6 +300,9 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 			return nil, err
 		}
 		diag, parseErr := parseDebugDiagnosis(result.text)
+		if parseErr == nil {
+			parseErr = c.validateDebugDiagnosis(ctx, req, diag)
+		}
 		c.recordWorkerResult(ctx, roleDebugger, prompt, result, parseErr)
 		if parseErr == nil {
 			if len(req.Targets) > 0 {
@@ -306,11 +313,16 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 				clip(diag.Cause, 200), diag.SourceFixRequired, diag.AgentOnlineAfter)
 			return &diag, nil
 		}
-		c.e.logClass(logging.ClassWarning, "debugger answer was not valid JSON: %v", parseErr)
+		c.e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", parseErr)
 		if attempt >= 1 {
 			return nil, parseErr
 		}
-		prompt = "Your previous answer was not the required debugger JSON object: " + parseErr.Error() + ". Return exactly one JSON object now."
+		if _, jsonErr := parseDebugDiagnosis(result.text); jsonErr != nil {
+			prompt = "Your previous answer was not the required debugger JSON object: " + jsonErr.Error() + ". Return exactly one JSON object now."
+		} else {
+			prompt = "Your previous diagnosis violates the evidence rules: " + parseErr.Error() +
+				". Re-read the observed trace evidence and return exactly one corrected JSON object."
+		}
 	}
 }
 

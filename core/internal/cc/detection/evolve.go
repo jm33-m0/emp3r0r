@@ -584,6 +584,8 @@ type evolver struct {
 	producerReads   sync.Map
 	producerQueries sync.Map
 	operatorPrompts *OperatorPromptQueue
+	debuggerMu      sync.Mutex
+	debuggerGuest   []debuggerGuestExchange
 	lastExecuting   *Cycle
 	// bestEDR is the blocked cycle with the lowest endpoint malware score.
 	// The score is the real-world verdict, so a change that raises it is a
@@ -622,6 +624,8 @@ type evolver struct {
 	sourceTreeHash  string
 	lastToolCall    atomic.Int64
 	activeTools     atomic.Int32
+	toolIdleMu      sync.Mutex
+	toolIdleCh      chan struct{}
 	deadlineHit     atomic.Bool
 	// preservedShellcode is the shellcode of the last payload whose agent
 	// checked in. Rotation must not delete it: the execution gate restores it

@@ -106,8 +106,9 @@ func (e *evolver) roundEvaluateTool() tool.CoreTool {
 		Description: "Measure one round of detection candidates. Edit the live module source once, then declare each " +
 			"technique as a trait with the exact files it owns. Every changed file must belong to exactly one trait. " +
 			"The host commits each trait separately, composes the single traits and their pairs, builds and detonates " +
-			"each candidate, and returns the score table. Then return your result; the planner decides which candidate " +
-			"becomes the champion with RoundDecision.",
+			"each candidate, and returns the score table. For a build-option-only round, set BuildOptions and call " +
+			"RoundEvaluate with no traits and no candidates; the host measures one build-options candidate against the champion. " +
+			"Then return your result; the planner decides which candidate becomes the champion with RoundDecision.",
 		Prompt: "Evaluate the round you prepared.",
 		Schema: roundEvaluateSchema(),
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
@@ -130,16 +131,17 @@ func roundEvaluateSchema() map[string]any {
 						"kind":         map[string]any{"type": "string", "enum": []string{TraitKindSourcePatch}, "description": "Trait kind; only source-patch traits are implemented."},
 						"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files this trait changes, module-relative."},
 						"effect_class": map[string]any{"type": "string", "enum": []string{TraitEffectDetection, TraitEffectHygiene}, "description": "detection when it targets a detection finding, hygiene when it only removes static noise."},
+						"requires":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Other traits that must be in the same candidate for this trait to take effect, such as the trait that adds its call site. Generated candidates that omit a prerequisite are skipped."},
 						"note":         map[string]any{"type": "string", "description": "The actionable recipe: the rule or finding it targets and the implementation detail."},
 					},
 					"required": []string{"name", "files"},
 				},
-				"description": "One entry per technique. Files must be disjoint across traits; an unassigned change is rejected.",
+				"description": "One entry per technique. Files must be disjoint across traits; an unassigned change is rejected. Omit when measuring a build-option-only round.",
 			},
 			"candidates": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"description": "Optional trait sets to measure. Omit for every single trait and every pair.",
+				"description": "Optional trait sets to measure. Omit for every single trait and every pair. Omit or pass empty sets for a build-option-only round.",
 			},
 			"note":       map[string]any{"type": "string", "description": "One falsifiable prediction for this round."},
 			"prediction": map[string]any{"type": "string", "description": "The observable that would prove or disprove the round."},
@@ -169,12 +171,37 @@ func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *
 
 // validateRoundEvaluate rejects an unmeasurable request before the round starts.
 func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, bool) {
+	var narrative strings.Builder
+	narrative.WriteString(args.Note)
+	narrative.WriteByte('\n')
+	narrative.WriteString(args.Prediction)
+	for _, trait := range args.Traits {
+		narrative.WriteByte('\n')
+		narrative.WriteString(trait.Note)
+	}
+	if err := e.validateNarrativeRuleClaims(ctx, narrative.String()); err != nil {
+		return toolFailure(err), false
+	}
 	if len(args.Candidates) > maxPlannedCandidates {
 		return tool.Errorf(fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), maxPlannedCandidates)), false
 	}
-	for _, set := range args.Candidates {
-		if err := validateTraitSet(set); err != nil {
+	if err := e.validateRoundBuildOptions(); err != nil {
+		return toolFailure(err), false
+	}
+	if len(args.Traits) == 0 {
+		for _, set := range args.Candidates {
+			if len(set) > 0 {
+				return tool.Errorf("no source traits were declared; omit candidates or pass empty candidate sets when measuring a build-option change"), false
+			}
+		}
+		if err := e.validateOptionOnlyRound(ctx); err != nil {
 			return toolFailure(err), false
+		}
+	} else {
+		for _, set := range args.Candidates {
+			if err := validateTraitSet(set); err != nil {
+				return toolFailure(err), false
+			}
 		}
 	}
 	pending, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID())
@@ -201,21 +228,24 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 	if err != nil {
 		return toolFailure(err), nil
 	}
-	guard := e.snapshotRoundState(engine.root, champion)
-	defer e.restoreRoundState(guard)
-	traits, err := e.extractRoundTraits(ctx, round, engine.root, champion, args.Traits)
+	champion, err = e.backfillChampionRequires(ctx, champion)
 	if err != nil {
 		return toolFailure(err), nil
 	}
-	planned, failure, ok := planRoundEvaluateCandidates(traits, args.Candidates)
+	planned, failure, ok := e.prepareRoundCandidates(ctx, round, engine.root, champion, args)
 	if !ok {
 		return failure, nil
+	}
+	if err := e.knownBadCandidateError(ctx, planned); err != nil {
+		return tool.Errorf(err.Error()), nil
 	}
 	if e.dynamicEnabled() {
 		if _, err := e.waitSandbox(ctx); err != nil {
 			return toolFailure(err), nil
 		}
 	}
+	guard := e.snapshotRoundState(engine.root, champion)
+	defer e.restoreRoundState(guard)
 	e.pinRoundBuildIdentity(planned)
 	result, err := engine.Run(ctx, champion, planned)
 	if err != nil {
@@ -224,37 +254,130 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 	return e.roundEvaluateResult(ctx, result)
 }
 
+func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root sourceRoot, champion ChampionState, args roundEvaluateArgs) ([]plannedCandidate, tool.Result, bool) {
+	if len(args.Traits) == 0 {
+		if requires := pruneRequires(champion.Requires, champion.Traits); len(requires) > 0 {
+			return nil, tool.Errorf("build-option round cannot omit the champion's execution prerequisite traits (" + strings.Join(requires, ", ") + "); include them as source traits in this round"), false
+		}
+		extraction := traitExtraction{
+			rec: e.git, root: root, store: e.db, loopID: e.roundLoopID(),
+			round: round, baseSHA: champion.CommitSHA, liveDir: e.cfg.ModuleDir,
+			storeRoot: e.cfg.StoreRoot,
+		}
+		if _, err := extraction.declaredChangedFiles(ctx, nil); err != nil {
+			return nil, toolFailure(err), false
+		}
+		return []plannedCandidate{{Name: buildOptionsCandidateName}}, tool.Result{}, true
+	}
+	args.Traits = applyChampionRequires(champion, args.Traits)
+	traits, err := e.extractRoundTraits(ctx, round, root, champion, args.Traits)
+	if err != nil {
+		return nil, toolFailure(err), false
+	}
+	return planRoundEvaluateCandidates(traits, args.Traits, args.Candidates)
+}
+
+// applyChampionRequires makes each declared trait require the champion's
+// execution prerequisites. The editor must then include those traits; a
+// runtime fix alone fails validation instead of being measured while blocked.
+func applyChampionRequires(champion ChampionState, specs []traitSpec) []traitSpec {
+	required := pruneRequires(champion.Requires, champion.Traits)
+	if len(required) == 0 {
+		return specs
+	}
+	out := append([]traitSpec(nil), specs...)
+	for i := range out {
+		out[i].Requires = append([]string(nil), out[i].Requires...)
+		name := strings.TrimSpace(out[i].Name)
+		for _, req := range required {
+			if req != name {
+				out[i].Requires = appendUnique(out[i].Requires, req)
+			}
+		}
+	}
+	return out
+}
+
 func (e *evolver) extractRoundTraits(ctx context.Context, round int, root sourceRoot, champion ChampionState, specs []traitSpec) ([]Trait, error) {
 	return (traitExtraction{
 		rec: e.git, root: root, store: e.db, loopID: e.roundLoopID(),
 		round: round, baseSHA: champion.CommitSHA, liveDir: e.cfg.ModuleDir,
-		storeRoot: e.cfg.StoreRoot,
-		rootHint:  func(rel string) string { return e.foreignRootFor(root, rel) },
+		storeRoot:    e.cfg.StoreRoot,
+		buildOptions: e.buildOptionsSnapshot(),
+		rootHint:     func(rel string) string { return e.foreignRootFor(root, rel) },
 	}).extract(ctx, specs)
 }
 
-func planRoundEvaluateCandidates(traits []Trait, requested [][]string) ([]plannedCandidate, tool.Result, bool) {
-	planned := planRoundCandidates(traits)
-	if len(requested) > 0 {
-		planned = nil
-		seen := make(map[string]struct{}, len(requested))
-		for _, set := range requested {
-			key := traitSetKey(set)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			planned = append(planned, plannedCandidate{Name: strings.Join(set, "+"), Traits: set})
-		}
-	}
+func planRoundEvaluateCandidates(traits []Trait, specs []traitSpec, requested [][]string) ([]plannedCandidate, tool.Result, bool) {
+	requires := traitRequirements(specs)
+	generated := len(requested) == 0
+	planned := roundCandidatePlans(traits, requested)
+	valid := make([]plannedCandidate, 0, len(planned))
 	for _, plan := range planned {
 		for _, name := range plan.Traits {
 			if _, ok := traitByName(traits, name); !ok {
 				return nil, tool.Errorf(fmt.Sprintf("candidate names trait %q, which this round did not declare", name)), false
 			}
 		}
+		trait, required, missing := missingTraitRequirement(plan.Traits, requires)
+		if !missing {
+			valid = append(valid, plan)
+			continue
+		}
+		if generated {
+			continue
+		}
+		return nil, tool.Errorf(fmt.Sprintf("candidate %q: trait %q requires %q; add it to the candidate", plan.Name, trait, required)), false
 	}
-	return planned, tool.Result{}, true
+	if len(valid) == 0 {
+		return nil, tool.Errorf("no generated candidate satisfies the declared trait prerequisites; name candidates explicitly with their prerequisites"), false
+	}
+	return valid, tool.Result{}, true
+}
+
+func roundCandidatePlans(traits []Trait, requested [][]string) []plannedCandidate {
+	if len(requested) == 0 {
+		return planRoundCandidates(traits)
+	}
+	seen := make(map[string]struct{}, len(requested))
+	planned := make([]plannedCandidate, 0, len(requested))
+	for _, set := range requested {
+		key := traitSetKey(set)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		planned = append(planned, plannedCandidate{Name: strings.Join(set, "+"), Traits: set})
+	}
+	return planned
+}
+
+func traitRequirements(specs []traitSpec) map[string][]string {
+	out := make(map[string][]string, len(specs))
+	for _, spec := range specs {
+		name := strings.TrimSpace(spec.Name)
+		for _, required := range spec.Requires {
+			if required = strings.TrimSpace(required); required != "" {
+				out[name] = appendUnique(out[name], required)
+			}
+		}
+	}
+	return out
+}
+
+func missingTraitRequirement(names []string, requires map[string][]string) (string, string, bool) {
+	present := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		present[name] = struct{}{}
+	}
+	for _, name := range names {
+		for _, required := range requires[name] {
+			if _, ok := present[required]; !ok {
+				return name, required, true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // pinRoundBuildIdentity pins the build identity every candidate in this round
@@ -296,7 +419,8 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 		Name: toolRoundDecision,
 		Description: "Apply the decision for the last measured round. Pass the candidate id that becomes the champion " +
 			"(0 keeps the current one), and list which traits survive and which do not. The host moves the champion " +
-			"commit and makes the live source match it.",
+			"commit and makes the live source match it. A build-options candidate keeps the source commit and updates " +
+			"the champion's build and producer options.",
 		Prompt: "Decide the round.",
 		Schema: map[string]any{
 			"type": "object",
@@ -481,6 +605,9 @@ func (e *evolver) championBrief(ctx context.Context) string {
 	carry := ""
 	if len(champion.Carry) > 0 {
 		carry = "; carry: " + strings.Join(champion.Carry, ", ")
+	}
+	if len(champion.Requires) > 0 {
+		carry += "; requires: " + strings.Join(champion.Requires, ", ")
 	}
 	score := fmt.Sprintf("score %.3f", champion.Score)
 	if !champion.Measured {
@@ -826,7 +953,7 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 	for i := range rounds {
 		for j := range rounds[i].Candidates {
 			candidate := &rounds[i].Candidates[j]
-			if baseline == nil && len(candidate.Candidate.TraitNames) == 0 {
+			if baseline == nil && isBaselineCandidate(candidate.Candidate) {
 				baseline = candidate
 			}
 			if champion.Candidate > 0 && candidate.Candidate.ID == champion.Candidate {

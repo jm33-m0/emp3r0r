@@ -354,14 +354,30 @@ loop_cycles(loop_id, iteration, payload_id, run_id, score, level, findings,
   payload_id, run_id, body JSON), loop_results(loop_id, answer JSON),
   loop_builds(loop_id, iteration, payload_id,
   artifact, sha256, log), loop_edits(loop_id, iteration, payload_id,
-  next_payload_id, file, old, new, reason)
+  next_payload_id, file, old, new, reason, kind, reverted)
+loop_rounds(loop_id, round, plan, decision, champion_before, champion_after,
+  champion_candidate, verdict, note, mechanism, sigma, band, created_at)
+loop_candidates(id, loop_id, name, round, base_commit, trait_names JSON,
+  trait_ids JSON, composition_commits JSON, tree_sha, build_options JSON,
+  producer_options JSON, agent_uuid, agent_type, shellcode_sha, pack_key,
+  design_key, state, verdict, reason, updated_at)
+loop_evaluations(id, candidate_id, replicate, artifact_sha256, trace_pk,
+  ml_model, ml_score, ml_threshold, blocked, execution, detection_high,
+  verified, findings JSON, coverage JSON, created_at)
+loop_traits(id, loop_id, name, kind, module, files JSON, effect_class, status,
+  note, round, base_commit, commit_sha, branch, updated_at)
+loop_champion(loop_id, commit_sha, candidate_id, traits JSON, carry JSON,
+  measured, score, score_model, detection_high, findings JSON, execution,
+  build_options JSON, producer_options JSON, updated_at)
 Views:
 cycle_history(loop_id, iteration, payload_id, payload_key, run_id, score,
   level, findings, verdicts, trace_id, executed, execution, agent_online,
-  network_events, summary JSON, created_at)
+  network_events, summary JSON, created_at) — includes legacy loop_cycles rows
+  and round loop_evaluations joined to loop_candidates, keyed by payload.
 payload_view(payload_id, payload_key, sha256, module, label, artifact_path,
   table_name, parent_id, created_at, trace_id, trace_run_id, trace_attribution)
-Query cycle_history instead of joining loop_cycles and payloads; use
+Query cycle_history instead of joining loop_cycles or loop_evaluations by hand;
+the round tables above are authoritative for modern round loops.
 payload_view for stable payload_id, payload_key, and trace_id names.
 Categories: process, image, module, file, network, audit, thread, defender,
 query, hook, memory (ETW-TI), other.
@@ -387,6 +403,9 @@ Examples:
   SELECT id, rule, indicator, severity, signal FROM findings WHERE trace_pk=7 ORDER BY severity LIMIT 60
   SELECT ts_ns, event, operation, protection, size, pid FROM events WHERE trace_pk=7 AND category='memory' ORDER BY ts_ns LIMIT 100
   SELECT * FROM cycle_history WHERE loop_id='loop-id' ORDER BY iteration
+  SELECT c.id, c.name, c.trait_names, c.verdict, e.ml_score, e.execution
+    FROM loop_candidates c JOIN loop_evaluations e ON e.candidate_id=c.id
+    WHERE c.loop_id='loop-id' AND c.round=1 ORDER BY c.id, e.replicate
   SELECT * FROM payload_view ORDER BY payload_id DESC LIMIT 5`,
 		Prompt: "Query the sandbox telemetry database.",
 		Schema: map[string]any{

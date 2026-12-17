@@ -50,6 +50,10 @@ type plannedCandidate struct {
 	PackKey         string
 }
 
+func isOptionPlan(plan plannedCandidate) bool {
+	return isOptionTraitSet(plan.Name, plan.Traits)
+}
+
 // CandidateResult is one measured candidate in a round.
 type CandidateResult struct {
 	Candidate        Candidate
@@ -367,6 +371,7 @@ func (r *roundEngine) keepChampion(ctx context.Context, base ChampionState, resu
 		return base, err
 	}
 	state := base
+	state.Requires = executionRequires(base, result)
 	if baseline, ok := roundBaseline(result); ok &&
 		referenceMeasured(baseline, r.requireUsableExecution) &&
 		baselineComparable(state, baseline.Candidate) {
@@ -486,11 +491,52 @@ func (r *roundEngine) applyTraitVerdicts(ctx context.Context, state *ChampionSta
 			status = TraitStatusDropped
 			state.Carry = removeTraitName(state.Carry, name)
 		}
+		if slices.Contains(state.Requires, name) && status != TraitStatusAccepted {
+			status = TraitStatusNeutral
+		}
 		if err := r.store.SetTraitStatus(ctx, r.loopID, name, status); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// executionRequires keeps the traits that let a candidate run past the static
+// spawn gate. The champion is still blocked, so a later runtime fix alone
+// would be stopped before it executes; these traits must be composed into the
+// next candidate until a verified candidate carries them.
+func executionRequires(base ChampionState, result RoundResult) []string {
+	requires := append([]string(nil), base.Requires...)
+	if base.Execution != executionBlocked && !base.High {
+		return requires
+	}
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.State == CandidateStateInvalid || len(candidate.Candidate.TraitNames) == 0 {
+			continue
+		}
+		switch candidate.Execution {
+		case executionOffline, executionUnverified, executionVerified:
+		default:
+			continue
+		}
+		for _, name := range candidate.Candidate.TraitNames {
+			if slices.Contains(base.Traits, name) {
+				continue
+			}
+			requires = appendUnique(requires, name)
+		}
+	}
+	return requires
+}
+
+func pruneRequires(requires, traits []string) []string {
+	out := make([]string, 0, len(requires))
+	for _, name := range requires {
+		if !slices.Contains(traits, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // removeTraitName returns a copy of names without remove, preserving order
@@ -512,7 +558,7 @@ func removeTraitName(names []string, remove string) []string {
 // only candidate with no traits.
 func roundBaseline(result RoundResult) (CandidateResult, bool) {
 	for _, candidate := range result.Candidates {
-		if len(candidate.Candidate.TraitNames) == 0 {
+		if isBaselineCandidate(candidate.Candidate) {
 			return candidate, true
 		}
 	}
@@ -553,7 +599,10 @@ func (r *roundEngine) ApplyDecision(ctx context.Context, result RoundResult, dec
 	if err := validateChosenCandidate(chosen, decision.Champion); err != nil {
 		return base, err
 	}
-	if len(chosen.Candidate.TraitNames) == 0 {
+	if isOptionCandidate(chosen.Candidate) {
+		return r.applyOptionDecision(ctx, base, result, decision, chosen, record)
+	}
+	if isBaselineCandidate(chosen.Candidate) {
 		return r.applyBaselineDecision(ctx, base, result, decision, chosen, record)
 	}
 	return r.applyPromotionDecision(ctx, base, result, decision, chosen, record)
@@ -628,9 +677,11 @@ func (r *roundEngine) ensureChampion(ctx context.Context, base ChampionState) (C
 	if strings.TrimSpace(base.CommitSHA) != "" {
 		return base, nil
 	}
-	if stored, ok, err := r.store.Champion(ctx, r.loopID); err != nil {
+	stored, ok, err := r.store.Champion(ctx, r.loopID)
+	if err != nil {
 		return base, err
-	} else if ok && strings.TrimSpace(stored.CommitSHA) != "" {
+	}
+	if ok && strings.TrimSpace(stored.CommitSHA) != "" {
 		return stored, nil
 	}
 	head, err := r.rec.resolveCommit(r.root, "HEAD")

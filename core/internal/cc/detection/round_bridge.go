@@ -24,6 +24,7 @@ type traitSpec struct {
 	Kind        string   `json:"kind"`
 	Files       []string `json:"files"`
 	EffectClass string   `json:"effect_class"`
+	Requires    []string `json:"requires"`
 	Note        string   `json:"note"`
 }
 
@@ -48,6 +49,9 @@ type traitExtraction struct {
 	baseSHA   string
 	liveDir   string
 	storeRoot string
+	// buildOptions is the active option set the next build will pass as
+	// explicit flags; a trait edit to a matching module default is shadowed.
+	buildOptions map[string]string
 	// rootHint names another writable source root that holds rel, so the
 	// error for an unmeasurable trait says where its file actually lives.
 	rootHint func(rel string) string
@@ -107,6 +111,18 @@ func validateTraitSpecs(specs []traitSpec) error {
 			owners[rel] = name
 		}
 	}
+	for _, spec := range specs {
+		name := strings.TrimSpace(spec.Name)
+		for _, required := range spec.Requires {
+			required = strings.TrimSpace(required)
+			if required == name {
+				return fmt.Errorf("trait %q requires itself", name)
+			}
+			if _, ok := names[required]; !ok {
+				return fmt.Errorf("trait %q requires %q, which is not declared in this round", name, required)
+			}
+		}
+	}
 	return nil
 }
 
@@ -128,6 +144,9 @@ func (x traitExtraction) extract(ctx context.Context, specs []traitSpec) ([]Trai
 		return nil, err
 	}
 	if err := x.ensureTraitsOwnChanges(specs, changed); err != nil {
+		return nil, err
+	}
+	if err := x.checkShadowedBuildOptions(); err != nil {
 		return nil, err
 	}
 	traits := make([]Trait, 0, len(specs))
@@ -197,6 +216,76 @@ func traitSpecOwnsChanged(spec traitSpec, changed map[string]struct{}) bool {
 		}
 	}
 	return false
+}
+
+// checkShadowedBuildOptions rejects a trait whose edit changes a module
+// default that the active BuildOptions still pass explicitly. Without this, a
+// trait that sets config.json/build.sh smw=off builds with the host's
+// --smw on and is recorded as a neutral test of a change that never applied.
+func (x traitExtraction) checkShadowedBuildOptions() error {
+	if len(x.buildOptions) == 0 {
+		return nil
+	}
+	baseline := loopWorkDir(x.storeRoot, x.loopID, "baseline")
+	before, err := moduleOptions(baseline, x.root.Name)
+	if err != nil {
+		return nil
+	}
+	after, err := moduleOptions(x.liveDir, x.root.Name)
+	if err != nil {
+		return nil
+	}
+	for name, active := range x.buildOptions {
+		key := strings.ToLower(strings.TrimSpace(name))
+		active = strings.TrimSpace(active)
+		if active == "" {
+			continue
+		}
+		oldOpt, newOpt := before[key], after[key]
+		if oldOpt == nil || newOpt == nil {
+			continue
+		}
+		oldDefault := strings.TrimSpace(oldOpt.Val)
+		newDefault := strings.TrimSpace(newOpt.Val)
+		if strings.EqualFold(oldDefault, newDefault) || strings.EqualFold(newDefault, active) {
+			continue
+		}
+		return fmt.Errorf("trait edits config.json default for %s to %q while the active build option passes %s=%q and shadows it; leave module option defaults unchanged or set %s=%q with BuildOptions", key, newDefault, key, active, key, newDefault)
+	}
+	beforeScript, errBefore := os.ReadFile(filepath.Join(baseline, "build.sh"))
+	afterScript, errAfter := os.ReadFile(filepath.Join(x.liveDir, "build.sh"))
+	if errBefore != nil || errAfter != nil || string(beforeScript) == string(afterScript) {
+		return nil
+	}
+	for name, active := range x.buildOptions {
+		key := strings.ToLower(strings.TrimSpace(name))
+		active = strings.TrimSpace(active)
+		if active == "" || key == "shellcode" || key == "output" || key == "arch" {
+			continue
+		}
+		varName := strings.ToUpper(strings.ReplaceAll(key, "-", "_"))
+		oldDefault, oldOK := shellDefaultValue(beforeScript, varName)
+		newDefault, newOK := shellDefaultValue(afterScript, varName)
+		if !oldOK || !newOK || strings.EqualFold(oldDefault, newDefault) || strings.EqualFold(newDefault, active) {
+			continue
+		}
+		return fmt.Errorf("trait edits build.sh default for %s to %q while the active build option passes %s=%q and shadows it; leave module option defaults unchanged or set %s=%q with BuildOptions", key, newDefault, key, active, key, newDefault)
+	}
+	return nil
+}
+
+func shellDefaultValue(script []byte, name string) (string, bool) {
+	prefix := name + "="
+	for _, line := range strings.Split(string(script), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		value = strings.Trim(value, `"'`)
+		return value, true
+	}
+	return "", false
 }
 
 func (x traitExtraction) traitRootHint(spec traitSpec) string {

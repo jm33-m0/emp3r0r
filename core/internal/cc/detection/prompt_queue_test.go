@@ -10,6 +10,11 @@ func TestOperatorPromptQueueDrainsInOrder(t *testing.T) {
 	if n, err := queue.Add("first instruction"); err != nil || n != 1 {
 		t.Fatalf("add = %d err=%v", n, err)
 	}
+	select {
+	case <-queue.Wake():
+	default:
+		t.Fatal("queued instruction did not wake a waiting session")
+	}
 	if n, err := queue.Add("second instruction"); err != nil || n != 2 {
 		t.Fatalf("add = %d err=%v", n, err)
 	}

@@ -715,13 +715,36 @@ func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			if e.knowledge == nil {
-				return tool.Errorf("knowledge cache is empty; ask the operator to run detect_loop knowledge-sync"), nil
+			stats := KnowledgeStats{}
+			if e.knowledge != nil {
+				var err error
+				stats, err = e.knowledge.Stats(ctx)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
 			}
-			stats, err := e.knowledge.Stats(ctx)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			docs := methodologyDocInfos(e.platform())
+			found := false
+			for i := range stats.Notebooks {
+				if stats.Notebooks[i].Notebook == "methodology" {
+					stats.Notebooks[i].Documents += len(docs)
+					stats.Notebooks[i].Summaries += len(docs)
+					stats.Notebooks[i].Contents += len(docs)
+					found = true
+					break
+				}
 			}
+			if !found {
+				stats.Notebooks = append(stats.Notebooks, KnowledgeNotebook{
+					Notebook: "methodology", Documents: len(docs), Summaries: len(docs), Contents: len(docs),
+				})
+			}
+			stats.Documents += len(docs)
+			stats.Summaries += len(docs)
+			stats.Contents += len(docs)
+			slices.SortFunc(stats.Notebooks, func(a, b KnowledgeNotebook) int {
+				return strings.Compare(a.Notebook, b.Notebook)
+			})
 			data, _ := json.Marshal(stats)
 			return tool.Text(string(data)), nil
 		},
@@ -754,14 +777,43 @@ func (e *evolver) knowledgeListTool() tool.CoreTool {
 			if err := json.Unmarshal(raw, &args); err != nil {
 				return tool.Errorf("invalid arguments"), nil
 			}
-			if e.knowledge == nil {
-				return tool.Errorf("knowledge cache is empty; ask the operator to run detect_loop knowledge-sync"), nil
+			notebook := strings.ToLower(strings.TrimSpace(args.Notebook))
+			limit := args.Limit
+			if limit <= 0 || limit > 200 {
+				limit = 100
 			}
-			docs, err := e.knowledge.List(ctx, args.Notebook, args.Limit)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			var docs []KnowledgeDocInfo
+			if e.knowledge != nil {
+				var err error
+				docs, err = e.knowledge.List(ctx, notebook, limit)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+			} else if notebook != "" && notebook != "methodology" {
+				return tool.Errorf("knowledge cache is empty; methodology entries are available under notebook methodology"), nil
 			}
-			data, _ := json.Marshal(map[string]any{"documents": docs, "count": len(docs)})
+			if notebook == "" || notebook == "methodology" {
+				docs = append(docs, methodologyDocInfos(e.platform())...)
+			}
+			seen := make(map[string]struct{}, len(docs))
+			merged := make([]KnowledgeDocInfo, 0, len(docs))
+			for _, doc := range docs {
+				if _, dup := seen[doc.DocRef]; dup {
+					continue
+				}
+				seen[doc.DocRef] = struct{}{}
+				merged = append(merged, doc)
+			}
+			slices.SortFunc(merged, func(a, b KnowledgeDocInfo) int {
+				if c := strings.Compare(a.Notebook, b.Notebook); c != 0 {
+					return c
+				}
+				return strings.Compare(a.DocRef, b.DocRef)
+			})
+			if len(merged) > limit {
+				merged = merged[:limit]
+			}
+			data, _ := json.Marshal(map[string]any{"documents": merged, "count": len(merged)})
 			return tool.Text(string(data)), nil
 		},
 	})

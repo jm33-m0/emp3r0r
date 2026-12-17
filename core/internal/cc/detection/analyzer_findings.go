@@ -624,7 +624,6 @@ type elasticBlock struct {
 		ExecStatus string     `json:"exec_status"`
 		Message    string     `json:"message"`
 		PID        elasticInt `json:"pid"`
-		ExitCode   elasticInt `json:"exit_code"`
 	} `json:"execution"`
 	Summary struct {
 		TotalAlerts        elasticInt `json:"total_alerts"`
@@ -776,9 +775,9 @@ func edrCompletedBlocks(stages []StageResult, visit func(elasticBlock) bool) {
 
 // edrBlockedExecution reports whether a completed EDR stage recorded that the
 // EDR stopped the payload before it ran. LitterBox marks an AV-denied spawn
-// with summary.blocked_by_av and exec_status=virus; an EDR-killed harness run
-// reports killed_by_edr. That evidence is independent of the C2, so it must
-// decide execution before the host waits for a check-in that cannot happen.
+// with summary.blocked_by_av and exec_status=virus. A killed_by_edr status
+// alone is not a block: a crashed loader reports it with a nonzero exit code
+// and no high-severity detection, and must stay offline so the debugger runs.
 func edrBlockedExecution(stages []StageResult) (bool, string) {
 	var blocked bool
 	var reason string
@@ -786,7 +785,7 @@ func edrBlockedExecution(stages []StageResult) (bool, string) {
 		status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
 		blocked = block.Summary.BlockedByAV ||
 			strings.EqualFold(strings.TrimSpace(block.Status), "blocked_by_av") ||
-			status == "virus" || status == "killed_by_edr"
+			status == "virus"
 		if !blocked {
 			return false
 		}
@@ -944,10 +943,13 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 
 // elasticExecStatusFinding keeps a denied spawn visible: it is the harness
 // result, not an Elastic detection, but it explains an otherwise empty alert
-// list.
+// list. killed_by_edr is ignored because LitterBox emits it for ordinary
+// crashes; real blocks arrive with blocked_by_av, exec_status=virus, or a high
+// prevention alert.
 func elasticExecStatusFinding(block elasticBlock, profile string) (Finding, bool) {
 	status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
-	if status == "" || status == "ok" || status == "success" || strings.TrimSpace(block.Execution.Message) == "" {
+	message := strings.TrimSpace(block.Execution.Message)
+	if status == "" || status == "killed_by_edr" || status == "ok" || status == "success" || message == "" {
 		return Finding{}, false
 	}
 	detail := "Elastic profile " + profile + " reported exec_status=" + status
@@ -957,12 +959,11 @@ func elasticExecStatusFinding(block elasticBlock, profile string) (Finding, bool
 	if block.Summary.BlockedByAV {
 		detail += " blocked_by_av=true"
 	}
-	detail += "; " + strings.TrimSpace(block.Execution.Message)
+	detail += "; " + message
 	return Finding{
 		Stage: StageEDR, Tool: profile, Source: "litterbox", SeveritySource: "host",
 		Rule: analyzerRule(profile, "execution-"+status), Severity: "medium",
-		Indicator: strings.TrimSpace(block.Execution.Message),
-		Detail:    clipUTF8(sanitizeMultiline(detail), 1000), Executes: true,
+		Indicator: message, Detail: clipUTF8(sanitizeMultiline(detail), 1000), Executes: true,
 	}, true
 }
 

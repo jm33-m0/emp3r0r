@@ -62,9 +62,10 @@ const (
 // before the planned candidates do, and its round number is zero so it never
 // counts as a decision target.
 const (
-	baselineCandidateName                     = "champion"
-	CandidateVerdictBaseline CandidateVerdict = "baseline"
-	CandidateVerdictInvalid  CandidateVerdict = "invalid"
+	baselineCandidateName                      = "champion"
+	buildOptionsCandidateName                  = "build-options"
+	CandidateVerdictBaseline  CandidateVerdict = "baseline"
+	CandidateVerdictInvalid   CandidateVerdict = "invalid"
 
 	RoundVerdictEvaluated = "evaluated"
 	RoundVerdictUnchanged = "unchanged"
@@ -145,6 +146,23 @@ type CandidateEvaluation struct {
 	CreatedAt int64              `json:"created_at,omitempty"`
 }
 
+func isOptionTraitSet(name string, traits []string) bool {
+	return len(traits) == 0 && strings.EqualFold(strings.TrimSpace(name), buildOptionsCandidateName)
+}
+
+// isOptionCandidate identifies a build-option candidate. Its tree matches the
+// champion commit; only the pinned build and producer options differ.
+func isOptionCandidate(candidate Candidate) bool {
+	return isOptionTraitSet(candidate.Name, candidate.TraitNames)
+}
+
+// isBaselineCandidate identifies the champion's own measurement candidate.
+// Build-option candidates also carry no traits, so they must not be mistaken
+// for the baseline.
+func isBaselineCandidate(candidate Candidate) bool {
+	return len(candidate.TraitNames) == 0 && !isOptionCandidate(candidate)
+}
+
 // RoundDecision is what the planner returns after a round's evaluation: which
 // measured candidate becomes the champion, and what happens to each trait.
 type RoundDecision struct {
@@ -163,6 +181,11 @@ type ChampionState struct {
 	Candidate int64    `json:"candidate,omitempty"`
 	Traits    []string `json:"traits,omitempty"`
 	Carry     []string `json:"carry,omitempty"`
+	// Requires names traits that are not in the champion commit but are
+	// required for a candidate to execute. A trait that clears the static
+	// spawn gate without checking in stays here until a verified candidate
+	// carries it, so the next round composes it with the runtime fix.
+	Requires []string `json:"requires,omitempty"`
 	// Measured records that Score and Execution came from a real detonation.
 	// A champion whose build failed has Measured=false and Score=0 is not a
 	// reference: comparing a candidate against it would call every score a

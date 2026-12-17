@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_techniques (
 	samples INTEGER NOT NULL DEFAULT 0,
 	wins INTEGER NOT NULL DEFAULT 0,
 	losses INTEGER NOT NULL DEFAULT 0,
+	neutral INTEGER NOT NULL DEFAULT 0,
 	avg_score REAL NOT NULL DEFAULT 0,
 	best_score REAL NOT NULL DEFAULT 0,
 	last_score REAL NOT NULL DEFAULT 0,
@@ -290,6 +291,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_combinations (
 	samples INTEGER NOT NULL DEFAULT 0,
 	wins INTEGER NOT NULL DEFAULT 0,
 	losses INTEGER NOT NULL DEFAULT 0,
+	neutral INTEGER NOT NULL DEFAULT 0,
 	avg_score REAL NOT NULL DEFAULT 0,
 	best_score REAL NOT NULL DEFAULT 0,
 	last_score REAL NOT NULL DEFAULT 0,
@@ -438,6 +440,7 @@ CREATE TABLE IF NOT EXISTS loop_champion (
 	candidate_id INTEGER NOT NULL DEFAULT 0,
 	traits TEXT NOT NULL DEFAULT '',
 	carry TEXT NOT NULL DEFAULT '',
+	requires TEXT NOT NULL DEFAULT '',
 	measured INTEGER NOT NULL DEFAULT 0,
 	score REAL NOT NULL DEFAULT 0,
 	detection_high INTEGER NOT NULL DEFAULT 0,
@@ -459,12 +462,47 @@ CREATE INDEX IF NOT EXISTS events_signal ON events(trace_pk, signal);
 CREATE INDEX IF NOT EXISTS events_key ON events(trace_pk, event_key);
 CREATE INDEX IF NOT EXISTS findings_trace ON findings(trace_pk);
 CREATE INDEX IF NOT EXISTS findings_payload ON findings(payload_id, severity);
-CREATE VIEW IF NOT EXISTS cycle_history AS
+`
+
+// telemetryViews is recreated on every open because existing databases keep
+// the old view definitions and CREATE VIEW IF NOT EXISTS never replaces them.
+// cycle_history includes both legacy cycle scans and round evaluations, so a
+// worker querying it sees current round loops too.
+const telemetryViews = `
+DROP VIEW IF EXISTS cycle_history;
+CREATE VIEW cycle_history AS
 SELECT c.loop_id, c.iteration, c.payload_id, COALESCE(p.payload_key, '') AS payload_key,
        c.run_id, c.score, c.level, c.findings, c.verdicts, c.trace_id, c.executed,
        c.execution, c.agent_online, c.network_events, c.summary, c.created_at
-FROM loop_cycles c LEFT JOIN payloads p ON p.id = c.payload_id;
-CREATE VIEW IF NOT EXISTS payload_view AS
+FROM loop_cycles c LEFT JOIN payloads p ON p.id = c.payload_id
+UNION ALL
+SELECT c.loop_id, c.round AS iteration,
+       COALESCE(t.payload_id,
+                (SELECT p.id FROM payloads p
+                 WHERE p.sha256 = REPLACE(e.artifact_sha256, 'sha256:', '')
+                 ORDER BY p.id DESC LIMIT 1), 0) AS payload_id,
+       COALESCE((SELECT p.payload_key FROM payloads p
+                 WHERE p.id = COALESCE(t.payload_id,
+                     (SELECT p2.id FROM payloads p2
+                      WHERE p2.sha256 = REPLACE(e.artifact_sha256, 'sha256:', '')
+                      ORDER BY p2.id DESC LIMIT 1), 0)), '') AS payload_key,
+       COALESCE(t.run_id, '') AS run_id,
+       e.ml_score AS score,
+       CASE WHEN e.detection_high <> 0 THEN 'high' ELSE '' END AS level,
+       CASE WHEN json_valid(e.findings) THEN json_array_length(e.findings) ELSE 0 END AS findings,
+       0 AS verdicts,
+       e.trace_pk AS trace_id,
+       e.verified AS executed,
+       e.execution AS execution,
+       NULL AS agent_online,
+       0 AS network_events,
+       e.findings AS summary,
+       e.created_at
+FROM loop_evaluations e
+JOIN loop_candidates c ON c.id = e.candidate_id
+LEFT JOIN traces t ON t.id = e.trace_pk;
+DROP VIEW IF EXISTS payload_view;
+CREATE VIEW payload_view AS
 SELECT p.id AS payload_id, p.payload_key, p.sha256, p.module, p.label,
        p.artifact_path, p.table_name, p.parent_id, p.created_at,
        (SELECT t.id FROM traces t WHERE t.payload_id = p.id ORDER BY t.id DESC LIMIT 1) AS trace_id,
@@ -561,13 +599,16 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_cycles", "execution", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_cycles", "agent_online", "INTEGER"},
 		{"loop_cycles", "network_events", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_memory_techniques", "neutral", "INTEGER NOT NULL DEFAULT 0"},
 		{"loop_memory_techniques", "last_execution", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_techniques", "last_ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_memory_combinations", "neutral", "INTEGER NOT NULL DEFAULT 0"},
 		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_champion", "requires", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "build_options", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "producer_options", "TEXT NOT NULL DEFAULT ''"},
@@ -584,6 +625,10 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 	if _, err := db.Exec(telemetryIndexesV2); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create telemetry indexes: %w", err)
+	}
+	if _, err := db.Exec(telemetryViews); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create telemetry views: %w", err)
 	}
 	if err := migrateTelemetrySchema(db); err != nil {
 		db.Close()

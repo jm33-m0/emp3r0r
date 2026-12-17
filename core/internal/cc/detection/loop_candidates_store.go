@@ -284,13 +284,13 @@ func (t *TelemetryDB) Champion(ctx context.Context, loopID string) (ChampionStat
 	if err := t.ready(); err != nil {
 		return state, false, err
 	}
-	var traits, carry, findings, buildOpts, producerOpts string
+	var traits, carry, requires, findings, buildOpts, producerOpts string
 	var high, measured int
 	err := t.db.QueryRowContext(ctx, `
-		SELECT loop_id, commit_sha, candidate_id, traits, carry, score, score_model, detection_high, findings, execution, measured,
+		SELECT loop_id, commit_sha, candidate_id, traits, carry, requires, score, score_model, detection_high, findings, execution, measured,
 		       build_options, producer_options
 		FROM loop_champion WHERE loop_id = ?`, loopID).
-		Scan(&state.LoopID, &state.CommitSHA, &state.Candidate, &traits, &carry, &state.Score, &state.ScoreModel, &high,
+		Scan(&state.LoopID, &state.CommitSHA, &state.Candidate, &traits, &carry, &requires, &state.Score, &state.ScoreModel, &high,
 			&findings, &state.Execution, &measured, &buildOpts, &producerOpts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, false, nil
@@ -300,6 +300,7 @@ func (t *TelemetryDB) Champion(ctx context.Context, loopID string) (ChampionStat
 	}
 	state.Traits = decodeStored[[]string](traits)
 	state.Carry = decodeStored[[]string](carry)
+	state.Requires = decodeStored[[]string](requires)
 	state.Findings = decodeStored[[]string](findings)
 	state.High = high != 0
 	state.Measured = measured != 0
@@ -318,13 +319,14 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 		return fmt.Errorf("champion needs a loop id and a commit")
 	}
 	_, err := t.db.ExecContext(ctx, `
-		INSERT INTO loop_champion (loop_id, commit_sha, candidate_id, traits, carry, score, score_model, detection_high, findings, execution, measured, build_options, producer_options, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO loop_champion (loop_id, commit_sha, candidate_id, traits, carry, requires, score, score_model, detection_high, findings, execution, measured, build_options, producer_options, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop_id) DO UPDATE SET
 			commit_sha = excluded.commit_sha,
 			candidate_id = excluded.candidate_id,
 			traits = excluded.traits,
 			carry = excluded.carry,
+			requires = excluded.requires,
 			score = excluded.score,
 			score_model = excluded.score_model,
 			detection_high = excluded.detection_high,
@@ -335,13 +337,40 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 			producer_options = excluded.producer_options,
 			updated_at = excluded.updated_at`,
 		state.LoopID, state.CommitSHA, state.Candidate, encodeStored(state.Traits),
-		encodeStored(state.Carry), state.Score, state.ScoreModel, boolInt(state.High), encodeStored(state.Findings),
+		encodeStored(state.Carry), encodeStored(state.Requires), state.Score, state.ScoreModel, boolInt(state.High), encodeStored(state.Findings),
 		state.Execution, boolInt(state.Measured), encodeStored(canonicalStringMap(state.BuildOptions)),
 		encodeStored(canonicalStringMap(state.ProducerOptions)), time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("set champion %s: %w", state.LoopID, err)
 	}
 	return nil
+}
+
+// ExecutionEnablerTraits returns the traits of the newest candidate that ran
+// past the static gate without a detection high. A resumed loop uses this when
+// its champion predates the requires column.
+func (t *TelemetryDB) ExecutionEnablerTraits(ctx context.Context, loopID string) ([]string, error) {
+	if err := t.ready(); err != nil {
+		return nil, err
+	}
+	var traits string
+	err := t.db.QueryRowContext(ctx, `
+		SELECT c.trait_names
+		FROM loop_candidates c
+		WHERE c.loop_id = ? AND c.state = 'evaluated'
+		  AND EXISTS (
+			SELECT 1 FROM loop_evaluations e
+			WHERE e.candidate_id = c.id
+			  AND e.execution IN ('offline', 'unverified', 'verified')
+			  AND e.detection_high = 0)
+		ORDER BY c.id DESC LIMIT 1`, loopID).Scan(&traits)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("execution enabler traits for %s: %w", loopID, err)
+	}
+	return decodeStored[[]string](traits), nil
 }
 
 // NextRound returns the next round number for a loop.
