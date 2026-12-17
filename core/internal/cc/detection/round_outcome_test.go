@@ -562,4 +562,23 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 			t.Fatalf("%s missing from loop memory after winning pair: %+v", name, techniques)
 		}
 	}
+	combinations, err := e.memoryCombinationSearch(ctx, "", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(combinations) != 1 {
+		t.Fatalf("combinations = %+v, want the winning pair", combinations)
+	}
+	combo := combinations[0]
+	if len(combo.Traits) != 2 || combo.Traits[0] != "alpha" || combo.Traits[1] != "beta" {
+		t.Fatalf("combination traits = %v, want [alpha beta]", combo.Traits)
+	}
+	if combo.Wins != 1 || combo.Losses != 0 {
+		t.Fatalf("combination = %d wins/%d losses, want 1/0", combo.Wins, combo.Losses)
+	}
+	brief := e.traitOutcomeBrief()
+	if !strings.Contains(brief, "Known good combinations") ||
+		!strings.Contains(brief, "`alpha + beta`") || !strings.Contains(brief, "0.600") {
+		t.Fatalf("brief = %q, want the winning combination with its score", brief)
+	}
 }

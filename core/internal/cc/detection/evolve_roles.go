@@ -234,40 +234,36 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 	// at the next worker session. UserPromptSubmit covers session starts and
 	// deadline/provider retries; the Stop hook covers a model that pauses in
 	// the middle of a session.
-	hooks.On(hook.UserPromptSubmit, func(_ context.Context, _ hook.Event) hook.Result {
+	hooks.On(hook.UserPromptSubmit, e.evolveRolesPromptHook())
+	hooks.On(hook.PreToolUse, e.evolveRolesPreToolUseHook(role, plannerRead, editorRead, debuggerTools, &totalCalls, &readOnlyCalls))
+	hooks.On(hook.PostToolUse, e.evolveRolesPostToolUseHook(role, &readOnlyCalls))
+	hooks.On(hook.Stop, e.evolveRolesStopHook(role))
+	return hooks
+}
+
+func (e *evolver) evolveRolesPromptHook() func(context.Context, hook.Event) hook.Result {
+	return func(_ context.Context, _ hook.Event) hook.Result {
 		if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 			return hook.Result{AdditionalContext: FormatOperatorPrompts(prompts)}
 		}
 		return hook.Result{}
-	})
-	hooks.On(hook.PreToolUse, func(_ context.Context, event hook.Event) hook.Result {
+	}
+}
+
+func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editorRead, debuggerTools int, totalCalls, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
+	return func(_ context.Context, event hook.Event) hook.Result {
 		decision := e.allowToolHookFor(role, event.ToolName)
 		if decision.Decision == "block" {
 			e.logClass(logging.ClassWarning, "%s worker blocked tool %s: %s", role.label(), event.ToolName, decision.Message)
 			return decision
 		}
-		switch role {
-		case rolePlanner:
-			if plannerRead > 0 && readOnlyToolName(event.ToolName) && readOnlyCalls.Load() >= int32(plannerRead) {
-				return e.blockTool(role, event.ToolName, "you have read enough evidence; return one JSON plan now instead of another query")
-			}
-		case roleEditor:
-			if editorRead > 0 && readOnlyToolName(event.ToolName) && readOnlyCalls.Load() >= int32(editorRead) {
-				return e.blockTool(role, event.ToolName, "the editor read budget is exhausted; apply the edit with EditSource and call "+toolRoundEvaluate+" now")
-			}
-		case roleDebugger:
-			if debuggerTools > 0 && totalCalls.Load() >= int32(debuggerTools) {
-				return e.blockTool(role, event.ToolName, "the debugger tool budget is exhausted; return the debugger JSON object now with the cause you have")
-			}
+		if result, blocked := e.evolveRolesBudgetBlock(role, event.ToolName, plannerRead, editorRead, debuggerTools, totalCalls, readOnlyCalls); blocked {
+			return result
 		}
 		e.toolGate.Lock()
 		defer e.toolGate.Unlock()
-		if e.deadlineHit.Load() {
-			e.logClass(logging.ClassWarning, "%s worker blocked tool %s: the session deadline expired", role.label(), event.ToolName)
-			return hook.Result{
-				Decision: "block",
-				Message:  "the session deadline expired; the loop will continue this session with the required output",
-			}
+		if result, blocked := e.evolveRolesDeadlineBlock(role, event.ToolName); blocked {
+			return result
 		}
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.activeTools.Add(1)
@@ -276,56 +272,81 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 			readOnlyCalls.Add(1)
 		}
 		return decision
-	})
-	hooks.On(hook.PostToolUse, func(_ context.Context, event hook.Event) hook.Result {
+	}
+}
+
+func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plannerRead, editorRead, debuggerTools int, totalCalls, readOnlyCalls *atomic.Int32) (hook.Result, bool) {
+	switch role {
+	case rolePlanner:
+		if plannerRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(plannerRead) {
+			return e.blockTool(role, toolName, "you have read enough evidence; return one JSON plan now instead of another query"), true
+		}
+	case roleEditor:
+		if editorRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(editorRead) {
+			return e.blockTool(role, toolName, "the editor read budget is exhausted; apply the edit with EditSource and call "+toolRoundEvaluate+" now"), true
+		}
+	case roleDebugger:
+		if debuggerTools > 0 && totalCalls.Load() >= int32(debuggerTools) {
+			return e.blockTool(role, toolName, "the debugger tool budget is exhausted; return the debugger JSON object now with the cause you have"), true
+		}
+	}
+	return hook.Result{}, false
+}
+
+func (e *evolver) evolveRolesDeadlineBlock(role evolveRole, toolName string) (hook.Result, bool) {
+	if !e.deadlineHit.Load() {
+		return hook.Result{}, false
+	}
+	e.logClass(logging.ClassWarning, "%s worker blocked tool %s: the session deadline expired", role.label(), toolName)
+	return hook.Result{
+		Decision: "block",
+		Message:  "the session deadline expired; the loop will continue this session with the required output",
+	}, true
+}
+
+func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
+	return func(_ context.Context, event hook.Event) hook.Result {
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.toolCalls.Add(1)
-		for {
-			active := e.activeTools.Load()
-			if active <= 0 || e.activeTools.CompareAndSwap(active, active-1) {
-				break
-			}
-		}
+		e.evolveRolesReleaseActiveTool()
 		if mutatingToolName(event.ToolName) {
 			// A mutation attempt ends the read-only streak even when it failed:
 			// the model may need one corrective read to fix the edit.
 			readOnlyCalls.Store(0)
 		}
-		status := "ok"
-		if event.IsError {
-			status = "error"
-		}
-		preview := clip(sanitizeLine(string(event.Result)), 300)
-		if preview == "" {
-			preview = "(no output)"
-		}
-		class := logging.ClassToolResult
-		if event.IsError {
-			class = logging.ClassError
-		}
-		e.logClass(class, "%s %s %s: %s", role.label(), event.ToolName, status, preview)
+		e.evolveRolesLogToolResult(role, event)
 		return hook.Result{}
-	})
-	hooks.On(hook.Stop, func(_ context.Context, event hook.Event) hook.Result {
-		text := lastAssistantText(event.Messages)
-		var required string
-		switch role {
-		case roleEditor:
-			if e.sessionCycles.Load() == 0 {
-				required = "You have not called " + toolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
-					"then call " + toolRoundEvaluate + " exactly once. Do not end this session without it."
-			}
-		case rolePlanner:
-			if _, err := parsePlannerPlan(text); err != nil {
-				required = "Your answer is not the required planner JSON object (" + err.Error() + "). " +
-					"Return exactly one JSON object now: action=test or action=stop. Do not call tools."
-			}
-		case roleDebugger:
-			if _, err := parseDebugDiagnosis(text); err != nil {
-				required = "Your answer is not the required debugger JSON object (" + err.Error() + "). " +
-					"Return exactly one JSON object now with cause, evidence, guest_actions, agent_online_after, source_fix_required, and confidence."
-			}
+	}
+}
+
+func (e *evolver) evolveRolesReleaseActiveTool() {
+	for {
+		active := e.activeTools.Load()
+		if active <= 0 || e.activeTools.CompareAndSwap(active, active-1) {
+			break
 		}
+	}
+}
+
+func (e *evolver) evolveRolesLogToolResult(role evolveRole, event hook.Event) {
+	status := "ok"
+	if event.IsError {
+		status = "error"
+	}
+	preview := clip(sanitizeLine(string(event.Result)), 300)
+	if preview == "" {
+		preview = "(no output)"
+	}
+	class := logging.ClassToolResult
+	if event.IsError {
+		class = logging.ClassError
+	}
+	e.logClass(class, "%s %s %s: %s", role.label(), event.ToolName, status, preview)
+}
+
+func (e *evolver) evolveRolesStopHook(role evolveRole) func(context.Context, hook.Event) hook.Result {
+	return func(_ context.Context, event hook.Event) hook.Result {
+		required := e.evolveRolesRequiredAnswer(role, event.Messages)
 		promptContext := ""
 		if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 			promptContext = FormatOperatorPrompts(prompts)
@@ -339,8 +360,30 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 			return hook.Result{Decision: "block", AdditionalContext: promptContext}
 		}
 		return hook.Result{}
-	})
-	return hooks
+	}
+}
+
+func (e *evolver) evolveRolesRequiredAnswer(role evolveRole, messages []llm.Message) string {
+	text := lastAssistantText(messages)
+	var required string
+	switch role {
+	case roleEditor:
+		if e.sessionCycles.Load() == 0 {
+			required = "You have not called " + toolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
+				"then call " + toolRoundEvaluate + " exactly once. Do not end this session without it."
+		}
+	case rolePlanner:
+		if _, err := parsePlannerPlan(text); err != nil {
+			required = "Your answer is not the required planner JSON object (" + err.Error() + "). " +
+				"Return exactly one JSON object now: action=test or action=stop. Do not call tools."
+		}
+	case roleDebugger:
+		if _, err := parseDebugDiagnosis(text); err != nil {
+			required = "Your answer is not the required debugger JSON object (" + err.Error() + "). " +
+				"Return exactly one JSON object now with cause, evidence, guest_actions, agent_online_after, source_fix_required, and confidence."
+		}
+	}
+	return required
 }
 
 func (e *evolver) blockTool(role evolveRole, toolName, message string) hook.Result {

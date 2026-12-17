@@ -281,6 +281,63 @@ CREATE INDEX IF NOT EXISTS loop_memory_links_finding ON loop_memory_links(findin
 CREATE INDEX IF NOT EXISTS loop_memory_evidence_technique ON loop_memory_evidence(technique_id);
 CREATE INDEX IF NOT EXISTS loop_memory_edits_technique ON loop_memory_edits(technique_id);
 
+CREATE TABLE IF NOT EXISTS loop_memory_combinations (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	mechanism TEXT NOT NULL DEFAULT '',
+	module TEXT NOT NULL DEFAULT '',
+	traits TEXT NOT NULL DEFAULT '[]',
+	note TEXT NOT NULL DEFAULT '',
+	samples INTEGER NOT NULL DEFAULT 0,
+	wins INTEGER NOT NULL DEFAULT 0,
+	losses INTEGER NOT NULL DEFAULT 0,
+	avg_score REAL NOT NULL DEFAULT 0,
+	best_score REAL NOT NULL DEFAULT 0,
+	last_score REAL NOT NULL DEFAULT 0,
+	last_loop TEXT NOT NULL DEFAULT '',
+	last_iteration INTEGER NOT NULL DEFAULT 0,
+	last_execution TEXT NOT NULL DEFAULT '',
+	last_ml_score REAL NOT NULL DEFAULT 0,
+	best_ml_score REAL NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(mechanism, module, traits)
+);
+CREATE TABLE IF NOT EXISTS loop_memory_combination_techniques (
+	combination_id INTEGER NOT NULL REFERENCES loop_memory_combinations(id),
+	technique_id INTEGER NOT NULL REFERENCES loop_memory_techniques(id),
+	PRIMARY KEY (combination_id, technique_id)
+);
+CREATE TABLE IF NOT EXISTS loop_memory_combination_findings (
+	combination_id INTEGER NOT NULL REFERENCES loop_memory_combinations(id),
+	finding_id INTEGER NOT NULL REFERENCES loop_memory_findings(id),
+	direction TEXT NOT NULL DEFAULT 'removed',
+	count INTEGER NOT NULL DEFAULT 0,
+	last_loop TEXT NOT NULL DEFAULT '',
+	last_iteration INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (combination_id, finding_id, direction)
+);
+CREATE TABLE IF NOT EXISTS loop_memory_combination_edits (
+	combination_id INTEGER NOT NULL REFERENCES loop_memory_combinations(id),
+	edit_id INTEGER NOT NULL,
+	PRIMARY KEY (combination_id, edit_id)
+);
+CREATE TABLE IF NOT EXISTS loop_memory_combination_evidence (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	combination_id INTEGER NOT NULL REFERENCES loop_memory_combinations(id),
+	loop_id TEXT NOT NULL DEFAULT '',
+	iteration INTEGER NOT NULL DEFAULT 0,
+	trace_id INTEGER NOT NULL DEFAULT 0,
+	score REAL NOT NULL DEFAULT 0,
+	ml_score REAL NOT NULL DEFAULT 0,
+	execution TEXT NOT NULL DEFAULT '',
+	coverage TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS loop_memory_combinations_updated ON loop_memory_combinations(updated_at);
+CREATE INDEX IF NOT EXISTS loop_memory_combination_techniques_technique ON loop_memory_combination_techniques(technique_id);
+CREATE INDEX IF NOT EXISTS loop_memory_combination_findings_finding ON loop_memory_combination_findings(finding_id, direction);
+CREATE INDEX IF NOT EXISTS loop_memory_combination_evidence_combination ON loop_memory_combination_evidence(combination_id);
+
 CREATE TABLE IF NOT EXISTS loop_workers (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	loop_id TEXT NOT NULL,
@@ -370,6 +427,7 @@ CREATE TABLE IF NOT EXISTS loop_rounds (
 	champion_candidate INTEGER NOT NULL DEFAULT 0,
 	verdict TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
+	mechanism TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(loop_id, round)
 );
@@ -515,6 +573,7 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_champion", "producer_options", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_rounds", "sigma", "REAL NOT NULL DEFAULT 0"},
 		{"loop_rounds", "band", "REAL NOT NULL DEFAULT 0"},
+		{"loop_rounds", "mechanism", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_evaluations", "coverage", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
@@ -1516,664 +1575,11 @@ func (t *TelemetryDB) Findings(ctx context.Context, traceID int64) ([]Finding, e
 	if err != nil {
 		return nil, err
 	}
-	payloadPID := metaInt(meta, "payload_pid")
-	payloadImage := metaString(meta, "payload_image")
-	var findings []Finding
-	seenFindings := map[string]struct{}{}
-	addSignal := func(severity, rule, indicator, detail, signal string) *Finding {
-		if len(findings) >= maxTelemetryFindings {
-			return nil
-		}
-		key := strings.ToLower(strings.TrimSpace(rule)) + "|" + strings.ToLower(strings.TrimSpace(indicator))
-		if _, ok := seenFindings[key]; ok {
-			return nil
-		}
-		seenFindings[key] = struct{}{}
-		findings = append(findings, Finding{
-			Stage:     StageTelemetry,
-			Tool:      "telemetry",
-			Severity:  normalizeSeverity(severity),
-			Rule:      clipUTF8(sanitizeMultiline(rule), 200),
-			Indicator: clipUTF8(sanitizeMultiline(indicator), 300),
-			Signal:    signal,
-			Detail:    clipUTF8(sanitizeMultiline(detail), 500),
-			Executes:  true,
-		})
-		return &findings[len(findings)-1]
-	}
-	add := func(severity, rule, indicator, detail string) *Finding {
-		return addSignal(severity, rule, indicator, detail, "signal")
-	}
-
-	platform := metaString(meta, "platform")
-	if platform == platformLinux {
-		t.addLinuxFindings(ctx, traceID, add)
-	}
-
-	// Defender verdicts and scan engagement. Internal Bm* plumbing is noise;
-	// behavior-monitor engagement is signal about how hard the engine looked.
-	defender, err := t.rows(ctx, `SELECT event, pid, path, image, severity, signal, attrs FROM events
-		WHERE trace_pk = ? AND category = 'defender' ORDER BY id LIMIT 2000`, traceID)
-	if err != nil {
+	collector := newTelemetryFindingsCollector(t, ctx, traceID, meta)
+	if err := collector.collect(); err != nil {
 		return nil, err
 	}
-	scans := 0
-	for _, row := range defender {
-		if row.string("signal") == "verdict" || row.string("severity") == "critical" {
-			name := row.string("event")
-			if name == "" {
-				name = defenderThreatName(row.string("event"), row.json("attrs"))
-			}
-			target := firstNonEmpty(row.string("path"), row.string("image"),
-				jsonString(row.json("attrs")["imagepath"]), "the uploaded artifact")
-			add("critical", "defender/verdict", name, "Defender detection "+name+" on "+target)
-			continue
-		}
-		if row.string("signal") == "scan" {
-			scans++
-		}
-	}
-	if scans > 0 {
-		add("low", "defender/scan", "Defender scan activity",
-			fmt.Sprintf("Defender behavior monitoring engaged the payload %d times", scans))
-	}
-
-	// LitterBox analyzer events: Moneta, pe-sieve, HollowsHunter, HSB, Patriot,
-	// Blender, YARA, CheckPlz, HolyGrail, and EDR profiles. The aggregate row
-	// is coverage context; the analyzer's own findings come from the event
-	// payload so the planner's queries target rules and evidence.
-	analyzers, err := t.rows(ctx, `SELECT event, severity, attrs FROM events
-		WHERE trace_pk = ? AND category = 'analysis'
-		ORDER BY id LIMIT 200`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenAnalyzer := map[string]bool{}
-	for _, row := range analyzers {
-		name := row.string("event")
-		severity := row.string("severity")
-		if name == "" {
-			continue
-		}
-		switch severity {
-		case "critical", "high", "medium":
-			key := name + "|" + severity
-			if !seenAnalyzer[key] {
-				seenAnalyzer[key] = true
-				detail := "LitterBox analyzer " + name + " reported " + severity + " findings; this row is the analyzer result summary, not a per-finding rule"
-				if parsedAnalyzer(name) {
-					detail += "; the analyzer's own findings are imported separately with its rule and region evidence"
-				}
-				if finding := addSignal(severity, "analyzer/"+name, name, detail, "info"); finding != nil {
-					finding.Source = "litterbox"
-					finding.SeveritySource = "analyzer"
-				}
-			}
-		}
-		for _, detail := range analyzerDetailFindings(name, row.raw("attrs")) {
-			if finding := addSignal(detail.Severity, detail.Rule, detail.Indicator, detail.Detail, detail.Signal); finding != nil {
-				if detail.Stage != "" {
-					finding.Stage = detail.Stage
-				}
-				if detail.Tool != "" {
-					finding.Tool = detail.Tool
-				}
-				finding.Executes = detail.Executes
-				if detail.SourceHint != "" {
-					finding.SourceHint = detail.SourceHint
-				}
-				finding.Source = "litterbox"
-			}
-		}
-	}
-
-	// EDR alert events carry the analyzer's structured detections; the
-	// aggregate analyzer row above is coverage context only.
-	edrAlerts, err := t.rows(ctx, `SELECT event, provider, severity, pid, process, path, command, attrs
-		FROM events WHERE trace_pk = ? AND category = 'alert' AND signal = 'signal'
-		ORDER BY id LIMIT 32`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range edrAlerts {
-		name := row.string("event")
-		if name == "" {
-			continue
-		}
-		provider := firstNonEmpty(row.string("provider"), "edr")
-		alert, _ := row.json("attrs")["alert"].(map[string]any)
-		details, _ := alert["details"].(map[string]any)
-		detail := provider + " reported " + name
-		risk := int64(0)
-		if value, ok := numberValue(details["risk_score"]); ok {
-			risk = elasticRiskScore(value)
-		}
-		if risk > 0 {
-			detail += fmt.Sprintf(" risk=%d", risk)
-		}
-		if code := stringField(details, "event_code"); code != "" {
-			detail += " code=" + code
-		}
-		if pid := row.int("pid"); pid != 0 {
-			detail += fmt.Sprintf(" pid=%d", pid)
-		}
-		if process := row.string("process"); process != "" {
-			detail += " process=" + process
-		}
-		if path := row.string("path"); path != "" {
-			detail += " file=" + path
-		}
-		if command := row.string("command"); command != "" {
-			detail += " cmd=" + command
-		}
-		if file, ok := details["file"].(map[string]any); ok {
-			if sha := stringField(file, "sha256"); sha != "" {
-				detail += " sha256=" + sha
-			}
-		}
-		if finding := addSignal(row.string("severity"), analyzerRule(provider, name), name, detail, "signal"); finding != nil {
-			finding.Source = "litterbox"
-			finding.SeveritySource = "analyzer"
-		}
-	}
-
-	// ETW-TI memory operations that the capture could not attribute to the
-	// payload. They are not findings about a confirmed payload action, but they
-	// are too specific to discard as ambient noise. Keep them as low-severity
-	// unattributed evidence so the loop can inspect the protection/size sequence.
-	etwti, err := t.rows(ctx, `SELECT event, operation, protection, pid, count(*) AS n,
-		max(size) AS max_size
-		FROM events WHERE trace_pk = ? AND provider LIKE 'Microsoft-Windows-Threat-Intelligence%'
-		AND category = 'memory' AND signal = 'unattributed'
-		GROUP BY event, operation, protection, pid
-		ORDER BY max_size DESC LIMIT 5`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range etwti {
-		event := row.string("event")
-		operation := row.string("operation")
-		protection := row.string("protection")
-		pid := row.int("pid")
-		indicator := firstNonEmpty(event, operation)
-		if operation != "" && !strings.EqualFold(operation, event) {
-			indicator += " " + operation
-		}
-		if protection != "" {
-			indicator += " " + protection
-		}
-		indicator += fmt.Sprintf(" pid %d", pid)
-		detail := fmt.Sprintf("ETW-TI observed %s %s on %d region(s), largest %d bytes, pid %d; the capture has no payload PEB, so payload attribution is unavailable",
-			firstNonEmpty(operation, event), protection, row.int("n"), row.int("max_size"), pid)
-		addSignal("low", "telemetry/unattributed-etwti", indicator, detail, "unattributed")
-	}
-
-	// Process creation that cannot be attributed to the payload. Keep it as
-	// low-severity evidence so an unknown creator is still visible.
-	unattributedProcesses, err := t.rows(ctx, `SELECT pid, image, command, count(*) AS n
-		FROM events WHERE trace_pk = ? AND category = 'process' AND operation = 'create'
-		AND signal = 'unattributed'
-		GROUP BY pid, image, command ORDER BY n DESC LIMIT 5`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range unattributedProcesses {
-		pid := row.int("pid")
-		image := row.string("image")
-		command := row.string("command")
-		// The query groups by (pid, image, command). Include a digest of the
-		// full group in the indicator so addSignal's rule|indicator dedupe does
-		// not collapse two different images or command lines for the same PID.
-		group := sha256.Sum256([]byte(image + "\x00" + command))
-		indicator := fmt.Sprintf("CreateProcessW pid %d", pid)
-		if image != "" {
-			indicator += " " + filepath.Base(strings.ReplaceAll(image, `\`, "/"))
-		}
-		indicator += " " + hex.EncodeToString(group[:4])
-		detail := fmt.Sprintf("ETW observed process %d created from %s; the capture has no payload PEB, so payload attribution is unavailable",
-			pid, firstNonEmpty(image, "an unknown image"))
-		if command != "" {
-			detail += ": " + command
-		}
-		addSignal("low", "telemetry/unattributed-process", indicator, detail, "unattributed")
-	}
-
-	// Child process creation and its image path.
-	processes, err := t.rows(ctx, `SELECT event, pid, image, command, payload_role FROM events
-		WHERE trace_pk = ? AND category = 'process' AND operation = 'create'
-		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 20`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenProcess := map[string]struct{}{}
-	for _, row := range processes {
-		child := row.int("pid")
-		if child == payloadPID {
-			continue
-		}
-		image := row.string("image")
-		key := fmt.Sprintf("%d|%s", child, image)
-		if _, ok := seenProcess[key]; ok {
-			continue
-		}
-		seenProcess[key] = struct{}{}
-		severity := "medium"
-		if image == "" || !isSystemExecutable(image, platform) {
-			severity = "high"
-		}
-		detail := fmt.Sprintf("payload created process %d from %s", child, firstNonEmpty(image, "an unknown image"))
-		if command := row.string("command"); command != "" {
-			detail += ": " + command
-		}
-		indicator := "CreateProcessW"
-		if platform == platformLinux {
-			indicator = "execve"
-		}
-		add(severity, "telemetry/child-process", indicator, detail)
-	}
-
-	// File activity outside Windows directories.
-	files, err := t.rows(ctx, `SELECT event, operation, path FROM events
-		WHERE trace_pk = ? AND category = 'file' AND path <> '' AND signal = 'signal'
-		AND payload_role IN ('payload', 'payload-child')
-		ORDER BY id LIMIT 500`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenFiles := map[string]struct{}{}
-	for _, row := range files {
-		path := row.string("path")
-		if isSystemImage(path) {
-			continue
-		}
-		key := strings.ToLower(path)
-		if _, ok := seenFiles[key]; ok {
-			continue
-		}
-		seenFiles[key] = struct{}{}
-		operation := row.string("operation")
-		indicator := "CreateFileW"
-		switch operation {
-		case "write":
-			indicator = "WriteFile"
-		case "delete":
-			indicator = "DeleteFileW"
-		case "rename":
-			indicator = "MoveFileExW"
-		}
-		if platform == platformLinux {
-			switch operation {
-			case "write", "delete", "rename":
-			default:
-				continue
-			}
-			indicator = operation
-		}
-		add("medium", "telemetry/file-write", indicator,
-			fmt.Sprintf("payload performed %s on %s", row.string("event"), path))
-		if len(seenFiles) >= 5 {
-			break
-		}
-	}
-
-	// Images and modules loaded outside the system directories.
-	images, err := t.rows(ctx, `SELECT event, category, image, payload_role, stack FROM events
-		WHERE trace_pk = ? AND category IN ('image', 'module') AND image <> ''
-		AND signal = 'signal' AND payload_role IN ('payload', 'payload-child')
-		ORDER BY id LIMIT 200`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	// RedEdr's loaded_dll inventory reports bare module names while kernel
-	// image events carry the resolved path. Resolve an inventory name through
-	// this trace's system paths first: a System32 DLL must not read as a
-	// user-writable load just because its inventory entry has no directory.
-	systemModules, err := t.systemModuleBasenames(ctx, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenImages := map[string]struct{}{}
-	signalImages := 0
-	for _, row := range images {
-		image := row.string("image")
-		if sameWindowsPath(image, payloadImage) || isSystemImage(image) {
-			continue
-		}
-		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
-		if !strings.ContainsAny(image, `\/`) {
-			if _, ok := systemModules[moduleBaseName(image)]; ok {
-				continue
-			}
-		}
-		if _, ok := seenImages[strings.ToLower(image)]; ok {
-			continue
-		}
-		seenImages[strings.ToLower(image)] = struct{}{}
-		rule := "telemetry/user-image"
-		if row.string("category") == "module" {
-			rule = "telemetry/user-module"
-		}
-		severity := "medium"
-		signal := "signal"
-		detail := "payload loaded an image from a user-writable path: " + image
-		if !strings.ContainsAny(image, `\/`) {
-			detail = fmt.Sprintf("payload loaded module %s by bare name (%s); no system-path image was recorded for it",
-				base, firstNonEmpty(row.string("event"), "module inventory"))
-		}
-		if isAmbientImage(image, row.string("payload_role"), row.string("stack")) {
-			severity = "info"
-			signal = "noise"
-			detail = "sandbox or system image loaded into the payload process: " + image
-		}
-		addSignal(severity, rule, base, detail, signal)
-		if signal == "signal" {
-			signalImages++
-		}
-		if signalImages >= 5 {
-			break
-		}
-	}
-
-	// Audit API calls initiated by the payload. A target PID different from the
-	// caller is remote process access; high desired-access masks are also notable.
-	audits, err := t.rows(ctx, `SELECT event, event_id, pid, target_pid, target_tid, access, attrs
-		FROM events WHERE trace_pk = ? AND category = 'audit' AND payload_role = 'payload'
-		ORDER BY id LIMIT 100`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenAudit := map[string]struct{}{}
-	for _, row := range audits {
-		target := row.int("target_pid")
-		targetThread := row.int("target_tid")
-		access := row.int("access")
-		caller := row.int("pid")
-		eventID := row.int("event_id")
-		switch eventID {
-		case 3:
-			if _, ok := seenAudit["symlink"]; !ok {
-				seenAudit["symlink"] = struct{}{}
-				add("medium", "telemetry/symlink", "CreateSymbolicLink",
-					fmt.Sprintf("audit-visible symbolic link creation by payload (event=%s)", row.string("event")))
-			}
-		case 4:
-			if _, ok := seenAudit["setcontext"]; !ok {
-				seenAudit["setcontext"] = struct{}{}
-				add("high", "telemetry/thread-context", "SetContextThread",
-					fmt.Sprintf("audit-visible thread context change: caller=%d target_pid=%d target_tid=%d",
-						caller, target, targetThread))
-			}
-		case 6:
-			if _, ok := seenAudit["openthread"]; !ok {
-				seenAudit["openthread"] = struct{}{}
-				add("medium", "telemetry/thread-access", "OpenThread",
-					fmt.Sprintf("audit-visible thread handle: caller=%d target_pid=%d access=0x%x",
-						caller, target, access))
-			}
-		case 5:
-			remote := target != 0 && caller != 0 && target != caller
-			risky := access != 0 && (access&0x1F0FFF) == 0x1F0FFF
-			if !remote && !risky {
-				continue
-			}
-			if _, ok := seenAudit["openprocess"]; ok {
-				continue
-			}
-			seenAudit["openprocess"] = struct{}{}
-			add("high", "telemetry/process-access", "OpenProcess",
-				fmt.Sprintf("audit-visible process handle: caller=%d target=%d access=0x%x event=%s",
-					caller, target, access, row.string("event")))
-		default:
-			key := fmt.Sprintf("audit-%d", eventID)
-			if _, ok := seenAudit[key]; ok {
-				continue
-			}
-			seenAudit[key] = struct{}{}
-			add("low", "telemetry/audit", "AuditAPI",
-				fmt.Sprintf("payload invoked an audited API: event_id=%d target_pid=%d event=%s",
-					eventID, target, row.string("event")))
-		}
-	}
-
-	// Outbound network activity, one finding per unique payload flow. Ambient
-	// Defender traffic is excluded by payload_role.
-	network, err := t.rows(ctx, `SELECT event, proto, src_addr, src_port, dst_addr, dst_port, bytes
-		FROM events WHERE trace_pk = ? AND category = 'network' AND signal = 'signal'
-		AND provider <> 'falco'
-		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 200`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenNetwork := map[string]struct{}{}
-	for _, row := range network {
-		local := displayEndpoint(firstNonEmpty(row.string("src_addr"), "?"), row.int("src_port"))
-		remote := displayEndpoint(firstNonEmpty(row.string("dst_addr"), "?"), row.int("dst_port"))
-		proto := row.string("proto")
-		key := proto + "|" + local + "->" + remote
-		if _, ok := seenNetwork[key]; ok {
-			continue
-		}
-		seenNetwork[key] = struct{}{}
-		detail := fmt.Sprintf("payload network %s %s using %s", firstNonEmpty(proto, "flow"), key, row.string("event"))
-		if bytes := row.int("bytes"); bytes > 0 {
-			detail += fmt.Sprintf(" bytes=%d", bytes)
-		}
-		add("medium", "telemetry/network", "connect", detail)
-		if len(seenNetwork) >= 5 {
-			break
-		}
-	}
-
-	// ETW-TI memory operations. Grouping by caller/target/operation keeps a
-	// READVM flood from producing hundreds of identical findings.
-	memory, err := t.rows(ctx, `SELECT event, operation, pid, target_pid, target_image, size,
-		protection, bytes, status, stack FROM events
-		WHERE trace_pk = ? AND category = 'memory'
-		AND provider LIKE 'Microsoft-Windows-Threat-Intelligence%'
-		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 2000`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	type memoryGroup struct {
-		event, operation string
-		actor, target    int64
-		image            string
-		count            int
-		size, bytes      int64
-		protection       string
-		status, stack    string
-	}
-	groups := map[string]*memoryGroup{}
-	var order []string
-	for _, row := range memory {
-		key := fmt.Sprintf("%s|%d", row.string("operation"), row.int("target_pid"))
-		group := groups[key]
-		if group == nil {
-			group = &memoryGroup{
-				event: row.string("event"), operation: row.string("operation"),
-				actor: row.int("pid"), target: row.int("target_pid"),
-				image: row.string("target_image"), protection: row.string("protection"),
-				status: row.string("status"), stack: row.string("stack"),
-			}
-			groups[key] = group
-			order = append(order, key)
-		}
-		group.count++
-		if size := row.int("size"); size > group.size {
-			group.size = size
-		}
-		if bytes := row.int("bytes"); bytes > group.bytes {
-			group.bytes = bytes
-			group.stack = firstNonEmpty(row.string("stack"), group.stack)
-		}
-		if protection := row.string("protection"); protection != "" {
-			group.protection = protection
-		}
-	}
-	seenMemory := map[string]struct{}{}
-	for _, key := range order {
-		group := groups[key]
-		cross := group.target != 0 && group.target != group.actor
-		severity, rule, indicator := "low", "telemetry/memory", "VirtualAlloc"
-		switch group.operation {
-		case "write":
-			if cross {
-				severity, rule, indicator = "high", "telemetry/cross-process-write", "WriteProcessMemory"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-write", "NtWriteVirtualMemory"
-			}
-		case "protect":
-			if cross {
-				severity, rule, indicator = "high", "telemetry/cross-process-protect", "VirtualProtectEx"
-			} else {
-				severity, rule, indicator = "medium", "telemetry/self-protect", "VirtualProtect"
-			}
-		case "suspend":
-			severity, rule, indicator = "high", "telemetry/thread-suspend", "SuspendThread"
-		case "allocate":
-			if cross {
-				severity, rule, indicator = "medium", "telemetry/cross-process-alloc", "VirtualAllocEx"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-alloc", "VirtualAlloc"
-			}
-		case "read":
-			severity, rule, indicator = "low", "telemetry/readvm", "ReadProcessMemory"
-		case "map":
-			severity, rule, indicator = "medium", "telemetry/map-view", "MapViewOfFile"
-		}
-		dedupe := rule + "|" + indicator + "|" + strconv.FormatInt(group.target, 10)
-		if _, ok := seenMemory[dedupe]; ok {
-			continue
-		}
-		seenMemory[dedupe] = struct{}{}
-		detail := fmt.Sprintf("ETW-TI %s caller=%d target=%d", group.operation, group.actor, group.target)
-		if group.image != "" {
-			detail += " (" + group.image + ")"
-		}
-		if group.count > 1 {
-			detail += fmt.Sprintf(" count=%d", group.count)
-		}
-		if group.size > 0 {
-			detail += fmt.Sprintf(" size=%d", group.size)
-		}
-		if group.protection != "" {
-			detail += " protection=" + group.protection
-		}
-		if group.bytes > 0 {
-			detail += fmt.Sprintf(" bytes=%d", group.bytes)
-		}
-		if group.status != "" {
-			detail += " status=" + group.status
-		}
-		if group.stack != "" {
-			detail += " stack=" + group.stack
-		}
-		add(severity, rule, indicator, detail)
-		if len(seenMemory) >= 8 {
-			break
-		}
-	}
-
-	// ntdll hooks observed by RedEdrDll. The hooked API name is directly
-	// mappable to the loader source that calls it.
-	hooks, err := t.rows(ctx, `SELECT event, pid, tid, address, size, protection, status
-		FROM events WHERE trace_pk = ? AND category = 'hook' AND signal = 'signal'
-		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 200`, traceID)
-	if err != nil {
-		return nil, err
-	}
-	seenHooks := map[string]struct{}{}
-	for _, row := range hooks {
-		api := row.string("event")
-		if api == "" {
-			continue
-		}
-		if _, ok := seenHooks[api]; ok {
-			continue
-		}
-		seenHooks[api] = struct{}{}
-		severity := "medium"
-		lower := strings.ToLower(api)
-		for _, sensitive := range []string{"write", "protect", "allocate", "map", "createthread", "queueuserapc", "setcontext"} {
-			if strings.Contains(lower, sensitive) {
-				severity = "high"
-				break
-			}
-		}
-		detail := fmt.Sprintf("ntdll hook observed %s pid=%d tid=%d addr=0x%x size=%d",
-			api, row.int("pid"), row.int("tid"), row.int("address"), row.int("size"))
-		if protection := row.string("protection"); protection != "" {
-			detail += " protect=" + protection
-		}
-		if status := row.string("status"); status != "" {
-			detail += " status=" + status
-		}
-		add(severity, "telemetry/hook", api, detail)
-		if len(seenHooks) >= 6 {
-			break
-		}
-	}
-
-	// Thread creation in a process other than the caller is a remote-thread
-	// indicator. RedEdr exports Kernel-Process thread events as type=etw, so
-	// the category/operation pair is the stable filter; type=kernel would miss
-	// every observed remote thread.
-	if payloadPID != 0 {
-		threads, err := t.rows(ctx, `SELECT pid, actor_pid, target_tid, tid, stack FROM events
-			WHERE trace_pk = ? AND category = 'thread' AND operation = 'start'
-			AND actor_pid = ? AND pid <> ? ORDER BY id LIMIT 20`, traceID, payloadPID, payloadPID)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range threads {
-			tid := row.int("target_tid")
-			if tid == 0 {
-				tid = row.int("tid")
-			}
-			add("medium", "telemetry/remote-thread", "CreateRemoteThread",
-				fmt.Sprintf("ETW observed thread creation in remote process %d (tid=%d) stack=%s",
-					row.int("pid"), tid, row.string("stack")))
-			break
-		}
-	}
-
-	if payloadPID != 0 {
-		// A debugged or protected target is not a detection by itself, but it
-		// changes what the sandbox can observe.
-		queries, err := t.rows(ctx, `SELECT attrs FROM events
-			WHERE trace_pk = ? AND type = 'process_query' AND event = 'peb' LIMIT 1`, traceID)
-		if err == nil && len(queries) == 1 {
-			attrs := queries[0].json("attrs")
-			for _, key := range []string{"is_debugged", "is_protected_process", "is_protected_process_light"} {
-				if v, ok := attrs[key].(json.Number); ok && v.String() != "0" {
-					add("info", "telemetry/debugged", key,
-						"the payload observed its own anti-analysis state: "+key+" is set")
-					break
-				}
-			}
-		}
-	}
-
-	attribution := metaString(meta, "attribution")
-	if attribution == "unknown" {
-		add("low", "telemetry/attribution", "payload identity",
-			"the capture has no payload PEB; events are stored but cannot be attributed to the sample")
-	}
-	if coverage, ok := meta["coverage"].(map[string]any); ok {
-		if missing, ok := coverage["missing"].([]any); ok && len(missing) > 0 {
-			names := make([]string, 0, len(missing))
-			for _, item := range missing {
-				if text, ok := item.(string); ok {
-					names = append(names, text)
-				}
-			}
-			if len(names) > 0 {
-				add("medium", "telemetry/coverage", "missing telemetry",
-					"expected telemetry sources produced no events: "+strings.Join(names, ", "))
-			}
-		}
-	}
-
+	findings := collector.findings
 	sort.SliceStable(findings, func(i, j int) bool {
 		ri, rj := severityRank(findings[i].Severity), severityRank(findings[j].Severity)
 		if ri != rj {

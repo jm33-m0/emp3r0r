@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +23,6 @@ import (
 	"github.com/Autumn-27/norma/tool"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
-	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
@@ -456,24 +454,33 @@ func (e *evolver) peValidationPolicy() PEValidationPolicy {
 		return PEValidationPolicy{}
 	}
 	e.pePolicyOnce.Do(func() {
-		mod := e.moduleConfig()
-		if mod == nil || mod.Preflight == nil || mod.Preflight.PE == nil {
-			return
-		}
-		pe := mod.Preflight.PE
-		e.pePolicy = PEValidationPolicy{
-			RequireTimestamp:   pe.RequireTimestamp,
-			RequireChecksum:    pe.RequireChecksum,
-			RequireResources:   pe.RequireResources,
-			RequireVersionInfo: pe.RequireVersionInfo,
-			RequireManifest:    pe.RequireManifest,
-			ManifestLevel:      pe.ManifestLevel,
-			MaxBase64Run:       pe.MaxBase64Run,
-			Subsystem:          peSubsystemValue(pe.Subsystem),
-			SubsystemRaw:       strings.TrimSpace(pe.Subsystem),
+		if pe := e.modulePreflightPE(); pe != nil {
+			e.pePolicy = peValidationPolicyFromPreflight(pe)
 		}
 	})
 	return e.pePolicy
+}
+
+func (e *evolver) modulePreflightPE() *def.PEPreflight {
+	mod := e.moduleConfig()
+	if mod == nil || mod.Preflight == nil {
+		return nil
+	}
+	return mod.Preflight.PE
+}
+
+func peValidationPolicyFromPreflight(pe *def.PEPreflight) PEValidationPolicy {
+	return PEValidationPolicy{
+		RequireTimestamp:   pe.RequireTimestamp,
+		RequireChecksum:    pe.RequireChecksum,
+		RequireResources:   pe.RequireResources,
+		RequireVersionInfo: pe.RequireVersionInfo,
+		RequireManifest:    pe.RequireManifest,
+		ManifestLevel:      pe.ManifestLevel,
+		MaxBase64Run:       pe.MaxBase64Run,
+		Subsystem:          peSubsystemValue(pe.Subsystem),
+		SubsystemRaw:       strings.TrimSpace(pe.Subsystem),
+	}
 }
 
 // AgentBuildOptions describes one real agent rebuild. Windows loops build a Go
@@ -536,17 +543,18 @@ type EvolveResult struct {
 }
 
 type evolver struct {
-	cfg           EvolveConfig
-	loop          *Loop
-	db            *TelemetryDB
-	logf          func(logging.Class, string, ...any)
-	iter          atomic.Int64
-	debugTargets  atomic.Pointer[[]debugTarget]
-	last          *Cycle
-	cycles        []Cycle
-	roots         *sourceRoots
-	shellcode     string
-	agentArtifact string
+	cfg            EvolveConfig
+	loop           *Loop
+	db             *TelemetryDB
+	logf           func(logging.Class, string, ...any)
+	iter           atomic.Int64
+	debugTargets   atomic.Pointer[[]debugTarget]
+	roundMechanism atomic.Value
+	last           *Cycle
+	cycles         []Cycle
+	roots          *sourceRoots
+	shellcode      string
+	agentArtifact  string
 	// initialShellcodeGenerated records whether cfg.Shellcode was built by the
 	// loop, so rotation may delete the original file.
 	initialShellcodeGenerated bool
@@ -954,454 +962,20 @@ func (e *evolver) backoff(ctx context.Context, attempt int, reason string) bool 
 	}
 }
 
-// RunEvolve builds a baseline artifact, then lets a Norma agent drive the
-// iteration. Bulk feedback, builds, and telemetry stay in SQLite; the model
-// context carries instructions and bounded tool results only.
-func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
-	if err := normalizeEvolveConfig(&cfg); err != nil {
-		return nil, err
-	}
-	var err error
-	provider := cfg.Provider
-	model := cfg.Model
-	if provider == nil {
-		provider, model, err = configuredProvider()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if provider == nil {
-		return nil, fmt.Errorf("detection loop has no model: set EMP3R0R_DETECTION_MODEL and the provider API key")
-	}
-	if model == "" {
-		model = "configured"
-	}
-	loop, err := NewLoop(LoopConfig{SandboxURL: cfg.SandboxURL, Platform: cfg.Platform, StoreRoot: cfg.StoreRoot})
-	if err != nil {
-		return nil, err
-	}
-	if loop.Telemetry == nil {
-		return nil, fmt.Errorf("telemetry database is not configured")
-	}
-	defer loop.Telemetry.Close()
-	e := &evolver{
-		cfg: cfg, loop: loop, db: loop.Telemetry, logf: cfg.Logf, shellcode: cfg.Shellcode,
-		agentArtifact:             strings.TrimSpace(cfg.InitialAgentArtifact),
-		initialShellcodeGenerated: cfg.InitialShellcodeGenerated,
-		shellcodeGenerated:        cfg.InitialShellcodeGenerated,
-		activeProducer:            strings.ToLower(strings.TrimSpace(cfg.InitialProducer)),
-		expectedAgentUUID:         strings.TrimSpace(cfg.ExpectedAgentUUID),
-		agentGlibc:                strings.TrimSpace(cfg.AgentGlibc),
-		agentDynload:              strings.TrimSpace(cfg.AgentDynload),
-		agentLibc:                 strings.TrimSpace(cfg.AgentLibc),
-	}
-	if e.logf == nil {
-		e.logf = func(logging.Class, string, ...any) {}
-	}
-	e.initBuildOptions(initialBuildOptions(cfg))
-	switch {
-	case cfg.GuestRunner != nil:
-		e.guest = cfg.GuestRunner
-		defer func() { _ = cfg.GuestRunner.Close() }()
-	case cfg.Guest != nil:
-		guest, guestErr := newGuestSSH(*cfg.Guest, cfg.StoreRoot)
-		if guestErr != nil {
-			return nil, fmt.Errorf("guest SSH: %w", guestErr)
-		}
-		e.guest = guest
-		defer func() { _ = guest.Close() }()
-	}
-	e.baseLoopID = strings.TrimSpace(cfg.BaseLoopID)
-	if e.baseLoopID == "" {
-		e.baseLoopID = cfg.LoopID
-	}
-	e.attempt = cfg.Attempt
-	if e.attempt < 1 {
-		e.attempt = 1
-	}
-	e.operatorPrompts = cfg.Prompts
-	e.roots = e.sourceRoots()
-	recorder, gitErr := newGitRecorder(cfg.StoreRoot, e.baseLoopID, e.roots, e.logf)
-	if gitErr != nil {
-		return nil, gitErr
-	}
-	if initErr := recorder.Init(ctx); initErr != nil {
-		return nil, fmt.Errorf("git init: %w", initErr)
-	}
-	e.git = recorder
-	e.sourceTreeHash = e.computeSourceTreeHash()
-	if e.attempt > 1 || e.baseLoopID != cfg.LoopID {
-		if err := e.loadAttemptState(ctx); err != nil {
-			return nil, err
-		}
-	}
-	if e.git != nil {
-		// A resumed attempt starts from the retained champion, never from the
-		// half-applied source a crash left behind.
-		if _, ok, err := e.db.Champion(ctx, e.roundLoopID()); err != nil {
-			e.logClass(logging.ClassWarning, "read retained champion: %v", err)
-		} else if ok {
-			if err := e.restoreLiveChampion(ctx); err != nil {
-				e.logClass(logging.ClassWarning, "restore retained champion: %v", err)
-			}
-		}
-	}
-	if e.usedRounds() >= cfg.Iterations {
-		return nil, fmt.Errorf("%w: %d of %d rounds used across attempts", ErrRoundBudgetExhausted, e.usedRounds(), cfg.Iterations)
-	}
-	if stats, backfillErr := BackfillLoopMemory(ctx, e.db, nil, false, e.logf); backfillErr != nil {
-		e.logClass(logging.ClassWarning, "loop memory backfill: %v", backfillErr)
-	} else if stats.Recorded > 0 {
-		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",
-			stats.Recorded, stats.Cycles)
-	}
-	e.log("detection loop %s: base=%s attempt=%d module=%s model=%s shellcode=%s",
-		cfg.LoopID, e.baseLoopID, e.attempt, cfg.Module, model, cfg.Shellcode)
-	e.logClass(logging.ClassWarning, "the loop executes model-chosen builds on this host; source review and prompt rules do not contain the model, so run it in a dedicated, disposable VM with no host credentials")
-	if roots := e.roots.describe(); roots != "" {
-		e.log("source roots: %s", roots)
-	}
-	if e.sourceTreeHash != "" {
-		e.log("source tree: %s", e.sourceTreeHash)
-	}
-	e.started = time.Now()
-	progressDone := make(chan struct{})
-	go e.progressLoop(ctx, progressDone)
-	defer close(progressDone)
-	completed := false
-	defer func() {
-		if !completed {
-			e.persistPartial()
-		}
-	}()
-	e.openKnowledge()
-	if e.knowledge != nil {
-		defer func() { _ = e.knowledge.Close() }()
-	}
-	e.openElasticRules()
-	if e.rules != nil {
-		defer func() { _ = e.rules.Close() }()
-	}
-	provider = &resilientProvider{next: provider, logf: e.logf}
-	provider = &loggingProvider{next: provider, logf: e.logf}
-
-	knowledgeState := "unavailable; ask the operator to run detect_loop knowledge-sync"
-	if e.knowledge != nil {
-		if stats, statsErr := e.knowledge.Stats(ctx); statsErr == nil {
-			switch {
-			case stats.Documents == 0:
-				knowledgeState = "empty at " + e.knowledge.Path() + "; continue with telemetry and source evidence, and ask the operator to run detect_loop knowledge-sync"
-			default:
-				notebooks := make([]string, 0, 6)
-				for _, item := range stats.Notebooks {
-					if len(notebooks) >= 6 {
-						notebooks = append(notebooks, "...")
-						break
-					}
-					notebooks = append(notebooks, fmt.Sprintf("%s %d/%d content", item.Notebook, item.Contents, item.Documents))
-				}
-				knowledgeState = fmt.Sprintf("available: %d documents at %s (%d summaries, %d content); notebooks: %s; call KnowledgeStats before searching an unfamiliar surface",
-					stats.Documents, e.knowledge.Path(), stats.Summaries, stats.Contents, strings.Join(notebooks, ", "))
-			}
-		} else {
-			knowledgeState = "available: " + e.knowledge.Path() + " (coverage query failed; KnowledgeSearch still works)"
-		}
-	}
-	coord := newCoordinator(e, provider, model, knowledgeState)
-	answer, err := coord.run(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if coord.lastDiagnosis != nil {
-		answer["debugger_diagnosis"] = coord.lastDiagnosis
-	}
-	if e.git != nil {
-		if commits, gitErr := e.git.CommitAll(ctx, "final"); gitErr != nil {
-			e.logClass(logging.ClassWarning, "git final commit: %v", gitErr)
-		} else {
-			answer["git_heads"] = commits
-			answer["git_dir"] = e.git.baseDir
-		}
-	}
-	if answer == nil {
-		answer = map[string]any{
-			"summary":  "the coordinator returned no answer",
-			"edits":    []any{},
-			"residual": []string{"no final answer"},
-		}
-	}
-	answer["loop_id"] = cfg.LoopID
-	answer["base_loop_id"] = e.baseLoopID
-	answer["attempt"] = e.attempt
-	answer["global_cycles"] = e.usedRounds()
-	answer["expected_agent_uuid"] = e.expectedAgentUUID
-	answer["shellcode"] = e.activeShellcode()
-	answer["producer"] = e.activeProducer
-	answer["shellcode_generated"] = e.shellcodeGenerated
-	e.sourceTreeHash = e.computeSourceTreeHash()
-	if e.sourceTreeHash != "" {
-		answer["source_tree_hash"] = e.sourceTreeHash
-	}
-	lastGood := e.lastExecuting
-	if lastGood == nil {
-		lastGood = e.priorLastGood
-	}
-	if lastGood != nil {
-		answer["last_executing_payload"] = lastGood.PayloadKey
-	}
-	if lastVerified := lastVerifiedCycle(e.recentCycles(0)); lastVerified != nil {
-		answer["last_verified_payload"] = lastVerified.PayloadKey
-	}
-	answer["cycles"] = e.cycles
-	if cfg.FinalVerify != nil {
-		if e.expectedAgentUUID == "" {
-			answer["payload_verified"] = false
-			answer["payload_verification_error"] = "no expected agent UUID"
-		} else {
-			output, verifyErr := cfg.FinalVerify(ctx, e.expectedAgentUUID)
-			payloadSeen := e.payloadSeenOnline.Load()
-			verified := finalPayloadVerified(output, verifyErr, payloadSeen)
-			if verified && (verifyErr != nil || strings.TrimSpace(output) == "") {
-				answer["payload_verification_note"] = "this payload checked in; BOF output is not required because the sandbox terminates the beacon after the capture window"
-			}
-			if !verified && e.guest != nil && !payloadSeen && coord.debuggerPolicy() == debuggerPolicyFinal {
-				// A fresh agent restart cannot fix a guest-side execution
-				// fault. Let the debugger inspect the sandbox first, then
-				// retry the final check once when it reports a fix.
-				diag, diagErr := coord.debug(ctx, debugRequest{Trigger: "final payload verification"})
-				if diagErr != nil {
-					e.logClass(logging.ClassWarning, "final debugger: %v", diagErr)
-				}
-				if diag != nil {
-					answer["final_diagnosis"] = diag
-					if diag.AgentOnlineAfter {
-						output, verifyErr = cfg.FinalVerify(ctx, e.expectedAgentUUID)
-						verified = verifyErr == nil && strings.TrimSpace(output) != ""
-					}
-				}
-			}
-			answer["payload_verified"] = verified
-			if verified {
-				e.agentSeenOnline.Store(true)
-			}
-			answer["payload_verification_output"] = clip(output, 4000)
-			if verifyErr != nil {
-				answer["payload_verification_error"] = verifyErr.Error()
-			}
-			e.logClass(logging.ClassCycle, "final payload verification for %s: verified=%v", e.expectedAgentUUID, verified)
-		}
-	}
-	verified, _ := answer["payload_verified"].(bool)
-	answer["agent_online_seen"] = e.agentSeenOnline.Load()
-	usage := e.usage.snapshot(cfg.Pricing)
-	answer["token_usage"] = usage
-	encoded, err := json.Marshal(answer)
-	if err != nil {
-		return nil, fmt.Errorf("encode loop answer: %w", err)
-	}
-	edits, _ := e.db.LoopEdits(ctx, cfg.LoopID)
-	report := e.loopReport(ctx, answer, edits)
-	reportPath, reportErr := writeLoopReport(cfg.StoreRoot, cfg.LoopID, report)
-	if reportErr != nil {
-		e.logClass(logging.ClassError, "write report: %v", reportErr)
-	} else {
-		e.logClass(logging.ClassAnswer, "final report: %s", reportPath)
-	}
-	summary := e.loopSummary(ctx, answer, edits)
-	if summaryPath, summaryErr := writeLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
-		e.logClass(logging.ClassError, "write executive summary: %v", summaryErr)
-	} else {
-		e.logClass(logging.ClassAnswer, "executive summary: %s", summaryPath)
-	}
-	e.logClass(logging.ClassReport, "%s", report)
-	if _, err := e.db.db.ExecContext(ctx, `
-		INSERT INTO loop_results(loop_id, answer, report, created_at) VALUES(?, ?, ?, ?)
-		ON CONFLICT(loop_id) DO UPDATE SET answer = excluded.answer, report = excluded.report, created_at = excluded.created_at`,
-		cfg.LoopID, string(encoded), report, time.Now().UTC().UnixMilli()); err != nil {
-		return nil, fmt.Errorf("save loop result: %w", err)
-	}
-	completed = true
-	return &EvolveResult{
-		LoopID: cfg.LoopID, BaseLoopID: e.baseLoopID, Attempt: e.attempt,
-		GlobalCycles: e.usedRounds(), SourceTreeHash: e.sourceTreeHash,
-		Answer: encoded, Report: report, Cycles: e.cycles,
-		PayloadVerified: verified, AgentOnlineSeen: e.agentSeenOnline.Load(),
-		ExpectedAgentUUID: e.expectedAgentUUID, TokenUsage: usage,
-	}, nil
-}
-
-func normalizeEvolveConfig(cfg *EvolveConfig) error {
-	cfg.Module = strings.ToLower(strings.TrimSpace(cfg.Module))
-	if cfg.Module == "" {
-		cfg.Module = ModuleNameForDir(cfg.ModuleDir)
-	}
-	if cfg.Module == "" {
-		return fmt.Errorf("module is required: pass --module or a module directory whose manifest declares a detection module")
-	}
-	cfg.ModuleDir = strings.TrimSpace(cfg.ModuleDir)
-	if cfg.ModuleDir == "" {
-		return fmt.Errorf("module source directory is required")
-	}
-	if info, err := os.Stat(cfg.ModuleDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("module source directory %q is not readable", cfg.ModuleDir)
-	}
-	manifest, _ := readModuleConfig(cfg.ModuleDir, cfg.Module)
-	if manifest == nil || !manifest.Detection {
-		if !Covered(cfg.Module) {
-			return fmt.Errorf("module %q is not covered by the detection loop", cfg.Module)
-		}
-	}
-	platform := strings.ToLower(strings.TrimSpace(cfg.Platform))
-	if platform == "" && manifest != nil {
-		platform = platformForManifest(manifest)
-	}
-	if platform == "" {
-		platform = platformForModule(cfg.Module)
-	}
-	if platform != platformWindows && platform != platformLinux {
-		return fmt.Errorf("module %q has no windows or linux platform in its manifest", cfg.Module)
-	}
-	if manifest != nil {
-		if declared := platformForManifest(manifest); declared != "" && declared != platform {
-			return fmt.Errorf("module %q is a %s payload", cfg.Module, declared)
-		}
-	}
-	cfg.Platform = platform
-	cfg.Shellcode = strings.TrimSpace(cfg.Shellcode)
-	if cfg.Shellcode == "" {
-		return fmt.Errorf("shellcode path is required")
-	}
-	if info, err := os.Stat(cfg.Shellcode); err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("shellcode %q is not readable", cfg.Shellcode)
-	}
-	if cfg.StoreRoot == "" {
-		return fmt.Errorf("detection store root is required")
-	}
-	if cfg.Guest != nil {
-		cfg.Guest.Platform = platform
-		if err := cfg.Guest.normalize(cfg.StoreRoot); err != nil {
-			return fmt.Errorf("guest SSH: %w", err)
-		}
-	}
-	if cfg.AgentTags != nil {
-		tags, err := builder.NormalizeAgentTags(cfg.AgentTags)
-		if err != nil {
-			return err
-		}
-		if err := builder.ValidateAgentTagsForConfig(tags, live.RuntimeConfig); err != nil {
-			return err
-		}
-		cfg.AgentTags = tags
-	}
-	plan, err := ResolveBeacon(platform, cfg.AgentRuntime,
-		BeaconKindFromType(cfg.AgentType), cfg.AgentSourceDir, cfg.ModuleDir)
-	if err != nil {
-		return err
-	}
-	if cfg.AgentArch != "" && !strings.EqualFold(cfg.AgentArch, "amd64") {
-		return fmt.Errorf("this payload is built for amd64; use arch amd64")
-	}
-	if platform == platformLinux && plan.Kind != builder.BeaconKindSO {
-		return fmt.Errorf("stager_linux embeds a linux_so beacon; use agent type linux_so")
-	}
-	cfg.AgentRuntime = plan.Runtime
-	cfg.AgentKind = plan.Kind
-	cfg.AgentSourceDir = plan.SourceDir
-	cfg.AgentType = plan.AgentType()
-	cfg.AgentArch = plan.Arch
-
-	producers, err := ResolveProducerDirs(platform, cfg.ModuleDir, cfg.ProducerDirs)
-	if err != nil {
-		return err
-	}
-	cfg.ProducerDirs = producers
-	if platform == platformLinux {
-		cfg.Format = "executable"
-		cfg.SMW = ""
-		cfg.Process = ""
-		cfg.Inject = ""
-	} else {
-		if cfg.Format == "" {
-			cfg.Format = "exe"
-		}
-		// An empty inject or process flag means "use the module's own default",
-		// so a source edit to that default is testable without the harness
-		// overriding it on every build.
-		if cfg.SMW == "" {
-			cfg.SMW = "on"
-		}
-	}
-	if cfg.LoopID == "" {
-		cfg.LoopID = "loop-" + time.Now().UTC().Format("20060102-150405")
-	}
-	roots := make([]string, 0, len(cfg.ReadRoots))
-	for _, dir := range cfg.ReadRoots {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
-			continue
-		}
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			return fmt.Errorf("read root %q is not a directory", dir)
-		}
-		roots = append(roots, dir)
-	}
-	cfg.ReadRoots = roots
-	if len(cfg.Stages) == 0 {
-		cfg.Stages = []string{"static", "dynamic"}
-	}
-	if err := ValidateStages(cfg.Stages); err != nil {
-		return err
-	}
-	if cfg.Iterations <= 0 {
-		cfg.Iterations = defaultEvolveIterations
-	}
-	cfg.Iterations = min(cfg.Iterations, maxEvolveIterations)
-	if cfg.PlannerTimeout <= 0 {
-		cfg.PlannerTimeout = defaultPlannerTimeout
-	}
-	if cfg.EditorTimeout <= 0 {
-		cfg.EditorTimeout = defaultEditorTimeout
-	}
-	if cfg.Turns <= 0 {
-		cfg.Turns = defaultEvolveTurns
-	}
-	cfg.Turns = min(cfg.Turns, maxWorkerTurns)
-	cfg.PlannerTurns = min(max(cfg.PlannerTurns, 0), maxWorkerTurns)
-	cfg.EditorTurns = min(max(cfg.EditorTurns, 0), maxWorkerTurns)
-	cfg.DebuggerTurns = min(max(cfg.DebuggerTurns, 0), maxWorkerTurns)
-	cfg.PlannerReadBudget = min(cfg.PlannerReadBudget, maxToolBudget)
-	cfg.EditorReadBudget = min(cfg.EditorReadBudget, maxToolBudget)
-	cfg.DebuggerToolBudget = min(max(cfg.DebuggerToolBudget, 0), maxToolBudget)
-	cfg.PlannerTimeout = min(cfg.PlannerTimeout, maxLoopTimeout)
-	cfg.EditorTimeout = min(cfg.EditorTimeout, maxLoopTimeout)
-	cfg.DebuggerTimeout = min(max(cfg.DebuggerTimeout, 0), maxLoopTimeout)
-	cfg.SessionTimeout = min(max(cfg.SessionTimeout, 0), maxLoopTimeout)
-	cfg.ToolIdleTimeout = min(max(cfg.ToolIdleTimeout, 0), maxLoopTimeout)
-	if cfg.PlannerReadBudget == 0 {
-		cfg.PlannerReadBudget = plannerReadBudget
-	}
-	if cfg.EditorReadBudget == 0 {
-		cfg.EditorReadBudget = editorReadBudget
-	}
-	for name, price := range map[string]float64{
-		"input":       cfg.Pricing.InputPerMillion,
-		"output":      cfg.Pricing.OutputPerMillion,
-		"cache read":  cfg.Pricing.CacheReadPerMillion,
-		"cache write": cfg.Pricing.CacheWritePerMillion,
-	} {
-		if price < 0 || math.IsNaN(price) || math.IsInf(price, 0) {
-			return fmt.Errorf("%s token price must be finite and non-negative", name)
-		}
-	}
-	switch strings.ToLower(strings.TrimSpace(cfg.DebuggerPolicy)) {
-	case "":
-		cfg.DebuggerPolicy = defaultDebuggerPolicy
-	case debuggerPolicyCandidate, debuggerPolicyFinal, debuggerPolicyOff:
-		cfg.DebuggerPolicy = strings.ToLower(strings.TrimSpace(cfg.DebuggerPolicy))
-	default:
-		return fmt.Errorf("unknown debugger policy %q; use final, candidate, or off", cfg.DebuggerPolicy)
-	}
-	return nil
+// producerStageExpected reports whether the loop can invoke a shellcode
+// producer. PICO artifacts are shellcode already; raw supplied shellcode needs
+// no producer unless a configured agent rotation can build one.
+func producerStageExpected(cfg EvolveConfig, plan BeaconPlan) bool {
+	if plan.Platform == platformLinux {
+		return true
+	}
+	if plan.Kind == builder.BeaconKindPICO {
+		return false
+	}
+	if cfg.InitialShellcodeGenerated || strings.TrimSpace(cfg.InitialProducer) != "" {
+		return true
+	}
+	return cfg.BuildAgent != nil && strings.TrimSpace(cfg.ExpectedAgentUUID) != ""
 }
 
 // errStageConflict is the single rejection for a run that selects both
@@ -2496,136 +2070,6 @@ func writeLoopText(storeRoot, name, text string) (string, error) {
 // sees, because its analyzer score is not evidence about evasion.
 func (e *evolver) executionHint() string {
 	return "Execution gate: a round candidate that never started or never checked in is rejected; a blocked candidate is a real endpoint measurement, not an execution failure. Fix the execution cause before changing detection code."
-}
-
-// dossier is the compact state carried into a fresh agent session. It spans
-// attempts so a restart sees the logical loop's history, not just its own
-// baseline.
-func (e *evolver) dossier() string {
-	if hash := e.computeSourceTreeHash(); hash != "" {
-		e.sourceTreeHash = hash
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "- logical loop: %s; attempt %d (%s)\n", e.baseLoopID, e.attempt, attemptLabel(e.attempt))
-	fmt.Fprintf(&b, "- rounds used: %d of %d global; %d in this attempt\n", e.usedRounds(), e.cfg.Iterations, e.iteration())
-	if e.globalUsed > 0 {
-		fmt.Fprintf(&b, "- prior attempts used %d rounds before this attempt\n", e.globalUsed)
-	}
-	if e.sourceTreeHash != "" {
-		fmt.Fprintf(&b, "- source tree: %s\n", e.sourceTreeHash)
-	}
-	priorHash := answerString(e.priorAnswer, "source_tree_hash")
-	if priorHash == "" {
-		priorHash = e.priorSourceHash
-	}
-	if priorHash != "" && priorHash != e.sourceTreeHash {
-		fmt.Fprintf(&b, "- prior attempt source tree: %s\n", priorHash)
-	}
-	if e.priorLastGood != nil {
-		fmt.Fprintf(&b, "- last executing payload from a prior attempt: %s\n", lastGoodRef(e.priorLastGood))
-	}
-	if len(e.priorAnswer) > 0 {
-		if summary := answerString(e.priorAnswer, "summary"); summary != "" {
-			fmt.Fprintf(&b, "- prior attempt summary: %s\n", clip(sanitizeLine(summary), 600))
-		}
-		if residual, ok := e.priorAnswer["residual"]; ok {
-			fmt.Fprintf(&b, "- prior attempt residuals: %s\n", clip(fmt.Sprintf("%v", residual), 600))
-		}
-		if verifyErr := answerString(e.priorAnswer, "payload_verification_error"); verifyErr != "" {
-			fmt.Fprintf(&b, "- prior attempt verification error: %s\n", clip(sanitizeLine(verifyErr), 400))
-		}
-	}
-	for _, line := range e.pendingEditLines(6) {
-		fmt.Fprintf(&b, "- %s\n", line)
-	}
-	fmt.Fprintf(&b, "- active shellcode: %s\n", e.shellcode)
-	fmt.Fprintf(&b, "- active shellcode producer: %s\n", headerOrNone(e.activeProducer))
-	fmt.Fprintf(&b, "- build options: %s\n", formatBuildOptions(e.buildOptionsSnapshot()))
-	if producer := strings.TrimSpace(e.activeProducer); producer != "" {
-		fmt.Fprintf(&b, "- producer options (%s): %s\n", producer, formatBuildOptions(e.activeProducerOptions()))
-	}
-	if backlog := e.hygieneLines(); len(backlog) > 0 {
-		fmt.Fprintf(&b, "- static hygiene backlog: %s\n", strings.Join(backlog, " | "))
-	}
-	if names := e.producerNames(); len(names) > 0 {
-		fmt.Fprintf(&b, "- producers: %s\n", strings.Join(names, ", "))
-	}
-	fmt.Fprintf(&b, "- editable roots: %s\n", e.roots.describe())
-	for _, cycle := range e.recentCycles(8) {
-		var summary cycleSummary
-		_ = json.Unmarshal([]byte(cycle.Summary), &summary)
-		files := make([]string, 0, len(summary.Edits))
-		for _, edit := range summary.Edits {
-			files = append(files, edit.Module+"/"+edit.File)
-		}
-		attempt := cycle.Attempt
-		if attempt < 1 {
-			attempt = logicalAttempt(e.baseLoopID, cycle.LoopID)
-		}
-		global := cycle.GlobalIteration
-		if global < 1 {
-			global = e.globalUsed + cycle.Iteration
-		}
-		fmt.Fprintf(&b, "- attempt %d cycle %d (global %d): mechanism=%s technique=%s findings=%d high=%d medium=%d static=%d verdicts=%d execution=%s network=%d shellcode=%s files=%s\n",
-			attempt, cycle.Iteration, global, headerOrNone(summary.Mechanism), headerOrNone(summary.Technique),
-			cycle.Findings, summary.HighFindings, summary.MediumFindings, summary.StaticFindings, cycle.Verdicts,
-			headerOrNone(summary.Execution), summary.NetworkEvents,
-			headerOrNone(filepath.Base(summary.Shellcode)), joinOrNone(files))
-		if len(summary.BuildOptions) > 0 || len(summary.ProducerOptions) > 0 {
-			fmt.Fprintf(&b, "  build: %s; producer %s: %s\n",
-				formatBuildOptions(summary.BuildOptions), headerOrNone(summary.Producer),
-				formatBuildOptions(summary.ProducerOptions))
-		}
-		if len(summary.CoverageMissing) > 0 {
-			fmt.Fprintf(&b, "  coverage: missing %s\n", clip(strings.Join(summary.CoverageMissing, "; "), 400))
-		}
-		if summary.RecoveredBy != "" {
-			fmt.Fprintf(&b, "  recovered_by=%s cause=%s\n", summary.RecoveredBy, clip(sanitizeLine(summary.DebuggerCause), 240))
-		}
-		if strings.TrimSpace(summary.Note) != "" {
-			fmt.Fprintf(&b, "  tested: %s\n", clip(sanitizeLine(summary.Note), 240))
-		}
-		if strings.TrimSpace(summary.Prediction) != "" {
-			fmt.Fprintf(&b, "  predicted: %s -> %s\n", clip(sanitizeLine(summary.Prediction), 240), headerOrNone(summary.PredictionResult))
-		}
-		for i, edit := range summary.Edits {
-			if i >= 2 {
-				break
-			}
-			fmt.Fprintf(&b, "  edit: %s/%s — %s\n", edit.Module, edit.File, clip(sanitizeLine(edit.Reason), 220))
-		}
-		if len(summary.TopFindings) > 0 {
-			fmt.Fprintf(&b, "  top: %s\n", strings.Join(limitStrings(summary.TopFindings, 4), " | "))
-		}
-		if len(summary.EffectiveBuild) > 0 {
-			fmt.Fprintf(&b, "  built: %s\n", formatBuildOptions(summary.EffectiveBuild))
-		}
-		if len(summary.Regions) > 0 {
-			fmt.Fprintf(&b, "  regions: %s\n", strings.Join(summary.Regions, "; "))
-		}
-		if len(summary.Evidence) > 0 {
-			fmt.Fprintf(&b, "  evidence: %s\n", strings.Join(limitStrings(summary.Evidence, 6), "; "))
-		}
-		if len(summary.ResidualFindings) > 0 {
-			fmt.Fprintf(&b, "  residual (no source location; not fixable by an edit): %s\n",
-				strings.Join(limitStrings(summary.ResidualFindings, 4), " | "))
-		}
-		if len(summary.KBRefs) > 0 {
-			fmt.Fprintf(&b, "  kb: %s\n", strings.Join(limitStrings(summary.KBRefs, 4), ", "))
-		}
-	}
-	if len(e.lastAnswer) > 0 {
-		if mechanism, ok := e.lastAnswer["mechanism"]; ok {
-			fmt.Fprintf(&b, "- last mechanism: %s\n", clip(fmt.Sprintf("%v", mechanism), 80))
-		}
-		if summary, ok := e.lastAnswer["summary"]; ok {
-			fmt.Fprintf(&b, "- last answer summary: %s\n", clip(fmt.Sprintf("%v", summary), 600))
-		}
-		if residual, ok := e.lastAnswer["residual"]; ok {
-			fmt.Fprintf(&b, "- decided residuals: %s\n", clip(fmt.Sprintf("%v", residual), 600))
-		}
-	}
-	return b.String()
 }
 
 // roundState is the retained state the round objective and stop logic read.

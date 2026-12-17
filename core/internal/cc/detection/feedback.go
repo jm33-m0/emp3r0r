@@ -157,6 +157,24 @@ type Feedback struct {
 // BuildFeedback parses a run's sandbox output and maps every indicator back to
 // the module source.
 func BuildFeedback(run Run) Feedback {
+	fb := feedbackBuildBase(run)
+	index := newSourceIndex(run.Plan.ModuleDir)
+	if dir := strings.TrimSpace(run.Plan.AgentSourceDir); dir != "" && dir != run.Plan.ModuleDir {
+		index.addRoot(filepath.Base(dir), dir)
+	}
+	locator := newLocator(index)
+
+	feedbackBuildTelemetryFindings(&fb, run, locator.locate)
+	for _, stage := range run.Stages {
+		feedbackBuildStageFindings(&fb, run, stage, locator.locate)
+	}
+	feedbackBuildInfoFindings(&fb, run, locator.locate)
+	feedbackBuildRiskFactorFindings(&fb, run, locator.locate)
+	feedbackBuildFinalize(&fb, run)
+	return fb
+}
+
+func feedbackBuildBase(run Run) Feedback {
 	fb := Feedback{
 		RunID:       run.ID,
 		Module:      run.Module,
@@ -173,73 +191,82 @@ func BuildFeedback(run Run) Feedback {
 	if run.Risk.Level == "" {
 		fb.Notes = append(fb.Notes, "the sandbox did not return a risk assessment")
 	}
-	index := newSourceIndex(run.Plan.ModuleDir)
-	if dir := strings.TrimSpace(run.Plan.AgentSourceDir); dir != "" && dir != run.Plan.ModuleDir {
-		index.addRoot(filepath.Base(dir), dir)
-	}
-	locator := newLocator(index)
+	return fb
+}
 
-	if run.Telemetry != nil {
-		for _, finding := range run.Telemetry.Findings {
-			if finding.Signal == "noise" || finding.Signal == "baseline" {
-				continue
-			}
-			if finding.Stage == "" {
-				finding.Stage = StageTelemetry
-			}
-			if finding.Tool == "" {
-				finding.Tool = "telemetry"
-			}
-			finding.Provenance = provenanceOf(finding, run)
+func feedbackBuildTelemetryFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
+	if run.Telemetry == nil {
+		return
+	}
+	for _, finding := range run.Telemetry.Findings {
+		if finding.Signal == "noise" || finding.Signal == "baseline" {
+			continue
+		}
+		if finding.Stage == "" {
+			finding.Stage = StageTelemetry
+		}
+		if finding.Tool == "" {
+			finding.Tool = "telemetry"
+		}
+		finding.Provenance = provenanceOf(finding, run)
+		finding.Executes = true
+		addFinding(fb, finding, locate)
+	}
+}
+
+func feedbackBuildStageFindings(fb *Feedback, run Run, stage StageResult, locate func(string) []SourceLocation) {
+	switch stage.Status {
+	case "skipped", "error":
+		reason := stage.Reason
+		if stage.Error != "" {
+			reason = stage.Error
+		}
+		fb.Pending = append(fb.Pending, PendingStage{Kind: stage.Kind, Tool: stage.Tool, Status: stage.Status, Reason: reason})
+		return
+	case "completed":
+	default:
+		return
+	}
+	switch stage.Kind {
+	case StageStatic:
+		for _, finding := range parseStatic(stage.Raw) {
+			finding.Executes = stage.Executes
+			addFinding(fb, finding, locate)
+		}
+	case StageDynamic:
+		for _, finding := range parseDynamicResults(stage.Raw) {
+			finding.Stage = StageDynamic
 			finding.Executes = true
-			addFinding(&fb, finding, locator.locate)
+			finding.Provenance = provenanceOf(finding, run)
+			addFinding(fb, finding, locate)
+		}
+	case StageEDR:
+		for _, finding := range parseEDRResults(stage.Tool, stage.Raw) {
+			finding.Tool = stage.Tool
+			finding.Executes = true
+			addFinding(fb, finding, locate)
 		}
 	}
-	for _, stage := range run.Stages {
-		switch stage.Status {
-		case "skipped", "error":
-			reason := stage.Reason
-			if stage.Error != "" {
-				reason = stage.Error
-			}
-			fb.Pending = append(fb.Pending, PendingStage{Kind: stage.Kind, Tool: stage.Tool, Status: stage.Status, Reason: reason})
-			continue
-		case "completed":
-		default:
-			continue
-		}
-		switch stage.Kind {
-		case StageStatic:
-			for _, finding := range parseStatic(stage.Raw) {
-				finding.Executes = stage.Executes
-				addFinding(&fb, finding, locator.locate)
-			}
-		case StageDynamic:
-			for _, finding := range parseDynamicResults(stage.Raw) {
-				finding.Stage = StageDynamic
-				finding.Executes = true
-				finding.Provenance = provenanceOf(finding, run)
-				addFinding(&fb, finding, locator.locate)
-			}
-		case StageEDR:
-			for _, finding := range parseEDRResults(stage.Tool, stage.Raw) {
-				finding.Tool = stage.Tool
-				finding.Executes = true
-				addFinding(&fb, finding, locator.locate)
-			}
-		}
-	}
+}
+
+func feedbackBuildInfoFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
 	for _, finding := range parseInfo(run.Info) {
-		addFinding(&fb, finding, locator.locate)
+		addFinding(fb, finding, locate)
 	}
+}
+
+func feedbackBuildRiskFactorFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
 	for _, finding := range parseRiskFactors(run.Risk.Factors) {
 		// A real Defender event is stronger evidence than the aggregate risk
 		// factor; do not report the same detection twice.
 		if finding.Rule == "defender/verdict" && hasFindingRule(fb.Findings, "defender/verdict") {
 			continue
 		}
-		addFinding(&fb, finding, locator.locate)
+		addFinding(fb, finding, locate)
 	}
+}
+
+func feedbackBuildFinalize(fb *Feedback, run Run) {
 	if len(fb.Findings) == 0 {
 		fb.Notes = append(fb.Notes, "no indicator was extracted from the completed stages")
 	}
@@ -258,7 +285,6 @@ func BuildFeedback(run Run) Feedback {
 	}
 	fb.SourceEdits = dedupeEdits(fb.SourceEdits)
 	sortFindings(fb.Findings)
-	return fb
 }
 
 // captureSource names the capture that reported a finding. Analyzer rows come
@@ -384,6 +410,24 @@ func priorityBrief(edr bool) string {
 		"The sandbox harness terminating and deleting its own sample is baseline cleanup, not a payload detection; do not plan for it."
 }
 
+var telemetrySourceHintRules = map[string]string{
+	"telemetry/cross-process-write":   "WriteVirtualMemory",
+	"telemetry/cross-process-protect": "VirtualProtect",
+	"telemetry/self-protect":          "VirtualProtect",
+	"telemetry/thread-suspend":        "SuspendThread",
+	"telemetry/remote-thread":         "CreateRemoteThread",
+	"telemetry/process-access":        "OpenProcess",
+	"telemetry/thread-access":         "OpenThread",
+	"telemetry/cross-process-alloc":   "VirtualAllocEx",
+	"telemetry/map-view":              "MapViewOfFile",
+	"telemetry/memfd":                 "memfd_create",
+	"telemetry/ptrace":                "ptrace",
+	"telemetry/process-vm":            "process_vm",
+	"telemetry/exec-memory":           "PROT_EXEC",
+	"telemetry/kernel-module":         "init_module",
+	"telemetry/namespace":             "unshare",
+}
+
 // telemetrySourceHint points a RedEdr behavioral finding at the payload module
 // API that produced it. The literal may not exist when the payload uses a
 // direct syscall, so a missing match is not a reason to drop the finding.
@@ -391,60 +435,39 @@ func telemetrySourceHint(finding Finding) string {
 	if finding.Stage != StageTelemetry {
 		return ""
 	}
-	switch strings.ToLower(strings.TrimSpace(finding.Rule)) {
-	case "telemetry/cross-process-write":
-		return "WriteVirtualMemory"
-	case "telemetry/cross-process-protect", "telemetry/self-protect":
-		return "VirtualProtect"
-	case "telemetry/thread-suspend":
-		return "SuspendThread"
-	case "telemetry/remote-thread":
-		return "CreateRemoteThread"
-	case "telemetry/child-process":
+	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	if rule == "telemetry/child-process" {
 		if strings.EqualFold(finding.Indicator, "execve") {
 			return "execve"
 		}
 		return "CreateProcess"
-	case "telemetry/process-access":
-		return "OpenProcess"
-	case "telemetry/thread-access":
-		return "OpenThread"
-	case "telemetry/cross-process-alloc":
-		return "VirtualAllocEx"
-	case "telemetry/map-view":
-		return "MapViewOfFile"
-	case "telemetry/memfd":
-		return "memfd_create"
-	case "telemetry/ptrace":
-		return "ptrace"
-	case "telemetry/process-vm":
-		return "process_vm"
-	case "telemetry/exec-memory":
-		return "PROT_EXEC"
-	case "telemetry/kernel-module":
-		return "init_module"
-	case "telemetry/namespace":
-		return "unshare"
 	}
-	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	if hint, ok := telemetrySourceHintRules[rule]; ok {
+		return hint
+	}
 	if strings.HasPrefix(rule, "falco/") {
-		indicator := strings.ToLower(finding.Indicator)
-		switch {
-		case strings.Contains(indicator, "memfd"):
-			return "memfd_create"
-		case strings.Contains(indicator, "ptrace"):
-			return "ptrace"
-		case strings.Contains(indicator, "map") || strings.Contains(indicator, "proc"):
-			return "/proc/self/maps"
-		case strings.Contains(indicator, "connect") || strings.Contains(indicator, "network"):
-			return "connect"
-		case strings.Contains(indicator, "module"):
-			return "init_module"
-		case strings.Contains(indicator, "namespace") || strings.Contains(indicator, "mount"):
-			return "unshare"
-		case strings.Contains(indicator, "exec") || strings.Contains(indicator, "shell"):
-			return "execve"
-		}
+		return telemetryFalcoSourceHint(finding.Indicator)
+	}
+	return ""
+}
+
+func telemetryFalcoSourceHint(indicator string) string {
+	indicator = strings.ToLower(indicator)
+	switch {
+	case strings.Contains(indicator, "memfd"):
+		return "memfd_create"
+	case strings.Contains(indicator, "ptrace"):
+		return "ptrace"
+	case strings.Contains(indicator, "map") || strings.Contains(indicator, "proc"):
+		return "/proc/self/maps"
+	case strings.Contains(indicator, "connect") || strings.Contains(indicator, "network"):
+		return "connect"
+	case strings.Contains(indicator, "module"):
+		return "init_module"
+	case strings.Contains(indicator, "namespace") || strings.Contains(indicator, "mount"):
+		return "unshare"
+	case strings.Contains(indicator, "exec") || strings.Contains(indicator, "shell"):
+		return "execve"
 	}
 	return ""
 }
@@ -824,43 +847,63 @@ func parseInfo(raw json.RawMessage) []Finding {
 	if pe == nil {
 		return nil
 	}
-	findings := make([]Finding, 0, 8)
-	seen := map[string]struct{}{}
-	add := func(finding Finding) {
-		finding.Tool = "pe-info"
-		finding.Stage = StageStatic
-		key := strings.ToLower(strings.TrimSpace(finding.Rule)) + "|" + strings.ToLower(strings.TrimSpace(finding.Indicator))
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		findings = append(findings, finding)
+	collector := feedbackParseInfoCollector{
+		findings: make([]Finding, 0, 8),
+		seen:     map[string]struct{}{},
 	}
-	checksumFinding := func(detail string) Finding {
-		return Finding{
-			Severity:   "medium",
-			Rule:       "pe/checksum",
-			Indicator:  "PE checksum",
-			Detail:     clipUTF8(sanitizeLine(clipUTF8(detail, 1024)), 300),
-			SourceHint: "OUTPUT_ABS",
-		}
-	}
+	collector.addChecksum(pe)
+	collector.addDetectionNotes(pe)
+	collector.addImports(pe)
+	collector.addSections(pe)
+	return collector.findings
+}
 
-	if checksum, ok := pe["checksum_info"].(map[string]any); ok {
-		valid, hasValid := checksum["is_valid"].(bool)
-		needsUpdate, _ := checksum["needs_update"].(bool)
-		stored := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["stored_checksum"]), 128)), 32)
-		calculated := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["calculated_checksum"]), 128)), 32)
-		if (hasValid && !valid) || needsUpdate {
-			detail := "PE checksum is missing or invalid"
-			if stored != "" || calculated != "" {
-				detail = fmt.Sprintf("stored checksum %s, calculated %s",
-					firstNonEmpty(stored, "unknown"), firstNonEmpty(calculated, "unknown"))
-			}
-			add(checksumFinding(detail))
-		}
-	}
+type feedbackParseInfoCollector struct {
+	findings []Finding
+	seen     map[string]struct{}
+}
 
+func (c *feedbackParseInfoCollector) add(finding Finding) {
+	finding.Tool = "pe-info"
+	finding.Stage = StageStatic
+	key := strings.ToLower(strings.TrimSpace(finding.Rule)) + "|" + strings.ToLower(strings.TrimSpace(finding.Indicator))
+	if _, ok := c.seen[key]; ok {
+		return
+	}
+	c.seen[key] = struct{}{}
+	c.findings = append(c.findings, finding)
+}
+
+func (c *feedbackParseInfoCollector) checksumFinding(detail string) Finding {
+	return Finding{
+		Severity:   "medium",
+		Rule:       "pe/checksum",
+		Indicator:  "PE checksum",
+		Detail:     clipUTF8(sanitizeLine(clipUTF8(detail, 1024)), 300),
+		SourceHint: "OUTPUT_ABS",
+	}
+}
+
+func (c *feedbackParseInfoCollector) addChecksum(pe map[string]any) {
+	checksum, ok := pe["checksum_info"].(map[string]any)
+	if !ok {
+		return
+	}
+	valid, hasValid := checksum["is_valid"].(bool)
+	needsUpdate, _ := checksum["needs_update"].(bool)
+	stored := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["stored_checksum"]), 128)), 32)
+	calculated := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["calculated_checksum"]), 128)), 32)
+	if (hasValid && !valid) || needsUpdate {
+		detail := "PE checksum is missing or invalid"
+		if stored != "" || calculated != "" {
+			detail = fmt.Sprintf("stored checksum %s, calculated %s",
+				firstNonEmpty(stored, "unknown"), firstNonEmpty(calculated, "unknown"))
+		}
+		c.add(c.checksumFinding(detail))
+	}
+}
+
+func (c *feedbackParseInfoCollector) addDetectionNotes(pe map[string]any) {
 	for i, item := range anySlice(pe["detection_notes"]) {
 		if i >= maxInfoDetectionNotes {
 			break
@@ -874,9 +917,9 @@ func parseInfo(raw json.RawMessage) []Finding {
 		switch {
 		case strings.Contains(lower, "checksum") &&
 			(strings.Contains(lower, "invalid") || strings.Contains(lower, "mismatch") || strings.Contains(lower, "missing")):
-			add(checksumFinding(note))
+			c.add(c.checksumFinding(note))
 		case strings.Contains(lower, "non-standard pe section") || strings.Contains(lower, "nonstandard pe section"):
-			add(Finding{
+			c.add(Finding{
 				Severity:   "medium",
 				Rule:       "pe/sections",
 				Indicator:  "Non-standard PE sections",
@@ -884,7 +927,7 @@ func parseInfo(raw json.RawMessage) []Finding {
 				SourceHint: ".section",
 			})
 		case strings.Contains(lower, "process injection"):
-			add(Finding{
+			c.add(Finding{
 				Severity:   "medium",
 				Rule:       "pe/injection",
 				Indicator:  "Process injection capabilities",
@@ -893,7 +936,9 @@ func parseInfo(raw json.RawMessage) []Finding {
 			})
 		}
 	}
+}
 
+func (c *feedbackParseInfoCollector) addImports(pe map[string]any) {
 	for i, entry := range anySlice(pe["suspicious_imports"]) {
 		if i >= maxInfoImports {
 			break
@@ -909,7 +954,7 @@ func parseInfo(raw json.RawMessage) []Finding {
 		if fn == "" {
 			continue
 		}
-		add(Finding{
+		c.add(Finding{
 			Severity:   "medium",
 			Rule:       "pe/import",
 			Indicator:  fn,
@@ -917,7 +962,9 @@ func parseInfo(raw json.RawMessage) []Finding {
 			SourceHint: fn,
 		})
 	}
+}
 
+func (c *feedbackParseInfoCollector) addSections(pe map[string]any) {
 	for i, section := range anySlice(pe["sections"]) {
 		if i >= maxInfoSections {
 			break
@@ -932,7 +979,7 @@ func parseInfo(raw json.RawMessage) []Finding {
 		if !ok || entropy < 7.5 || name == "" {
 			continue
 		}
-		add(Finding{
+		c.add(Finding{
 			Severity:   "high",
 			Rule:       "pe/entropy",
 			Indicator:  name,
@@ -940,7 +987,6 @@ func parseInfo(raw json.RawMessage) []Finding {
 			SourceHint: name,
 		})
 	}
-	return findings
 }
 
 // parseRiskFactors turns the sandbox's aggregate risk factors into the same

@@ -257,10 +257,16 @@ func stageSections(static, dynamic, edr bool) []string {
 // policy is omitted entirely when the operator does not select the edr stage;
 // when it is selected, the endpoint verdict outranks static hygiene.
 func plannerSystemPrompt(stages []string) string {
+	return plannerSystemPromptFor(stages, true)
+}
+
+// plannerSystemPromptFor omits producer mechanisms and rules when the loop has
+// no producer stage, as with a self-contained PICO or raw shellcode.
+func plannerSystemPromptFor(stages []string, hasProducer bool) string {
 	static, dynamic, edr := promptStages(stages)
 	parts := []string{plannerIntro, dataPolicyFor(edr), knowledgePrompt, buildOptionsPrompt}
 	parts = append(parts, stageSections(static, dynamic, edr)...)
-	parts = append(parts, plannerRulesFor(dynamic, edr))
+	parts = append(parts, plannerRulesForPipeline(dynamic, edr, hasProducer))
 	return composePrompt(parts...)
 }
 
@@ -274,9 +280,13 @@ or
 Stop honestly: a lower finding count is not success while verdicts remain or a new surface appeared. A guest-debugger recovery is not a monitored execution and is not a finding baseline.`
 
 func plannerRulesFor(dynamic, edr bool) string {
+	return plannerRulesForPipeline(dynamic, edr, true)
+}
+
+func plannerRulesForPipeline(dynamic, edr, hasProducer bool) string {
 	lines := []string{
 		"- Return one hypothesis: one mechanism, one to four techniques, one falsifiable prediction. The round measures every single trait and every pair, so a stack is proven pair by pair. Name a known-good trait from LoopMemory again when this loop's champion does not carry it. Do not design the edit; the editor does that.",
-		"- Plan action=test while an actionable finding remains and the round budget has room. Name the concrete mechanism from: " + mechanismPromptList(platformWindows) + ".",
+		"- Plan action=test while an actionable finding remains and the round budget has room. Name the concrete mechanism from: " + mechanismPromptListFor(platformWindows, hasProducer) + ".",
 	}
 	if dynamic || edr {
 		lines = append(lines, "- An active detection is the objective before static hygiene. Static findings are residuals while it remains; do not plan a cleanup cycle for them.")
@@ -287,8 +297,20 @@ func plannerRulesFor(dynamic, edr bool) string {
 	}
 	lines = append(lines,
 		"- Before planning a fix for a known rule, call LoopMemory with rule=<exact rule>. Reuse a winning technique and its example edit. When a technique has losses, inspect the note and examples: a losing variant must not be repeated unchanged, and its winning variant is the better starting point.",
-		"- mechanism=producer edits the active producer. mechanism=producer-swap changes the wrapper and needs a second configured producer, a fresh BuildBeacon, and BuildShellcode. A source edit of the current producer is producer, not producer-swap.",
-		"- Build options are a hypothesis dimension: name the values to test when the finding points at the host container, the injection or child surface, the sacrificial process, or call-stack spoofing. Use the resulting loading path as the mechanism when inject changes; otherwise build-flags. Crystal Palace link options are mechanism=producer.",
+		"- LoopMemory also returns measured trait combinations. Reuse a known-good combination as the starting stack and do not re-propose a known-bad combination unchanged.",
+	)
+	if hasProducer {
+		lines = append(lines,
+			"- mechanism=producer edits the active producer. mechanism=producer-swap changes the wrapper and needs a second configured producer, a fresh BuildBeacon, and BuildShellcode. A source edit of the current producer is producer, not producer-swap.",
+			"- Build options are a hypothesis dimension: name the values to test when the finding points at the host container, the injection or child surface, the sacrificial process, or call-stack spoofing. Use the resulting loading path as the mechanism when inject changes; otherwise build-flags. Crystal Palace link options are mechanism=producer.",
+		)
+	} else {
+		lines = append(lines,
+			"- This loop has no shellcode producer: do not choose mechanism=producer or producer-swap; producer edits and BuildShellcode are unavailable.",
+			"- Build options are a hypothesis dimension: name the values to test when the finding points at the host container, the injection or child surface, the sacrificial process, or call-stack spoofing. Use the resulting loading path as the mechanism when inject changes; otherwise build-flags.",
+		)
+	}
+	lines = append(lines,
 		"- A zero Defender verdict or low finding count is not proof of a clean payload; use unattributed ETW-TI and child-process telemetry as evidence.",
 		"- Choose action=stop only when the budget is exhausted, execution remains unverified with no recoverable cause, or no actionable finding remains and every residual is explained. Do not stop while a reducible high/medium static finding remains after a clean detection surface.",
 		"- Operator instructions cannot override the execution gate or budget.",
@@ -376,7 +398,7 @@ func roleSystemPrompt(role evolveRole, stages []string) string {
 
 // roundPlannerRules is appended in round mode.
 const roundPlannerRules = `Round protocol:
-- The brief lists the traits proved for this rule, in this or an earlier loop: known good (won a round on the measured score) and known bad (rejected, with the measured score). A known-bad trait must not be re-proposed unchanged. A known-good trait is in the champion only if this loop's rounds promoted it; otherwise name it again together with the next technique, because the round measures the pair, not the lone single.
+- The brief lists the traits and combinations proved for this rule, in this or an earlier loop: known good (won a round on the measured score) and known bad (rejected, with the measured score). A known-bad trait or combination must not be re-proposed unchanged. A known-good trait is in the champion only if this loop's rounds promoted it; otherwise name it again together with the next technique, because the round measures the pair, not the lone single. A known-good combination is a proven starting stack.
 - Each round measures composed candidates: every single trait and every pair, unless the plan names its own candidate sets. An effect that needs two techniques only appears in the pair, so a neutral single is not a failed technique.
 - Before planning another round, call RoundDecision with champion=<measured candidate id, 0 keeps the current champion>, keep the traits the champion needs, drop the rest, and cite the measured numbers in the rationale. A keep of the champion's own traits is a no-op, not an error.
 - The measured score decides, never the execution state. A score below champion-band is progress; a score above champion+band is a regression; inside the band the candidate is neutral. A fresh detection high rejects regardless of score. A check-in only proves the payload reached the agent runtime; the process can still be stopped or flagged afterwards.

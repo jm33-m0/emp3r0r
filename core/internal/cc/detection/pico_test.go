@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -200,6 +201,84 @@ func TestCleanupAgentArtifactPreservesBaselineShellcode(t *testing.T) {
 	e.cleanupAgentArtifact(payload)
 	if _, err := os.Stat(payload); err != nil {
 		t.Fatalf("baseline shellcode was deleted: %v", err)
+	}
+}
+
+func registerTestProducer(t *testing.T) string {
+	t.Helper()
+	name := "test_pico_producer"
+	dir := t.TempDir()
+	def.Modules.Store(name, &def.ModuleConfig{
+		Name: name, IsLocal: true, Producer: true,
+		Platform: "Windows", Path: dir,
+	})
+	t.Cleanup(func() { def.Modules.Delete(name) })
+	return name
+}
+
+func TestNormalizeEvolveConfigSkipsProducerDefaultsWithoutProducerStage(t *testing.T) {
+	producer := registerTestProducer(t)
+	dir := t.TempDir()
+	shell := filepath.Join(dir, "agent.bin")
+	if err := os.WriteFile(shell, []byte("shellcode"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := EvolveConfig{
+		Module: "loader_windows", ModuleDir: dir, Platform: platformWindows,
+		Shellcode: shell, StoreRoot: dir, Stages: []string{"dynamic"},
+		AgentRuntime: "c", AgentSourceDir: dir,
+	}
+	pico := base
+	pico.AgentType = builder.PayloadTypeWindowsPICO
+	pico.AgentKind = builder.BeaconKindPICO
+	pico.InitialShellcodeGenerated = true
+	if err := normalizeEvolveConfig(&pico); err != nil {
+		t.Fatal(err)
+	}
+	if len(pico.ProducerDirs) != 0 {
+		t.Fatalf("PICO loop kept producer dirs: %v", pico.ProducerDirs)
+	}
+	raw := base
+	raw.AgentType = builder.PayloadTypeWindowsDLL
+	raw.AgentKind = builder.BeaconKindDLL
+	if err := normalizeEvolveConfig(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.ProducerDirs) != 0 {
+		t.Fatalf("raw-shellcode loop kept producer dirs: %v", raw.ProducerDirs)
+	}
+	generated := base
+	generated.AgentType = builder.PayloadTypeWindowsDLL
+	generated.AgentKind = builder.BeaconKindDLL
+	generated.AgentRuntime = "go"
+	generated.InitialShellcodeGenerated = true
+	generated.InitialProducer = producer
+	if err := normalizeEvolveConfig(&generated); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := generated.ProducerDirs[producer]; !ok {
+		t.Fatalf("generated beacon lost producer defaults: %v", generated.ProducerDirs)
+	}
+}
+
+func TestNoProducerPipelineOmitsProducerMechanisms(t *testing.T) {
+	e := &evolver{cfg: EvolveConfig{Module: "loader_windows", Platform: platformWindows}}
+	if e.hasProducerPipeline() {
+		t.Fatal("empty config reported a producer pipeline")
+	}
+	if strings.Contains(mechanismPromptListFor(platformWindows, false), "producer") {
+		t.Fatalf("prompt list offered producer: %s", mechanismPromptListFor(platformWindows, false))
+	}
+	if strings.Contains(mechanismCatalogBriefForPipeline(platformWindows, false), "producer") {
+		t.Fatalf("catalog offered producer: %s", mechanismCatalogBriefForPipeline(platformWindows, false))
+	}
+	planner := plannerSystemPromptFor([]string{"dynamic"}, false)
+	if !strings.Contains(planner, "no shellcode producer") {
+		t.Fatalf("planner prompt did not state the missing producer stage")
+	}
+	editor := editorSystemPromptFor([]string{"dynamic"}, false)
+	if strings.Contains(editor, "Producer contract") {
+		t.Fatalf("editor prompt kept the producer contract")
 	}
 }
 

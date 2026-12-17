@@ -122,39 +122,65 @@ func ValidatePEWithPolicy(path string, policy PEValidationPolicy) (PEValidation,
 
 func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 	v := PEValidation{Path: path}
-	info, err := os.Stat(path)
+	f, data, err := peValidateLoad(path)
 	if err != nil {
-		return v, fmt.Errorf("stat PE: %w", err)
-	}
-	if info.Size() > maxSignatureArtifact {
-		return v, fmt.Errorf("PE file is %d bytes; limit is %d", info.Size(), int64(maxSignatureArtifact))
-	}
-	f, err := pe.Open(path)
-	if err != nil {
-		return v, fmt.Errorf("parse PE: %w", err)
+		return v, err
 	}
 	defer f.Close()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return v, fmt.Errorf("read PE: %w", err)
-	}
 	opt, err := readPEOptional(f)
 	if err != nil {
 		v.add("pe/header", "critical", err.Error(), true)
 		return v, nil
 	}
-	if f.FileHeader.TimeDateStamp == 0 || f.FileHeader.TimeDateStamp < 86400 {
+	peValidateTimestamp(f.FileHeader.TimeDateStamp, policy, &v)
+	if !peValidateHeaderFields(opt, len(data), &v) {
+		return v, nil
+	}
+	peValidateSections(f, len(data), opt, &v)
+	peValidateEntryPoint(f, opt, &v)
+	peValidateChecksum(data, opt, policy, &v)
+	peValidateResources(data, f, opt, policy, &v)
+	peValidateSubsystem(opt, policy, &v)
+	peValidateEncodedLayout(data, policy, &v)
+	return v, nil
+}
+
+func peValidateLoad(path string) (*pe.File, []byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat PE: %w", err)
+	}
+	if info.Size() > maxSignatureArtifact {
+		return nil, nil, fmt.Errorf("PE file is %d bytes; limit is %d", info.Size(), int64(maxSignatureArtifact))
+	}
+	f, err := pe.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse PE: %w", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		f.Close()
+		return nil, nil, fmt.Errorf("read PE: %w", err)
+	}
+	return f, data, nil
+}
+
+func peValidateTimestamp(stamp uint32, policy PEValidationPolicy, v *PEValidation) {
+	if stamp == 0 || stamp < 86400 {
 		severity, fatal := "low", false
-		detail := fmt.Sprintf("COFF TimeDateStamp is %d (zero/1970 is a packer tell)", f.FileHeader.TimeDateStamp)
+		detail := fmt.Sprintf("COFF TimeDateStamp is %d (zero/1970 is a packer tell)", stamp)
 		if policy.RequireTimestamp {
 			severity, fatal = "high", true
-			detail = fmt.Sprintf("COFF TimeDateStamp is %d; the module preflight requires a real build epoch", f.FileHeader.TimeDateStamp)
+			detail = fmt.Sprintf("COFF TimeDateStamp is %d; the module preflight requires a real build epoch", stamp)
 		}
 		v.add("pe/timestamp", severity, detail, fatal)
 	}
+}
+
+func peValidateHeaderFields(opt peOptional, dataLen int, v *PEValidation) bool {
 	if opt.fileAlignment == 0 || opt.sectionAlignment == 0 {
 		v.add("pe/header", "critical", "FileAlignment or SectionAlignment is zero", true)
-		return v, nil
+		return false
 	}
 	if opt.fileAlignment&(opt.fileAlignment-1) != 0 ||
 		opt.fileAlignment < 512 || opt.fileAlignment > 65536 {
@@ -164,52 +190,70 @@ func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 		opt.sectionAlignment&(opt.sectionAlignment-1) != 0 {
 		v.add("pe/header", "critical", fmt.Sprintf("invalid SectionAlignment %#x", opt.sectionAlignment), true)
 	}
-	if opt.sizeOfHeaders == 0 || uint64(opt.sizeOfHeaders) > uint64(len(data)) ||
+	if opt.sizeOfHeaders == 0 || uint64(opt.sizeOfHeaders) > uint64(dataLen) ||
 		opt.sizeOfHeaders%opt.fileAlignment != 0 {
 		v.add("pe/header", "critical", fmt.Sprintf("invalid SizeOfHeaders %#x", opt.sizeOfHeaders), true)
 	}
 	if opt.sizeOfImage == 0 || opt.sizeOfImage%opt.sectionAlignment != 0 {
 		v.add("pe/header", "critical", fmt.Sprintf("invalid SizeOfImage %#x", opt.sizeOfImage), true)
 	}
+	return true
+}
+
+func peValidateSections(f *pe.File, dataLen int, opt peOptional, v *PEValidation) {
 	if len(f.Sections) == 0 {
 		v.add("pe/sections", "critical", "PE has no sections", true)
 	}
 	var virtualRanges, rawRanges []peRange
 	for _, sec := range f.Sections {
-		name := strings.TrimRight(sec.Name, "\x00")
-		if sec.VirtualAddress%opt.sectionAlignment != 0 {
-			v.add("pe/sections", "critical",
-				fmt.Sprintf("section %s VirtualAddress %#x is not section-aligned", name, sec.VirtualAddress), true)
+		raw, hasRaw, virtual, hasVirtual := peValidateSection(sec, dataLen, opt, v)
+		if hasRaw {
+			rawRanges = append(rawRanges, raw)
 		}
-		if sec.Size > 0 {
-			if sec.Offset%opt.fileAlignment != 0 ||
-				sec.Size%opt.fileAlignment != 0 {
-				v.add("pe/sections", "critical",
-					fmt.Sprintf("section %s raw range %#x+%#x is not file-aligned", name, sec.Offset, sec.Size), true)
-			}
-			if uint64(sec.Offset)+uint64(sec.Size) > uint64(len(data)) {
-				v.add("pe/sections", "critical",
-					fmt.Sprintf("section %s raw data exceeds the file", name), true)
-			}
-			rawRanges = append(rawRanges, peRange{
-				start: uint64(sec.Offset),
-				end:   uint64(sec.Offset) + uint64(sec.Size),
-			})
-		}
-		extent := max(sec.VirtualSize, sec.Size)
-		end := uint64(sec.VirtualAddress) + uint64(extent)
-		if end > uint64(opt.sizeOfImage) {
-			v.add("pe/sections", "critical",
-				fmt.Sprintf("section %s virtual range exceeds SizeOfImage", name), true)
-		}
-		if extent > 0 {
-			virtualRanges = append(virtualRanges, peRange{
-				start: uint64(sec.VirtualAddress), end: end,
-			})
+		if hasVirtual {
+			virtualRanges = append(virtualRanges, virtual)
 		}
 	}
-	checkPERanges(virtualRanges, "virtual", &v)
-	checkPERanges(rawRanges, "raw", &v)
+	checkPERanges(virtualRanges, "virtual", v)
+	checkPERanges(rawRanges, "raw", v)
+}
+
+func peValidateSection(sec *pe.Section, dataLen int, opt peOptional, v *PEValidation) (raw peRange, hasRaw bool, virtual peRange, hasVirtual bool) {
+	name := strings.TrimRight(sec.Name, "\x00")
+	if sec.VirtualAddress%opt.sectionAlignment != 0 {
+		v.add("pe/sections", "critical",
+			fmt.Sprintf("section %s VirtualAddress %#x is not section-aligned", name, sec.VirtualAddress), true)
+	}
+	if sec.Size > 0 {
+		if sec.Offset%opt.fileAlignment != 0 ||
+			sec.Size%opt.fileAlignment != 0 {
+			v.add("pe/sections", "critical",
+				fmt.Sprintf("section %s raw range %#x+%#x is not file-aligned", name, sec.Offset, sec.Size), true)
+		}
+		if uint64(sec.Offset)+uint64(sec.Size) > uint64(dataLen) {
+			v.add("pe/sections", "critical",
+				fmt.Sprintf("section %s raw data exceeds the file", name), true)
+		}
+		raw = peRange{
+			start: uint64(sec.Offset),
+			end:   uint64(sec.Offset) + uint64(sec.Size),
+		}
+		hasRaw = true
+	}
+	extent := max(sec.VirtualSize, sec.Size)
+	end := uint64(sec.VirtualAddress) + uint64(extent)
+	if end > uint64(opt.sizeOfImage) {
+		v.add("pe/sections", "critical",
+			fmt.Sprintf("section %s virtual range exceeds SizeOfImage", name), true)
+	}
+	if extent > 0 {
+		virtual = peRange{start: uint64(sec.VirtualAddress), end: end}
+		hasVirtual = true
+	}
+	return raw, hasRaw, virtual, hasVirtual
+}
+
+func peValidateEntryPoint(f *pe.File, opt peOptional, v *PEValidation) {
 	if opt.entryPoint != 0 {
 		ok := false
 		for _, sec := range f.Sections {
@@ -227,6 +271,9 @@ func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 	} else if !opt.dll {
 		v.add("pe/entrypoint", "low", "AddressOfEntryPoint is zero in a non-DLL image", false)
 	}
+}
+
+func peValidateChecksum(data []byte, opt peOptional, policy PEValidationPolicy, v *PEValidation) {
 	if sum, err := peChecksum(data); err != nil {
 		v.add("pe/checksum", "critical", err.Error(), true)
 	} else if opt.checksum == 0 {
@@ -241,12 +288,18 @@ func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 		v.add("pe/checksum", "critical",
 			fmt.Sprintf("PE checksum mismatch: stored %#x, computed %#x", opt.checksum, sum), true)
 	}
+}
+
+func peValidateResources(data []byte, f *pe.File, opt peOptional, policy PEValidationPolicy, v *PEValidation) {
 	if len(opt.dataDirs) > 2 && opt.dataDirs[2].VirtualAddress != 0 && opt.dataDirs[2].Size != 0 {
-		validatePEResources(data, f.Sections, opt, opt.dataDirs[2], policy, &v)
+		validatePEResources(data, f.Sections, opt, opt.dataDirs[2], policy, v)
 	} else if policy.RequireResources {
 		v.add("pe/resource", "critical",
 			"no resource directory; the module preflight requires an application resource tree", true)
 	}
+}
+
+func peValidateSubsystem(opt peOptional, policy PEValidationPolicy, v *PEValidation) {
 	if policy.SubsystemRaw != "" && policy.Subsystem == 0 {
 		v.add("pe/subsystem", "critical",
 			fmt.Sprintf("preflight.pe.subsystem %q is not a known subsystem", policy.SubsystemRaw), true)
@@ -256,13 +309,15 @@ func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 			fmt.Sprintf("PE subsystem is %d (%s); the module preflight requires %d (%s)",
 				opt.subsystem, peSubsystemName(opt.subsystem), policy.Subsystem, peSubsystemName(policy.Subsystem)), true)
 	}
+}
+
+func peValidateEncodedLayout(data []byte, policy PEValidationPolicy, v *PEValidation) {
 	if policy.MaxBase64Run > 0 {
 		if start, length := unwrappedBase64Run(data); length > policy.MaxBase64Run {
 			v.add("pe/encoded-layout", "medium",
 				fmt.Sprintf("base64 run of %d bytes without line breaks at %#x; break the encoded text into lines or interleave zero bytes", length, start), false)
 		}
 	}
-	return v, nil
 }
 
 func (v *PEValidation) add(code, severity, detail string, fatal bool) {

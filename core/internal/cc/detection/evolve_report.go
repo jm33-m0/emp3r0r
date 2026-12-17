@@ -37,84 +37,22 @@ func RenderLoopSummary(answer map[string]any, cycles []Cycle, edits []EditRecord
 	if summary == "" {
 		summary = "The agent did not return a final summary."
 	}
+	finalIndex := -1
 	if len(cycles) > 0 {
-		finalIndex := reportFinalIndex(cycles, answer)
-		if changes := cycleArtifactChanges(cycles[finalIndex]); len(changes) > 0 {
-			fmt.Fprintf(&b, "**Verified artifact changes:** %s\n\n", inlineCodeList(changes))
-		} else if mechanism := answerString(answer, "mechanism"); mechanism != "" {
-			fmt.Fprintf(&b, "**Model-reported mechanism (unverified):** `%s`\n\n", sanitizeLine(mechanism))
-		}
+		finalIndex = reportFinalIndex(cycles, answer)
+		renderLoopSummaryArtifactChanges(&b, answer, cycles, finalIndex)
 	}
 	fmt.Fprintf(&b, "**Outcome (model-reported):** %s\n\n", clipProse(summary, 700))
 	if len(cycles) > 0 {
-		renderNarrativeCaveats(&b, answer, cycles, reportFinalIndex(cycles, answer))
-	}
-	if len(cycles) > 0 {
-		finalIndex := reportFinalIndex(cycles, answer)
+		renderNarrativeCaveats(&b, answer, cycles, finalIndex)
 		first, last := cycles[0], cycles[finalIndex]
-		firstCounts, lastCounts := cycleFindingCounts(&first), cycleFindingCounts(&last)
 		verdictLabel := "Defender verdicts"
 		if reportPlatform(cycles) == platformLinux {
 			verdictLabel = "Falco verdicts"
 		}
-		executing := 0
-		for i := range cycles {
-			if cycles[i].Execution == executionVerified {
-				executing++
-			}
-		}
-		fmt.Fprintf(&b, "| Metric | Baseline | Final | Change |\n")
-		fmt.Fprintf(&b, "| --- | ---: | ---: | ---: |\n")
-		fmt.Fprintf(&b, "| High findings | %d | %d | %s |\n", firstCounts.High, lastCounts.High, signedChange(lastCounts.High-firstCounts.High))
-		fmt.Fprintf(&b, "| Detection high | %d | %d | %s |\n", firstCounts.DetectionHigh, lastCounts.DetectionHigh, signedChange(lastCounts.DetectionHigh-firstCounts.DetectionHigh))
-		fmt.Fprintf(&b, "| Hygiene high | %d | %d | %s |\n", firstCounts.HygieneHigh, lastCounts.HygieneHigh, signedChange(lastCounts.HygieneHigh-firstCounts.HygieneHigh))
-		fmt.Fprintf(&b, "| Detection medium | %d | %d | %s |\n", firstCounts.DetectionMedium, lastCounts.DetectionMedium, signedChange(lastCounts.DetectionMedium-firstCounts.DetectionMedium))
-		fmt.Fprintf(&b, "| Hygiene medium | %d | %d | %s |\n", firstCounts.HygieneMedium, lastCounts.HygieneMedium, signedChange(lastCounts.HygieneMedium-firstCounts.HygieneMedium))
-		fmt.Fprintf(&b, "| Static findings | %d | %d | %s |\n", firstCounts.Static, lastCounts.Static, signedChange(lastCounts.Static-firstCounts.Static))
-		fmt.Fprintf(&b, "| Total findings | %d | %d | %s |\n", firstCounts.Total, lastCounts.Total, signedChange(lastCounts.Total-firstCounts.Total))
-		fmt.Fprintf(&b, "| %s | %d | %d | %s |\n\n", verdictLabel, firstCounts.Verdicts, lastCounts.Verdicts, signedChange(lastCounts.Verdicts-firstCounts.Verdicts))
-		var finalSummary cycleSummary
-		_ = json.Unmarshal([]byte(last.Summary), &finalSummary)
-		fmt.Fprintf(&b, "| Run | Value |\n| --- | --- |\n")
-		fmt.Fprintf(&b, "| Cycles | %d |\n", len(cycles))
-		fmt.Fprintf(&b, "| Verified | %d/%d |\n", executing, len(cycles))
-		if len(finalSummary.Hygiene) > 0 {
-			fmt.Fprintf(&b, "| Static hygiene | %d open |\n", len(finalSummary.Hygiene))
-		}
-		if len(finalSummary.CoverageMissing) > 0 {
-			fmt.Fprintf(&b, "| Coverage | incomplete (%d missing analyzer(s)) |\n", len(finalSummary.CoverageMissing))
-		}
-		if usage, ok := tokenUsageFromAnswer(answer); ok {
-			fmt.Fprintf(&b, "| Tokens | %s in / %s out |\n", formatTokenCount(usage.Input), formatTokenCount(usage.Output))
-			fmt.Fprintf(&b, "| Estimated cost | %s |\n", costLabel(usage))
-		}
-		if last.Execution == executionOffline {
-			fmt.Fprintf(&b, "\n> The final cycle did not execute; its finding counts are not comparable with an executing cycle.\n")
-		}
-		if last.Execution == executionBlocked {
-			fmt.Fprintf(&b, "\n> The final cycle was blocked by the EDR before the agent checked in; its findings are a detection result, not an execution failure.\n")
-		}
-		if removed, added := deliveredDiff(cycleDelivered(first), cycleDelivered(last)); len(removed) > 0 || len(added) > 0 {
-			fmt.Fprintf(&b, "\n> **Counts are not comparable:** cycle 1 delivered `%s`; cycle %d delivered `%s`",
-				strings.Join(cycleDelivered(first), ", "), last.Iteration, strings.Join(cycleDelivered(last), ", "))
-			if len(removed) > 0 {
-				fmt.Fprintf(&b, " (removed `%s`)", strings.Join(removed, ", "))
-			}
-			if len(added) > 0 {
-				fmt.Fprintf(&b, " (added `%s`)", strings.Join(added, ", "))
-			}
-			fmt.Fprintf(&b, ". Telemetry findings that vanished with a removed source were not observed, not evaded.\n")
-		}
-		if note := reportLastCycleNote(cycles, finalIndex); note != "" {
-			fmt.Fprintf(&b, "\n> %s\n", note)
-		}
-		if baselineIndex := reportBaselineIndex(cycles, answer); baselineIndex >= 0 && baselineIndex != finalIndex {
-			baseline := cycles[baselineIndex]
-			baselineCounts := cycleFindingCounts(&baseline)
-			fmt.Fprintf(&b, "\n> The host's finding baseline is cycle %d (`%s`, verdicts=%d, high=%d, medium=%d, total=%d); the final counts above are the last verified payload, which did not replace it.\n",
-				baseline.Iteration, shortPayloadKey(baseline.PayloadKey), baseline.Verdicts,
-				baselineCounts.High, baselineCounts.Medium, baselineCounts.Total)
-		}
+		renderLoopSummaryDeltaTable(&b, first, last, verdictLabel)
+		renderLoopSummaryRunRows(&b, answer, cycles, last, executingCycleCount(cycles))
+		renderLoopSummaryComparabilityNotes(&b, answer, cycles, finalIndex, first, last)
 	} else if usage, ok := tokenUsageFromAnswer(answer); ok {
 		fmt.Fprintf(&b, "| Run | Value |\n| --- | --- |\n")
 		fmt.Fprintf(&b, "| Tokens | %s in / %s out |\n", formatTokenCount(usage.Input), formatTokenCount(usage.Output))
@@ -122,47 +60,12 @@ func RenderLoopSummary(answer map[string]any, cycles []Cycle, edits []EditRecord
 	}
 
 	if len(cycles) > 0 {
-		renderFindingSources(&b, cycles, reportFinalIndex(cycles, answer), true)
+		renderFindingSources(&b, cycles, finalIndex, true)
 	}
-
-	fmt.Fprintf(&b, "\n## Finding-to-change map\n\n")
-	changes, newFinal := reportFindingChanges(cycles, reportFinalIndex(cycles, answer), edits)
-	if len(changes) == 0 {
-		if len(newFinal) > 0 {
-			fmt.Fprintf(&b, "- The baseline did not report a top finding; the final cycle introduced: %s\n",
-				clipUTF8(strings.Join(limitStrings(newFinal, 4), "; "), 300))
-		} else {
-			fmt.Fprintf(&b, "- The baseline did not report a top finding, so no finding mapping was possible.\n")
-		}
-		for i, edit := range edits {
-			if i >= 4 {
-				break
-			}
-			fmt.Fprintf(&b, "- Applied edit: `%s`: %s\n", sanitizeLine(editPath(edit)), clipProse(sanitizeLine(edit.Reason), 160))
-		}
-	} else {
-		for i, change := range changes {
-			if i >= 4 {
-				fmt.Fprintf(&b, "- and %d more\n", len(changes)-i)
-				break
-			}
-			fmt.Fprintf(&b, "- %s: %s; %s\n", clipProse(change.Finding, 180), change.Final, clipProse(change.Change, 240))
-		}
-	}
+	renderLoopSummaryFindingMap(&b, cycles, finalIndex, edits)
 
 	renderGitHistory(&b, answer)
-
-	residual := answerStrings(answer, "residual")
-	if len(residual) > 0 {
-		fmt.Fprintf(&b, "\n## Residuals\n\n")
-		for i, item := range residual {
-			if i >= 5 {
-				fmt.Fprintf(&b, "- and %d more\n", len(residual)-i)
-				break
-			}
-			fmt.Fprintf(&b, "- %s\n", clipProse(item, 180))
-		}
-	}
+	renderLoopSummaryResiduals(&b, answer)
 	return b.String()
 }
 
@@ -187,20 +90,7 @@ func RenderLoopReport(answer map[string]any, cycles []Cycle, edits []EditRecord)
 	fmt.Fprintf(&b, "## Outcome (model-reported)\n\n%s\n\n", summary)
 	renderNarrativeCaveats(&b, answer, cycles, finalIndex)
 
-	var before, after []string
-	if len(cycles) > 0 && finalIndex >= 0 {
-		before = cycleVerdictNames(cycles[0])
-		after = cycleVerdictNames(cycles[finalIndex])
-	}
-	verdictLabel := "Real Defender verdicts"
-	if reportPlatform(cycles) == platformLinux {
-		verdictLabel = "High-confidence Falco alerts"
-	}
-	if len(cycles) > 0 {
-		fmt.Fprintf(&b, "| %s | Value |\n| --- | --- |\n", verdictLabel)
-		fmt.Fprintf(&b, "| Before | %s |\n", verdictCell(before))
-		fmt.Fprintf(&b, "| After | %s |\n\n", verdictCell(after))
-	}
+	before, after, verdictLabel := writeLoopReportVerdictTable(&b, cycles, finalIndex)
 	if parseErr := answerString(answer, "parse_error"); parseErr != "" {
 		fmt.Fprintf(&b, "> The agent's final text was not the requested JSON object: %s\n\n", parseErr)
 	}
@@ -208,170 +98,18 @@ func RenderLoopReport(answer map[string]any, cycles []Cycle, edits []EditRecord)
 	renderFindingObjective(&b, cycles, finalIndex)
 	renderFindingSources(&b, cycles, finalIndex, false)
 	renderFindingChangeMap(&b, cycles, finalIndex, edits)
-
-	fmt.Fprintf(&b, "## Findings status\n\n")
-	achieved := false
-	if len(before) > 0 && len(after) == 0 {
-		fmt.Fprintf(&b, "- Removed all recorded %s (%s).\n", strings.ToLower(verdictLabel), strings.Join(before, ", "))
-		achieved = true
-	}
-	changes, _ := reportFindingChanges(cycles, finalIndex, edits)
-	for _, change := range changes {
-		switch change.Final {
-		case "not in final top findings":
-			fmt.Fprintf(&b, "- %s: not in the final top findings. %s\n", clipUTF8(change.Finding, 220), clipUTF8(change.Change, 320))
-			achieved = true
-		case "still present":
-			fmt.Fprintf(&b, "- %s remained in the final top findings; it was not counted as removed.\n", clipUTF8(change.Finding, 220))
-			achieved = true
-		}
-	}
-	if finalIndex >= 0 {
-		last := cycles[finalIndex]
-		counts := cycleFindingCounts(&last)
-		fmt.Fprintf(&b, "- Final payload: `%s` (high=%d, medium=%d, static=%d, total=%d, verdicts=%d, execution=%s).\n",
-			shortPayloadKey(last.PayloadKey), counts.High, counts.Medium, counts.Static, counts.Total, last.Verdicts, headerOrNone(last.Execution))
-		if last.Execution == executionOffline {
-			fmt.Fprintf(&b, "- Final payload did not execute; its finding counts are not comparable with an executing cycle.\n")
-		}
-		if last.Execution == executionBlocked {
-			fmt.Fprintf(&b, "- Final payload was blocked by the EDR before check-in; its findings are a detection result, not an execution failure.\n")
-		}
-		if counts.Static == 0 && last.Execution == executionVerified {
-			fmt.Fprintf(&b, "- No static YARA/CheckPlz/Stringnalyzer signature finding was recorded in the final cycle.\n")
-		}
-		var finalSummary cycleSummary
-		if json.Unmarshal([]byte(last.Summary), &finalSummary) == nil {
-			if len(finalSummary.Hygiene) > 0 {
-				fmt.Fprintf(&b, "- Static hygiene backlog: %d item(s) remain; see the Static hygiene table.\n", len(finalSummary.Hygiene))
-			}
-			if len(finalSummary.CoverageMissing) > 0 {
-				fmt.Fprintf(&b, "- Final payload coverage is incomplete: %s. Its finding counts are not a clean result.\n",
-					clipUTF8(sanitizeLine(strings.Join(finalSummary.CoverageMissing, "; ")), 500))
-			}
-		}
-		if baselineIndex := reportBaselineIndex(cycles, answer); baselineIndex >= 0 && baselineIndex != finalIndex {
-			baseline := cycles[baselineIndex]
-			baselineCounts := cycleFindingCounts(&baseline)
-			fmt.Fprintf(&b, "- Finding baseline: cycle %d `%s` (verdicts=%d, high=%d, medium=%d, total=%d); the final payload above did not replace it.\n",
-				baseline.Iteration, shortPayloadKey(baseline.PayloadKey), baseline.Verdicts,
-				baselineCounts.High, baselineCounts.Medium, baselineCounts.Total)
-		}
-		if note := reportLastCycleNote(cycles, finalIndex); note != "" {
-			fmt.Fprintf(&b, "- %s\n", note)
-		}
-		achieved = true
-	}
-	if !achieved {
-		fmt.Fprintf(&b, "- No source change was completed in this run.\n")
-	}
-	b.WriteString("\n")
+	writeLoopReportFindingsStatus(&b, answer, cycles, finalIndex, edits, before, after, verdictLabel)
 
 	renderGitHistory(&b, answer)
-
 	renderModelUsage(&b, answer)
-
-	fmt.Fprintf(&b, "## Cycles\n\n")
-	if len(cycles) == 0 {
-		fmt.Fprintf(&b, "No cycle completed.\n\n")
-	} else {
-		fmt.Fprintf(&b, "| # | Payload | High | Medium | Static | Total | Verdicts | Execution | Trace |\n")
-		fmt.Fprintf(&b, "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |\n")
-		for _, cycle := range cycles {
-			counts := cycleFindingCounts(&cycle)
-			fmt.Fprintf(&b, "| %d | `%s` | %d | %d | %d | %d | %d | %s | %d |\n",
-				cycle.Iteration, shortPayloadKey(cycle.PayloadKey),
-				counts.High, counts.Medium, counts.Static, counts.Total, cycle.Verdicts,
-				headerOrNone(cycle.Execution), cycle.TraceID)
-		}
-		b.WriteString("\n")
-	}
-
-	if len(cycles) > 0 {
-		var optionRows []string
-		for _, cycle := range cycles {
-			var summary cycleSummary
-			if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-				continue
-			}
-			if len(summary.BuildOptions) == 0 && len(summary.ProducerOptions) == 0 {
-				continue
-			}
-			row := fmt.Sprintf("- Cycle %d: build options `%s`", cycle.Iteration, sanitizeLine(formatBuildOptions(summary.BuildOptions)))
-			if summary.Producer != "" {
-				row += fmt.Sprintf("; producer `%s` options `%s`", sanitizeLine(summary.Producer), sanitizeLine(formatBuildOptions(summary.ProducerOptions)))
-			}
-			optionRows = append(optionRows, row)
-		}
-		if len(optionRows) > 0 {
-			fmt.Fprintf(&b, "## Build options\n\n")
-			for _, row := range optionRows {
-				fmt.Fprintf(&b, "%s\n", row)
-			}
-			b.WriteString("\n")
-		}
-	}
-
+	writeLoopReportCycleTable(&b, cycles)
+	writeLoopReportBuildOptions(&b, cycles)
 	renderHygieneBacklog(&b, cycles, finalIndex)
-
-	if len(cycles) > 0 {
-		if stats := telemetryStatsFromSummary(cycles[finalIndex].Summary); stats != nil {
-			fmt.Fprintf(&b, "## Telemetry coverage\n\n")
-			fmt.Fprintf(&b, "| Events | Payload events | Signal events | Findings |\n")
-			fmt.Fprintf(&b, "| ---: | ---: | ---: | ---: |\n")
-			fmt.Fprintf(&b, "| %d | %d | %d | %d |\n\n",
-				stats.Events, stats.PayloadEvents, stats.SignalEvents, stats.Findings)
-			fmt.Fprintf(&b, "| Source | Status |\n| --- | --- |\n")
-			delivered := map[string]bool{}
-			for _, name := range stats.Coverage.Delivered {
-				name = sanitizeLine(name)
-				delivered[name] = true
-				fmt.Fprintf(&b, "| `%s` | delivered |\n", name)
-			}
-			for _, name := range stats.Coverage.Missing {
-				fmt.Fprintf(&b, "| `%s` | **missing** |\n", sanitizeLine(name))
-			}
-			if len(delivered) == 0 && len(stats.Coverage.Missing) == 0 {
-				fmt.Fprintf(&b, "| none | no RedEdr source produced events |\n")
-			}
-			b.WriteString("\n")
-		}
-	}
-
-	if len(edits) > 0 {
-		fmt.Fprintf(&b, "## Source edits\n\n")
-		for _, edit := range edits {
-			fmt.Fprintf(&b, "### `%s`\n\n%s\n\n", sanitizeLine(editPath(edit)), sanitizeMultiline(edit.Reason))
-		}
-	}
-
+	writeLoopReportTelemetryCoverage(&b, cycles, finalIndex)
+	writeLoopReportSourceEdits(&b, edits)
 	renderGitHistory(&b, answer)
-
-	residual := answerStrings(answer, "residual")
-	if len(residual) > 0 {
-		fmt.Fprintf(&b, "## Residual findings\n\n")
-		for _, item := range residual {
-			fmt.Fprintf(&b, "- %s\n", item)
-		}
-		b.WriteString("\n")
-	}
-
-	fmt.Fprintf(&b, "## Final payload views\n\n")
-	seen := map[string]bool{}
-	for _, cycle := range cycles {
-		table := cycle.PayloadTable
-		if table == "" {
-			table = payloadTableFromSummary(cycle.Summary)
-		}
-		if table == "" || seen[table] {
-			continue
-		}
-		seen[table] = true
-		fmt.Fprintf(&b, "- `%s` (iteration %d)\n", table, cycle.Iteration)
-	}
-	if len(seen) == 0 {
-		fmt.Fprintf(&b, "No payload view was recorded.\n")
-	}
+	writeLoopReportResiduals(&b, answer)
+	writeLoopReportFinalPayloadViews(&b, cycles)
 	return b.String()
 }
 

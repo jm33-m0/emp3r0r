@@ -13,7 +13,6 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
 
@@ -435,173 +434,17 @@ func clipOptionText(text string, limit int) string {
 // next round's candidate builds; it is not a trait, so a round cannot compose
 // or score it, and the round restores the previous options when it ends.
 func (e *evolver) buildOptionsTool() tool.CoreTool {
-	description := "List or change build options for the next build. Options are the parameters declared in the module's config.json; " +
-		"unknown names, invalid choices, and host-filled values are rejected. Module options change the host container, " +
-		"injection path, sacrificial process, or call-stack spoofing; producer options change the wrapper, for example Crystal Palace " +
-		"link options. Call with no options to list effective values and choices. `reset` removes an override so the module's own " +
-		"default applies. Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
-	moduleDescription := "Writable source root: the payload module (default), donut, or crystal_pack."
-	if e.platform() == platformLinux {
-		description = "List or change stager_linux build options. The module's config.json declares transport, unpacker, sleep mask, " +
-			"dynload mode, hash style, ECH, and supervision. format and agent-pic are host-owned: PenguinBox executes an ELF and the host " +
-			"embeds the generated C agent PIC. Call with no options to list effective values and choices; `reset` restores one default. " +
-			"Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
-		moduleDescription = "Writable source root: the payload module (default) or malasada."
-	}
+	description, moduleDescription := e.buildOptionsToolDescriptions()
 	return tool.Build(tool.Spec{
 		Name:        toolBuildOptions,
 		Description: description,
 		Prompt:      "List or change build options.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"module": map[string]any{
-					"type":        "string",
-					"description": moduleDescription,
-				},
-				"options": map[string]any{
-					"type":                 "object",
-					"description":          "Build options to set for the next build; values are strings.",
-					"additionalProperties": map[string]any{"type": "string"},
-				},
-				"reset": map[string]any{
-					"type":        "array",
-					"description": "Option names to remove so the module's own default applies.",
-					"items":       map[string]any{"type": "string"},
-				},
-			},
-		},
+		Schema:      buildOptionsToolSchema(moduleDescription),
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
 		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module  string            `json:"module"`
-				Options map[string]string `json:"options"`
-				Reset   []string          `json:"reset"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			moduleName := strings.ToLower(strings.TrimSpace(args.Module))
-			if moduleName == "" {
-				moduleName = e.cfg.Module
-			}
-			root, err := e.root(moduleName)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			declared, err := moduleOptions(root.Dir, moduleName)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			isProducer := !strings.EqualFold(moduleName, e.cfg.Module)
-			current := e.buildOptionsSnapshot()
-			origin := "override"
-			if isProducer {
-				current = e.producerOptionsSnapshot(moduleName)
-			}
-
-			changed := false
-			for name, value := range args.Options {
-				name = strings.ToLower(strings.TrimSpace(name))
-				opt, ok := declared[name]
-				if !ok || opt == nil {
-					return tool.Errorf(fmt.Sprintf("%s has no build option %q; available: %s",
-						moduleName, name, producerOptionNames(declared))), nil
-				}
-				if opt.Internal {
-					return tool.Errorf(fmt.Sprintf("%s option %q is filled in by the C2", moduleName, name)), nil
-				}
-				if e.hostOwnedBuildOption(moduleName, declared, name) {
-					return tool.Errorf(fmt.Sprintf("%s option %q is filled in by the host", moduleName, name)), nil
-				}
-				value = strings.TrimSpace(value)
-				if err := modconfig.ValidateOption(opt, value); err != nil {
-					return tool.Errorf(fmt.Sprintf("%s option %q: %v", moduleName, name, err)), nil
-				}
-				if value == "" {
-					if isProducer {
-						e.producerOpts.Delete(producerOptionKey(moduleName, name))
-					} else {
-						e.buildOpts.Delete(name)
-					}
-					delete(current, name)
-				} else {
-					if isProducer {
-						e.producerOpts.Store(producerOptionKey(moduleName, name), value)
-					} else {
-						e.buildOpts.Store(name, value)
-					}
-					current[name] = value
-				}
-				changed = true
-			}
-			for _, name := range args.Reset {
-				name = strings.ToLower(strings.TrimSpace(name))
-				if _, ok := declared[name]; !ok {
-					return tool.Errorf(fmt.Sprintf("%s has no build option %q; available: %s",
-						moduleName, name, producerOptionNames(declared))), nil
-				}
-				if isProducer {
-					e.producerOpts.Delete(producerOptionKey(moduleName, name))
-				} else {
-					e.buildOpts.Delete(name)
-				}
-				delete(current, name)
-				changed = true
-			}
-
-			views := make([]optionView, 0, len(declared))
-			hostManaged := make([]string, 0, 3)
-			names := make([]string, 0, len(declared))
-			for name := range declared {
-				names = append(names, name)
-			}
-			slices.Sort(names)
-			for _, name := range names {
-				opt := declared[name]
-				if opt == nil || opt.Internal {
-					continue
-				}
-				view := optionView{
-					Name:        name,
-					Default:     clipOptionText(opt.Val, 300),
-					Choices:     opt.Vals,
-					Description: clipOptionText(opt.Desc, 300),
-					Origin:      origin,
-				}
-				if value, ok := current[name]; ok {
-					view.Value = clipOptionText(value, 300)
-				} else {
-					view.Value = view.Default
-					view.Origin = "module-default"
-				}
-				if e.hostOwnedBuildOption(moduleName, declared, name) {
-					view.HostManaged = true
-					view.Origin = "host"
-					hostManaged = append(hostManaged, name)
-				}
-				views = append(views, view)
-			}
-
-			message := "these are the build options the next round's candidates use"
-			if changed {
-				e.logClass(logging.ClassEdit, "build options %s: %s", moduleName, formatBuildOptions(current))
-				message = "build options applied; the next round's candidates use them, and the round restores the previous values when it ends"
-			}
-			out := map[string]any{
-				"module":       moduleName,
-				"options":      current,
-				"available":    views,
-				"host_managed": hostManaged,
-				"message":      message,
-			}
-			data, _ := json.Marshal(out)
-			return tool.Text(string(data)), nil
+			return e.runBuildOptionsTool(raw)
 		},
 	})
 }

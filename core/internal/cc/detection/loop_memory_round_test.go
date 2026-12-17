@@ -1,6 +1,8 @@
 package detection
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -147,6 +149,103 @@ func TestTraitMemorySkipsUnmeasuredAndKeepsExampleEdits(t *testing.T) {
 	}
 }
 
+func TestLoopMemoryRecordsCombinationAsFirstClassEntry(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-combination-memory"
+	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
+	defer db.Close()
+	e := &evolver{
+		db:   db,
+		cfg:  EvolveConfig{LoopID: loopID},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	for _, trait := range []Trait{
+		{LoopID: loopID, Name: "alpha", Kind: TraitKindSourcePatch, Module: "loader_windows", Files: []string{"a.c"}, Status: TraitStatusCommitted, Round: 1},
+		{LoopID: loopID, Name: "beta", Kind: TraitKindSourcePatch, Module: "loader_windows", Files: []string{"b.c"}, Status: TraitStatusCommitted, Round: 1},
+	} {
+		if _, err := db.SaveTrait(ctx, trait); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"a.c", "b.c"} {
+		if err := db.SaveEdit(ctx, EditRecord{
+			LoopID: loopID, Iteration: 1, Module: "loader_windows", File: file,
+			Old: "old", New: "new", Kind: EditKindModel,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &TelemetryCoverage{Delivered: []string{"etw_ti", "elastic"}}
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 1, Mechanism: "pe-image",
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"beta", "alpha"}, State: CandidateStateEvaluated},
+			Verdict:   CandidateVerdictAccepted, Summary: replicateSummary{Median: 0.6, N: 2},
+			Execution: executionBlocked, Coverage: blocked, TracePK: 17, Verified: true,
+		}},
+	})
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 2, Mechanism: "pe-image",
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{LoopID: loopID, Round: 2, TraitNames: []string{"alpha", "beta"}, State: CandidateStateEvaluated},
+			Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.9, N: 1},
+			Execution: executionBlocked,
+		}},
+	})
+	combinations, err := e.memoryCombinationSearch(ctx, "elastic/malware-prevention-alert", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(combinations) != 1 {
+		t.Fatalf("combinations = %+v, want one entry", combinations)
+	}
+	got := combinations[0]
+	if got.Mechanism != "pe-image" || len(got.Traits) != 2 || got.Traits[0] != "alpha" || got.Traits[1] != "beta" {
+		t.Fatalf("combination = %+v, want pe-image with [alpha beta]", got)
+	}
+	if got.Wins != 1 || got.Losses != 1 || got.Samples != 2 {
+		t.Fatalf("combination outcome = wins %d losses %d samples %d, want 1/1/2", got.Wins, got.Losses, got.Samples)
+	}
+	if got.BestMLScore <= 0 || got.BestMLScore > 0.6001 {
+		t.Fatalf("combination best score = %v, want 0.6", got.BestMLScore)
+	}
+	if len(got.Examples) != 2 {
+		t.Fatalf("combination examples = %+v, want both trait edits", got.Examples)
+	}
+	var linkedTechniques, linkedFindings, linkedEdits, evidence int
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_memory_combination_techniques`).Scan(&linkedTechniques); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_memory_combination_findings`).Scan(&linkedFindings); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_memory_combination_edits`).Scan(&linkedEdits); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_memory_combination_evidence`).Scan(&evidence); err != nil {
+		t.Fatal(err)
+	}
+	if linkedTechniques != 2 || linkedFindings != 1 || linkedEdits != 2 || evidence != 2 {
+		t.Fatalf("links = techniques %d findings %d edits %d evidence %d, want 2/1/2/2",
+			linkedTechniques, linkedFindings, linkedEdits, evidence)
+	}
+	result, err := e.loopMemoryTool().Call(ctx, json.RawMessage(`{"rule":"elastic/malware-prevention-alert"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := result.Flatten()
+	if !strings.Contains(text, `"combinations"`) || !strings.Contains(text, `"alpha"`) || !strings.Contains(text, `"beta"`) {
+		t.Fatalf("LoopMemory output does not return the combination: %s", text)
+	}
+}
+
 func countTraitMemory(t *testing.T, db *TelemetryDB, name string) int {
 	t.Helper()
 	var count int
@@ -156,4 +255,213 @@ func countTraitMemory(t *testing.T, db *TelemetryDB, name string) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+func TestLoopMemorySynergisticPairReturnsCombinationExamples(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-synergistic-pair"
+	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
+	defer db.Close()
+	e := &evolver{
+		db:   db,
+		cfg:  EvolveConfig{LoopID: loopID},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	for _, trait := range []Trait{
+		{LoopID: loopID, Name: "alpha", Kind: TraitKindSourcePatch, Module: "loader_windows", Files: []string{"a.c"}, Status: TraitStatusCommitted, Round: 1},
+		{LoopID: loopID, Name: "beta", Kind: TraitKindSourcePatch, Module: "loader_windows", Files: []string{"b.c"}, Status: TraitStatusCommitted, Round: 1},
+	} {
+		if _, err := db.SaveTrait(ctx, trait); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"a.c", "b.c"} {
+		if err := db.SaveEdit(ctx, EditRecord{
+			LoopID: loopID, Iteration: 1, Module: "loader_windows", File: file,
+			Old: "old_" + file, New: "new_" + file, Reason: "edit " + file, Kind: EditKindModel,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Singles fail before the synergistic pair succeeds in the same round.
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 1, Mechanism: "pe-image",
+		Candidates: []CandidateResult{
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"alpha"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.95, N: 1},
+				Execution: executionBlocked,
+			},
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"beta"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.95, N: 1},
+				Execution: executionBlocked,
+			},
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"alpha", "beta"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictAccepted, Summary: replicateSummary{Median: 0.40, N: 2},
+				Execution: executionVerified, Verified: true,
+			},
+		},
+	})
+	var techEdits int
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_memory_edits`).Scan(&techEdits); err != nil {
+		t.Fatal(err)
+	}
+	if techEdits != 0 {
+		t.Fatalf("loop_memory_edits = %d, want 0 because singles were rejected", techEdits)
+	}
+	combinations, err := e.memoryCombinationSearch(ctx, "elastic/malware-prevention-alert", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(combinations) != 1 {
+		t.Fatalf("combinations = %+v, want 1", combinations)
+	}
+	if len(combinations[0].Examples) != 2 {
+		t.Fatalf("synergistic combination examples = %+v, want 2 from loop_memory_combination_edits", combinations[0].Examples)
+	}
+}
+
+func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-combo-query-order"
+	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
+	defer db.Close()
+	e := &evolver{
+		db:   db,
+		cfg:  EvolveConfig{LoopID: loopID},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	for _, name := range []string{"a", "b", "c", "d", "synergy_x", "synergy_y"} {
+		if _, err := db.SaveTrait(ctx, Trait{
+			LoopID: loopID, Name: name, Kind: TraitKindSourcePatch, Module: "loader_windows",
+			Files: []string{name + ".c"}, Status: TraitStatusCommitted, Round: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Tie on wins (1) and best_ml_score (0.50), different avg_score (0.55 vs 0.85).
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high pe/entropy high entropy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Record combo [a, b] with scores 0.50 (win) and 0.60 (loss) -> avg 0.55, best 0.50.
+	// Record combo [c, d] with scores 0.50 (win) and 1.20 (loss) -> avg 0.85, best 0.50.
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 1, Mechanism: "pe-image",
+		Candidates: []CandidateResult{
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"a", "b"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictAccepted, Summary: replicateSummary{Median: 0.50, N: 1},
+				Execution: executionBlocked,
+			},
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 1, TraitNames: []string{"c", "d"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictAccepted, Summary: replicateSummary{Median: 0.50, N: 1},
+				Execution: executionBlocked,
+			},
+		},
+	})
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 2, Mechanism: "pe-image",
+		Candidates: []CandidateResult{
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 2, TraitNames: []string{"a", "b"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.60, N: 1},
+				Execution: executionBlocked,
+			},
+			{
+				Candidate: Candidate{LoopID: loopID, Round: 2, TraitNames: []string{"c", "d"}, State: CandidateStateEvaluated},
+				Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 1.20, N: 1},
+				Execution: executionBlocked,
+			},
+		},
+	})
+	// Link [a, b] to a second matching finding so multi-finding join would duplicate without GROUP BY.
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high pe/entropy-overlay overlay entropy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 3, Mechanism: "pe-image",
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{LoopID: loopID, Round: 3, TraitNames: []string{"a", "b"}, State: CandidateStateEvaluated},
+			Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.55, N: 1},
+			Execution: executionBlocked,
+		}},
+	})
+	// Record finding-less combo [synergy_x, synergy_y] with distinctive trait names.
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked, Findings: nil,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 4, Mechanism: "pe-image",
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{LoopID: loopID, Round: 4, TraitNames: []string{"synergy_x", "synergy_y"}, State: CandidateStateEvaluated},
+			Verdict:   CandidateVerdictAccepted, Summary: replicateSummary{Median: 0.30, N: 1},
+			Execution: executionVerified, Verified: true,
+		}},
+	})
+
+	// 1) Multi-finding rule search deduplicates [a, b] and ranks lower avg_score first.
+	byRule, err := e.memoryCombinationSearch(ctx, "pe/entropy", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byRule) != 2 {
+		t.Fatalf("rule search returned %d rows (%+v), want 2 deduplicated rows", len(byRule), byRule)
+	}
+	if strings.Join(byRule[0].Traits, "+") != "a+b" {
+		t.Fatalf("first combo = %v (avg %.3f), want a+b (lower avg_score)", byRule[0].Traits, byRule[0].AvgScore)
+	}
+
+	// 2) Query-only search finds finding-less combination [synergy_x, synergy_y].
+	byQuery, err := e.memoryCombinationSearch(ctx, "", "", "synergy_x", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byQuery) != 1 || strings.Join(byQuery[0].Traits, "+") != "synergy_x+synergy_y" {
+		t.Fatalf("query search = %+v, want finding-less synergy_x+synergy_y", byQuery)
+	}
+
+	// 3) loopMemoryBrief checks subsequent findings and falls back when candidates[0] has no match.
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high unmatched/rule none", "high pe/entropy-overlay overlay"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	brief := e.loopMemoryBrief()
+	if !strings.Contains(brief, "combination `a + b`") {
+		t.Fatalf("loopMemoryBrief missed second finding's combination:\n%s", brief)
+	}
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
+		Execution: executionBlocked,
+		Findings:  []string{"high unmatched/rule none"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fallbackBrief := e.loopMemoryBrief()
+	if !strings.Contains(fallbackBrief, "combination `synergy_x + synergy_y`") {
+		t.Fatalf("loopMemoryBrief did not fall back to global combinations:\n%s", fallbackBrief)
+	}
 }

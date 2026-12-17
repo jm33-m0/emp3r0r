@@ -69,23 +69,62 @@ type labEnvelopeEvent struct {
 // LitterBox/PenguinBox adapters run. The envelope is intentionally
 // platform-neutral: sensors normalize their native events in the box.
 func parseLabTelemetryV1(data []byte) (parsedTelemetry, bool, error) {
-	var header struct {
-		Schema string `json:"schema"`
-	}
-	if err := json.Unmarshal(data, &header); err != nil || !strings.EqualFold(strings.TrimSpace(header.Schema), LabTelemetrySchema) {
+	if !isLabTelemetryEnvelope(data) {
 		return parsedTelemetry{}, false, nil
 	}
-	var envelope labEnvelope
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return parsedTelemetry{}, true, fmt.Errorf("decode lab telemetry: %w", err)
+	envelope, err := decodeLabEnvelope(data)
+	if err != nil {
+		return parsedTelemetry{}, true, err
 	}
-	platform := strings.ToLower(strings.TrimSpace(firstNonEmpty(envelope.Platform, envelope.Run.Platform)))
-	if platform != platformWindows && platform != platformLinux {
-		return parsedTelemetry{}, true, fmt.Errorf("lab telemetry platform must be windows or linux")
+	platform, err := labTelemetryPlatform(envelope)
+	if err != nil {
+		return parsedTelemetry{}, true, err
 	}
 	if len(envelope.Events) > maxTelemetryEvents {
 		return parsedTelemetry{}, true, fmt.Errorf("lab telemetry exceeds %d events", maxTelemetryEvents)
 	}
+	parsed := newLabParsedTelemetry(envelope, platform)
+	for index, raw := range envelope.Events {
+		event, err := parseLabEnvelopeEvent(index, raw, parsed.Source)
+		if err != nil {
+			return parsedTelemetry{}, true, err
+		}
+		parsed.Events = append(parsed.Events, event)
+	}
+	if len(parsed.Events) == 0 {
+		return parsedTelemetry{}, true, fmt.Errorf("lab telemetry has no events")
+	}
+	parsed.First, parsed.Last = telemetryEventTimeRange(parsed.Events)
+	return parsed, true, nil
+}
+
+func isLabTelemetryEnvelope(data []byte) bool {
+	var header struct {
+		Schema string `json:"schema"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(header.Schema), LabTelemetrySchema)
+}
+
+func decodeLabEnvelope(data []byte) (labEnvelope, error) {
+	var envelope labEnvelope
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return labEnvelope{}, fmt.Errorf("decode lab telemetry: %w", err)
+	}
+	return envelope, nil
+}
+
+func labTelemetryPlatform(envelope labEnvelope) (string, error) {
+	platform := strings.ToLower(strings.TrimSpace(firstNonEmpty(envelope.Platform, envelope.Run.Platform)))
+	if platform != platformWindows && platform != platformLinux {
+		return "", fmt.Errorf("lab telemetry platform must be windows or linux")
+	}
+	return platform, nil
+}
+
+func newLabParsedTelemetry(envelope labEnvelope, platform string) parsedTelemetry {
 	parsed := parsedTelemetry{
 		Source:       "lab",
 		Platform:     platform,
@@ -102,9 +141,7 @@ func parseLabTelemetryV1(data []byte) (parsedTelemetry, bool, error) {
 		parsed.Source = name
 		parsed.Meta["lab"] = name
 	}
-	if envelope.Run.Artifact != "" || envelope.Run.MD5 != "" || envelope.Run.SHA256 != "" ||
-		envelope.Run.ContainerID != "" || !envelope.Run.StartedAt.IsZero() ||
-		!envelope.Run.FinishedAt.IsZero() || len(envelope.Run.Warnings) > 0 || envelope.Run.Error != "" {
+	if labRunHasMeta(envelope.Run) {
 		parsed.Meta["run"] = envelope.Run
 	}
 	if parsed.ExternalID == "" {
@@ -113,67 +150,60 @@ func parseLabTelemetryV1(data []byte) (parsedTelemetry, bool, error) {
 			parsed.ExternalID = "sha256:" + parsed.ExternalID
 		}
 	}
-	for index, raw := range envelope.Events {
-		category := strings.ToLower(strings.TrimSpace(raw.Category))
-		operation := strings.ToLower(strings.TrimSpace(raw.Operation))
-		if category == "" || operation == "" {
-			return parsedTelemetry{}, true, fmt.Errorf("lab event %d requires category and operation", index)
-		}
-		event := telemetryEvent{
-			Type:        "lab",
-			Source:      parsed.Source,
-			Event:       strings.TrimSpace(raw.Event),
-			Provider:    strings.TrimSpace(firstNonEmpty(raw.Provider, raw.Sensor)),
-			PID:         raw.PID,
-			TID:         raw.TID,
-			ParentPID:   raw.PPID,
-			ActorPID:    raw.ActorPID,
-			TargetPID:   raw.TargetPID,
-			Process:     strings.TrimSpace(raw.Process),
-			Image:       strings.TrimSpace(raw.Image),
-			TargetImage: strings.TrimSpace(raw.TargetImage),
-			Path:        strings.TrimSpace(raw.Path),
-			Command:     strings.TrimSpace(raw.Command),
-			Proto:       strings.TrimSpace(raw.Proto),
-			SrcAddr:     strings.TrimSpace(raw.SrcAddr),
-			SrcPort:     raw.SrcPort,
-			DstAddr:     strings.TrimSpace(raw.DstAddr),
-			DstPort:     raw.DstPort,
-			Bytes:       raw.Bytes,
-			Category:    category,
-			Operation:   operation,
-			Severity:    normalizeSeverity(raw.Severity),
-			Signal:      strings.ToLower(strings.TrimSpace(raw.Signal)),
-			Attrs:       encodeObject(raw.Attrs),
-		}
-		if event.Event == "" {
-			event.Event = firstNonEmpty(event.Provider, category+"/"+operation)
-		}
-		if event.PID != 0 && event.ActorPID == 0 {
-			event.ActorPID = event.PID
-		}
-		event.TS = parseLabTimestamp(firstNonEmpty(raw.Timestamp, raw.TS))
-		event.EventKey = telemetryObjectKey(event.Attrs, "")
-		if event.EventKey == "" {
-			event.EventKey = fmt.Sprintf("%s|%s|%d|%d|%s", category, operation, event.PID, event.TS.UnixNano(), event.Path)
-		}
-		parsed.Events = append(parsed.Events, event)
+	return parsed
+}
+
+func labRunHasMeta(run labRun) bool {
+	return run.Artifact != "" || run.MD5 != "" || run.SHA256 != "" ||
+		run.ContainerID != "" || !run.StartedAt.IsZero() ||
+		!run.FinishedAt.IsZero() || len(run.Warnings) > 0 || run.Error != ""
+}
+
+func parseLabEnvelopeEvent(index int, raw labEnvelopeEvent, source string) (telemetryEvent, error) {
+	category := strings.ToLower(strings.TrimSpace(raw.Category))
+	operation := strings.ToLower(strings.TrimSpace(raw.Operation))
+	if category == "" || operation == "" {
+		return telemetryEvent{}, fmt.Errorf("lab event %d requires category and operation", index)
 	}
-	if len(parsed.Events) == 0 {
-		return parsedTelemetry{}, true, fmt.Errorf("lab telemetry has no events")
+	event := telemetryEvent{
+		Type:        "lab",
+		Source:      source,
+		Event:       strings.TrimSpace(raw.Event),
+		Provider:    strings.TrimSpace(firstNonEmpty(raw.Provider, raw.Sensor)),
+		PID:         raw.PID,
+		TID:         raw.TID,
+		ParentPID:   raw.PPID,
+		ActorPID:    raw.ActorPID,
+		TargetPID:   raw.TargetPID,
+		Process:     strings.TrimSpace(raw.Process),
+		Image:       strings.TrimSpace(raw.Image),
+		TargetImage: strings.TrimSpace(raw.TargetImage),
+		Path:        strings.TrimSpace(raw.Path),
+		Command:     strings.TrimSpace(raw.Command),
+		Proto:       strings.TrimSpace(raw.Proto),
+		SrcAddr:     strings.TrimSpace(raw.SrcAddr),
+		SrcPort:     raw.SrcPort,
+		DstAddr:     strings.TrimSpace(raw.DstAddr),
+		DstPort:     raw.DstPort,
+		Bytes:       raw.Bytes,
+		Category:    category,
+		Operation:   operation,
+		Severity:    normalizeSeverity(raw.Severity),
+		Signal:      strings.ToLower(strings.TrimSpace(raw.Signal)),
+		Attrs:       encodeObject(raw.Attrs),
 	}
-	for _, event := range parsed.Events {
-		if event.TS.IsZero() {
-			continue
-		}
-		if parsed.First.IsZero() || event.TS.Before(parsed.First) {
-			parsed.First = event.TS
-		}
-		if parsed.Last.IsZero() || event.TS.After(parsed.Last) {
-			parsed.Last = event.TS
-		}
+	if event.Event == "" {
+		event.Event = firstNonEmpty(event.Provider, category+"/"+operation)
 	}
-	return parsed, true, nil
+	if event.PID != 0 && event.ActorPID == 0 {
+		event.ActorPID = event.PID
+	}
+	event.TS = parseLabTimestamp(firstNonEmpty(raw.Timestamp, raw.TS))
+	event.EventKey = telemetryObjectKey(event.Attrs, "")
+	if event.EventKey == "" {
+		event.EventKey = fmt.Sprintf("%s|%s|%d|%d|%s", category, operation, event.PID, event.TS.UnixNano(), event.Path)
+	}
+	return event, nil
 }
 
 func parseLabTimestamp(value string) time.Time {

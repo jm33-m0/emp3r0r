@@ -12,6 +12,21 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
+// setRoundMechanism records the planner mechanism for the active editor
+// session so a measured combination keeps the mechanism that proposed it.
+func (e *evolver) setRoundMechanism(mechanism string) {
+	e.roundMechanism.Store(strings.TrimSpace(mechanism))
+}
+
+func (e *evolver) currentRoundMechanism() string {
+	if value := e.roundMechanism.Load(); value != nil {
+		if mechanism, ok := value.(string); ok {
+			return strings.TrimSpace(mechanism)
+		}
+	}
+	return ""
+}
+
 // roundLoopID is the loop scope of retained round state. Attempts share the
 // base loop, so a resumed attempt keeps the champion and its history.
 func (e *evolver) roundLoopID() string {
@@ -43,6 +58,7 @@ func (e *evolver) roundEngine(round int) (*roundEngine, error) {
 		store:                  e.db,
 		storeRoot:              e.cfg.StoreRoot,
 		replicates:             DefaultReplicates,
+		mechanism:              e.currentRoundMechanism(),
 		requireUsableExecution: e.dynamicEnabled(),
 		build:                  e.buildRoundCandidate,
 		detonate:               e.detonateRoundCandidate,

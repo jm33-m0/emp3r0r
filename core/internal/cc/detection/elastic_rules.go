@@ -125,53 +125,68 @@ func OpenElasticRulesDB(path string, writable bool) (*ElasticRulesDB, error) {
 	}
 	dsn := "file:" + (&url.URL{Path: path}).EscapedPath()
 	if writable {
-		db, err := sql.Open("sqlite", dsn)
-		if err != nil {
-			return nil, fmt.Errorf("open elastic rules database: %w", err)
-		}
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-		for _, pragma := range []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=5000"} {
-			if _, err := db.Exec(pragma); err != nil {
-				_ = db.Close()
-				return nil, fmt.Errorf("configure elastic rules database: %w", err)
-			}
-		}
-		var storedSchema string
-		_ = db.QueryRow(`SELECT value FROM elastic_rules_meta WHERE key = 'schema_version'`).Scan(&storedSchema)
-		if storedSchema != fmt.Sprint(elasticRulesSchemaVersion) {
-			// The cache is derived data; a layout change is a clean rebuild.
-			if _, err := db.Exec(`DROP TABLE IF EXISTS elastic_rules_fts; DROP TABLE IF EXISTS elastic_rules;`); err != nil {
-				_ = db.Close()
-				return nil, fmt.Errorf("reset elastic rules schema: %w", err)
-			}
-		}
-		if _, err := db.Exec(elasticRulesSchema); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("create elastic rules schema: %w", err)
-		}
-		if _, err := db.Exec(`INSERT INTO elastic_rules_meta(key, value) VALUES('schema_version', ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprint(elasticRulesSchemaVersion)); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("record elastic rules schema: %w", err)
-		}
-		if err := restrictElasticRuleFiles(path); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("restrict elastic rules database: %w", err)
-		}
-		return &ElasticRulesDB{path: path, db: db}, nil
+		return openWritableElasticRulesDB(path, dsn)
 	}
+	return openReadOnlyElasticRulesDB(path, dsn)
+}
+
+func execElasticPragmas(db *sql.DB, pragmas []string) error {
+	for _, pragma := range pragmas {
+		if _, err := db.Exec(pragma); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openWritableElasticRulesDB(path, dsn string) (*ElasticRulesDB, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open elastic rules database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	pragmas := []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=5000"}
+	if err := execElasticPragmas(db, pragmas); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("configure elastic rules database: %w", err)
+	}
+	var storedSchema string
+	_ = db.QueryRow(`SELECT value FROM elastic_rules_meta WHERE key = 'schema_version'`).Scan(&storedSchema)
+	if storedSchema != fmt.Sprint(elasticRulesSchemaVersion) {
+		// The cache is derived data; a layout change is a clean rebuild.
+		if _, err := db.Exec(`DROP TABLE IF EXISTS elastic_rules_fts; DROP TABLE IF EXISTS elastic_rules;`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("reset elastic rules schema: %w", err)
+		}
+	}
+	if _, err := db.Exec(elasticRulesSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create elastic rules schema: %w", err)
+	}
+	if _, err := db.Exec(`INSERT INTO elastic_rules_meta(key, value) VALUES('schema_version', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprint(elasticRulesSchemaVersion)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("record elastic rules schema: %w", err)
+	}
+	if err := restrictElasticRuleFiles(path); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("restrict elastic rules database: %w", err)
+	}
+	return &ElasticRulesDB{path: path, db: db}, nil
+}
+
+func openReadOnlyElasticRulesDB(path, dsn string) (*ElasticRulesDB, error) {
 	ro, err := sql.Open("sqlite", dsn+"?mode=rw")
 	if err != nil {
 		return nil, fmt.Errorf("open elastic rules database: %w", err)
 	}
 	ro.SetMaxOpenConns(1)
 	ro.SetMaxIdleConns(1)
-	for _, pragma := range []string{"PRAGMA busy_timeout=5000", "PRAGMA query_only=ON"} {
-		if _, err := ro.Exec(pragma); err != nil {
-			_ = ro.Close()
-			return nil, fmt.Errorf("configure elastic rules query connection: %w", err)
-		}
+	pragmas := []string{"PRAGMA busy_timeout=5000", "PRAGMA query_only=ON"}
+	if err := execElasticPragmas(ro, pragmas); err != nil {
+		_ = ro.Close()
+		return nil, fmt.Errorf("configure elastic rules query connection: %w", err)
 	}
 	var name string
 	if err := ro.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='elastic_rules_fts'`).Scan(&name); err != nil {
@@ -245,31 +260,43 @@ func (db *ElasticRulesDB) search(ctx context.Context, query, ruleID, kind string
 	}
 	ruleID = strings.TrimSpace(ruleID)
 	if ruleID != "" {
-		row := db.db.QueryRowContext(ctx, `
-			SELECT rule_id, name, kind, source, description, query, language, severity, risk_score,
-			       tags, threats, version FROM elastic_rules
-			WHERE (rule_id = ? OR rule_id = 'behavior:' || ?) AND (? = '' OR kind = ?)`,
-			ruleID, ruleID, kind, kind)
-		hit, err := scanElasticRule(row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		return []ElasticRuleHit{hit}, nil
+		return db.searchElasticRuleID(ctx, ruleID, kind)
 	}
 	if strings.TrimSpace(query) == "" {
-		rows, err := db.db.QueryContext(ctx, `
-			SELECT rule_id, name, kind, source, description, query, language, severity, risk_score,
-			       tags, threats, version FROM elastic_rules
-			WHERE (? = '' OR kind = ?) ORDER BY name LIMIT ?`, kind, kind, limit)
-		if err != nil {
-			return nil, fmt.Errorf("list elastic rules: %w", err)
-		}
-		defer rows.Close()
-		return scanElasticRuleRows(rows)
+		return db.listElasticRules(ctx, kind, limit)
 	}
+	return db.searchElasticRulesFTS(ctx, query, kind, limit)
+}
+
+func (db *ElasticRulesDB) searchElasticRuleID(ctx context.Context, ruleID, kind string) ([]ElasticRuleHit, error) {
+	row := db.db.QueryRowContext(ctx, `
+		SELECT rule_id, name, kind, source, description, query, language, severity, risk_score,
+		       tags, threats, version FROM elastic_rules
+		WHERE (rule_id = ? OR rule_id = 'behavior:' || ?) AND (? = '' OR kind = ?)`,
+		ruleID, ruleID, kind, kind)
+	hit, err := scanElasticRule(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []ElasticRuleHit{hit}, nil
+}
+
+func (db *ElasticRulesDB) listElasticRules(ctx context.Context, kind string, limit int) ([]ElasticRuleHit, error) {
+	rows, err := db.db.QueryContext(ctx, `
+		SELECT rule_id, name, kind, source, description, query, language, severity, risk_score,
+		       tags, threats, version FROM elastic_rules
+		WHERE (? = '' OR kind = ?) ORDER BY name LIMIT ?`, kind, kind, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list elastic rules: %w", err)
+	}
+	defer rows.Close()
+	return scanElasticRuleRows(rows)
+}
+
+func (db *ElasticRulesDB) searchElasticRulesFTS(ctx context.Context, query, kind string, limit int) ([]ElasticRuleHit, error) {
 	match := elasticFTSQuery(query)
 	rows, err := db.db.QueryContext(ctx, `
 		SELECT r.rule_id, r.name, r.kind, r.source, r.description, r.query, r.language, r.severity,
@@ -331,6 +358,72 @@ func elasticFTSQuery(query string) string {
 	return strings.Join(terms, " OR ")
 }
 
+func normalizeElasticRulesRegistry(registry string) (string, error) {
+	registry = strings.TrimRight(strings.TrimSpace(registry), "/")
+	if registry == "" {
+		registry = elasticRulesRegistry
+	}
+	parsed, err := url.Parse(registry)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("invalid Elastic package registry %q", registry)
+	}
+	return registry, nil
+}
+
+func sortedElasticRuleIDs(rules map[string]storedElasticRule) []string {
+	ids := make([]string, 0, len(rules))
+	for id := range rules {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func insertElasticRuleRows(
+	ctx context.Context, tx *sql.Tx, label string, rule storedElasticRule,
+	kind, source, packageVersion string, syncedAt int64,
+) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO elastic_rules(rule_id, name, kind, description, query, language, severity,
+			risk_score, tags, threats, version, package_version, source, synced_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rule.RuleID, rule.Name, kind, rule.Description, rule.Query, rule.Language, rule.Severity,
+		rule.RiskScore, rule.TagsJSON, rule.ThreatsJSON, rule.Version, packageVersion,
+		source, syncedAt); err != nil {
+		return fmt.Errorf("store %s %s: %w", label, rule.RuleID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO elastic_rules_fts(rule_id, name, description, rule_query, tags, threats)
+		VALUES(?,?,?,?,?,?)`,
+		rule.RuleID, rule.Name, rule.Description, rule.Query, rule.TagsText, rule.ThreatsText); err != nil {
+		return fmt.Errorf("index %s %s: %w", label, rule.RuleID, err)
+	}
+	return nil
+}
+
+func writeElasticRules(
+	ctx context.Context, tx *sql.Tx, version string,
+	rules map[string]storedElasticRule, stats *ElasticRulesSyncStats,
+) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules_fts
+		WHERE rule_id IN (SELECT rule_id FROM elastic_rules WHERE source = ?)`, elasticRulesSource); err != nil {
+		return fmt.Errorf("clear elastic rule index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules WHERE source = ?`, elasticRulesSource); err != nil {
+		return fmt.Errorf("clear elastic rules: %w", err)
+	}
+	now := time.Now().Unix()
+	for _, id := range sortedElasticRuleIDs(rules) {
+		rule := rules[id]
+		if err := insertElasticRuleRows(ctx, tx, "elastic rule", rule, "siem",
+			elasticRulesSource, version, now); err != nil {
+			return err
+		}
+		stats.Rules++
+	}
+	return nil
+}
+
 // SyncElasticRules downloads the public Elastic prebuilt-rule package and
 // replaces the local cache. Rules are deduplicated by rule_id keeping the
 // highest rule version in the package.
@@ -339,13 +432,9 @@ func SyncElasticRules(ctx context.Context, db *ElasticRulesDB, opts ElasticRules
 	if db == nil || db.db == nil {
 		return stats, fmt.Errorf("elastic rules database is not open for writing")
 	}
-	registry := strings.TrimRight(strings.TrimSpace(opts.Registry), "/")
-	if registry == "" {
-		registry = elasticRulesRegistry
-	}
-	parsed, err := url.Parse(registry)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return stats, fmt.Errorf("invalid Elastic package registry %q", registry)
+	registry, err := normalizeElasticRulesRegistry(opts.Registry)
+	if err != nil {
+		return stats, err
 	}
 	pkg := strings.TrimSpace(opts.Package)
 	if pkg == "" {
@@ -380,37 +469,8 @@ func SyncElasticRules(ctx context.Context, db *ElasticRulesDB, opts ElasticRules
 		return stats, fmt.Errorf("begin elastic rules sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules_fts
-		WHERE rule_id IN (SELECT rule_id FROM elastic_rules WHERE source = ?)`, elasticRulesSource); err != nil {
-		return stats, fmt.Errorf("clear elastic rule index: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules WHERE source = ?`, elasticRulesSource); err != nil {
-		return stats, fmt.Errorf("clear elastic rules: %w", err)
-	}
-	now := time.Now().Unix()
-	ids := make([]string, 0, len(rules))
-	for id := range rules {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		rule := rules[id]
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO elastic_rules(rule_id, name, kind, description, query, language, severity,
-				risk_score, tags, threats, version, package_version, source, synced_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			rule.RuleID, rule.Name, "siem", rule.Description, rule.Query, rule.Language, rule.Severity,
-			rule.RiskScore, rule.TagsJSON, rule.ThreatsJSON, rule.Version, version,
-			elasticRulesSource, now); err != nil {
-			return stats, fmt.Errorf("store elastic rule %s: %w", id, err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO elastic_rules_fts(rule_id, name, description, rule_query, tags, threats)
-			VALUES(?,?,?,?,?,?)`,
-			rule.RuleID, rule.Name, rule.Description, rule.Query, rule.TagsText, rule.ThreatsText); err != nil {
-			return stats, fmt.Errorf("index elastic rule %s: %w", id, err)
-		}
-		stats.Rules++
+	if err := writeElasticRules(ctx, tx, version, rules, &stats); err != nil {
+		return stats, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO elastic_rules_meta(key, value) VALUES('package_version', ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, version); err != nil {
@@ -429,24 +489,27 @@ type eprSearchItem struct {
 	Download string `json:"download"`
 }
 
-func resolveElasticRulesPackage(ctx context.Context, client *http.Client, registry, pkg, want string) (string, string, error) {
-	searchURL := registry + "/search?" + url.Values{"package": {pkg}, "prerelease": {"false"}}.Encode()
+func fetchElasticPackageItems(ctx context.Context, client *http.Client, searchURL string) ([]eprSearchItem, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("query Elastic package registry: %w", err)
+		return nil, fmt.Errorf("query Elastic package registry: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("query Elastic package registry: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("query Elastic package registry: HTTP %d", resp.StatusCode)
 	}
 	var items []eprSearchItem
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&items); err != nil {
-		return "", "", fmt.Errorf("decode Elastic package registry: %w", err)
+		return nil, fmt.Errorf("decode Elastic package registry: %w", err)
 	}
+	return items, nil
+}
+
+func pickElasticPackageItem(items []eprSearchItem, want string) eprSearchItem {
 	var best eprSearchItem
 	for _, item := range items {
 		if !strings.EqualFold(item.Release, "ga") {
@@ -454,8 +517,7 @@ func resolveElasticRulesPackage(ctx context.Context, client *http.Client, regist
 		}
 		if want != "" {
 			if item.Version == want {
-				best = item
-				break
+				return item
 			}
 			continue
 		}
@@ -463,6 +525,16 @@ func resolveElasticRulesPackage(ctx context.Context, client *http.Client, regist
 			best = item
 		}
 	}
+	return best
+}
+
+func resolveElasticRulesPackage(ctx context.Context, client *http.Client, registry, pkg, want string) (string, string, error) {
+	searchURL := registry + "/search?" + url.Values{"package": {pkg}, "prerelease": {"false"}}.Encode()
+	items, err := fetchElasticPackageItems(ctx, client, searchURL)
+	if err != nil {
+		return "", "", err
+	}
+	best := pickElasticPackageItem(items, want)
 	if best.Version == "" || best.Download == "" {
 		return "", "", fmt.Errorf("Elastic package registry returned no matching %s package", pkg)
 	}
@@ -514,15 +586,19 @@ func downloadElasticRulesPackage(ctx context.Context, client *http.Client, sourc
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download Elastic rules package: HTTP %d", resp.StatusCode)
 	}
-	if resp.ContentLength > maxElasticPackageSize {
-		return "", fmt.Errorf("Elastic rules package is too large: %d bytes (limit %d)", resp.ContentLength, maxElasticPackageSize)
+	return saveElasticRulesPackage(resp.Body, resp.ContentLength)
+}
+
+func saveElasticRulesPackage(body io.Reader, contentLength int64) (string, error) {
+	if contentLength > maxElasticPackageSize {
+		return "", fmt.Errorf("Elastic rules package is too large: %d bytes (limit %d)", contentLength, maxElasticPackageSize)
 	}
 	tmp, err := os.CreateTemp("", "elastic-rules-*.zip")
 	if err != nil {
 		return "", fmt.Errorf("create Elastic rules temp file: %w", err)
 	}
 	path := tmp.Name()
-	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxElasticPackageSize+1))
+	written, err := io.Copy(tmp, io.LimitReader(body, maxElasticPackageSize+1))
 	if err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(path)
@@ -561,6 +637,40 @@ type storedElasticRule struct {
 	ThreatsText string
 }
 
+func isElasticRulePackageEntry(name string) bool {
+	return strings.Contains(name, "/kibana/security_rule/") && strings.HasSuffix(name, ".json")
+}
+
+func parseElasticRuleDocument(raw []byte) (storedElasticRule, bool) {
+	var document struct {
+		Attributes elasticRuleAttrs `json:"attributes"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return storedElasticRule{}, false
+	}
+	attrs := document.Attributes
+	if strings.TrimSpace(attrs.RuleID) == "" || strings.TrimSpace(attrs.Name) == "" {
+		return storedElasticRule{}, false
+	}
+	rule := storedElasticRule{
+		ElasticRuleHit: ElasticRuleHit{
+			RuleID: attrs.RuleID, Name: attrs.Name, Description: attrs.Description,
+			Query: decodeElasticQuery(attrs.Query), Language: attrs.Language,
+			Severity: attrs.Severity, RiskScore: attrs.RiskScore,
+			Tags: attrs.Tags, Version: attrs.Version,
+		},
+		ThreatsJSON: "[]",
+	}
+	if len(attrs.Threat) > 0 {
+		rule.ThreatsJSON = string(attrs.Threat)
+	}
+	tags, _ := json.Marshal(attrs.Tags)
+	rule.TagsJSON = string(tags)
+	rule.TagsText = strings.Join(attrs.Tags, " ")
+	rule.ThreatsText = stripJSONText(attrs.Threat)
+	return rule, true
+}
+
 func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, error) {
 	reader, err := zip.OpenReader(path)
 	if err != nil {
@@ -574,8 +684,7 @@ func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, er
 	skipped := 0
 	var total int64
 	for _, file := range reader.File {
-		name := file.Name
-		if !strings.Contains(name, "/kibana/security_rule/") || !strings.HasSuffix(name, ".json") {
+		if !isElasticRulePackageEntry(file.Name) {
 			continue
 		}
 		if file.UncompressedSize64 == 0 || file.UncompressedSize64 > maxElasticRuleFile {
@@ -591,34 +700,11 @@ func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, er
 		if total > maxElasticUncompressed {
 			return nil, skipped, fmt.Errorf("Elastic rules package expands beyond %d bytes", maxElasticUncompressed)
 		}
-		var document struct {
-			Attributes elasticRuleAttrs `json:"attributes"`
-		}
-		if err := json.Unmarshal(raw, &document); err != nil {
+		rule, ok := parseElasticRuleDocument(raw)
+		if !ok {
 			skipped++
 			continue
 		}
-		attrs := document.Attributes
-		if strings.TrimSpace(attrs.RuleID) == "" || strings.TrimSpace(attrs.Name) == "" {
-			skipped++
-			continue
-		}
-		query := decodeElasticQuery(attrs.Query)
-		rule := storedElasticRule{
-			ElasticRuleHit: ElasticRuleHit{
-				RuleID: attrs.RuleID, Name: attrs.Name, Description: attrs.Description,
-				Query: query, Language: attrs.Language, Severity: attrs.Severity,
-				RiskScore: attrs.RiskScore, Tags: attrs.Tags, Version: attrs.Version,
-			},
-			ThreatsJSON: "[]",
-		}
-		if len(attrs.Threat) > 0 {
-			rule.ThreatsJSON = string(attrs.Threat)
-		}
-		tags, _ := json.Marshal(attrs.Tags)
-		rule.TagsJSON = string(tags)
-		rule.TagsText = strings.Join(attrs.Tags, " ")
-		rule.ThreatsText = stripJSONText(attrs.Threat)
 		if previous, ok := rules[rule.RuleID]; ok && previous.Version >= rule.Version {
 			continue
 		}

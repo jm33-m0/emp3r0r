@@ -71,14 +71,43 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 	if platform != platformWindows && platform != platformLinux {
 		return BeaconPlan{}, fmt.Errorf("beacon platform must be windows or linux, got %q", platform)
 	}
-	runtime = strings.ToLower(strings.TrimSpace(runtime))
-	if runtime == "auto" {
-		runtime = ""
-	}
+	runtime = normalizeBeaconRuntime(runtime)
 	kind = BeaconKindFromType(kind)
 	sourceDir = strings.TrimSpace(sourceDir)
 
 	detected := detectBeaconRuntime(sourceDir)
+	runtime, err := resolveBeaconRuntime(platform, runtime, kind, detected)
+	if err != nil {
+		return BeaconPlan{}, err
+	}
+	if detected != "" && detected != runtime {
+		return BeaconPlan{}, fmt.Errorf("beacon source %q is a %s tree, not %s; pass --agent-runtime %s or the matching source directory",
+			sourceDir, detected, runtime, detected)
+	}
+	sourceDir, err = resolveBeaconSourceDir(runtime, sourceDir, moduleDir)
+	if err != nil {
+		return BeaconPlan{}, err
+	}
+	kind = defaultBeaconKind(platform, kind)
+	if err := validateBeaconKind(platform, kind, runtime); err != nil {
+		return BeaconPlan{}, err
+	}
+
+	return BeaconPlan{
+		Runtime: runtime, Platform: platform, Kind: kind,
+		Arch: "amd64", SourceDir: sourceDir,
+	}, nil
+}
+
+func normalizeBeaconRuntime(runtime string) string {
+	runtime = strings.ToLower(strings.TrimSpace(runtime))
+	if runtime == "auto" {
+		return ""
+	}
+	return runtime
+}
+
+func resolveBeaconRuntime(platform, runtime, kind, detected string) (string, error) {
 	if runtime == "" {
 		runtime = detected
 	}
@@ -94,73 +123,77 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 	}
 	switch runtime {
 	case "go", "c":
+		return runtime, nil
 	default:
-		return BeaconPlan{}, fmt.Errorf("unknown beacon runtime %q (available: %s)", runtime, strings.Join(builder.BeaconRuntimes, ", "))
+		return "", fmt.Errorf("unknown beacon runtime %q (available: %s)", runtime, strings.Join(builder.BeaconRuntimes, ", "))
 	}
-	if detected != "" && detected != runtime {
-		return BeaconPlan{}, fmt.Errorf("beacon source %q is a %s tree, not %s; pass --agent-runtime %s or the matching source directory",
-			sourceDir, detected, runtime, detected)
-	}
+}
 
+func resolveBeaconSourceDir(runtime, sourceDir, moduleDir string) (string, error) {
 	if sourceDir == "" {
 		switch runtime {
 		case "go":
-			if moduleDir != "" {
-				if dir := DefaultGoAgentSourceDir(moduleDir); isDir(dir) {
-					sourceDir = dir
-				}
-			}
-			if sourceDir == "" {
-				if dir, err := builder.GoAgentSourceDir(); err == nil {
-					sourceDir = dir
-				}
-			}
+			sourceDir = defaultGoBeaconSourceDir(moduleDir)
 			// A Go build may also use the installed source or the prebuilt
 			// stub; an empty directory is valid and decided by the builder.
 		case "c":
 			if moduleDir == "" {
-				return BeaconPlan{}, fmt.Errorf("a C beacon needs --agent-source-dir")
+				return "", fmt.Errorf("a C beacon needs --agent-source-dir")
 			}
 			sourceDir = DefaultAgentSourceDir(moduleDir)
 			if !isDir(sourceDir) {
-				return BeaconPlan{}, fmt.Errorf("C beacon source %q is not readable", sourceDir)
+				return "", fmt.Errorf("C beacon source %q is not readable", sourceDir)
 			}
 		}
 	}
 	sourceDir = ExpandHomePath(sourceDir)
 	if sourceDir != "" && !isDir(sourceDir) {
-		return BeaconPlan{}, fmt.Errorf("beacon source directory %q is not readable", sourceDir)
+		return "", fmt.Errorf("beacon source directory %q is not readable", sourceDir)
 	}
+	return sourceDir, nil
+}
 
-	if kind == "" {
-		if platform == platformWindows {
-			kind = builder.BeaconKindDLL
-		} else {
-			kind = builder.BeaconKindSO
+func defaultGoBeaconSourceDir(moduleDir string) string {
+	if moduleDir != "" {
+		if dir := DefaultGoAgentSourceDir(moduleDir); isDir(dir) {
+			return dir
 		}
 	}
+	if dir, err := builder.GoAgentSourceDir(); err == nil {
+		return dir
+	}
+	return ""
+}
+
+func defaultBeaconKind(platform, kind string) string {
+	if kind != "" {
+		return kind
+	}
+	if platform == platformWindows {
+		return builder.BeaconKindDLL
+	}
+	return builder.BeaconKindSO
+}
+
+func validateBeaconKind(platform, kind, runtime string) error {
 	if _, err := builder.BeaconPayloadType(platform, kind); err != nil {
-		return BeaconPlan{}, err
+		return err
 	}
 	if kind == builder.BeaconKindSO && platform == platformWindows {
-		return BeaconPlan{}, fmt.Errorf("a Windows beacon cannot be an SO; use dll or exe")
+		return fmt.Errorf("a Windows beacon cannot be an SO; use dll or exe")
 	}
 	if kind == builder.BeaconKindDLL && platform == platformLinux {
-		return BeaconPlan{}, fmt.Errorf("a Linux beacon cannot be a DLL; use so or exe")
+		return fmt.Errorf("a Linux beacon cannot be a DLL; use so or exe")
 	}
 	if kind == builder.BeaconKindPICO {
 		if platform != platformWindows {
-			return BeaconPlan{}, fmt.Errorf("a %s beacon is Windows-only", builder.BeaconKindPICO)
+			return fmt.Errorf("a %s beacon is Windows-only", builder.BeaconKindPICO)
 		}
 		if runtime != "c" {
-			return BeaconPlan{}, fmt.Errorf("a %s beacon requires the C agent runtime", builder.BeaconKindPICO)
+			return fmt.Errorf("a %s beacon requires the C agent runtime", builder.BeaconKindPICO)
 		}
 	}
-
-	return BeaconPlan{
-		Runtime: runtime, Platform: platform, Kind: kind,
-		Arch: "amd64", SourceDir: sourceDir,
-	}, nil
+	return nil
 }
 
 func detectBeaconRuntime(dir string) string {

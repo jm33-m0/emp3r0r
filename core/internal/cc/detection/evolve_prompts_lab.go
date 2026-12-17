@@ -221,9 +221,12 @@ func (e *evolver) systemPrompt(role evolveRole) string {
 	if e.platform() == platformLinux {
 		prompt = e.linuxSystemPrompt(role)
 	} else {
-		if role == roleEditor {
+		switch role {
+		case roleEditor:
 			prompt = roundPromptFor(editorSystemPromptFor(e.cfg.Stages, e.hasProducerPipeline()), role)
-		} else {
+		case rolePlanner:
+			prompt = roundPromptFor(plannerSystemPromptFor(e.cfg.Stages, e.hasProducerPipeline()), role)
+		default:
 			prompt = roleSystemPrompt(role, e.cfg.Stages)
 		}
 		if role != roleDebugger {

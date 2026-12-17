@@ -522,9 +522,41 @@ func SyncKnowledge(ctx context.Context, db *KnowledgeDB, opts KnowledgeSyncOptio
 	if logf == nil {
 		logf = func(string) {}
 	}
-	client, err := newMCPClient(opts.URL)
+	client, err := knowledgeSyncConnect(ctx, opts)
 	if err != nil {
 		return stats, err
+	}
+	notebooks, skipped, refs, err := knowledgeSyncBookmarks(ctx, client, opts.Notebook, logf)
+	if err != nil {
+		return stats, err
+	}
+	stats.Notebooks = notebooks
+	stats.Skipped = skipped
+	byRef, refIDs := knowledgeSyncBookmarkIndex(refs)
+	summaries, err := knowledgeSyncFetchPages(ctx, client, refIDs, "summary", logf)
+	if err != nil {
+		return stats, err
+	}
+	if err := knowledgeSyncStoreSummaries(ctx, db, refIDs, byRef, summaries, &stats); err != nil {
+		return stats, err
+	}
+	if opts.Content {
+		contents, err := knowledgeSyncFetchPages(ctx, client, refIDs, "content", logf)
+		if err != nil {
+			return stats, err
+		}
+		if err := knowledgeSyncStoreContents(ctx, db, refIDs, contents, &stats); err != nil {
+			return stats, err
+		}
+	}
+	logf(fmt.Sprintf("knowledge: cached %d summaries, %d contents, skipped %d", stats.Summaries, stats.Contents, stats.Skipped))
+	return stats, nil
+}
+
+func knowledgeSyncConnect(ctx context.Context, opts KnowledgeSyncOptions) (*mcpClient, error) {
+	client, err := newMCPClient(opts.URL)
+	if err != nil {
+		return nil, err
 	}
 	var init any
 	if err := client.call(ctx, "initialize", map[string]any{
@@ -532,32 +564,39 @@ func SyncKnowledge(ctx context.Context, db *KnowledgeDB, opts KnowledgeSyncOptio
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "emp3r0r-detection", "version": "1"},
 	}, &init); err != nil {
-		return stats, fmt.Errorf("initialize knowledge server: %w", err)
+		return nil, fmt.Errorf("initialize knowledge server: %w", err)
 	}
+	return client, nil
+}
+
+func knowledgeSyncBookmarks(ctx context.Context, client *mcpClient, notebookRaw string, logf func(string)) (int, int, []knowledgeBookmark, error) {
 	var catalog knowledgeCatalog
 	if err := client.tool(ctx, "list_bookmarks", map[string]any{}, &catalog); err != nil {
-		return stats, err
+		return 0, 0, nil, err
 	}
-	stats.Notebooks = len(catalog.Notebooks)
-	notebook := strings.ToLower(strings.TrimSpace(opts.Notebook))
+	notebooks := len(catalog.Notebooks)
+	notebook := strings.ToLower(strings.TrimSpace(notebookRaw))
+	skipped := 0
 	var refs []knowledgeBookmark
 	for _, bookmark := range catalog.Bookmarks {
 		if notebook != "" && strings.ToLower(bookmark.Notebook) != notebook {
 			continue
 		}
 		if !bookmark.Summarized {
-			stats.Skipped++
+			skipped++
 			continue
 		}
 		if knowledgeRef(bookmark) == "" {
-			stats.Skipped++
+			skipped++
 			continue
 		}
 		refs = append(refs, bookmark)
 	}
-	logf(fmt.Sprintf("knowledge: %d notebooks, %d summarised documents", stats.Notebooks, len(refs)))
+	logf(fmt.Sprintf("knowledge: %d notebooks, %d summarised documents", notebooks, len(refs)))
+	return notebooks, skipped, refs, nil
+}
 
-	const batch = 20
+func knowledgeSyncBookmarkIndex(refs []knowledgeBookmark) (map[string]knowledgeBookmark, []string) {
 	byRef := make(map[string]knowledgeBookmark, len(refs))
 	refIDs := make([]string, 0, len(refs))
 	for _, bookmark := range refs {
@@ -565,74 +604,93 @@ func SyncKnowledge(ctx context.Context, db *KnowledgeDB, opts KnowledgeSyncOptio
 		byRef[ref] = bookmark
 		refIDs = append(refIDs, ref)
 	}
-	// fetchPages retrieves an artifact for a set of refs. The server clips a
-	// response that exceeds its byte budget, so a truncated page is split
-	// until the documents are complete; a single oversized document is kept
-	// with whatever the server returned.
-	fetchPages := func(artifact string) (map[string]knowledgeDocument, error) {
-		out := make(map[string]knowledgeDocument, len(refIDs))
-		partial := 0
-		var fetch func(refs []string) error
-		fetch = func(refs []string) error {
-			var documents knowledgeDocuments
-			if err := client.tool(ctx, "get_documents", map[string]any{
-				"document_refs": refs, "artifact": artifact,
-			}, &documents); err != nil {
-				return err
-			}
-			if documents.Truncated && len(refs) > 1 {
-				mid := len(refs) / 2
-				if err := fetch(refs[:mid]); err != nil {
-					return err
-				}
-				return fetch(refs[mid:])
-			}
-			if documents.Truncated {
-				partial++
-			}
-			for _, document := range documents.Documents {
-				out[document.DocumentRef] = document
-			}
-			return nil
-		}
-		for start := 0; start < len(refIDs); start += batch {
-			end := start + batch
-			if end > len(refIDs) {
-				end = len(refIDs)
-			}
-			if err := fetch(refIDs[start:end]); err != nil {
-				return nil, err
-			}
-			if end == len(refIDs) || end%100 == 0 {
-				logf(fmt.Sprintf("knowledge: fetched %s for %d/%d documents", artifact, end, len(refIDs)))
-			}
-		}
-		for _, ref := range refIDs {
-			if _, ok := out[ref]; ok {
-				continue
-			}
-			var single knowledgeDocuments
-			if err := client.tool(ctx, "get_documents", map[string]any{
-				"document_refs": []string{ref}, "artifact": artifact,
-			}, &single); err != nil {
-				return nil, err
-			}
-			if single.Truncated {
-				partial++
-			}
-			for _, document := range single.Documents {
-				out[document.DocumentRef] = document
-			}
-		}
-		if partial > 0 {
-			logf(fmt.Sprintf("knowledge: %d %s artifacts exceed the server response limit and are cached partially", partial, artifact))
-		}
-		return out, nil
+	return byRef, refIDs
+}
+
+// knowledgeSyncPageFetcher retrieves one artifact for a set of refs. The
+// server clips a response that exceeds its byte budget, so a truncated page is
+// split until the documents are complete; a single oversized document is kept
+// with whatever the server returned.
+type knowledgeSyncPageFetcher struct {
+	client   *mcpClient
+	artifact string
+	out      map[string]knowledgeDocument
+	partial  int
+}
+
+func (f *knowledgeSyncPageFetcher) fetchRange(ctx context.Context, refs []string) error {
+	var documents knowledgeDocuments
+	if err := f.client.tool(ctx, "get_documents", map[string]any{
+		"document_refs": refs, "artifact": f.artifact,
+	}, &documents); err != nil {
+		return err
 	}
-	summaries, err := fetchPages("summary")
-	if err != nil {
-		return stats, err
+	if documents.Truncated && len(refs) > 1 {
+		mid := len(refs) / 2
+		if err := f.fetchRange(ctx, refs[:mid]); err != nil {
+			return err
+		}
+		return f.fetchRange(ctx, refs[mid:])
 	}
+	if documents.Truncated {
+		f.partial++
+	}
+	for _, document := range documents.Documents {
+		f.out[document.DocumentRef] = document
+	}
+	return nil
+}
+
+func (f *knowledgeSyncPageFetcher) fetchMissing(ctx context.Context, refIDs []string) error {
+	for _, ref := range refIDs {
+		if _, ok := f.out[ref]; ok {
+			continue
+		}
+		var single knowledgeDocuments
+		if err := f.client.tool(ctx, "get_documents", map[string]any{
+			"document_refs": []string{ref}, "artifact": f.artifact,
+		}, &single); err != nil {
+			return err
+		}
+		if single.Truncated {
+			f.partial++
+		}
+		for _, document := range single.Documents {
+			f.out[document.DocumentRef] = document
+		}
+	}
+	return nil
+}
+
+func knowledgeSyncFetchPages(ctx context.Context, client *mcpClient, refIDs []string, artifact string, logf func(string)) (map[string]knowledgeDocument, error) {
+	const batch = 20
+	fetcher := &knowledgeSyncPageFetcher{
+		client:   client,
+		artifact: artifact,
+		out:      make(map[string]knowledgeDocument, len(refIDs)),
+	}
+	for start := 0; start < len(refIDs); start += batch {
+		end := start + batch
+		if end > len(refIDs) {
+			end = len(refIDs)
+		}
+		if err := fetcher.fetchRange(ctx, refIDs[start:end]); err != nil {
+			return nil, err
+		}
+		if end == len(refIDs) || end%100 == 0 {
+			logf(fmt.Sprintf("knowledge: fetched %s for %d/%d documents", artifact, end, len(refIDs)))
+		}
+	}
+	if err := fetcher.fetchMissing(ctx, refIDs); err != nil {
+		return nil, err
+	}
+	if fetcher.partial > 0 {
+		logf(fmt.Sprintf("knowledge: %d %s artifacts exceed the server response limit and are cached partially", fetcher.partial, artifact))
+	}
+	return fetcher.out, nil
+}
+
+func knowledgeSyncStoreSummaries(ctx context.Context, db *KnowledgeDB, refIDs []string, byRef map[string]knowledgeBookmark, summaries map[string]knowledgeDocument, stats *KnowledgeSyncStats) error {
 	for _, ref := range refIDs {
 		document, ok := summaries[ref]
 		if !ok {
@@ -640,32 +698,29 @@ func SyncKnowledge(ctx context.Context, db *KnowledgeDB, opts KnowledgeSyncOptio
 			continue
 		}
 		if err := db.storeDocument(ctx, byRef[ref], document, "summary"); err != nil {
-			return stats, err
+			return err
 		}
 		stats.Summaries++
 	}
-	if opts.Content {
-		contents, err := fetchPages("content")
-		if err != nil {
-			return stats, err
+	return nil
+}
+
+func knowledgeSyncStoreContents(ctx context.Context, db *KnowledgeDB, refIDs []string, contents map[string]knowledgeDocument, stats *KnowledgeSyncStats) error {
+	for _, ref := range refIDs {
+		document, ok := contents[ref]
+		if !ok || strings.TrimSpace(document.Content) == "" {
+			stats.Skipped++
+			continue
 		}
-		for _, ref := range refIDs {
-			document, ok := contents[ref]
-			if !ok || strings.TrimSpace(document.Content) == "" {
-				stats.Skipped++
-				continue
-			}
-			stored, err := db.updateContent(ctx, ref, document.Content)
-			if err != nil {
-				return stats, err
-			}
-			if stored {
-				stats.Contents++
-			}
+		stored, err := db.updateContent(ctx, ref, document.Content)
+		if err != nil {
+			return err
+		}
+		if stored {
+			stats.Contents++
 		}
 	}
-	logf(fmt.Sprintf("knowledge: cached %d summaries, %d contents, skipped %d", stats.Summaries, stats.Contents, stats.Skipped))
-	return stats, nil
+	return nil
 }
 
 func knowledgeRef(bookmark knowledgeBookmark) string {

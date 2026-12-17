@@ -1,0 +1,372 @@
+package detection
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"sort"
+	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+)
+
+// memoryRecordEdit is one model edit belonging to the cycle being recorded.
+type memoryRecordEdit struct {
+	id     int64
+	module string
+	file   string
+	reason string
+}
+
+// memoryRecordTechnique carries the values written to the technique row.
+type memoryRecordTechnique struct {
+	mechanism string
+	name      string
+	module    string
+	files     string
+	note      string
+	loopID    string
+	iteration int
+	traceID   int64
+	execution string
+	score     float64
+	mlScore   float64
+	win       int
+	loss      int
+	now       int64
+}
+
+// memoryRecordResult is the scored outcome of one recorded observation.
+type memoryRecordResult struct {
+	score   float64
+	mlScore float64
+	win     int
+	loss    int
+}
+
+// memoryRecordEditSummary is the derived file list, module, and note of a
+// cycle's edits.
+type memoryRecordEditSummary struct {
+	files  []string
+	module string
+	note   string
+}
+
+// memoryRecordEligible applies the execution gate and coverage requirements
+// before any memory read or write happens.
+func (e *evolver) memoryRecordEligible(summary cycleSummary, gate executionGate) (blocked bool, ok bool) {
+	if e == nil || e.db == nil || e.db.db == nil {
+		return false, false
+	}
+	if !coverageComplete(summary) {
+		return false, false
+	}
+	blocked = summary.Execution == executionBlocked
+	switch {
+	case summary.Execution == executionVerified:
+		if gate != gateExecuting && gate != gateRegressed {
+			return false, false
+		}
+	case blocked:
+		if !e.edrSelected() || summary.MLScore <= 0 {
+			return false, false
+		}
+		switch gate {
+		case gateScoreProgress, gateScoreRegressed, gateDetectionRegressed:
+		default:
+			return false, false
+		}
+	default:
+		return false, false
+	}
+	return blocked, true
+}
+
+// memoryRecordBaseline selects and decodes the cycle this observation is
+// compared against.
+func (e *evolver) memoryRecordBaseline(cycle Cycle, summary cycleSummary) (*Cycle, cycleSummary, bool) {
+	previous := e.retainedBaseline
+	if previous == nil {
+		previous = e.lastComparison
+	}
+	if previous == nil {
+		previous = e.comparisonBaselineFor(&cycle, &summary)
+	}
+	if previous == nil {
+		previous = e.memoryBaselineFor(&cycle)
+	}
+	if previous == nil {
+		return nil, cycleSummary{}, false
+	}
+	var previousSummary cycleSummary
+	if json.Unmarshal([]byte(previous.Summary), &previousSummary) != nil {
+		return nil, cycleSummary{}, false
+	}
+	return previous, previousSummary, true
+}
+
+// memoryRecordTarget diff the cycle against its baseline and picks the finding
+// and direction the technique name and links are built from.
+func memoryRecordTarget(previousSummary, summary cycleSummary, mechanism string, blocked bool) (removed, added []memoryFinding, target memoryFinding, direction string, ok bool) {
+	removed, added = diffMemoryFindings(previousSummary, summary, mechanism)
+	direction = "removed"
+	switch {
+	case len(removed) > 0:
+		target = removed[0]
+	case len(added) > 0:
+		target = added[0]
+		direction = "added"
+	case blocked || summary.Execution == executionVerified:
+		// A header or metadata change can clear the endpoint without
+		// changing a static finding. Attach it to the detection rule it was
+		// tested against so a later planner can query that rule and see the
+		// verified or blocked outcome instead of retrying the change blind.
+		target = memoryScoreTarget(summary, previousSummary)
+		direction = "observed"
+	default:
+		return nil, nil, memoryFinding{}, "", false
+	}
+	if target.Rule == "" && target.Indicator == "" {
+		return nil, nil, memoryFinding{}, "", false
+	}
+	target.Direction = direction
+	target = sanitizeMemoryFinding(target)
+	return removed, added, target, direction, true
+}
+
+// memoryRecordLoadEdits reads the cycle's live model edits inside the memory
+// transaction.
+func (e *evolver) memoryRecordLoadEdits(ctx context.Context, tx *sql.Tx, loopID string, iteration int) ([]memoryRecordEdit, bool) {
+	editRows, err := tx.QueryContext(ctx, `
+		SELECT id, COALESCE(module, ''), file, reason
+		FROM loop_edits
+		WHERE loop_id = ? AND iteration = ? AND kind = ? AND reverted = 0
+		ORDER BY id`, loopID, iteration, EditKindModel)
+	if err != nil {
+		e.logClass(logging.ClassWarning, "loop memory: read edits: %v", err)
+		return nil, false
+	}
+	var edits []memoryRecordEdit
+	for editRows.Next() {
+		var item memoryRecordEdit
+		if err := editRows.Scan(&item.id, &item.module, &item.file, &item.reason); err != nil {
+			_ = editRows.Close()
+			return nil, false
+		}
+		edits = append(edits, item)
+	}
+	_ = editRows.Close()
+	if err := editRows.Err(); err != nil {
+		return nil, false
+	}
+	return edits, true
+}
+
+// memoryRecordSummarizeEdits derives the sorted file list, module, and note
+// (summary note plus edit reasons) stored with a technique.
+func memoryRecordSummarizeEdits(edits []memoryRecordEdit, summaryNote string) memoryRecordEditSummary {
+	fileSet := map[string]bool{}
+	var files []string
+	var reasons []string
+	module := ""
+	for _, edit := range edits {
+		path := edit.file
+		if edit.module != "" {
+			path = edit.module + "/" + edit.file
+			if module == "" {
+				module = edit.module
+			}
+		}
+		if !fileSet[path] {
+			fileSet[path] = true
+			files = append(files, sanitizeMemoryText(path, 200))
+		}
+		if strings.TrimSpace(edit.reason) != "" {
+			reasons = append(reasons, sanitizeMemoryText(edit.reason, 1000))
+		}
+	}
+	sort.Strings(files)
+	module = sanitizeMemoryText(module, 100)
+	note := sanitizeMemoryText(summaryNote, 4000)
+	if len(reasons) > 0 {
+		if note != "" {
+			note += " | "
+		}
+		note += strings.Join(reasons, " | ")
+	}
+	note = sanitizeMemoryText(note, 4000)
+	return memoryRecordEditSummary{files: files, module: module, note: note}
+}
+
+// memoryRecordScore computes the stored metric and win/loss result. The
+// metric that ranks a technique must match the objective. For a blocked cycle
+// the real result is the endpoint score, so a lower score is the win and a
+// higher one is the loss, regardless of static counts. For a verified cycle
+// executing is the win and a finding regression is the loss.
+func memoryRecordScore(previousCounts, currentCounts findingCounts, previousSummary, summary cycleSummary, gate executionGate, blocked bool) memoryRecordResult {
+	result := memoryRecordResult{score: findingScore(previousCounts, currentCounts)}
+	if summary.MLScore > 0 {
+		result.mlScore = summary.MLScore
+	}
+	if blocked {
+		previousML := previousSummary.MLScore
+		if previousML > 0 && result.mlScore > 0 {
+			result.score = (previousML - result.mlScore) * 10
+		}
+		switch gate {
+		case gateScoreProgress:
+			result.win = 1
+		case gateScoreRegressed, gateDetectionRegressed:
+			result.loss = 1
+		}
+		return result
+	}
+	if gate == gateRegressed {
+		result.loss = 1
+	} else {
+		result.win = 1
+	}
+	return result
+}
+
+// memoryRecordUpsertTechnique inserts or updates the technique row and returns
+// its id.
+func (e *evolver) memoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, item memoryRecordTechnique) (int64, bool) {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO loop_memory_techniques
+			(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
+		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(mechanism, name) DO UPDATE SET
+			samples = samples + 1,
+			wins = wins + excluded.wins,
+			losses = losses + excluded.losses,
+			avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
+			best_score = MAX(best_score, excluded.last_score),
+			last_score = excluded.last_score,
+			note = CASE
+				WHEN note = '' THEN excluded.note
+				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
+				WHEN excluded.last_ml_score <= 0 AND last_ml_score <= 0 AND excluded.last_score >= last_score THEN excluded.note
+				ELSE note END,
+			module = CASE WHEN excluded.module <> '' THEN excluded.module ELSE module END,
+			files = CASE WHEN excluded.files <> '' THEN excluded.files ELSE files END,
+			last_loop = excluded.last_loop,
+			last_iteration = excluded.last_iteration,
+			last_trace = excluded.last_trace,
+			last_execution = excluded.last_execution,
+			last_ml_score = excluded.last_ml_score,
+			best_ml_score = CASE
+				WHEN excluded.best_ml_score <= 0 THEN best_ml_score
+				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
+				ELSE best_ml_score END,
+			updated_at = excluded.updated_at`,
+		item.mechanism, item.name, item.module, item.files, item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
+		e.logClass(logging.ClassWarning, "loop memory: upsert technique: %v", err)
+		return 0, false
+	}
+	var techniqueID int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id FROM loop_memory_techniques WHERE mechanism = ? AND name = ?`,
+		item.mechanism, item.name).Scan(&techniqueID); err != nil {
+		e.logClass(logging.ClassWarning, "loop memory: technique id: %v", err)
+		return 0, false
+	}
+	return techniqueID, true
+}
+
+// memoryRecordLinkFindings links the technique to the findings it changed plus
+// the observed score target when applicable.
+func (e *evolver) memoryRecordLinkFindings(ctx context.Context, tx *sql.Tx, techniqueID int64, removed, added []memoryFinding, target memoryFinding, direction, loopID string, iteration int, now int64) bool {
+	var linkErr error
+	link := func(findings []memoryFinding) {
+		if linkErr != nil {
+			return
+		}
+		for _, finding := range findings {
+			finding = sanitizeMemoryFinding(finding)
+			if finding.Rule == "" && finding.Indicator == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO loop_memory_findings
+					(rule, indicator, stage, severity, occurrences, first_loop, last_loop, updated_at)
+				VALUES(?, ?, ?, ?, 1, ?, ?, ?)
+				ON CONFLICT(rule, indicator) DO UPDATE SET
+					occurrences = occurrences + 1,
+					severity = CASE WHEN excluded.severity <> '' THEN excluded.severity ELSE severity END,
+					stage = CASE WHEN excluded.stage <> '' THEN excluded.stage ELSE stage END,
+					last_loop = excluded.last_loop,
+					updated_at = excluded.updated_at`,
+				finding.Rule, finding.Indicator, finding.Stage, finding.Severity, loopID, loopID, now); err != nil {
+				linkErr = err
+				return
+			}
+			var findingID int64
+			if err := tx.QueryRowContext(ctx,
+				`SELECT id FROM loop_memory_findings WHERE rule = ? AND indicator = ?`,
+				finding.Rule, finding.Indicator).Scan(&findingID); err != nil {
+				linkErr = err
+				return
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO loop_memory_links(technique_id, finding_id, direction, count, last_loop, last_iteration)
+				VALUES(?, ?, ?, 1, ?, ?)
+				ON CONFLICT(technique_id, finding_id, direction) DO UPDATE SET
+					count = count + 1,
+					last_loop = excluded.last_loop,
+					last_iteration = excluded.last_iteration`,
+				techniqueID, findingID, finding.Direction, loopID, iteration); err != nil {
+				linkErr = err
+				return
+			}
+		}
+	}
+	link(removed)
+	link(added)
+	if direction == "observed" {
+		link([]memoryFinding{target})
+	}
+	if linkErr != nil {
+		e.logClass(logging.ClassWarning, "loop memory: link findings: %v", linkErr)
+		return false
+	}
+	return true
+}
+
+// memoryRecordInsertEvidence appends the observation evidence row.
+func (e *evolver) memoryRecordInsertEvidence(ctx context.Context, tx *sql.Tx, techniqueID int64, loopID string, iteration int, traceID int64, score, mlScore float64, execution, delivered, note string, now int64) bool {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO loop_memory_evidence
+			(technique_id, loop_id, iteration, trace_id, score, ml_score, execution, coverage, note, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		techniqueID, loopID, iteration, traceID, score, mlScore, execution,
+		delivered, note, now); err != nil {
+		e.logClass(logging.ClassWarning, "loop memory: evidence: %v", err)
+		return false
+	}
+	return true
+}
+
+// memoryRecordLinkEdits attaches the cycle's edits to the technique.
+func memoryRecordLinkEdits(ctx context.Context, tx *sql.Tx, techniqueID int64, edits []memoryRecordEdit) bool {
+	for _, edit := range edits {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO loop_memory_edits(technique_id, edit_id) VALUES(?, ?)`,
+			techniqueID, edit.id); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// memoryRecordTrimEvidence keeps the newest 20 evidence rows for a technique.
+func memoryRecordTrimEvidence(ctx context.Context, tx *sql.Tx, techniqueID int64) bool {
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM loop_memory_evidence
+		WHERE technique_id = ? AND id NOT IN (
+			SELECT id FROM loop_memory_evidence WHERE technique_id = ? ORDER BY id DESC LIMIT 20
+		)`, techniqueID, techniqueID); err != nil {
+		return false
+	}
+	return true
+}

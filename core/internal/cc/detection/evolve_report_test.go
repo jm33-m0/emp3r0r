@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 func TestReportUsesLastVerifiedVerdictFreePayload(t *testing.T) {
@@ -208,5 +210,57 @@ func TestReportCaveatsModelOverlayAndTimestampClaims(t *testing.T) {
 	executive := RenderLoopSummary(answer, cycles, nil)
 	if !strings.Contains(executive, "mentions an overlay") || !strings.Contains(executive, "mentions a timestamp") {
 		t.Fatalf("executive summary lacks the narrative caveat:\n%s", executive)
+	}
+}
+
+func TestPlannerSystemPromptNoDuplicateBuildOptionsRule(t *testing.T) {
+	const needle = "Build options are a hypothesis dimension:"
+	withProducer := plannerSystemPromptFor([]string{"static", "edr"}, true)
+	if got := strings.Count(withProducer, needle); got != 1 {
+		t.Fatalf("withProducer build-options rule count = %d, want 1", got)
+	}
+	if !strings.Contains(withProducer, "Crystal Palace link options are mechanism=producer.") {
+		t.Fatal("withProducer prompt missing Crystal Palace link options rule")
+	}
+	withoutProducer := plannerSystemPromptFor([]string{"static", "edr"}, false)
+	if got := strings.Count(withoutProducer, needle); got != 1 {
+		t.Fatalf("withoutProducer build-options rule count = %d, want 1", got)
+	}
+	if strings.Contains(withoutProducer, "Crystal Palace link options are mechanism=producer.") {
+		t.Fatal("withoutProducer prompt should not mention Crystal Palace link options")
+	}
+}
+
+func TestCompleteAnswerHandlesNilMap(t *testing.T) {
+	e := &evolver{
+		cfg:        EvolveConfig{LoopID: "loop-nil-answer"},
+		baseLoopID: "loop-nil-answer",
+		attempt:    1,
+		logf:       func(logging.Class, string, ...any) {},
+	}
+	coord := &coordinator{
+		e:             e,
+		lastDiagnosis: &debugDiagnosis{Cause: "missing dll"},
+	}
+	got := e.completeAnswer(t.Context(), e.cfg, coord, nil)
+	if got["debugger_diagnosis"] == nil {
+		t.Fatalf("debugger_diagnosis missing from completed nil answer: %+v", got)
+	}
+	if got["summary"] != "the coordinator returned no answer" {
+		t.Fatalf("summary = %v, want default summary", got["summary"])
+	}
+}
+
+func TestReportRenderHandlesOutOfBoundsFinalIndex(t *testing.T) {
+	cycles := []Cycle{{Iteration: 1}}
+	answer := map[string]any{"mechanism": "pe-image"}
+	for _, idx := range []int{-1, len(cycles)} {
+		var b strings.Builder
+		renderLoopSummaryArtifactChanges(&b, answer, cycles, idx)
+		if !strings.Contains(b.String(), "pe-image") {
+			t.Fatalf("idx=%d renderLoopSummaryArtifactChanges = %q, want fallback mechanism", idx, b.String())
+		}
+		writeLoopReportFinalPayload(&b, answer, cycles, idx)
+		writeLoopReportTelemetryCoverage(&b, cycles, idx)
 	}
 }

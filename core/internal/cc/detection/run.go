@@ -108,17 +108,9 @@ func (r Run) Summary() RunSummary {
 // RunPlan executes the selected stages of a plan. Passive stages run by
 // default; an executing stage is skipped unless ApproveExecution is set.
 func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, error) {
-	if !opts.anySelected() {
-		opts.Static = true
-	}
-	if opts.Dynamic && opts.EDR {
-		return Run{}, errStageConflict
-	}
-	if opts.Timeout <= 0 {
-		opts.Timeout = defaultStageTimeout
-	}
-	if opts.EDRTimeout <= 0 {
-		opts.EDRTimeout = defaultEDRTimeout
+	opts, err := runPlanNormalizeOptions(opts)
+	if err != nil {
+		return Run{}, err
 	}
 	client := l.ClientFor(plan.Platform)
 	run := Run{
@@ -137,6 +129,50 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 		return saved, err
 	}
 
+	selected := runPlanSelectStages(plan, opts, &run)
+	if len(selected) == 0 {
+		run.Notes = append(run.Notes, "no runnable stage was selected")
+		run.FinishedAt = time.Now().UTC()
+		return l.Store.Save(run)
+	}
+
+	upload, err := client.Upload(ctx, plan.Artifact.Path)
+	if err != nil {
+		return fail(fmt.Errorf("upload artifact: %w", err))
+	}
+	run.Upload = &upload
+
+	var cache runPlanAnalysisCache
+	runPlanExecuteStages(ctx, client, upload.MD5, selected, opts, &run, &cache)
+	runPlanFetchMetadata(ctx, client, upload.MD5, &run)
+	l.runPlanImportTelemetry(ctx, client, upload.MD5, opts, plan, &run, cache)
+	sort.SliceStable(run.Stages, func(i, j int) bool {
+		if run.Stages[i].Kind == run.Stages[j].Kind {
+			return run.Stages[i].Tool < run.Stages[j].Tool
+		}
+		return run.Stages[i].Kind < run.Stages[j].Kind
+	})
+	run.FinishedAt = time.Now().UTC()
+	return l.Store.Save(run)
+}
+
+func runPlanNormalizeOptions(opts RunOptions) (RunOptions, error) {
+	if !opts.anySelected() {
+		opts.Static = true
+	}
+	if opts.Dynamic && opts.EDR {
+		return RunOptions{}, errStageConflict
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultStageTimeout
+	}
+	if opts.EDRTimeout <= 0 {
+		opts.EDRTimeout = defaultEDRTimeout
+	}
+	return opts, nil
+}
+
+func runPlanSelectStages(plan Plan, opts RunOptions, run *Run) []Stage {
 	selected := make([]Stage, 0, len(plan.Stages))
 	for _, stage := range plan.Stages {
 		if !stageSelected(stage, opts) {
@@ -166,54 +202,21 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 		}
 		selected = append(selected, stage)
 	}
-	if len(selected) == 0 {
-		run.Notes = append(run.Notes, "no runnable stage was selected")
-		run.FinishedAt = time.Now().UTC()
-		return l.Store.Save(run)
-	}
+	return selected
+}
 
-	upload, err := client.Upload(ctx, plan.Artifact.Path)
-	if err != nil {
-		return fail(fmt.Errorf("upload artifact: %w", err))
-	}
-	run.Upload = &upload
+// runPlanAnalysisCache shares one static or dynamic analysis across every
+// stage in that group, so feedback never parses the same findings twice.
+type runPlanAnalysisCache struct {
+	staticRaw, dynamicRaw   json.RawMessage
+	staticErr, dynamicErr   error
+	staticDone, dynamicDone bool
+}
 
-	// One static or dynamic analysis returns the result block for every
-	// scanner in that group. Run it once and attach it to each planned stage so
-	// feedback never parses the same findings twice.
-	var (
-		staticRaw, dynamicRaw   json.RawMessage
-		staticErr, dynamicErr   error
-		staticDone, dynamicDone bool
-	)
+func runPlanExecuteStages(ctx context.Context, client *Client, md5 string, selected []Stage, opts RunOptions, run *Run, cache *runPlanAnalysisCache) {
 	for _, stage := range selected {
 		result := StageResult{Kind: stage.Kind, Tool: stage.Tool, Executes: stage.Executes}
-		var raw json.RawMessage
-		var stageErr error
-		switch stage.Kind {
-		case StageStatic:
-			if !staticDone {
-				stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-				staticRaw, staticErr = client.Analyze(stageCtx, upload.MD5, StageStatic, true)
-				cancel()
-				staticDone = true
-			}
-			raw, stageErr = staticRaw, staticErr
-		case StageDynamic:
-			if !dynamicDone {
-				stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-				dynamicRaw, dynamicErr = client.Analyze(stageCtx, upload.MD5, StageDynamic, true)
-				cancel()
-				dynamicDone = true
-			}
-			raw, stageErr = dynamicRaw, dynamicErr
-		case StageEDR:
-			stageCtx, cancel := context.WithTimeout(ctx, opts.EDRTimeout+30*time.Second)
-			raw, stageErr = client.AnalyzeEDR(stageCtx, stage.Tool, upload.MD5, opts.EDRTimeout)
-			cancel()
-		default:
-			stageErr = fmt.Errorf("unknown stage %q", stage.Kind)
-		}
+		raw, stageErr := cache.analyzeStage(ctx, client, md5, stage, opts)
 		if stageErr != nil {
 			result.Status = "error"
 			result.Error = stageErr.Error()
@@ -226,87 +229,120 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 		}
 		run.Stages = append(run.Stages, result)
 	}
+}
 
-	if info, err := client.Info(ctx, upload.MD5); err == nil {
+func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *Client, md5 string, stage Stage, opts RunOptions) (json.RawMessage, error) {
+	switch stage.Kind {
+	case StageStatic:
+		if !c.staticDone {
+			stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+			c.staticRaw, c.staticErr = client.Analyze(stageCtx, md5, StageStatic, true)
+			cancel()
+			c.staticDone = true
+		}
+		return c.staticRaw, c.staticErr
+	case StageDynamic:
+		if !c.dynamicDone {
+			stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+			c.dynamicRaw, c.dynamicErr = client.Analyze(stageCtx, md5, StageDynamic, true)
+			cancel()
+			c.dynamicDone = true
+		}
+		return c.dynamicRaw, c.dynamicErr
+	case StageEDR:
+		stageCtx, cancel := context.WithTimeout(ctx, opts.EDRTimeout+30*time.Second)
+		raw, err := client.AnalyzeEDR(stageCtx, stage.Tool, md5, opts.EDRTimeout)
+		cancel()
+		return raw, err
+	default:
+		return nil, fmt.Errorf("unknown stage %q", stage.Kind)
+	}
+}
+
+func runPlanFetchMetadata(ctx context.Context, client *Client, md5 string, run *Run) {
+	if info, err := client.Info(ctx, md5); err == nil {
 		run.Info = trimRaw(info)
 	}
-	if risk, err := client.Risk(ctx, upload.MD5); err == nil {
+	if risk, err := client.Risk(ctx, md5); err == nil {
 		run.Risk = risk
 	}
-	if l.Telemetry != nil && len(selected) > 0 {
-		results := client.FetchResults(ctx, upload.MD5, staticRaw, dynamicRaw)
-		if !opts.Dynamic || !dynamicDone || dynamicErr != nil {
-			results.Dynamic = nil
-		}
-		if !opts.Static || !staticDone || staticErr != nil {
-			results.Static = nil
-		}
-		if !opts.EDR {
-			results.EDR = nil
-		} else if profile := strings.TrimSpace(opts.EDRProfile); profile != "" {
-			for name := range results.EDR {
-				if !strings.EqualFold(name, profile) {
-					delete(results.EDR, name)
-				}
-			}
-		}
-		for _, warning := range results.Warnings {
-			run.Notes = append(run.Notes, "sandbox: "+warning)
-		}
-		if results.Empty() {
-			run.Notes = append(run.Notes, "telemetry: sandbox returned no saved results")
-		} else {
-			trace, importErr := l.Telemetry.ImportSandbox(ctx, results, ImportOptions{
-				RunID:          run.ID,
-				Module:         plan.Module,
-				ArtifactSHA256: plan.Artifact.SHA256,
-				Platform:       plan.Platform,
-				Source:         "sandbox",
-				ParentKey:      opts.ParentKey,
-			})
-			if importErr != nil {
-				run.Notes = append(run.Notes, "telemetry: "+importErr.Error())
-			} else {
-				run.Telemetry = &TelemetryRun{
-					TraceID: trace.ID, PayloadID: trace.PayloadID,
-					PayloadKey: trace.PayloadKey, PayloadTable: trace.PayloadTable,
-					Platform: trace.Platform, Source: trace.Source, Events: trace.Events,
-					First: trace.First, Last: trace.Last,
-					PayloadPID: trace.PayloadPID, PayloadImage: trace.PayloadImage,
-					Attribution: trace.Attribution, Coverage: trace.Coverage,
-				}
-				if findings, findErr := l.Telemetry.Findings(ctx, trace.ID); findErr != nil {
-					run.Notes = append(run.Notes, "telemetry findings: "+findErr.Error())
-				} else {
-					run.Telemetry.Findings = findings
-				}
-				if stats, statErr := l.Telemetry.Stats(ctx, trace.ID); statErr != nil {
-					run.Notes = append(run.Notes, "telemetry stats: "+statErr.Error())
-				} else {
-					run.Telemetry.Stats = &stats
-				}
-				if trace.Attribution == "unknown" {
-					if plan.Platform == "linux" {
-						run.Notes = append(run.Notes, "telemetry: no payload process was identified; the trace cannot be attributed to the sample")
-					} else {
-						run.Notes = append(run.Notes, "telemetry: no payload PEB was captured; the trace cannot be attributed to the sample")
-					}
-				}
-				if len(trace.Coverage.Missing) > 0 {
-					run.Notes = append(run.Notes,
-						"telemetry coverage missing: "+strings.Join(trace.Coverage.Missing, ", "))
-				}
+}
+
+func (l *Loop) runPlanImportTelemetry(ctx context.Context, client *Client, md5 string, opts RunOptions, plan Plan, run *Run, cache runPlanAnalysisCache) {
+	if l.Telemetry == nil {
+		return
+	}
+	results := client.FetchResults(ctx, md5, cache.staticRaw, cache.dynamicRaw)
+	runPlanFilterTelemetryResults(&results, opts, cache)
+	for _, warning := range results.Warnings {
+		run.Notes = append(run.Notes, "sandbox: "+warning)
+	}
+	if results.Empty() {
+		run.Notes = append(run.Notes, "telemetry: sandbox returned no saved results")
+		return
+	}
+	trace, importErr := l.Telemetry.ImportSandbox(ctx, results, ImportOptions{
+		RunID:          run.ID,
+		Module:         plan.Module,
+		ArtifactSHA256: plan.Artifact.SHA256,
+		Platform:       plan.Platform,
+		Source:         "sandbox",
+		ParentKey:      opts.ParentKey,
+	})
+	if importErr != nil {
+		run.Notes = append(run.Notes, "telemetry: "+importErr.Error())
+		return
+	}
+	l.runPlanAttachTelemetry(ctx, run, plan, trace)
+}
+
+func runPlanFilterTelemetryResults(results *SandboxResults, opts RunOptions, cache runPlanAnalysisCache) {
+	if !opts.Dynamic || !cache.dynamicDone || cache.dynamicErr != nil {
+		results.Dynamic = nil
+	}
+	if !opts.Static || !cache.staticDone || cache.staticErr != nil {
+		results.Static = nil
+	}
+	if !opts.EDR {
+		results.EDR = nil
+	} else if profile := strings.TrimSpace(opts.EDRProfile); profile != "" {
+		for name := range results.EDR {
+			if !strings.EqualFold(name, profile) {
+				delete(results.EDR, name)
 			}
 		}
 	}
-	sort.SliceStable(run.Stages, func(i, j int) bool {
-		if run.Stages[i].Kind == run.Stages[j].Kind {
-			return run.Stages[i].Tool < run.Stages[j].Tool
+}
+
+func (l *Loop) runPlanAttachTelemetry(ctx context.Context, run *Run, plan Plan, trace TelemetryTrace) {
+	run.Telemetry = &TelemetryRun{
+		TraceID: trace.ID, PayloadID: trace.PayloadID,
+		PayloadKey: trace.PayloadKey, PayloadTable: trace.PayloadTable,
+		Platform: trace.Platform, Source: trace.Source, Events: trace.Events,
+		First: trace.First, Last: trace.Last,
+		PayloadPID: trace.PayloadPID, PayloadImage: trace.PayloadImage,
+		Attribution: trace.Attribution, Coverage: trace.Coverage,
+	}
+	if findings, findErr := l.Telemetry.Findings(ctx, trace.ID); findErr != nil {
+		run.Notes = append(run.Notes, "telemetry findings: "+findErr.Error())
+	} else {
+		run.Telemetry.Findings = findings
+	}
+	if stats, statErr := l.Telemetry.Stats(ctx, trace.ID); statErr != nil {
+		run.Notes = append(run.Notes, "telemetry stats: "+statErr.Error())
+	} else {
+		run.Telemetry.Stats = &stats
+	}
+	if trace.Attribution == "unknown" {
+		if plan.Platform == "linux" {
+			run.Notes = append(run.Notes, "telemetry: no payload process was identified; the trace cannot be attributed to the sample")
+		} else {
+			run.Notes = append(run.Notes, "telemetry: no payload PEB was captured; the trace cannot be attributed to the sample")
 		}
-		return run.Stages[i].Kind < run.Stages[j].Kind
-	})
-	run.FinishedAt = time.Now().UTC()
-	return l.Store.Save(run)
+	}
+	if len(trace.Coverage.Missing) > 0 {
+		run.Notes = append(run.Notes, "telemetry coverage missing: "+strings.Join(trace.Coverage.Missing, ", "))
+	}
 }
 
 func stageSelected(stage Stage, opts RunOptions) bool {

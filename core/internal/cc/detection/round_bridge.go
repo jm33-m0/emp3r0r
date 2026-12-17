@@ -123,6 +123,25 @@ func (x traitExtraction) extract(ctx context.Context, specs []traitSpec) ([]Trai
 	if x.store == nil {
 		return nil, fmt.Errorf("trait extraction needs a telemetry store")
 	}
+	changed, err := x.declaredChangedFiles(ctx, specs)
+	if err != nil {
+		return nil, err
+	}
+	if err := x.ensureTraitsOwnChanges(specs, changed); err != nil {
+		return nil, err
+	}
+	traits := make([]Trait, 0, len(specs))
+	for _, spec := range specs {
+		trait, err := x.extractTrait(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		traits = append(traits, trait)
+	}
+	return traits, nil
+}
+
+func (x traitExtraction) declaredChangedFiles(ctx context.Context, specs []traitSpec) ([]string, error) {
 	baseline := loopWorkDir(x.storeRoot, x.loopID, "baseline")
 	if err := x.rec.MaterializeCommit(ctx, x.root, x.baseSHA, baseline); err != nil {
 		return nil, err
@@ -131,12 +150,7 @@ func (x traitExtraction) extract(ctx context.Context, specs []traitSpec) ([]Trai
 	if err != nil {
 		return nil, err
 	}
-	declared := make(map[string]string, len(specs))
-	for _, spec := range specs {
-		for _, file := range spec.Files {
-			declared[sourceRelPath(file)] = spec.Name
-		}
-	}
+	declared := declaredTraitFileOwners(specs)
 	var undeclared []string
 	for _, file := range changed {
 		if _, ok := declared[file]; !ok {
@@ -147,86 +161,107 @@ func (x traitExtraction) extract(ctx context.Context, specs []traitSpec) ([]Trai
 		slices.Sort(undeclared)
 		return nil, fmt.Errorf("live edits are not assigned to a trait: %s", strings.Join(undeclared, ", "))
 	}
+	return changed, nil
+}
+
+func declaredTraitFileOwners(specs []traitSpec) map[string]string {
+	declared := make(map[string]string, len(specs))
+	for _, spec := range specs {
+		for _, file := range spec.Files {
+			declared[sourceRelPath(file)] = spec.Name
+		}
+	}
+	return declared
+}
+
+func (x traitExtraction) ensureTraitsOwnChanges(specs []traitSpec, changed []string) error {
 	changedSet := make(map[string]struct{}, len(changed))
 	for _, file := range changed {
 		changedSet[file] = struct{}{}
 	}
 	for _, spec := range specs {
-		owned := false
-		for _, file := range spec.Files {
-			if _, ok := changedSet[sourceRelPath(file)]; ok {
-				owned = true
-				break
-			}
+		if traitSpecOwnsChanged(spec, changedSet) {
+			continue
 		}
-		if !owned {
-			hint := ""
-			if x.rootHint != nil {
-				for _, file := range spec.Files {
-					rel := sourceRelPath(file)
-					if name := x.rootHint(rel); name != "" {
-						hint = fmt.Sprintf("; %s lives in the %s source root, which a round cannot compose", rel, name)
-						break
-					}
-				}
-			}
-			return nil, fmt.Errorf("trait %q owns no changed file of this round; its file list (%s) matches no edit in the %s module%s",
-				strings.TrimSpace(spec.Name), strings.Join(spec.Files, ", "), x.root.Name, hint)
+		hint := x.traitRootHint(spec)
+		return fmt.Errorf("trait %q owns no changed file of this round; its file list (%s) matches no edit in the %s module%s",
+			strings.TrimSpace(spec.Name), strings.Join(spec.Files, ", "), x.root.Name, hint)
+	}
+	return nil
+}
+
+func traitSpecOwnsChanged(spec traitSpec, changed map[string]struct{}) bool {
+	for _, file := range spec.Files {
+		if _, ok := changed[sourceRelPath(file)]; ok {
+			return true
 		}
 	}
-	traits := make([]Trait, 0, len(specs))
-	for _, spec := range specs {
-		name := strings.TrimSpace(spec.Name)
-		if existing, ok, err := x.store.TraitByName(ctx, x.loopID, name); err != nil {
-			return nil, err
-		} else if ok && existing.Round != x.round && existing.Status == TraitStatusAccepted {
-			// An accepted trait is part of the retained champion. A new
-			// technique needs a new name; a dropped or neutral trait may be
-			// re-declared because its source was never merged.
-			return nil, fmt.Errorf("trait %q is part of the retained champion; pick a new name", name)
-		}
-		dir := loopWorkDir(x.storeRoot, x.loopID, "traits", name, x.root.Name)
-		if err := x.rec.MaterializeCommit(ctx, x.root, x.baseSHA, dir); err != nil {
-			return nil, err
-		}
-		if err := copyDeclaredFiles(x.liveDir, dir, name, spec.Files); err != nil {
-			return nil, err
-		}
-		kind := spec.Kind
-		if kind == "" {
-			kind = TraitKindSourcePatch
-		}
-		commit, err := x.rec.CommitTrait(ctx, x.root, traitBranch(name).String(), dir, x.baseSHA,
-			traitCommitMessage(name, spec.Note), spec.Files)
-		if err != nil {
-			return nil, fmt.Errorf("commit trait %s: %w", name, err)
-		}
-		effect := spec.EffectClass
-		if effect == "" {
-			effect = TraitEffectDetection
-		}
-		trait := Trait{
-			LoopID:      x.loopID,
-			Name:        name,
-			Kind:        kind,
-			Module:      x.root.Name,
-			Files:       cleanTraitFiles(spec.Files),
-			EffectClass: effect,
-			Status:      TraitStatusCommitted,
-			Note:        clipUTF8(spec.Note, 300),
-			Round:       x.round,
-			BaseCommit:  x.baseSHA,
-			CommitSHA:   commit,
-			Branch:      traitBranch(name).String(),
-		}
-		id, err := x.store.SaveTrait(ctx, trait)
-		if err != nil {
-			return nil, err
-		}
-		trait.ID = id
-		traits = append(traits, trait)
+	return false
+}
+
+func (x traitExtraction) traitRootHint(spec traitSpec) string {
+	if x.rootHint == nil {
+		return ""
 	}
-	return traits, nil
+	for _, file := range spec.Files {
+		rel := sourceRelPath(file)
+		if name := x.rootHint(rel); name != "" {
+			return fmt.Sprintf("; %s lives in the %s source root, which a round cannot compose", rel, name)
+		}
+	}
+	return ""
+}
+
+func (x traitExtraction) extractTrait(ctx context.Context, spec traitSpec) (Trait, error) {
+	name := strings.TrimSpace(spec.Name)
+	if existing, ok, err := x.store.TraitByName(ctx, x.loopID, name); err != nil {
+		return Trait{}, err
+	} else if ok && existing.Round != x.round && existing.Status == TraitStatusAccepted {
+		// An accepted trait is part of the retained champion. A new
+		// technique needs a new name; a dropped or neutral trait may be
+		// re-declared because its source was never merged.
+		return Trait{}, fmt.Errorf("trait %q is part of the retained champion; pick a new name", name)
+	}
+	dir := loopWorkDir(x.storeRoot, x.loopID, "traits", name, x.root.Name)
+	if err := x.rec.MaterializeCommit(ctx, x.root, x.baseSHA, dir); err != nil {
+		return Trait{}, err
+	}
+	if err := copyDeclaredFiles(x.liveDir, dir, name, spec.Files); err != nil {
+		return Trait{}, err
+	}
+	kind := spec.Kind
+	if kind == "" {
+		kind = TraitKindSourcePatch
+	}
+	commit, err := x.rec.CommitTrait(ctx, x.root, traitBranch(name).String(), dir, x.baseSHA,
+		traitCommitMessage(name, spec.Note), spec.Files)
+	if err != nil {
+		return Trait{}, fmt.Errorf("commit trait %s: %w", name, err)
+	}
+	effect := spec.EffectClass
+	if effect == "" {
+		effect = TraitEffectDetection
+	}
+	trait := Trait{
+		LoopID:      x.loopID,
+		Name:        name,
+		Kind:        kind,
+		Module:      x.root.Name,
+		Files:       cleanTraitFiles(spec.Files),
+		EffectClass: effect,
+		Status:      TraitStatusCommitted,
+		Note:        clipUTF8(spec.Note, 300),
+		Round:       x.round,
+		BaseCommit:  x.baseSHA,
+		CommitSHA:   commit,
+		Branch:      traitBranch(name).String(),
+	}
+	id, err := x.store.SaveTrait(ctx, trait)
+	if err != nil {
+		return Trait{}, err
+	}
+	trait.ID = id
+	return trait, nil
 }
 
 // copyDeclaredFiles copies one trait's files from the live tree into its

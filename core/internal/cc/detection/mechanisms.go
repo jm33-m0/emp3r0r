@@ -201,12 +201,22 @@ func mechanismsForPlatform(platform string) []string {
 // mechanismPromptList is the planner's concrete-mechanism list. Baseline is
 // not a hypothesis the model chooses; other remains the escape hatch.
 func mechanismPromptList(platform string) string {
+	return mechanismPromptListFor(platform, true)
+}
+
+// mechanismPromptListFor omits producer mechanisms when the loop has no
+// producer stage, as with a self-contained PICO or raw shellcode.
+func mechanismPromptListFor(platform string, hasProducer bool) string {
 	names := mechanismsForPlatform(platform)
 	out := make([]string, 0, len(names)-1)
 	for _, name := range names {
-		if name != "baseline" {
-			out = append(out, name)
+		if name == "baseline" {
+			continue
 		}
+		if !hasProducer && (name == "producer" || name == "producer-swap") {
+			continue
+		}
+		out = append(out, name)
 	}
 	return strings.Join(out, ", ")
 }
@@ -254,10 +264,17 @@ func mechanismCatalogBrief() string {
 // which of them host several independent techniques. A broad mechanism still
 // needs a concrete technique in the plan.
 func mechanismCatalogBriefFor(platform string) string {
+	return mechanismCatalogBriefForPipeline(platform, true)
+}
+
+func mechanismCatalogBriefForPipeline(platform string, hasProducer bool) string {
 	var b strings.Builder
 	b.WriteString("Mechanism catalog (name a technique under broad mechanisms; read methodology/mechanism-<name> for limits):\n")
 	for _, name := range mechanismsForPlatform(platform) {
 		if name == "baseline" || name == "other" {
+			continue
+		}
+		if !hasProducer && (name == "producer" || name == "producer-swap") {
 			continue
 		}
 		spec := mechanismSpecs[name]
@@ -282,7 +299,7 @@ func mechanismNeedsTechnique(name string) bool {
 }
 
 func (e *evolver) mechanismCatalogBrief() string {
-	return mechanismCatalogBriefFor(e.platform())
+	return mechanismCatalogBriefForPipeline(e.platform(), e.hasProducerPipeline())
 }
 
 func linuxMechanism(name string) bool {

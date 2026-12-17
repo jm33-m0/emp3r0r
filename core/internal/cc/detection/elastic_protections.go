@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"net/url"
 	"path"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +31,36 @@ type ProtectionsSyncOptions struct {
 }
 
 var yaraRuleName = regexp.MustCompile(`(?m)^\s*rule\s+([A-Za-z_][A-Za-z0-9_]*)`)
+
+func writeProtectionsRules(
+	ctx context.Context, tx *sql.Tx, rules map[string]storedElasticRule, stats *ElasticRulesSyncStats,
+) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules_fts
+		WHERE rule_id IN (SELECT rule_id FROM elastic_rules WHERE source = ?)`, elasticProtectionsSource); err != nil {
+		return fmt.Errorf("clear protections index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules WHERE source = ?`, elasticProtectionsSource); err != nil {
+		return fmt.Errorf("clear protections rules: %w", err)
+	}
+	now := time.Now().Unix()
+	for _, id := range sortedElasticRuleIDs(rules) {
+		rule := rules[id]
+		if err := insertElasticRuleRows(ctx, tx, "protections rule", rule, rule.Kind,
+			elasticProtectionsSource, "main", now); err != nil {
+			return err
+		}
+		switch rule.Kind {
+		case "behavior":
+			stats.BehaviorRules++
+		case "yara":
+			stats.YARARules++
+		case "ransomware":
+			stats.RansomwareRules++
+		}
+		stats.Rules++
+	}
+	return nil
+}
 
 // SyncProtectionsArtifacts downloads the public Elastic Endpoint protections
 // repository and replaces the Endpoint behavior and YARA rows in the cache.
@@ -62,45 +92,8 @@ func SyncProtectionsArtifacts(ctx context.Context, db *ElasticRulesDB, opts Prot
 		return stats, fmt.Errorf("begin protections sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules_fts
-		WHERE rule_id IN (SELECT rule_id FROM elastic_rules WHERE source = ?)`, elasticProtectionsSource); err != nil {
-		return stats, fmt.Errorf("clear protections index: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules WHERE source = ?`, elasticProtectionsSource); err != nil {
-		return stats, fmt.Errorf("clear protections rules: %w", err)
-	}
-	now := time.Now().Unix()
-	ids := make([]string, 0, len(rules))
-	for id := range rules {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		rule := rules[id]
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO elastic_rules(rule_id, name, kind, description, query, language, severity,
-				risk_score, tags, threats, version, package_version, source, synced_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			rule.RuleID, rule.Name, rule.Kind, rule.Description, rule.Query, rule.Language,
-			rule.Severity, rule.RiskScore, rule.TagsJSON, rule.ThreatsJSON, rule.Version,
-			"main", elasticProtectionsSource, now); err != nil {
-			return stats, fmt.Errorf("store protections rule %s: %w", id, err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO elastic_rules_fts(rule_id, name, description, rule_query, tags, threats)
-			VALUES(?,?,?,?,?,?)`,
-			rule.RuleID, rule.Name, rule.Description, rule.Query, rule.TagsText, rule.ThreatsText); err != nil {
-			return stats, fmt.Errorf("index protections rule %s: %w", id, err)
-		}
-		switch rule.Kind {
-		case "behavior":
-			stats.BehaviorRules++
-		case "yara":
-			stats.YARARules++
-		case "ransomware":
-			stats.RansomwareRules++
-		}
-		stats.Rules++
+	if err := writeProtectionsRules(ctx, tx, rules, &stats); err != nil {
+		return stats, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO elastic_rules_meta(key, value) VALUES('protections_version', 'main')
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`); err != nil {
@@ -165,23 +158,12 @@ func downloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 			continue
 		}
 		name := strings.TrimPrefix(header.Name, "./")
-		lower := strings.ToLower(name)
-		behavior := strings.Contains(lower, "/behavior/rules/") && strings.HasSuffix(lower, ".toml")
-		yara := strings.Contains(lower, "/yara/rules/") && (strings.HasSuffix(lower, ".yar") || strings.HasSuffix(lower, ".yara"))
-		ransomware := strings.Contains(lower, "/ransomware/artifact.lua")
-		if !behavior && !yara && !ransomware {
+		kind := protectionsArtifactKind(name)
+		if kind == "" {
 			continue
 		}
-		if header.Size <= 0 || header.Size > maxElasticRuleFile {
-			skipped++
-			continue
-		}
-		raw, err := io.ReadAll(io.LimitReader(tr, maxElasticRuleFile+1))
-		if err != nil {
-			skipped++
-			continue
-		}
-		if len(raw) > maxElasticRuleFile {
+		raw, ok := readProtectionsArtifact(tr, header)
+		if !ok {
 			skipped++
 			continue
 		}
@@ -189,16 +171,7 @@ func downloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 		if total > maxElasticUncompressed {
 			return nil, skipped, fmt.Errorf("protections archive expands beyond %d bytes", maxElasticUncompressed)
 		}
-		var rule storedElasticRule
-		var ok bool
-		switch {
-		case behavior:
-			rule, ok = parseBehaviorRule(name, raw)
-		case yara:
-			rule, ok = parseYARARule(name, raw)
-		default:
-			rule, ok = parseRansomwareArtifact(raw)
-		}
+		rule, ok := parseProtectionsArtifact(kind, name, raw)
 		if !ok {
 			skipped++
 			continue
@@ -215,6 +188,58 @@ func downloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 	return rules, skipped, nil
 }
 
+func protectionsArtifactKind(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "/behavior/rules/") && strings.HasSuffix(lower, ".toml"):
+		return "behavior"
+	case strings.Contains(lower, "/yara/rules/") &&
+		(strings.HasSuffix(lower, ".yar") || strings.HasSuffix(lower, ".yara")):
+		return "yara"
+	case strings.Contains(lower, "/ransomware/artifact.lua"):
+		return "ransomware"
+	}
+	return ""
+}
+
+func readProtectionsArtifact(tr *tar.Reader, header *tar.Header) ([]byte, bool) {
+	if header.Size <= 0 || header.Size > maxElasticRuleFile {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(tr, maxElasticRuleFile+1))
+	if err != nil || len(raw) > maxElasticRuleFile {
+		return nil, false
+	}
+	return raw, true
+}
+
+func parseProtectionsArtifact(kind, name string, raw []byte) (storedElasticRule, bool) {
+	switch kind {
+	case "behavior":
+		return parseBehaviorRule(name, raw)
+	case "yara":
+		return parseYARARule(name, raw)
+	case "ransomware":
+		return parseRansomwareArtifact(raw)
+	}
+	return storedElasticRule{}, false
+}
+
+func elasticProtectionsTags(tags []string) (tagsJSON, tagsText string) {
+	data, _ := json.Marshal(tags)
+	return string(data), strings.Join(tags, " ")
+}
+
+func behaviorRuleTags(name string) []string {
+	tags := []string{"Endpoint: Behavior", "License: Elastic License 2.0"}
+	for _, osName := range []string{"windows", "linux", "macos"} {
+		if strings.Contains(strings.ToLower(name), "/"+osName+"/") {
+			tags = append(tags, "OS: "+osName)
+		}
+	}
+	return tags
+}
+
 func parseBehaviorRule(name string, raw []byte) (storedElasticRule, bool) {
 	text := string(raw)
 	id := tomlString(text, "id")
@@ -229,22 +254,17 @@ func parseBehaviorRule(name string, raw []byte) (storedElasticRule, bool) {
 	if threats == "" {
 		threats = "[]"
 	}
-	tags := []string{"Endpoint: Behavior", "License: Elastic License 2.0"}
-	for _, osName := range []string{"windows", "linux", "macos"} {
-		if strings.Contains(strings.ToLower(name), "/"+osName+"/") {
-			tags = append(tags, "OS: "+osName)
-		}
-	}
-	tagsJSON, _ := json.Marshal(tags)
+	tags := behaviorRuleTags(name)
+	tagsJSON, tagsText := elasticProtectionsTags(tags)
 	return storedElasticRule{
 		ElasticRuleHit: ElasticRuleHit{
 			RuleID: "behavior:" + id, Name: ruleName, Kind: "behavior", Source: elasticProtectionsSource,
 			Description: description, Query: query, Language: "eql", Severity: "high",
 			Tags: tags, Version: tomlVersion(version), Threats: threats,
 		},
-		TagsJSON:    string(tagsJSON),
+		TagsJSON:    tagsJSON,
 		ThreatsJSON: threats,
-		TagsText:    strings.Join(tags, " "),
+		TagsText:    tagsText,
 		ThreatsText: threats,
 	}, true
 }
@@ -254,7 +274,7 @@ func parseRansomwareArtifact(raw []byte) (storedElasticRule, bool) {
 		return storedElasticRule{}, false
 	}
 	tags := []string{"Endpoint: Ransomware Protection", "License: Elastic License 2.0"}
-	tagsJSON, _ := json.Marshal(tags)
+	tagsJSON, tagsText := elasticProtectionsTags(tags)
 	return storedElasticRule{
 		ElasticRuleHit: ElasticRuleHit{
 			RuleID: "ransomware:artifact.lua", Name: "Elastic ransomware protection artifact",
@@ -262,8 +282,16 @@ func parseRansomwareArtifact(raw []byte) (storedElasticRule, bool) {
 			Description: "Elastic Endpoint ransomware protection behavior artifact",
 			Query:       string(raw), Language: "lua", Severity: "critical", Tags: tags,
 		},
-		TagsJSON: string(tagsJSON), ThreatsJSON: "[]", TagsText: strings.Join(tags, " "),
+		TagsJSON: tagsJSON, ThreatsJSON: "[]", TagsText: tagsText,
 	}, true
+}
+
+func yaraRuleID(name string) string {
+	relative := name
+	if index := strings.Index(strings.ToLower(relative), "/yara/rules/"); index >= 0 {
+		relative = relative[index+len("/yara/rules/"):]
+	}
+	return "yara:" + strings.TrimSuffix(path.Clean(relative), path.Ext(relative))
 }
 
 func parseYARARule(name string, raw []byte) (storedElasticRule, bool) {
@@ -272,22 +300,17 @@ func parseYARARule(name string, raw []byte) (storedElasticRule, bool) {
 		return storedElasticRule{}, false
 	}
 	ruleName := string(match[1])
-	relative := name
-	if index := strings.Index(strings.ToLower(relative), "/yara/rules/"); index >= 0 {
-		relative = relative[index+len("/yara/rules/"):]
-	}
-	ruleID := "yara:" + strings.TrimSuffix(path.Clean(relative), path.Ext(relative))
 	tags := []string{"YARA", "Endpoint: Malware Protection", "License: Elastic License 2.0"}
-	tagsJSON, _ := json.Marshal(tags)
+	tagsJSON, tagsText := elasticProtectionsTags(tags)
 	return storedElasticRule{
 		ElasticRuleHit: ElasticRuleHit{
-			RuleID: ruleID, Name: ruleName, Kind: "yara", Source: elasticProtectionsSource,
+			RuleID: yaraRuleID(name), Name: ruleName, Kind: "yara", Source: elasticProtectionsSource,
 			Description: "Elastic Endpoint YARA rule", Query: string(raw), Language: "yara",
 			Severity: "high", Tags: tags,
 		},
-		TagsJSON:    string(tagsJSON),
+		TagsJSON:    tagsJSON,
 		ThreatsJSON: "[]",
-		TagsText:    strings.Join(tags, " "),
+		TagsText:    tagsText,
 		ThreatsText: "",
 	}, true
 }

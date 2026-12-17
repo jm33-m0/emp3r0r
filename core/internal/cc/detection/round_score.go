@@ -175,73 +175,96 @@ func intersectCoverage(list []*TelemetryCoverage) *TelemetryCoverage {
 	if len(list) == 1 {
 		return list[0]
 	}
-	commonDelivered := make(map[string]struct{}, len(list[0].Delivered))
-	for _, src := range list[0].Delivered {
-		if s := strings.ToLower(strings.TrimSpace(src)); s != "" {
-			commonDelivered[s] = struct{}{}
+	delivered := intersectDeliveredSources(list)
+	analyzers := intersectAnalyzers(list)
+	expected, missing := unionCoverageSources(list)
+	return &TelemetryCoverage{
+		Delivered: delivered,
+		Expected:  expected,
+		Missing:   missing,
+		Analyzers: analyzers,
+	}
+}
+
+func normalizeCoverageSource(src string) string {
+	return strings.ToLower(strings.TrimSpace(src))
+}
+
+func coverageSourceSet(sources []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		if s := normalizeCoverageSource(src); s != "" {
+			set[s] = struct{}{}
 		}
 	}
+	return set
+}
+
+func intersectDeliveredSources(list []*TelemetryCoverage) []string {
+	common := coverageSourceSet(list[0].Delivered)
 	for _, cov := range list[1:] {
-		present := make(map[string]struct{}, len(cov.Delivered))
-		for _, src := range cov.Delivered {
-			if s := strings.ToLower(strings.TrimSpace(src)); s != "" {
-				present[s] = struct{}{}
-			}
-		}
-		for s := range commonDelivered {
+		present := coverageSourceSet(cov.Delivered)
+		for s := range common {
 			if _, ok := present[s]; !ok {
-				delete(commonDelivered, s)
+				delete(common, s)
 			}
 		}
 	}
-	delivered := make([]string, 0, len(commonDelivered))
-	seenDelivered := make(map[string]struct{}, len(commonDelivered))
+	delivered := make([]string, 0, len(common))
+	seen := make(map[string]struct{}, len(common))
 	for _, src := range list[0].Delivered {
-		s := strings.ToLower(strings.TrimSpace(src))
-		if _, ok := commonDelivered[s]; !ok {
+		s := normalizeCoverageSource(src)
+		if _, ok := common[s]; !ok {
 			continue
 		}
-		if _, dup := seenDelivered[s]; dup {
+		if _, dup := seen[s]; dup {
 			continue
 		}
-		seenDelivered[s] = struct{}{}
+		seen[s] = struct{}{}
 		delivered = append(delivered, src)
 	}
+	return delivered
+}
 
-	analyzerNames := make(map[string]struct{})
+func intersectAnalyzers(list []*TelemetryCoverage) map[string]string {
+	names := make(map[string]struct{})
 	for _, cov := range list {
 		for name := range cov.Analyzers {
-			analyzerNames[name] = struct{}{}
+			names[name] = struct{}{}
 		}
 	}
-	var analyzers map[string]string
-	if len(analyzerNames) > 0 {
-		analyzers = make(map[string]string, len(analyzerNames))
-		for name := range analyzerNames {
-			status := list[0].Analyzers[name]
-			if !analyzerStatusDelivered(status) {
-				if strings.TrimSpace(status) == "" {
-					status = "missing"
-				}
-				analyzers[name] = status
-				continue
-			}
-			for _, cov := range list[1:] {
-				next, ok := cov.Analyzers[name]
-				if !ok || !analyzerStatusDelivered(next) {
-					if strings.TrimSpace(next) == "" {
-						status = "missing"
-					} else {
-						status = next
-					}
-					break
-				}
-			}
-			analyzers[name] = status
-		}
+	if len(names) == 0 {
+		return nil
 	}
+	analyzers := make(map[string]string, len(names))
+	for name := range names {
+		analyzers[name] = intersectAnalyzerStatus(name, list)
+	}
+	return analyzers
+}
 
-	var expected, missing []string
+func intersectAnalyzerStatus(name string, list []*TelemetryCoverage) string {
+	status := list[0].Analyzers[name]
+	if !analyzerStatusDelivered(status) {
+		return missingAnalyzerStatus(status)
+	}
+	for _, cov := range list[1:] {
+		next, ok := cov.Analyzers[name]
+		if !ok || !analyzerStatusDelivered(next) {
+			return missingAnalyzerStatus(next)
+		}
+	}
+	return status
+}
+
+func missingAnalyzerStatus(status string) string {
+	if strings.TrimSpace(status) == "" {
+		return "missing"
+	}
+	return status
+}
+
+func unionCoverageSources(list []*TelemetryCoverage) (expected, missing []string) {
 	for _, cov := range list {
 		for _, src := range cov.Expected {
 			expected = appendUnique(expected, src)
@@ -250,10 +273,5 @@ func intersectCoverage(list []*TelemetryCoverage) *TelemetryCoverage {
 			missing = appendUnique(missing, src)
 		}
 	}
-	return &TelemetryCoverage{
-		Delivered: delivered,
-		Expected:  expected,
-		Missing:   missing,
-		Analyzers: analyzers,
-	}
+	return expected, missing
 }

@@ -216,23 +216,19 @@ func (e *evolver) rotationProducer(agentType string) string {
 	return ""
 }
 
-// rotateAgent builds a new Go agent, wraps it with the active producer, forgets
-// the previous UUID, and deletes the superseded agent and shellcode files.
-// Logs, reports, and telemetry rows are kept.
-func (e *evolver) rotateAgent(ctx context.Context) error {
-	if e.cfg.BuildAgent == nil {
-		return fmt.Errorf("agent rotation is not configured")
-	}
-	agentType := e.rotationAgentType()
+func rotateAgentArch(e *evolver) string {
 	arch := strings.ToLower(strings.TrimSpace(e.cfg.AgentArch))
 	if arch == "" {
-		arch = "amd64"
+		return "amd64"
 	}
-	oldArtifact := e.agentArtifact
-	oldShellcode := e.shellcode
-	oldUUID := strings.TrimSpace(e.expectedAgentUUID)
-	e.logClass(logging.ClassCycle, "rotating test agent: building a fresh %s/%s agent (previous %s)",
-		agentType, arch, headerOrNone(oldUUID))
+	return arch
+}
+
+func (e *evolver) rotateAgentIsPico(agentType string) bool {
+	return e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO)
+}
+
+func (e *evolver) rotateAgentBuild(agentType, arch string) (*AgentBuildResult, error) {
 	result, err := e.cfg.BuildAgent(AgentBuildOptions{
 		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: BeaconKindFromType(agentType),
 		Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
@@ -240,89 +236,108 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 		BuildTags: e.cfg.AgentTags,
 	})
 	if err != nil {
-		return fmt.Errorf("rotate agent: %w", err)
+		return nil, fmt.Errorf("rotate agent: %w", err)
 	}
+	return result, nil
+}
+
+func (e *evolver) rotateAgentValidateResult(result *AgentBuildResult, oldUUID string) (string, error) {
 	if result == nil || strings.TrimSpace(result.ArtifactPath) == "" {
-		return fmt.Errorf("rotate agent: build returned no artifact")
+		return "", fmt.Errorf("rotate agent: build returned no artifact")
 	}
 	newUUID := strings.TrimSpace(result.AgentUUID)
 	if newUUID == "" {
-		return fmt.Errorf("rotate agent: build returned no UUID")
+		return "", fmt.Errorf("rotate agent: build returned no UUID")
 	}
 	if oldUUID != "" && strings.EqualFold(oldUUID, newUUID) {
 		e.cleanupAgentArtifact(strings.TrimSpace(result.ArtifactPath))
-		return fmt.Errorf("rotate agent: build reused UUID %s; TOFU would reject it", newUUID)
+		return "", fmt.Errorf("rotate agent: build reused UUID %s; TOFU would reject it", newUUID)
 	}
+	return newUUID, nil
+}
+
+func (e *evolver) rotateAgentValidateArtifact(result *AgentBuildResult, agentType string) (string, error) {
 	artifactPath, err := filepath.Abs(strings.TrimSpace(result.ArtifactPath))
 	if err != nil {
-		return fmt.Errorf("rotate agent: resolve artifact: %w", err)
+		return "", fmt.Errorf("rotate agent: resolve artifact: %w", err)
 	}
 	info, err := os.Stat(artifactPath)
 	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("rotate agent: artifact %s is not a regular file", artifactPath)
+		return "", fmt.Errorf("rotate agent: artifact %s is not a regular file", artifactPath)
 	}
 	if info.Size() < minAgentShellcodeBytes {
 		e.cleanupAgentArtifact(artifactPath)
-		return fmt.Errorf("rotate agent: artifact is only %d bytes; the agent payload is missing", info.Size())
+		return "", fmt.Errorf("rotate agent: artifact is only %d bytes; the agent payload is missing", info.Size())
 	}
-	if (e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO)) && info.Size() > maxProducerShellcodeBytes {
+	if e.rotateAgentIsPico(agentType) && info.Size() > maxProducerShellcodeBytes {
 		e.cleanupAgentArtifact(artifactPath)
-		return fmt.Errorf("rotate agent: PICO artifact is %d bytes; limit is %d", info.Size(), maxProducerShellcodeBytes)
+		return "", fmt.Errorf("rotate agent: PICO artifact is %d bytes; limit is %d", info.Size(), maxProducerShellcodeBytes)
 	}
 	if root := e.artifactRoot(); root != "" {
 		if err := ensureWithin(root, artifactPath); err != nil {
 			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: artifact is outside the operator workspace")
+			return "", fmt.Errorf("rotate agent: artifact is outside the operator workspace")
 		}
 	}
-	producer := ""
-	if e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO) {
-		shellcodePath := strings.TrimSpace(result.ShellcodePath)
-		if shellcodePath == "" {
-			shellcodePath = artifactPath
-		}
-		shellcodePath, err = filepath.Abs(shellcodePath)
-		if err != nil {
+	return artifactPath, nil
+}
+
+func (e *evolver) rotateAgentPicoShellcode(artifactPath string, result *AgentBuildResult) (string, error) {
+	shellcodePath := strings.TrimSpace(result.ShellcodePath)
+	if shellcodePath == "" {
+		shellcodePath = artifactPath
+	}
+	shellcodePath, err := filepath.Abs(shellcodePath)
+	if err != nil {
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent: resolve PICO shellcode: %w", err)
+	}
+	shellInfo, statErr := os.Stat(shellcodePath)
+	if statErr != nil || !shellInfo.Mode().IsRegular() {
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent: PICO shellcode %s is not a regular file", shellcodePath)
+	}
+	if shellInfo.Size() < minAgentShellcodeBytes {
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent: PICO shellcode is only %d bytes; the agent payload is missing", shellInfo.Size())
+	}
+	if shellInfo.Size() > maxProducerShellcodeBytes {
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent: PICO shellcode is %d bytes; limit is %d", shellInfo.Size(), maxProducerShellcodeBytes)
+	}
+	if root := e.artifactRoot(); root != "" {
+		if err := ensureWithin(root, shellcodePath); err != nil {
 			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: resolve PICO shellcode: %w", err)
-		}
-		shellInfo, statErr := os.Stat(shellcodePath)
-		if statErr != nil || !shellInfo.Mode().IsRegular() {
-			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: PICO shellcode %s is not a regular file", shellcodePath)
-		}
-		if shellInfo.Size() < minAgentShellcodeBytes {
-			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: PICO shellcode is only %d bytes; the agent payload is missing", shellInfo.Size())
-		}
-		if shellInfo.Size() > maxProducerShellcodeBytes {
-			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: PICO shellcode is %d bytes; limit is %d", shellInfo.Size(), maxProducerShellcodeBytes)
-		}
-		if root := e.artifactRoot(); root != "" {
-			if err := ensureWithin(root, shellcodePath); err != nil {
-				e.cleanupAgentArtifact(artifactPath)
-				return fmt.Errorf("rotate agent: PICO shellcode is outside the operator workspace")
-			}
-		}
-		e.agentArtifact = artifactPath
-		e.shellcode = shellcodePath
-		e.shellcodeGenerated = true
-		e.activeProducer = ""
-		e.agentNeedsWrap.Store(false)
-	} else {
-		producer = e.rotationProducer(agentType)
-		if producer == "" {
-			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent: no shellcode producer is configured")
-		}
-		e.agentArtifact = artifactPath
-		if _, _, _, err := e.buildShellcodeWithProducer(ctx, producer, nil, "agent rotation"); err != nil {
-			e.agentArtifact = oldArtifact
-			e.cleanupAgentArtifact(artifactPath)
-			return fmt.Errorf("rotate agent shellcode: %w", err)
+			return "", fmt.Errorf("rotate agent: PICO shellcode is outside the operator workspace")
 		}
 	}
+	return shellcodePath, nil
+}
+
+func (e *evolver) rotateAgentActivatePico(artifactPath, shellcodePath string) {
+	e.agentArtifact = artifactPath
+	e.shellcode = shellcodePath
+	e.shellcodeGenerated = true
+	e.activeProducer = ""
+	e.agentNeedsWrap.Store(false)
+}
+
+func (e *evolver) rotateAgentBuildProducer(ctx context.Context, agentType, artifactPath, oldArtifact string) (string, error) {
+	producer := e.rotationProducer(agentType)
+	if producer == "" {
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent: no shellcode producer is configured")
+	}
+	e.agentArtifact = artifactPath
+	if _, _, _, err := e.buildShellcodeWithProducer(ctx, producer, nil, "agent rotation"); err != nil {
+		e.agentArtifact = oldArtifact
+		e.cleanupAgentArtifact(artifactPath)
+		return "", fmt.Errorf("rotate agent shellcode: %w", err)
+	}
+	return producer, nil
+}
+
+func (e *evolver) rotateAgentCommit(agentType, arch, newUUID string) {
 	e.agentSourceDirty.Store(false)
 	e.expectedAgentUUID = newUUID
 	e.payloadSeenOnline.Store(false)
@@ -332,6 +347,9 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	if e.picoBeacon() {
 		e.cfg.AgentRuntime = "c"
 	}
+}
+
+func (e *evolver) rotateAgentForgetAndCleanup(ctx context.Context, oldUUID, oldArtifact, oldShellcode string) {
 	if oldUUID != "" {
 		if err := e.forgetAgent(ctx, oldUUID); err != nil {
 			e.logClass(logging.ClassWarning, "rotate agent: forget %s: %v", oldUUID, err)
@@ -342,6 +360,9 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	}
 	e.cleanupAgentArtifact(oldArtifact)
 	e.cleanupShellcode(oldShellcode)
+}
+
+func (e *evolver) rotateAgentLogSuccess(agentType, arch, artifactPath, producer, newUUID string) {
 	e.audit("generate_agent", newUUID,
 		fmt.Sprintf("rotation type=%s arch=%s artifact=%s", agentType, arch, artifactPath))
 	if producer != "" {
@@ -351,5 +372,49 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	} else {
 		e.logClass(logging.ClassCycle, "rotated test agent to %s", newUUID)
 	}
+}
+
+// rotateAgent builds a new Go agent, wraps it with the active producer, forgets
+// the previous UUID, and deletes the superseded agent and shellcode files.
+// Logs, reports, and telemetry rows are kept.
+func (e *evolver) rotateAgent(ctx context.Context) error {
+	if e.cfg.BuildAgent == nil {
+		return fmt.Errorf("agent rotation is not configured")
+	}
+	agentType := e.rotationAgentType()
+	arch := rotateAgentArch(e)
+	oldArtifact := e.agentArtifact
+	oldShellcode := e.shellcode
+	oldUUID := strings.TrimSpace(e.expectedAgentUUID)
+	e.logClass(logging.ClassCycle, "rotating test agent: building a fresh %s/%s agent (previous %s)",
+		agentType, arch, headerOrNone(oldUUID))
+	result, err := e.rotateAgentBuild(agentType, arch)
+	if err != nil {
+		return err
+	}
+	newUUID, err := e.rotateAgentValidateResult(result, oldUUID)
+	if err != nil {
+		return err
+	}
+	artifactPath, err := e.rotateAgentValidateArtifact(result, agentType)
+	if err != nil {
+		return err
+	}
+	producer := ""
+	if e.rotateAgentIsPico(agentType) {
+		shellcodePath, err := e.rotateAgentPicoShellcode(artifactPath, result)
+		if err != nil {
+			return err
+		}
+		e.rotateAgentActivatePico(artifactPath, shellcodePath)
+	} else {
+		producer, err = e.rotateAgentBuildProducer(ctx, agentType, artifactPath, oldArtifact)
+		if err != nil {
+			return err
+		}
+	}
+	e.rotateAgentCommit(agentType, arch, newUUID)
+	e.rotateAgentForgetAndCleanup(ctx, oldUUID, oldArtifact, oldShellcode)
+	e.rotateAgentLogSuccess(agentType, arch, artifactPath, producer, newUUID)
 	return nil
 }

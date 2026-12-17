@@ -109,143 +109,185 @@ func (e *evolver) roundEvaluateTool() tool.CoreTool {
 			"each candidate, and returns the score table. Then return your result; the planner decides which candidate " +
 			"becomes the champion with RoundDecision.",
 		Prompt: "Evaluate the round you prepared.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"traits": map[string]any{
-					"type": "array",
-					"items": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"name":         map[string]any{"type": "string", "description": "Short lowercase slug naming one technique."},
-							"kind":         map[string]any{"type": "string", "enum": []string{TraitKindSourcePatch}, "description": "Trait kind; only source-patch traits are implemented."},
-							"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files this trait changes, module-relative."},
-							"effect_class": map[string]any{"type": "string", "enum": []string{TraitEffectDetection, TraitEffectHygiene}, "description": "detection when it targets a detection finding, hygiene when it only removes static noise."},
-							"note":         map[string]any{"type": "string", "description": "The actionable recipe: the rule or finding it targets and the implementation detail."},
-						},
-						"required": []string{"name", "files"},
-					},
-					"description": "One entry per technique. Files must be disjoint across traits; an unassigned change is rejected.",
-				},
-				"candidates": map[string]any{
-					"type":        "array",
-					"items":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"description": "Optional trait sets to measure. Omit for every single trait and every pair.",
-				},
-				"note":       map[string]any{"type": "string", "description": "One falsifiable prediction for this round."},
-				"prediction": map[string]any{"type": "string", "description": "The observable that would prove or disprove the round."},
-			},
-			"required": []string{"traits"},
-		},
+		Schema: roundEvaluateSchema(),
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			if e.sessionCycles.Load() >= 1 {
-				return tool.Errorf("one RoundEvaluate per plan; return your result and let the planner decide"), nil
-			}
-			var args struct {
-				Traits     []traitSpec `json:"traits"`
-				Candidates [][]string  `json:"candidates"`
-				Note       string      `json:"note"`
-				Prediction string      `json:"prediction"`
-			}
-			_ = json.Unmarshal(raw, &args)
-			if len(args.Candidates) > maxPlannedCandidates {
-				return tool.Errorf(fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), maxPlannedCandidates)), nil
-			}
-			for _, set := range args.Candidates {
-				if err := validateTraitSet(set); err != nil {
-					return toolFailure(err), nil
-				}
-			}
-			if pending, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID()); err != nil {
-				return toolFailure(err), nil
-			} else if ok {
-				return tool.Errorf(fmt.Sprintf("round %d was measured but never decided; call RoundDecision before measuring another round", pending)), nil
-			}
-			round, err := e.db.NextRound(ctx, e.roundLoopID())
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			engine, err := e.roundEngine(round)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			engine.note = clip(args.Note+" "+args.Prediction, 600)
-			champion, err := e.ensureChampion(ctx, engine)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			guard := e.snapshotRoundState(engine.root, champion)
-			defer e.restoreRoundState(guard)
-			traits, err := (traitExtraction{
-				rec: e.git, root: engine.root, store: e.db, loopID: e.roundLoopID(),
-				round: round, baseSHA: champion.CommitSHA, liveDir: e.cfg.ModuleDir,
-				storeRoot: e.cfg.StoreRoot,
-				rootHint:  func(rel string) string { return e.foreignRootFor(engine.root, rel) },
-			}).extract(ctx, args.Traits)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			planned := planRoundCandidates(traits)
-			if len(args.Candidates) > 0 {
-				planned = nil
-				seen := make(map[string]struct{}, len(args.Candidates))
-				for _, set := range args.Candidates {
-					key := traitSetKey(set)
-					if _, dup := seen[key]; dup {
-						continue
-					}
-					seen[key] = struct{}{}
-					planned = append(planned, plannedCandidate{Name: strings.Join(set, "+"), Traits: set})
-				}
-			}
-			for _, plan := range planned {
-				for _, name := range plan.Traits {
-					if _, ok := traitByName(traits, name); !ok {
-						return tool.Errorf(fmt.Sprintf("candidate names trait %q, which this round did not declare", name)), nil
-					}
-				}
-			}
-			if e.dynamicEnabled() {
-				if _, err := e.waitSandbox(ctx); err != nil {
-					return toolFailure(err), nil
-				}
-			}
-			// Pin the build identity every candidate in this round shares, so
-			// the design key names the artifact and not just the tree.
-			identity := plannedCandidate{
-				BuildOptions: e.buildOptionsSnapshot(), ProducerOptions: e.activeProducerOptions(),
-				AgentType: e.cfg.AgentType,
-			}
-			for i := range planned {
-				planned[i].BuildOptions = identity.BuildOptions
-				planned[i].ProducerOptions = identity.ProducerOptions
-				planned[i].AgentType = identity.AgentType
-			}
-			result, err := engine.Run(ctx, champion, planned)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			if err := e.restoreLiveChampion(ctx); err != nil {
-				e.logClass(logging.ClassError, "restore champion after round: %v", err)
-			}
-			if strings.EqualFold(e.cfg.DebuggerPolicy, debuggerPolicyCandidate) {
-				e.setDebugTargets(offlineDebugTargets(result))
-			} else {
-				e.setDebugTargets(nil)
-			}
-			e.iter.Add(1)
-			e.sessionCycles.Add(1)
-			view := roundViewOf(result)
-			data, err := json.Marshal(view)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			return tool.Text(string(data)), nil
-		},
+		Run: e.roundEvaluateRun,
 	})
+}
+
+func roundEvaluateSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"traits": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":         map[string]any{"type": "string", "description": "Short lowercase slug naming one technique."},
+						"kind":         map[string]any{"type": "string", "enum": []string{TraitKindSourcePatch}, "description": "Trait kind; only source-patch traits are implemented."},
+						"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files this trait changes, module-relative."},
+						"effect_class": map[string]any{"type": "string", "enum": []string{TraitEffectDetection, TraitEffectHygiene}, "description": "detection when it targets a detection finding, hygiene when it only removes static noise."},
+						"note":         map[string]any{"type": "string", "description": "The actionable recipe: the rule or finding it targets and the implementation detail."},
+					},
+					"required": []string{"name", "files"},
+				},
+				"description": "One entry per technique. Files must be disjoint across traits; an unassigned change is rejected.",
+			},
+			"candidates": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"description": "Optional trait sets to measure. Omit for every single trait and every pair.",
+			},
+			"note":       map[string]any{"type": "string", "description": "One falsifiable prediction for this round."},
+			"prediction": map[string]any{"type": "string", "description": "The observable that would prove or disprove the round."},
+		},
+		"required": []string{"traits"},
+	}
+}
+
+type roundEvaluateArgs struct {
+	Traits     []traitSpec `json:"traits"`
+	Candidates [][]string  `json:"candidates"`
+	Note       string      `json:"note"`
+	Prediction string      `json:"prediction"`
+}
+
+func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+	if e.sessionCycles.Load() >= 1 {
+		return tool.Errorf("one RoundEvaluate per plan; return your result and let the planner decide"), nil
+	}
+	var args roundEvaluateArgs
+	_ = json.Unmarshal(raw, &args)
+	if failure, ok := e.validateRoundEvaluate(ctx, args); !ok {
+		return failure, nil
+	}
+	return e.executeRoundEvaluate(ctx, args)
+}
+
+// validateRoundEvaluate rejects an unmeasurable request before the round starts.
+func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, bool) {
+	if len(args.Candidates) > maxPlannedCandidates {
+		return tool.Errorf(fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), maxPlannedCandidates)), false
+	}
+	for _, set := range args.Candidates {
+		if err := validateTraitSet(set); err != nil {
+			return toolFailure(err), false
+		}
+	}
+	pending, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID())
+	if err != nil {
+		return toolFailure(err), false
+	}
+	if ok {
+		return tool.Errorf(fmt.Sprintf("round %d was measured but never decided; call RoundDecision before measuring another round", pending)), false
+	}
+	return tool.Result{}, true
+}
+
+func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, error) {
+	round, err := e.db.NextRound(ctx, e.roundLoopID())
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	engine, err := e.roundEngine(round)
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	engine.note = clip(args.Note+" "+args.Prediction, 600)
+	champion, err := e.ensureChampion(ctx, engine)
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	guard := e.snapshotRoundState(engine.root, champion)
+	defer e.restoreRoundState(guard)
+	traits, err := e.extractRoundTraits(ctx, round, engine.root, champion, args.Traits)
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	planned, failure, ok := planRoundEvaluateCandidates(traits, args.Candidates)
+	if !ok {
+		return failure, nil
+	}
+	if e.dynamicEnabled() {
+		if _, err := e.waitSandbox(ctx); err != nil {
+			return toolFailure(err), nil
+		}
+	}
+	e.pinRoundBuildIdentity(planned)
+	result, err := engine.Run(ctx, champion, planned)
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	return e.roundEvaluateResult(ctx, result)
+}
+
+func (e *evolver) extractRoundTraits(ctx context.Context, round int, root sourceRoot, champion ChampionState, specs []traitSpec) ([]Trait, error) {
+	return (traitExtraction{
+		rec: e.git, root: root, store: e.db, loopID: e.roundLoopID(),
+		round: round, baseSHA: champion.CommitSHA, liveDir: e.cfg.ModuleDir,
+		storeRoot: e.cfg.StoreRoot,
+		rootHint:  func(rel string) string { return e.foreignRootFor(root, rel) },
+	}).extract(ctx, specs)
+}
+
+func planRoundEvaluateCandidates(traits []Trait, requested [][]string) ([]plannedCandidate, tool.Result, bool) {
+	planned := planRoundCandidates(traits)
+	if len(requested) > 0 {
+		planned = nil
+		seen := make(map[string]struct{}, len(requested))
+		for _, set := range requested {
+			key := traitSetKey(set)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			planned = append(planned, plannedCandidate{Name: strings.Join(set, "+"), Traits: set})
+		}
+	}
+	for _, plan := range planned {
+		for _, name := range plan.Traits {
+			if _, ok := traitByName(traits, name); !ok {
+				return nil, tool.Errorf(fmt.Sprintf("candidate names trait %q, which this round did not declare", name)), false
+			}
+		}
+	}
+	return planned, tool.Result{}, true
+}
+
+// pinRoundBuildIdentity pins the build identity every candidate in this round
+// shares, so the design key names the artifact and not just the tree.
+func (e *evolver) pinRoundBuildIdentity(planned []plannedCandidate) {
+	identity := plannedCandidate{
+		BuildOptions: e.buildOptionsSnapshot(), ProducerOptions: e.activeProducerOptions(),
+		AgentType: e.cfg.AgentType,
+	}
+	for i := range planned {
+		planned[i].BuildOptions = identity.BuildOptions
+		planned[i].ProducerOptions = identity.ProducerOptions
+		planned[i].AgentType = identity.AgentType
+	}
+}
+
+func (e *evolver) roundEvaluateResult(ctx context.Context, result RoundResult) (tool.Result, error) {
+	if err := e.restoreLiveChampion(ctx); err != nil {
+		e.logClass(logging.ClassError, "restore champion after round: %v", err)
+	}
+	if strings.EqualFold(e.cfg.DebuggerPolicy, debuggerPolicyCandidate) {
+		e.setDebugTargets(offlineDebugTargets(result))
+	} else {
+		e.setDebugTargets(nil)
+	}
+	e.iter.Add(1)
+	e.sessionCycles.Add(1)
+	view := roundViewOf(result)
+	data, err := json.Marshal(view)
+	if err != nil {
+		return toolFailure(err), nil
+	}
+	return tool.Text(string(data)), nil
 }
 
 // roundDecisionTool applies the planner's keep/drop decision to the champion.
@@ -301,6 +343,9 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 			})
 			if err != nil {
 				return toolFailure(err), nil
+			}
+			if strings.TrimSpace(result.Mechanism) == "" {
+				result.Mechanism = e.currentRoundMechanism()
 			}
 			e.recordTraitOutcomes(ctx, result)
 			if err := e.restoreLiveChampion(ctx); err != nil {
@@ -545,127 +590,25 @@ func (e *evolver) roundsReportBody(ctx context.Context, answer map[string]any, e
 		return ""
 	}
 	var b strings.Builder
-	loopID := answerString(answer, "loop_id")
-	if loopID == "" {
-		loopID = e.roundLoopID()
-	}
-	fmt.Fprintf(&b, "# Detection loop `%s`\n\n", loopID)
-
-	summary := answerString(answer, "summary")
-	if summary == "" {
-		summary = "The agent did not return a final summary."
-	}
-	fmt.Fprintf(&b, "## Outcome (model-reported)\n\n%s\n\n", summary)
-	if parseErr := answerString(answer, "parse_error"); parseErr != "" {
-		fmt.Fprintf(&b, "> The agent's final text was not the requested JSON object: %s\n\n", parseErr)
-	}
+	writeRoundReportOutcome(&b, answer, roundReportLoopID(answer, e.roundLoopID()))
 
 	champion, hasChampion, err := e.db.Champion(ctx, e.roundLoopID())
-	if err == nil && hasChampion && champion.CommitSHA != "" {
-		fmt.Fprintf(&b, "**Champion:** `%s`, %s, execution %s, detection high %s, traits: %s.\n\n",
-			shortSHA(champion.CommitSHA), championScoreLabel(champion),
-			headerOrNone(champion.Execution), yesNoLabel(champion.High),
-			headerOrNone(strings.Join(champion.Traits, ", ")))
-		if len(champion.Findings) > 0 {
-			b.WriteString("Champion findings:\n\n")
-			for _, finding := range limitStrings(champion.Findings, 6) {
-				fmt.Fprintf(&b, "- %s\n", clip(sanitizeLine(finding), 240))
-			}
-			b.WriteString("\n")
-		}
-	}
+	writeRoundReportChampion(&b, champion, err == nil && hasChampion && champion.CommitSHA != "")
 
-	loadedRounds := make([]RoundResult, 0, len(rounds))
-	for _, round := range rounds {
-		result, loadErr := e.db.LoadRound(ctx, e.roundLoopID(), round.Round)
-		if loadErr != nil {
-			continue
-		}
-		loadedRounds = append(loadedRounds, result)
-	}
-
+	loadedRounds := e.loadRoundResults(ctx, rounds)
 	e.renderRoundDetection(&b, ctx, loadedRounds, champion)
 	e.renderWinningEdits(&b, ctx, edits)
 	e.renderRoundCoverage(&b, ctx, champion.Candidate)
 
-	fmt.Fprintf(&b, "## Rounds\n\n")
-	fmt.Fprintf(&b, "| Round | Verdict | Champion candidate | Decision |\n| ---: | --- | ---: | --- |\n")
-	for _, round := range rounds {
-		champ := "—"
-		if round.ChampionCandidate > 0 {
-			champ = fmt.Sprintf("%d", round.ChampionCandidate)
-		}
-		fmt.Fprintf(&b, "| %d | %s | %s | %s |\n", round.Round, headerOrNone(round.Verdict), champ,
-			clip(sanitizeLine(round.Decision), 200))
-	}
-	b.WriteString("\n")
-
-	fmt.Fprintf(&b, "## Candidates\n\n")
-	fmt.Fprintf(&b, "| Round | Candidate | Traits | Score | Verdict | Execution | Verified | High | Findings | Coverage |\n")
-	fmt.Fprintf(&b, "| ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
-	total, verified := 0, 0
-	var findingLines []string
-	for _, result := range loadedRounds {
-		for _, candidate := range result.Candidates {
-			total++
-			if candidate.Verified {
-				verified++
-			}
-			score := "unmeasured"
-			if candidate.Summary.N > 0 {
-				score = fmt.Sprintf("%.3f", candidate.Summary.Median)
-			}
-			evaluations, _ := e.db.Evaluations(ctx, candidate.Candidate.ID)
-			var coverage *TelemetryCoverage
-			if len(evaluations) > 0 {
-				coverage = evaluations[len(evaluations)-1].Coverage
-			}
-			fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s | %s | %s | %d | %s |\n",
-				result.Round, headerOrNone(candidate.Candidate.Name),
-				headerOrNone(strings.Join(candidate.Candidate.TraitNames, "+")),
-				score, headerOrNone(string(candidate.Verdict)), headerOrNone(candidate.Execution),
-				yesNoLabel(candidate.Verified), yesNoLabel(candidate.DetectionHigh),
-				len(candidate.Findings), coverageLabel(coverage))
-			if len(candidate.Findings) > 0 {
-				findingLines = append(findingLines, fmt.Sprintf("- `%s` (round %d): %s",
-					headerOrNone(candidate.Candidate.Name), result.Round,
-					clip(strings.Join(limitStrings(candidate.Findings, 4), "; "), 600)))
-			}
-		}
-	}
-	b.WriteString("\n")
-	b.WriteString("Finding columns list only the analyzers that ran. When coverage is incomplete or no memory scanner is delivered, a zero count is a coverage gap, not a clean result.\n\n")
-	if len(findingLines) > 0 {
-		b.WriteString("Findings per candidate:\n\n")
-		for _, line := range findingLines {
-			b.WriteString(line + "\n")
-		}
-		b.WriteString("\n")
-	}
-	fmt.Fprintf(&b, "Measured candidates: %d; verified executions: %d.\n\n", total, verified)
+	writeRoundReportRoundsTable(&b, rounds)
+	total, verified, findingLines := e.writeRoundReportCandidatesTable(ctx, &b, loadedRounds)
+	writeRoundReportFindingLines(&b, findingLines, total, verified)
 
 	traits, err := e.db.TraitsInLoop(ctx, e.roundLoopID())
-	if err == nil && len(traits) > 0 {
-		b.WriteString("## Traits\n\n")
-		for _, trait := range traits {
-			note := ""
-			if strings.TrimSpace(trait.Note) != "" {
-				note = " — " + clip(sanitizeLine(trait.Note), 200)
-			}
-			fmt.Fprintf(&b, "- `%s` (%s, %s): %s, commit `%s`%s\n",
-				trait.Name, headerOrNone(trait.Kind), headerOrNone(trait.EffectClass),
-				headerOrNone(trait.Status), shortSHA(trait.CommitSHA), note)
-		}
-		b.WriteString("\n")
+	if err == nil {
+		writeRoundReportTraits(&b, traits)
 	}
-
-	if residual := answerStrings(answer, "residual"); len(residual) > 0 {
-		b.WriteString("## Residuals\n\n")
-		for _, item := range limitStrings(residual, 6) {
-			fmt.Fprintf(&b, "- %s\n", clipProse(item, 220))
-		}
-		b.WriteString("\n")
-	}
+	writeRoundReportResiduals(&b, answer)
 
 	renderGitHistory(&b, answer)
 	renderModelUsage(&b, answer)

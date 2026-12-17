@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,75 +42,62 @@ func (e *evolver) sourceWriteTool() tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module  string `json:"module"`
-				File    string `json:"file"`
-				Content string `json:"content"`
-				Reason  string `json:"reason"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			if e.usedRounds() >= e.cfg.Iterations {
-				return tool.Errorf("iteration limit reached; the write could not be built or tested"), nil
-			}
-			root, err := e.root(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			if err := e.requireProducerContract(root.Name, args.File); err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if len(args.Content) > maxSourceFileBytes {
-				return tool.Errorf(fmt.Sprintf("content exceeds the %d byte source bound", maxSourceFileBytes)), nil
-			}
-			result, err := e.applySourceWrite(ctx, root, args.File, args.Content, args.Reason)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			data, _ := json.Marshal(result)
-			return tool.Text(string(data)), nil
+			return e.runSourceWrite(ctx, raw)
 		},
 	})
+}
+
+func (e *evolver) runSourceWrite(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module  string `json:"module"`
+		File    string `json:"file"`
+		Content string `json:"content"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if e.usedRounds() >= e.cfg.Iterations {
+		return tool.Errorf("iteration limit reached; the write could not be built or tested"), nil
+	}
+	root, err := e.writableSourceRoot(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if len(args.Content) > maxSourceFileBytes {
+		return tool.Errorf(fmt.Sprintf("content exceeds the %d byte source bound", maxSourceFileBytes)), nil
+	}
+	result, err := e.applySourceWrite(ctx, root, args.File, args.Content, args.Reason)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	return sourceEditResult(result), nil
+}
+
+func (e *evolver) writableSourceRoot(module string) (sourceRoot, error) {
+	root, err := e.root(module)
+	if err != nil {
+		return sourceRoot{}, err
+	}
+	if !root.Writable {
+		return sourceRoot{}, fmt.Errorf("source root %s is read-only", root.Name)
+	}
+	return root, nil
+}
+
+func sourceEditResult(result editResult) tool.Result {
+	data, _ := json.Marshal(result)
+	return tool.Text(string(data))
 }
 
 func (e *evolver) applySourceWrite(ctx context.Context, root sourceRoot, file, content, reason string) (editResult, error) {
 	file = sourceRelativeFile(root, file)
 	path, err := analystPath(root.Dir, file)
 	if err == nil {
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			return editResult{}, fmt.Errorf("stat %s: %w", file, statErr)
-		}
-		if !info.Mode().IsRegular() {
-			return editResult{}, fmt.Errorf("%s is not a regular file", file)
-		}
-		original, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return editResult{}, fmt.Errorf("read %s: %w", file, readErr)
-		}
-		if string(original) == content {
-			return editResult{}, fmt.Errorf("%s content is unchanged", file)
-		}
-		if content == "" {
-			return editResult{}, fmt.Errorf("refusing to empty %s; use SourceDelete", file)
-		}
-		if token := introducesForbiddenLoaderMechanism(string(original), content); token != "" {
-			return editResult{}, fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
-		}
-		if strings.EqualFold(filepath.Base(path), "config.json") {
-			if err := guardModuleConfig(string(original), content); err != nil {
-				return editResult{}, err
-			}
-		}
-		if err := writeFileAtomic(path, []byte(content), info.Mode().Perm()); err != nil {
-			return editResult{}, fmt.Errorf("write %s: %w", file, err)
-		}
-		return e.recordSourceEdit(ctx, root, file, string(original), content, reason, false,
-			sourceWrite{Updated: content, Line: 1, Path: path, Original: original})
+		return e.applySourceWriteExisting(ctx, root, file, path, content, reason)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return editResult{}, err
@@ -117,11 +105,70 @@ func (e *evolver) applySourceWrite(ctx context.Context, root sourceRoot, file, c
 	if token := introducesForbiddenLoaderMechanism("", content); token != "" {
 		return editResult{}, fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
 	}
-	updated, err := createSourceFileWithDirs(root, file, content)
+	updated, err := createSourceFileWithDirs(root, file, content, 0o644)
 	if err != nil {
 		return editResult{}, err
 	}
 	return e.recordSourceEdit(ctx, root, file, "", content, reason, true, updated)
+}
+
+func readBoundedRegularSource(path, file string) ([]byte, os.FileMode, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat %s: %w", file, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("%s is not a regular file", file)
+	}
+	if info.Size() > maxSourceFileBytes {
+		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, maxSourceFileBytes)
+	}
+	handle, err := os.Open(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read %s: %w", file, err)
+	}
+	defer func() { _ = handle.Close() }()
+	data, err := io.ReadAll(io.LimitReader(handle, maxSourceFileBytes+1))
+	if err != nil {
+		return nil, 0, fmt.Errorf("read %s: %w", file, err)
+	}
+	if len(data) > maxSourceFileBytes {
+		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, maxSourceFileBytes)
+	}
+	return data, info.Mode().Perm(), nil
+}
+
+func (e *evolver) applySourceWriteExisting(ctx context.Context, root sourceRoot, file, path, content, reason string) (editResult, error) {
+	original, perm, err := readBoundedRegularSource(path, file)
+	if err != nil {
+		return editResult{}, err
+	}
+	if err := validateSourceOverwrite(file, path, string(original), content); err != nil {
+		return editResult{}, err
+	}
+	if err := writeFileAtomic(path, []byte(content), perm); err != nil {
+		return editResult{}, fmt.Errorf("write %s: %w", file, err)
+	}
+	return e.recordSourceEdit(ctx, root, file, string(original), content, reason, false,
+		sourceWrite{Updated: content, Line: 1, Path: path, Original: original})
+}
+
+func validateSourceOverwrite(file, path, original, content string) error {
+	if original == content {
+		return fmt.Errorf("%s content is unchanged", file)
+	}
+	if content == "" {
+		return fmt.Errorf("refusing to empty %s; use SourceDelete", file)
+	}
+	if token := introducesForbiddenLoaderMechanism(original, content); token != "" {
+		return fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
+	}
+	if strings.EqualFold(filepath.Base(path), "config.json") {
+		if err := guardModuleConfig(original, content); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sourceMultiEditTool applies several exact replacements to one file
@@ -159,37 +206,7 @@ func (e *evolver) sourceMultiEditTool() tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module string       `json:"module"`
-				File   string       `json:"file"`
-				Edits  []sourceEdit `json:"edits"`
-				Reason string       `json:"reason"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			if len(args.Edits) == 0 {
-				return tool.Errorf("edits must contain at least one replacement"), nil
-			}
-			if e.usedRounds() >= e.cfg.Iterations {
-				return tool.Errorf("iteration limit reached; the edits could not be built or tested"), nil
-			}
-			root, err := e.root(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			if err := e.requireProducerContract(root.Name, args.File); err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			result, err := e.applyMultiEdit(ctx, root, args.File, args.Edits, args.Reason)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			data, _ := json.Marshal(result)
-			return tool.Text(string(data)), nil
+			return e.runSourceMultiEdit(ctx, raw)
 		},
 	})
 }
@@ -200,37 +217,79 @@ type sourceEdit struct {
 	ReplaceAll bool   `json:"replace_all"`
 }
 
+func (e *evolver) runSourceMultiEdit(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module string       `json:"module"`
+		File   string       `json:"file"`
+		Edits  []sourceEdit `json:"edits"`
+		Reason string       `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if len(args.Edits) == 0 {
+		return tool.Errorf("edits must contain at least one replacement"), nil
+	}
+	if e.usedRounds() >= e.cfg.Iterations {
+		return tool.Errorf("iteration limit reached; the edits could not be built or tested"), nil
+	}
+	root, err := e.writableSourceRoot(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	result, err := e.applyMultiEdit(ctx, root, args.File, args.Edits, args.Reason)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	return sourceEditResult(result), nil
+}
+
 func (e *evolver) applyMultiEdit(ctx context.Context, root sourceRoot, file string, edits []sourceEdit, reason string) (editResult, error) {
 	file = sourceRelativeFile(root, file)
 	path, err := analystPath(root.Dir, file)
 	if err != nil {
 		return editResult{}, err
 	}
-	data, err := os.ReadFile(path)
+	data, perm, err := readBoundedRegularSource(path, file)
 	if err != nil {
-		return editResult{}, fmt.Errorf("read %s: %w", file, err)
+		return editResult{}, err
 	}
 	original := string(data)
+	content, err := applySourceEdits(original, edits)
+	if err != nil {
+		return editResult{}, err
+	}
+	if err := validateMultiEditResult(file, path, original, content); err != nil {
+		return editResult{}, err
+	}
+	if err := writeFileAtomic(path, []byte(content), perm); err != nil {
+		return editResult{}, fmt.Errorf("write %s: %w", file, err)
+	}
+	return e.recordSourceEdit(ctx, root, file, original, content, reason, false,
+		sourceWrite{Updated: content, Line: 1, Path: path, Original: data})
+}
+
+func applySourceEdits(original string, edits []sourceEdit) (string, error) {
 	content := original
 	for i, edit := range edits {
 		if edit.OldString == "" {
-			return editResult{}, fmt.Errorf("edit %d: old_string is required", i+1)
+			return "", fmt.Errorf("edit %d: old_string is required", i+1)
 		}
 		if edit.OldString == edit.NewString {
-			return editResult{}, fmt.Errorf("edit %d: old_string and new_string are identical", i+1)
+			return "", fmt.Errorf("edit %d: old_string and new_string are identical", i+1)
 		}
 		if len(edit.OldString) > maxMultiEditText || len(edit.NewString) > maxMultiEditText {
-			return editResult{}, fmt.Errorf("edit %d exceeds 16 KiB", i+1)
+			return "", fmt.Errorf("edit %d exceeds 16 KiB", i+1)
 		}
 		count := strings.Count(content, edit.OldString)
 		if count == 0 {
-			return editResult{}, fmt.Errorf("edit %d: old_string not found after the preceding edits", i+1)
+			return "", fmt.Errorf("edit %d: old_string not found after the preceding edits", i+1)
 		}
 		if count > 1 && !edit.ReplaceAll {
-			return editResult{}, fmt.Errorf("edit %d: old_string is not unique (%d matches); add context or set replace_all", i+1, count)
-		}
-		if token := introducesForbiddenLoaderMechanism(edit.OldString, edit.NewString); token != "" {
-			return editResult{}, fmt.Errorf("edit %d: refusing to introduce %s", i+1, token)
+			return "", fmt.Errorf("edit %d: old_string is not unique (%d matches); add context or set replace_all", i+1, count)
 		}
 		if edit.ReplaceAll {
 			content = strings.ReplaceAll(content, edit.OldString, edit.NewString)
@@ -238,26 +297,14 @@ func (e *evolver) applyMultiEdit(ctx context.Context, root sourceRoot, file stri
 			content = strings.Replace(content, edit.OldString, edit.NewString, 1)
 		}
 	}
-	if content == "" {
-		return editResult{}, fmt.Errorf("refusing to empty %s; use SourceDelete", file)
-	}
+	return content, nil
+}
+
+func validateMultiEditResult(file, path, original, content string) error {
 	if len(content) > maxSourceFileBytes {
-		return editResult{}, fmt.Errorf("result exceeds the %d byte source bound", maxSourceFileBytes)
+		return fmt.Errorf("result exceeds the %d byte source bound", maxSourceFileBytes)
 	}
-	if strings.EqualFold(filepath.Base(path), "config.json") {
-		if err := guardModuleConfig(original, content); err != nil {
-			return editResult{}, err
-		}
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return editResult{}, fmt.Errorf("stat %s: %w", file, err)
-	}
-	if err := writeFileAtomic(path, []byte(content), info.Mode().Perm()); err != nil {
-		return editResult{}, fmt.Errorf("write %s: %w", file, err)
-	}
-	return e.recordSourceEdit(ctx, root, file, original, content, reason, false,
-		sourceWrite{Updated: content, Line: 1, Path: path, Original: data})
+	return validateSourceOverwrite(file, path, original, content)
 }
 
 // sourceDeleteTool removes one source file. The content is recorded so a
@@ -281,35 +328,35 @@ func (e *evolver) sourceDeleteTool() tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module string `json:"module"`
-				File   string `json:"file"`
-				Reason string `json:"reason"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			if e.usedRounds() >= e.cfg.Iterations {
-				return tool.Errorf("iteration limit reached; the delete could not be built or tested"), nil
-			}
-			root, err := e.root(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			if err := e.requireProducerContract(root.Name, args.File); err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			result, err := e.applySourceDelete(ctx, root, args.File, args.Reason)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			data, _ := json.Marshal(result)
-			return tool.Text(string(data)), nil
+			return e.runSourceDelete(ctx, raw)
 		},
 	})
+}
+
+func (e *evolver) runSourceDelete(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module string `json:"module"`
+		File   string `json:"file"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if e.usedRounds() >= e.cfg.Iterations {
+		return tool.Errorf("iteration limit reached; the delete could not be built or tested"), nil
+	}
+	root, err := e.writableSourceRoot(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	result, err := e.applySourceDelete(ctx, root, args.File, args.Reason)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	return sourceEditResult(result), nil
 }
 
 func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, reason string) (editResult, error) {
@@ -318,19 +365,12 @@ func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, 
 	if err != nil {
 		return editResult{}, err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return editResult{}, fmt.Errorf("stat %s: %w", file, err)
-	}
-	if !info.Mode().IsRegular() {
-		return editResult{}, fmt.Errorf("%s is not a regular file", file)
-	}
 	if strings.EqualFold(filepath.Base(path), "config.json") {
 		return editResult{}, fmt.Errorf("config.json is the module contract; edit it instead of deleting it")
 	}
-	data, err := os.ReadFile(path)
+	data, perm, err := readBoundedRegularSource(path, file)
 	if err != nil {
-		return editResult{}, fmt.Errorf("read %s: %w", file, err)
+		return editResult{}, err
 	}
 	if len(data) == 0 {
 		return editResult{}, fmt.Errorf("%s is empty; there is nothing to restore", file)
@@ -338,11 +378,15 @@ func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, 
 	if err := os.Remove(path); err != nil {
 		return editResult{}, fmt.Errorf("delete %s: %w", file, err)
 	}
+	return e.recordSourceDelete(ctx, root, file, path, perm, data, reason)
+}
+
+func (e *evolver) recordSourceDelete(ctx context.Context, root sourceRoot, file, path string, perm os.FileMode, data []byte, reason string) (editResult, error) {
 	if err := e.db.SaveEdit(ctx, EditRecord{
 		LoopID: e.cfg.LoopID, Iteration: e.iteration() + 1,
 		Module: root.Name, File: file, Old: string(data), New: "", Created: false, Reason: reason,
 	}); err != nil {
-		if restoreErr := os.WriteFile(path, data, info.Mode().Perm()); restoreErr != nil {
+		if restoreErr := os.WriteFile(path, data, perm); restoreErr != nil {
 			return editResult{}, fmt.Errorf("save delete: %w (restore %s failed: %v)", err, file, restoreErr)
 		}
 		return editResult{}, fmt.Errorf("save delete: %w", err)
@@ -359,15 +403,18 @@ func (e *evolver) applySourceDelete(ctx context.Context, root sourceRoot, file, 
 
 // createSourceFileWithDirs creates a new file and any missing parent
 // directories inside a writable root.
-func createSourceFileWithDirs(root sourceRoot, file, content string) (sourceWrite, error) {
+func createSourceFileWithDirs(root sourceRoot, file, content string, perm os.FileMode) (sourceWrite, error) {
 	if !root.Writable {
 		return sourceWrite{}, fmt.Errorf("source root %s is read-only", root.Name)
+	}
+	if perm == 0 {
+		perm = 0o644
 	}
 	path, err := newSourcePathWithDirs(root, file)
 	if err != nil {
 		return sourceWrite{}, err
 	}
-	handle, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	handle, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		if os.IsExist(err) {
 			return sourceWrite{}, fmt.Errorf("%s already exists; edit it instead", file)
@@ -381,6 +428,9 @@ func createSourceFileWithDirs(root sourceRoot, file, content string) (sourceWrit
 	}
 	if _, err := handle.WriteString(content); err != nil {
 		return removeOnError(fmt.Errorf("write %s: %w", file, err))
+	}
+	if err := handle.Chmod(perm); err != nil {
+		return removeOnError(fmt.Errorf("chmod %s: %w", file, err))
 	}
 	if err := handle.Sync(); err != nil {
 		return removeOnError(fmt.Errorf("sync %s: %w", file, err))
@@ -404,14 +454,45 @@ func newSourcePathWithDirs(root sourceRoot, file string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve module directory: %w", err)
 	}
-	clean := filepath.Clean(filepath.FromSlash(file))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+	clean, ok := cleanNewSourcePath(file)
+	if !ok {
 		return "", fmt.Errorf("source path escapes the module directory")
 	}
 	parentRel := filepath.Dir(clean)
-	ancestor := parentRel
+	ancestorReal, err := resolveSourceAncestor(rootReal, parentRel)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureSourcePathInside(rootReal, ancestorReal); err != nil {
+		return "", err
+	}
+	parentReal, err := createSourceParentDir(rootReal, parentRel)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureSourcePathInside(rootReal, parentReal); err != nil {
+		return "", err
+	}
+	path := filepath.Join(parentReal, filepath.Base(clean))
+	if _, err := os.Lstat(path); err == nil {
+		return "", fmt.Errorf("%s already exists; edit it instead", file)
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("stat %s: %w", file, err)
+	}
+	return path, nil
+}
+
+func cleanNewSourcePath(file string) (string, bool) {
+	clean := filepath.Clean(filepath.FromSlash(file))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return clean, true
+}
+
+func resolveSourceAncestor(rootReal, ancestor string) (string, error) {
 	for {
-		if _, statErr := os.Lstat(filepath.Join(rootReal, ancestor)); statErr == nil {
+		if _, err := os.Lstat(filepath.Join(rootReal, ancestor)); err == nil {
 			break
 		}
 		next := filepath.Dir(ancestor)
@@ -421,31 +502,31 @@ func newSourcePathWithDirs(root sourceRoot, file string) (string, error) {
 		}
 		ancestor = next
 	}
-	ancestorReal, err := filepath.EvalSymlinks(filepath.Join(rootReal, ancestor))
+	real, err := filepath.EvalSymlinks(filepath.Join(rootReal, ancestor))
 	if err != nil {
 		return "", fmt.Errorf("resolve source directory: %w", err)
 	}
-	if rel, err := filepath.Rel(rootReal, ancestorReal); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("source path escapes the module directory")
-	}
+	return real, nil
+}
+
+func createSourceParentDir(rootReal, parentRel string) (string, error) {
 	parentPath := filepath.Join(rootReal, parentRel)
 	if err := os.MkdirAll(parentPath, 0o755); err != nil {
 		return "", fmt.Errorf("create parent directory: %w", err)
 	}
-	parentReal, err := filepath.EvalSymlinks(parentPath)
+	real, err := filepath.EvalSymlinks(parentPath)
 	if err != nil {
 		return "", fmt.Errorf("resolve source directory: %w", err)
 	}
-	if rel, err := filepath.Rel(rootReal, parentReal); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("source path escapes the module directory")
+	return real, nil
+}
+
+func ensureSourcePathInside(rootReal, path string) error {
+	rel, err := filepath.Rel(rootReal, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("source path escapes the module directory")
 	}
-	path := filepath.Join(parentReal, filepath.Base(clean))
-	if _, err := os.Lstat(path); err == nil {
-		return "", fmt.Errorf("%s already exists; edit it instead", file)
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("stat %s: %w", file, err)
-	}
-	return path, nil
+	return nil
 }
 
 // sourceMoveTool renames a file and records the create and delete as one
@@ -470,78 +551,90 @@ func (e *evolver) sourceMoveTool() tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module string `json:"module"`
-				From   string `json:"from"`
-				To     string `json:"to"`
-				Reason string `json:"reason"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			if e.usedRounds() >= e.cfg.Iterations {
-				return tool.Errorf("iteration limit reached; the move could not be built or tested"), nil
-			}
-			root, err := e.root(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			for _, file := range []string{args.From, args.To} {
-				if err := e.requireProducerContract(root.Name, file); err != nil {
-					return tool.Errorf(fmt.Sprintf("%v", err)), nil
-				}
-			}
-			result, err := e.applySourceMove(ctx, root, args.From, args.To, args.Reason)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			data, _ := json.Marshal(result)
-			return tool.Text(string(data)), nil
+			return e.runSourceMove(ctx, raw)
 		},
 	})
+}
+
+func (e *evolver) runSourceMove(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module string `json:"module"`
+		From   string `json:"from"`
+		To     string `json:"to"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if e.usedRounds() >= e.cfg.Iterations {
+		return tool.Errorf("iteration limit reached; the move could not be built or tested"), nil
+	}
+	root, err := e.writableSourceRoot(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	for _, file := range []string{args.From, args.To} {
+		if err := e.requireProducerContract(root.Name, file); err != nil {
+			return tool.Errorf(fmt.Sprintf("%v", err)), nil
+		}
+	}
+	result, err := e.applySourceMove(ctx, root, args.From, args.To, args.Reason)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	return sourceEditResult(result), nil
 }
 
 func (e *evolver) applySourceMove(ctx context.Context, root sourceRoot, from, to, reason string) (editResult, error) {
 	from = sourceRelativeFile(root, from)
 	to = sourceRelativeFile(root, to)
-	if from == "" || to == "" {
-		return editResult{}, fmt.Errorf("from and to are required")
-	}
-	if from == to {
-		return editResult{}, fmt.Errorf("from and to are the same path")
-	}
-	if strings.EqualFold(filepath.Base(from), "config.json") || strings.EqualFold(filepath.Base(to), "config.json") {
-		return editResult{}, fmt.Errorf("config.json is the module contract; edit it instead of moving it")
+	if err := validateSourceMovePaths(from, to); err != nil {
+		return editResult{}, err
 	}
 	fromPath, err := analystPath(root.Dir, from)
 	if err != nil {
 		return editResult{}, err
 	}
-	info, err := os.Stat(fromPath)
-	if err != nil {
-		return editResult{}, fmt.Errorf("stat %s: %w", from, err)
-	}
-	if !info.Mode().IsRegular() {
-		return editResult{}, fmt.Errorf("%s is not a regular file", from)
-	}
-	data, err := os.ReadFile(fromPath)
-	if err != nil {
-		return editResult{}, fmt.Errorf("read %s: %w", from, err)
-	}
-	if len(data) == 0 {
-		return editResult{}, fmt.Errorf("%s is empty; there is nothing to move", from)
-	}
-	if token := introducesForbiddenLoaderMechanism("", string(data)); token != "" {
-		return editResult{}, fmt.Errorf("refusing to move %s: it contains %s", from, token)
-	}
-	content := string(data)
-	updated, err := createSourceFileWithDirs(root, to, content)
+	data, perm, err := readSourceForMove(fromPath, from)
 	if err != nil {
 		return editResult{}, err
 	}
+	content := string(data)
+	updated, err := createSourceFileWithDirs(root, to, content, perm)
+	if err != nil {
+		return editResult{}, err
+	}
+	return e.recordSourceMove(ctx, root, from, fromPath, to, data, perm, content, updated, reason)
+}
+
+func validateSourceMovePaths(from, to string) error {
+	if from == "" || to == "" {
+		return fmt.Errorf("from and to are required")
+	}
+	if from == to {
+		return fmt.Errorf("from and to are the same path")
+	}
+	if strings.EqualFold(filepath.Base(from), "config.json") || strings.EqualFold(filepath.Base(to), "config.json") {
+		return fmt.Errorf("config.json is the module contract; edit it instead of moving it")
+	}
+	return nil
+}
+
+func readSourceForMove(path, from string) ([]byte, os.FileMode, error) {
+	data, perm, err := readBoundedRegularSource(path, from)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(data) == 0 {
+		return nil, 0, fmt.Errorf("%s is empty; there is nothing to move", from)
+	}
+	if token := introducesForbiddenLoaderMechanism("", string(data)); token != "" {
+		return nil, 0, fmt.Errorf("refusing to move %s: it contains %s", from, token)
+	}
+	return data, perm, nil
+}
+
+func (e *evolver) recordSourceMove(ctx context.Context, root sourceRoot, from, fromPath, to string, data []byte, perm os.FileMode, content string, updated sourceWrite, reason string) (editResult, error) {
 	if err := os.Remove(fromPath); err != nil {
 		_ = os.Remove(updated.Path)
 		return editResult{}, fmt.Errorf("remove %s: %w", from, err)
@@ -556,7 +649,7 @@ func (e *evolver) applySourceMove(ctx context.Context, root sourceRoot, from, to
 		Module: root.Name, File: from, Old: content, New: "", Reason: reason,
 	}
 	if err := e.db.SaveEditPair(ctx, create, remove); err != nil {
-		restoreErr := os.WriteFile(fromPath, data, info.Mode().Perm())
+		restoreErr := os.WriteFile(fromPath, data, perm)
 		removeErr := os.Remove(updated.Path)
 		return editResult{}, fmt.Errorf("save move: %w (restore %s: %v; remove %s: %v)", err, from, restoreErr, to, removeErr)
 	}

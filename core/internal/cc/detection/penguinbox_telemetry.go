@@ -87,12 +87,30 @@ func isPenguinBoxDynamic(value any) bool {
 // Tracee and Falco events. The parser never trusts the container fields for
 // attribution: the run's payload_pid is the identity the guest measured.
 func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
-	value, err := decodeJSON(data)
-	if err != nil {
+	result, run, coverage, ok := decodePenguinBoxDynamic(data)
+	if !ok {
 		return parsedTelemetry{}, false, nil
 	}
+	parsed := newPenguinBoxParsed(result, run)
+	events, hostPIDs, deliveredTracee, deliveredFalco, err := collectPenguinBoxEvents(result)
+	if err != nil {
+		return parsedTelemetry{}, true, err
+	}
+	if len(events) == 0 {
+		return parsedTelemetry{}, true, errors.New("PenguinBox dynamic result has no Tracee or Falco events")
+	}
+	parsed.Events = events
+	finalizePenguinBoxParsed(&parsed, run, coverage, hostPIDs, deliveredTracee, deliveredFalco)
+	return parsed, true, nil
+}
+
+func decodePenguinBoxDynamic(data []byte) (map[string]any, penguinBoxRun, penguinBoxCoverage, bool) {
+	value, err := decodeJSON(data)
+	if err != nil {
+		return nil, penguinBoxRun{}, penguinBoxCoverage{}, false
+	}
 	if !isPenguinBoxDynamic(value) {
-		return parsedTelemetry{}, false, nil
+		return nil, penguinBoxRun{}, penguinBoxCoverage{}, false
 	}
 	result := penguinBoxResult(value)
 	rawRun, _ := json.Marshal(result["run"])
@@ -101,7 +119,10 @@ func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
 	rawCoverage, _ := json.Marshal(result["coverage"])
 	var coverage penguinBoxCoverage
 	_ = json.Unmarshal(rawCoverage, &coverage)
+	return result, run, coverage, true
+}
 
+func newPenguinBoxParsed(result map[string]any, run penguinBoxRun) parsedTelemetry {
 	parsed := parsedTelemetry{
 		Source:   "penguinbox",
 		Platform: platformLinux,
@@ -123,10 +144,14 @@ func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
 	if parsed.ExternalID == "" && run.SHA256 != "" {
 		parsed.ExternalID = "sha256:" + run.SHA256
 	}
+	return parsed
+}
 
+func collectPenguinBoxEvents(result map[string]any) ([]telemetryEvent, map[int64]int64, bool, bool, error) {
 	findings, _ := result["findings"].(map[string]any)
 	rawEvents, _ := findings["events"].([]any)
 	hostPIDs := penguinBoxHostPIDMap(rawEvents)
+	var events []telemetryEvent
 	deliveredTracee := false
 	deliveredFalco := false
 	seen := map[string]struct{}{}
@@ -138,24 +163,19 @@ func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
 		collector := strings.ToLower(strings.TrimSpace(jsonString(object["collector"])))
 		switch {
 		case collector == "falco" || isFalcoEvent(object):
-			events := normalizeFalcoEvent(object)
-			if len(events) > 0 {
+			falcoEvents := normalizeFalcoEvent(object)
+			if len(falcoEvents) > 0 {
 				deliveredFalco = true
 			}
-			for i := range events {
-				events[i].PID = penguinBoxGuestPID(hostPIDs, events[i].PID)
-				events[i].ActorPID = events[i].PID
-				events[i].ParentPID = penguinBoxGuestPID(hostPIDs, events[i].ParentPID)
+			for i := range falcoEvents {
+				falcoEvents[i].PID = penguinBoxGuestPID(hostPIDs, falcoEvents[i].PID)
+				falcoEvents[i].ActorPID = falcoEvents[i].PID
+				falcoEvents[i].ParentPID = penguinBoxGuestPID(hostPIDs, falcoEvents[i].ParentPID)
 			}
-			for _, event := range events {
-				if _, ok := seen[event.EventKey]; ok {
-					continue
-				}
-				if len(parsed.Events) >= maxTelemetryEvents {
-					return parsedTelemetry{}, true, fmt.Errorf("telemetry exceeds %d events", maxTelemetryEvents)
-				}
-				seen[event.EventKey] = struct{}{}
-				parsed.Events = append(parsed.Events, event)
+			var err error
+			events, err = appendPenguinBoxFalcoEvents(events, falcoEvents, seen)
+			if err != nil {
+				return nil, nil, false, false, err
 			}
 		default:
 			if !isTraceeEvent(object) {
@@ -168,16 +188,31 @@ func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
 				}
 				seen[event.EventKey] = struct{}{}
 			}
-			if len(parsed.Events) >= maxTelemetryEvents {
-				return parsedTelemetry{}, true, fmt.Errorf("telemetry exceeds %d events", maxTelemetryEvents)
+			if len(events) >= maxTelemetryEvents {
+				return nil, nil, false, false, fmt.Errorf("telemetry exceeds %d events", maxTelemetryEvents)
 			}
 			deliveredTracee = true
-			parsed.Events = append(parsed.Events, event)
+			events = append(events, event)
 		}
 	}
-	if len(parsed.Events) == 0 {
-		return parsedTelemetry{}, true, errors.New("PenguinBox dynamic result has no Tracee or Falco events")
+	return events, hostPIDs, deliveredTracee, deliveredFalco, nil
+}
+
+func appendPenguinBoxFalcoEvents(events []telemetryEvent, falcoEvents []telemetryEvent, seen map[string]struct{}) ([]telemetryEvent, error) {
+	for _, event := range falcoEvents {
+		if _, ok := seen[event.EventKey]; ok {
+			continue
+		}
+		if len(events) >= maxTelemetryEvents {
+			return nil, fmt.Errorf("telemetry exceeds %d events", maxTelemetryEvents)
+		}
+		seen[event.EventKey] = struct{}{}
+		events = append(events, event)
 	}
+	return events, nil
+}
+
+func finalizePenguinBoxParsed(parsed *parsedTelemetry, run penguinBoxRun, coverage penguinBoxCoverage, hostPIDs map[int64]int64, deliveredTracee, deliveredFalco bool) {
 	payloadPID := int64(0)
 	if guestPID, ok := hostPIDs[run.PayloadPID]; ok {
 		payloadPID = guestPID
@@ -189,24 +224,13 @@ func parsePenguinBoxDynamic(data []byte) (parsedTelemetry, bool, error) {
 		parsed.PayloadImage = filepath.Base(strings.TrimSpace(run.Artifact))
 	}
 	parsed.Coverage = penguinBoxTelemetryCoverage(coverage, deliveredTracee, deliveredFalco)
-	for _, event := range parsed.Events {
-		if event.TS.IsZero() {
-			continue
-		}
-		if parsed.First.IsZero() || event.TS.Before(parsed.First) {
-			parsed.First = event.TS
-		}
-		if event.TS.After(parsed.Last) {
-			parsed.Last = event.TS
-		}
-	}
+	parsed.First, parsed.Last = telemetryEventTimeRange(parsed.Events)
 	if parsed.First.IsZero() {
 		parsed.First = run.StartedAt
 	}
 	if parsed.Last.IsZero() {
 		parsed.Last = run.FinishedAt
 	}
-	return parsed, true, nil
 }
 
 // penguinBoxHostPIDMap maps Tracee host PID to the PID the guest sees. Falco
@@ -453,45 +477,53 @@ func normalizeFalcoEvent(object map[string]any) []telemetryEvent {
 func falcoCategory(rule, evtType, path string) (string, string) {
 	evtType = strings.ToLower(strings.TrimSpace(evtType))
 	path = strings.ToLower(strings.TrimSpace(path))
+	if category, operation, ok := falcoCategoryByEventType(evtType, path); ok {
+		return category, operation
+	}
+	return falcoCategoryByRule(rule)
+}
+
+func falcoCategoryByEventType(evtType, path string) (string, string, bool) {
 	switch evtType {
 	case "mmap", "mprotect", "mremap", "memfd_create", "process_vm_readv",
 		"process_vm_writev", "ptrace":
-		return "memory", traceeMemoryOperation(evtType)
+		return "memory", traceeMemoryOperation(evtType), true
 	case "open", "openat", "openat2", "creat", "unlink", "unlinkat",
 		"rename", "renameat", "renameat2", "truncate", "ftruncate",
 		"chmod", "fchmod", "fchmodat":
-		if strings.Contains(path, "/proc/") && strings.HasSuffix(path, "/mem") {
-			return "memory", "write"
-		}
-		if strings.Contains(path, "/proc/") && strings.HasSuffix(path, "/maps") {
-			return "memory", "map"
-		}
-		return "file", "open"
+		category, operation := falcoFileCategory(path)
+		return category, operation, true
 	case "connect", "listen", "socket", "accept", "bind", "security_socket_connect":
-		return "network", "connect"
+		return "network", "connect", true
 	case "execve", "execveat", "sched_process_exec":
-		return "process", "create"
+		return "process", "create", true
 	case "setns", "unshare", "mount", "umount2", "pivot_root":
-		return "namespace", "change"
+		return "namespace", "change", true
 	case "init_module", "finit_module", "delete_module", "bpf", "kexec_load", "kexec_file_load":
-		return "kernel", "module"
+		return "kernel", "module", true
 	}
-	// Fallback for alerts without evt.type. Use words that identify a behavior,
-	// not generic substrings: "executable" is not an exec event.
+	return "", "", false
+}
+
+func falcoFileCategory(path string) (string, string) {
+	if strings.Contains(path, "/proc/") && strings.HasSuffix(path, "/mem") {
+		return "memory", "write"
+	}
+	if strings.Contains(path, "/proc/") && strings.HasSuffix(path, "/maps") {
+		return "memory", "map"
+	}
+	return "file", "open"
+}
+
+// falcoCategoryByRule is the fallback for alerts without evt.type. Use words
+// that identify a behavior, not generic substrings: "executable" is not an exec
+// event.
+func falcoCategoryByRule(rule string) (string, string) {
 	lower := strings.ToLower(rule)
+	if operation, ok := falcoRuleMemoryOperation(lower); ok {
+		return "memory", operation
+	}
 	switch {
-	case strings.Contains(lower, "memfd"), strings.Contains(lower, "ptrace"),
-		strings.Contains(lower, "proc maps"), strings.Contains(lower, "process_vm"),
-		strings.Contains(lower, "mmap"), strings.Contains(lower, "mprotect"):
-		op := "map"
-		if strings.Contains(lower, "memfd") {
-			op = "create"
-		} else if strings.Contains(lower, "ptrace") {
-			op = "ptrace"
-		} else if strings.Contains(lower, "mprotect") {
-			op = "protect"
-		}
-		return "memory", op
 	case strings.Contains(lower, "connect"), strings.Contains(lower, "network"),
 		strings.Contains(lower, "socket"):
 		return "network", "connect"
@@ -509,6 +541,23 @@ func falcoCategory(rule, evtType, path string) (string, string) {
 		return "file", "open"
 	}
 	return "falco", "alert"
+}
+
+func falcoRuleMemoryOperation(lower string) (string, bool) {
+	if !strings.Contains(lower, "memfd") && !strings.Contains(lower, "ptrace") &&
+		!strings.Contains(lower, "proc maps") && !strings.Contains(lower, "process_vm") &&
+		!strings.Contains(lower, "mmap") && !strings.Contains(lower, "mprotect") {
+		return "", false
+	}
+	switch {
+	case strings.Contains(lower, "memfd"):
+		return "create", true
+	case strings.Contains(lower, "ptrace"):
+		return "ptrace", true
+	case strings.Contains(lower, "mprotect"):
+		return "protect", true
+	}
+	return "map", true
 }
 
 func falcoTime(object map[string]any) time.Time {

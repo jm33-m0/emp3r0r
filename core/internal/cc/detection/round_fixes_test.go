@@ -346,6 +346,71 @@ func TestDriftedWorseBaselineCannotPromoteRegressionOverChampion(t *testing.T) {
 	}
 }
 
+func TestFailedDriftedBaselineKeepsRetainedChampionReference(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		score float64
+		want  CandidateVerdict
+	}{
+		{name: "neutral", score: 0.805, want: CandidateVerdictNeutral},
+		{name: "rejected", score: 0.90, want: CandidateVerdictRejected},
+		{name: "accepted", score: 0.70, want: CandidateVerdictAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			loopID := "loop-failed-baseline-" + tc.name
+			engine, db, _, _ := newRoundTestEngine(t, loopID,
+				func(_ context.Context, candidate Candidate, dir string) (string, error) {
+					if len(candidate.TraitNames) == 0 {
+						return "", fmt.Errorf("champion build failed under drifted options")
+					}
+					return roundTestBuild(ctx, candidate, dir)
+				},
+				func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+					return CandidateEvaluation{
+						Model: "endpointpe-v4-model", Score: tc.score,
+						Execution: executionBlocked, DetectionHigh: true,
+					}, nil
+				})
+			defer db.Close()
+			base := roundTestTraitBase(t, db, loopID)
+			champion := ChampionState{
+				LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80,
+				ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+				BuildOptions: map[string]string{"format": "exe"},
+			}
+			if err := db.SetChampion(ctx, champion); err != nil {
+				t.Fatal(err)
+			}
+			result, err := engine.Run(ctx, champion, []plannedCandidate{{
+				Name: "alpha", Traits: []string{"alpha"},
+				BuildOptions: map[string]string{"format": "service"},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			alpha := findTestCandidate(t, result, "alpha")
+			if alpha.Verdict != tc.want {
+				t.Fatalf("alpha verdict = %q, want %q against retained champion 0.80", alpha.Verdict, tc.want)
+			}
+			if tc.want == CandidateVerdictAccepted {
+				return
+			}
+			loaded, err := db.LoadRound(ctx, loopID, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := engine.ApplyDecision(ctx, loaded, RoundDecision{Champion: 0, Drop: []string{"alpha"}})
+			if err != nil {
+				t.Fatalf("keep decision should succeed when candidate is not improvement: %v", err)
+			}
+			if state.Score != 0.80 || state.BuildOptions["format"] != "exe" {
+				t.Fatalf("champion = score %.3f opts %v, want retained 0.80 with format=exe", state.Score, state.BuildOptions)
+			}
+		})
+	}
+}
+
 func TestSnapshotRoundStateRestoresChampionOptionsNotEditorDrift(t *testing.T) {
 	e := &evolver{activeProducer: "crystal_pack"}
 	champion := ChampionState{
@@ -377,4 +442,247 @@ func findTestCandidate(t *testing.T, result RoundResult, name string) CandidateR
 	}
 	t.Fatalf("candidate %q not found in %+v", name, result.Candidates)
 	return CandidateResult{}
+}
+
+type emptyError struct{}
+
+func (emptyError) Error() string { return "" }
+
+func TestFailedDriftedBaselineWithZeroScoreRetainedChampion(t *testing.T) {
+	t.Run("failed baseline preserves zero-score retained champion", func(t *testing.T) {
+		ctx := t.Context()
+		const loopID = "loop-zero-retained-failed-base"
+		engine, db, _, _ := newRoundTestEngine(t, loopID,
+			func(_ context.Context, candidate Candidate, dir string) (string, error) {
+				if len(candidate.TraitNames) == 0 {
+					return "", fmt.Errorf("drifted baseline build failed")
+				}
+				return roundTestBuild(ctx, candidate, dir)
+			},
+			func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+				return CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.90,
+					Execution: executionBlocked, DetectionHigh: true,
+				}, nil
+			})
+		defer db.Close()
+		base := roundTestTraitBase(t, db, loopID)
+		champion := ChampionState{
+			LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.0,
+			ScoreModel: "endpointpe-v4-model", Execution: executionVerified, High: false,
+			BuildOptions: map[string]string{"format": "exe"},
+		}
+		if err := db.SetChampion(ctx, champion); err != nil {
+			t.Fatal(err)
+		}
+		result, err := engine.Run(ctx, champion, []plannedCandidate{{
+			Name: "alpha", Traits: []string{"alpha"},
+			BuildOptions: map[string]string{"format": "service"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alpha := findTestCandidate(t, result, "alpha")
+		if alpha.Verdict != CandidateVerdictRejected {
+			t.Fatalf("alpha verdict = %q, want rejected against 0.0 retained champion", alpha.Verdict)
+		}
+	})
+
+	t.Run("higher drifted baseline still clamps reference to zero retained champion", func(t *testing.T) {
+		ctx := t.Context()
+		const loopID = "loop-zero-retained-higher-base"
+		engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+			func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+				score := 0.50
+				if len(candidate.TraitNames) > 0 {
+					score = 0.30
+				}
+				return CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: score,
+					Execution: executionBlocked, DetectionHigh: false,
+				}, nil
+			})
+		defer db.Close()
+		base := roundTestTraitBase(t, db, loopID)
+		champion := ChampionState{
+			LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.0,
+			ScoreModel: "endpointpe-v4-model", Execution: executionVerified, High: false,
+			BuildOptions: map[string]string{"format": "exe"},
+		}
+		if err := db.SetChampion(ctx, champion); err != nil {
+			t.Fatal(err)
+		}
+		result, err := engine.Run(ctx, champion, []plannedCandidate{{
+			Name: "alpha", Traits: []string{"alpha"},
+			BuildOptions: map[string]string{"format": "service"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alpha := findTestCandidate(t, result, "alpha")
+		if alpha.Verdict != CandidateVerdictRejected {
+			t.Fatalf("alpha verdict = %q, want rejected when refScore clamps to 0.0", alpha.Verdict)
+		}
+	})
+}
+
+func TestFailedDriftedBaselineUnscoredCandidates(t *testing.T) {
+	cases := []struct {
+		name string
+		eval CandidateEvaluation
+		want CandidateVerdict
+	}{
+		{
+			name: "offline unscored rejected",
+			eval: CandidateEvaluation{Execution: executionOffline},
+			want: CandidateVerdictRejected,
+		},
+		{
+			name: "fresh high detection unscored rejected",
+			eval: CandidateEvaluation{Execution: executionVerified, Verified: true, DetectionHigh: true},
+			want: CandidateVerdictRejected,
+		},
+		{
+			name: "clean verified unscored accepted",
+			eval: CandidateEvaluation{Execution: executionVerified, Verified: true, DetectionHigh: false},
+			want: CandidateVerdictAccepted,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			loopID := "loop-unscored-retained-" + tc.name
+			engine, db, _, _ := newRoundTestEngine(t, loopID,
+				func(_ context.Context, candidate Candidate, dir string) (string, error) {
+					if len(candidate.TraitNames) == 0 {
+						return "", fmt.Errorf("drifted baseline build failed")
+					}
+					return roundTestBuild(ctx, candidate, dir)
+				},
+				func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+					return tc.eval, nil
+				})
+			defer db.Close()
+			engine.requireUsableExecution = true
+			base := roundTestTraitBase(t, db, loopID)
+			champion := ChampionState{
+				LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80,
+				ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: false,
+				BuildOptions: map[string]string{"format": "exe"},
+			}
+			if err := db.SetChampion(ctx, champion); err != nil {
+				t.Fatal(err)
+			}
+			result, err := engine.Run(ctx, champion, []plannedCandidate{{
+				Name: "alpha", Traits: []string{"alpha"},
+				BuildOptions: map[string]string{"format": "service"},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			alpha := findTestCandidate(t, result, "alpha")
+			if alpha.Verdict != tc.want {
+				t.Fatalf("alpha verdict = %q, want %q", alpha.Verdict, tc.want)
+			}
+		})
+	}
+}
+
+func TestFailedDriftedBaselineBandUsesRetainedModel(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-retained-band-model"
+	engine, db, rec, root := newRoundTestEngine(t, loopID,
+		func(_ context.Context, candidate Candidate, dir string) (string, error) {
+			if len(candidate.TraitNames) == 0 {
+				return "", fmt.Errorf("drifted baseline build failed")
+			}
+			return roundTestBuild(ctx, candidate, dir)
+		},
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			if candidate.Name == "alpha" {
+				return CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: 5.0,
+					Execution: executionVerified, Verified: true,
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.70,
+				Execution: executionBlocked, DetectionHigh: true,
+			}, nil
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
+	champion := ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+		BuildOptions: map[string]string{"format": "exe"},
+	}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}, BuildOptions: map[string]string{"format": "service"}},
+		{Name: "beta", Traits: []string{"beta"}, BuildOptions: map[string]string{"format": "service"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Band >= 0.5 {
+		t.Fatalf("result.Band = %.3f, want ML band floor (~0.02), not findings band floor", result.Band)
+	}
+	beta := findTestCandidate(t, result, "beta")
+	if beta.Verdict != CandidateVerdictAccepted {
+		t.Fatalf("beta verdict = %q, want accepted (0.70 vs retained 0.80 with ML band)", beta.Verdict)
+	}
+}
+
+func TestRoundMechanismPersistsAndEmptyErrorMarksInvalid(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-round-mechanism-persist"
+	engine, db, _, _ := newRoundTestEngine(t, loopID,
+		func(_ context.Context, candidate Candidate, dir string) (string, error) {
+			if candidate.Name == "alpha" {
+				return "", emptyError{}
+			}
+			return roundTestBuild(ctx, candidate, dir)
+		},
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.50,
+				Execution: executionVerified, Verified: true,
+			}, nil
+		})
+	defer db.Close()
+	engine.mechanism = "pe-image"
+	base := roundTestTraitBase(t, db, loopID)
+	champion := ChampionState{LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80, ScoreModel: "endpointpe-v4-model"}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := findTestCandidate(t, result, "alpha")
+	if alpha.Candidate.State != CandidateStateInvalid || alpha.Verdict != CandidateVerdictRejected {
+		t.Fatalf("empty error build produced state=%q verdict=%q, want invalid/rejected", alpha.Candidate.State, alpha.Verdict)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Mechanism != "pe-image" {
+		t.Fatalf("loaded.Mechanism = %q, want pe-image", loaded.Mechanism)
+	}
+	if _, err := engine.ApplyDecision(ctx, loaded, RoundDecision{Champion: 0, Drop: []string{"alpha"}}); err != nil {
+		t.Fatal(err)
+	}
+	rounds, err := db.Rounds(ctx, loopID)
+	if err != nil || len(rounds) != 1 {
+		t.Fatalf("rounds = %+v err=%v", rounds, err)
+	}
+	if rounds[0].Mechanism != "pe-image" {
+		t.Fatalf("persisted round mechanism = %q, want pe-image", rounds[0].Mechanism)
+	}
 }

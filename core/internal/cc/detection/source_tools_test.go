@@ -325,3 +325,86 @@ func TestSourceIndexSkipsDependenciesAndKeepsLargeTrees(t *testing.T) {
 		t.Fatalf("index stopped before the last source file (%d files)", len(index.files))
 	}
 }
+
+func TestSourceMultiEditGuardsForbiddenSplitNoOpAndNonRegular(t *testing.T) {
+	e, dir := newSourceToolTestEvolver(t)
+	path := filepath.Join(dir, "loader.c")
+	if err := os.WriteFile(path, []byte("int x = 1;\nint y = 2;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Splitting a forbidden token across two edits must be rejected.
+	got := callTool(t, e, "SourceMultiEdit", map[string]any{
+		"file": "loader.c",
+		"edits": []map[string]any{
+			{"old_string": "int x = 1;\n", "new_string": "memfd_"},
+			{"old_string": "int y = 2;", "new_string": "create(0, 0);"},
+		},
+	})
+	if !got.isError {
+		t.Fatalf("split forbidden token was accepted: %s", got.text)
+	}
+	// Cancelling edits that leave content unchanged must be rejected.
+	got = callTool(t, e, "SourceMultiEdit", map[string]any{
+		"file": "loader.c",
+		"edits": []map[string]any{
+			{"old_string": "int x = 1;", "new_string": "int x = 9;"},
+			{"old_string": "int x = 9;", "new_string": "int x = 1;"},
+		},
+	})
+	if !got.isError {
+		t.Fatalf("cancelling no-op multi-edit was accepted: %s", got.text)
+	}
+	// Directory target must be rejected as not a regular file.
+	if err := os.MkdirAll(filepath.Join(dir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got = callTool(t, e, "SourceMultiEdit", map[string]any{
+		"file":  "subdir",
+		"edits": []map[string]any{{"old_string": "a", "new_string": "b"}},
+	})
+	if !got.isError {
+		t.Fatalf("directory target was accepted: %s", got.text)
+	}
+}
+
+func TestSourceMovePreservesModeAndToolsBoundReadSize(t *testing.T) {
+	e, dir := newSourceToolTestEvolver(t)
+	script := filepath.Join(dir, "build.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := callTool(t, e, "SourceMove", map[string]any{
+		"from": "build.sh", "to": "scripts/build.sh", "reason": "move script",
+	}); got.isError {
+		t.Fatalf("SourceMove failed: %s", got.text)
+	}
+	info, err := os.Stat(filepath.Join(dir, "scripts", "build.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("moved file mode = %o, want 0755", info.Mode().Perm())
+	}
+
+	big := filepath.Join(dir, "oversized.c")
+	if err := os.WriteFile(big, make([]byte, maxSourceFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"SourceWrite", map[string]any{"file": "oversized.c", "content": "small\n"}},
+		{"SourceMultiEdit", map[string]any{"file": "oversized.c", "edits": []map[string]any{{"old_string": "a", "new_string": "b"}}}},
+		{"SourceDelete", map[string]any{"file": "oversized.c"}},
+		{"SourceMove", map[string]any{"from": "oversized.c", "to": "moved.c"}},
+	} {
+		got := callTool(t, e, tc.tool, tc.args)
+		if !got.isError {
+			t.Fatalf("%s accepted oversized file: %s", tc.tool, got.text)
+		}
+	}
+}

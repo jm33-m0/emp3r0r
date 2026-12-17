@@ -732,6 +732,17 @@ func normalizeHookEvent(object map[string]any) telemetryEvent {
 	}
 }
 
+var etwCategoryHandlers = map[string]func(*telemetryEvent, map[string]any, string){
+	"process":  applyETWProcessEvent,
+	"image":    applyETWImageEvent,
+	"thread":   applyETWThreadEvent,
+	"file":     applyETWFileEvent,
+	"network":  applyETWNetworkEvent,
+	"audit":    applyETWAuditEvent,
+	"memory":   applyETWMemoryEvent,
+	"defender": applyETWDefenderEvent,
+}
+
 func normalizeETWEvent(object map[string]any) telemetryEvent {
 	eventName := strings.TrimSpace(jsonString(object["event"]))
 	provider := jsonString(object["etw_provider_name"])
@@ -767,86 +778,8 @@ func normalizeETWEvent(object map[string]any) telemetryEvent {
 		Stack:      stackSummary(object),
 		Attrs:      encodeObject(object),
 	}
-	switch event.Category {
-	case "process":
-		switch {
-		case strings.HasPrefix(eventName, "ProcessStart"):
-			event.Operation = "create"
-			event.PID = firstInt(object, "processid", "pid")
-			event.ActorPID = firstInt(object, "parentprocessid", "parentpid", "ppid")
-			if event.ActorPID == 0 {
-				event.ActorPID = firstInt(object, "etw_pid")
-			}
-			event.ParentPID = event.ActorPID
-		case strings.HasPrefix(eventName, "ProcessStop"):
-			event.Operation, event.PID = "exit", firstInt(object, "processid")
-		default:
-			event.Operation = "process"
-		}
-	case "image":
-		if strings.HasPrefix(eventName, "ImageUnload") {
-			event.Operation = "unload"
-		} else {
-			event.Operation = "load"
-		}
-		event.PID = firstInt(object, "processid", "etw_pid")
-		event.ActorPID = event.PID
-	case "thread":
-		if strings.HasPrefix(eventName, "ThreadStop") {
-			event.Operation = "stop"
-		} else {
-			event.Operation = "start"
-		}
-		event.PID = firstInt(object, "processid", "etw_pid")
-		event.TID = firstInt(object, "threadid", "etw_tid")
-		event.Address = firstInt(object, "startaddr", "win32startaddr")
-	case "file":
-		event.Operation = fileOperation(eventName)
-		event.PID = firstInt(object, "etw_pid")
-		event.ActorPID = event.PID
-	case "network":
-		event.Operation = "connect"
-		if strings.Contains(strings.ToLower(eventName), "udp") {
-			event.Operation = "datagram"
-		}
-		event.PID = firstInt(object, "etw_pid", "pid")
-		event.ActorPID = event.PID
-	case "audit":
-		event.Operation = auditOperation(event.EventID)
-		event.PID = firstInt(object, "etw_pid")
-		event.ActorPID = event.PID
-		event.Event = auditAPIName(event.EventID, eventName)
-		event.TargetPID = firstInt(object, "targetprocessid")
-		event.TargetTID = firstInt(object, "targetthreadid")
-	case "memory":
-		event.Operation = etwtiOperation(eventName)
-		event.PID = firstInt(object, "callingprocessid", "etw_pid")
-		event.ActorPID = event.PID
-		event.TargetPID = firstInt(object, "targetprocessid")
-		event.TargetTID = firstInt(object, "targetthreadid")
-		event.Process = strings.Trim(firstString(object, "process_name"), `"`)
-		event.Protection = firstString(object, "protectionmask", "vadavallocationprotect")
-		event.Status = firstString(object, "operationstatus")
-		if strings.EqualFold(eventName, "KERNEL_THREATINT_TASK_WRITEVM") {
-			event.Bytes = firstInt(object, "bytescopied")
-		}
-	case "defender":
-		event.Operation = "scan"
-		event.PID = firstInt(object, "pid", "etw_pid")
-		event.ActorPID = firstInt(object, "etw_pid", "pid")
-		event.TargetPID = firstInt(object, "targetpid")
-		event.Path = firstString(object, "filename", "path", "name", "imagepath", "basepath")
-		event.Image = firstString(object, "imagepath", "basepath")
-		event.Process = firstString(object, "etw_process", "process_name")
-		event.ParentPID = firstInt(object, "parentpid")
-		event.Command = firstString(object, "commandline")
-		if strings.Contains(strings.ToLower(eventName), "processcreate") {
-			event.Operation = "create"
-		}
-		if name := defenderThreatName(eventName, object); name != "" {
-			event.Severity = "critical"
-			event.Event = name
-		}
+	if apply, ok := etwCategoryHandlers[event.Category]; ok {
+		apply(&event, object, eventName)
 	}
 	if event.Path == "" && event.Category != "defender" {
 		event.Path = firstString(object, "name")
@@ -855,6 +788,101 @@ func normalizeETWEvent(object map[string]any) telemetryEvent {
 		event.TS = telemetryTimeKey(object, "createtime")
 	}
 	return event
+}
+
+func applyETWProcessEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	switch {
+	case strings.HasPrefix(eventName, "ProcessStart"):
+		event.Operation = "create"
+		event.PID = firstInt(object, "processid", "pid")
+		event.ActorPID = firstInt(object, "parentprocessid", "parentpid", "ppid")
+		if event.ActorPID == 0 {
+			event.ActorPID = firstInt(object, "etw_pid")
+		}
+		event.ParentPID = event.ActorPID
+	case strings.HasPrefix(eventName, "ProcessStop"):
+		event.Operation, event.PID = "exit", firstInt(object, "processid")
+	default:
+		event.Operation = "process"
+	}
+}
+
+func applyETWImageEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	if strings.HasPrefix(eventName, "ImageUnload") {
+		event.Operation = "unload"
+	} else {
+		event.Operation = "load"
+	}
+	event.PID = firstInt(object, "processid", "etw_pid")
+	event.ActorPID = event.PID
+}
+
+func applyETWThreadEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	if strings.HasPrefix(eventName, "ThreadStop") {
+		event.Operation = "stop"
+	} else {
+		event.Operation = "start"
+	}
+	event.PID = firstInt(object, "processid", "etw_pid")
+	event.TID = firstInt(object, "threadid", "etw_tid")
+	event.Address = firstInt(object, "startaddr", "win32startaddr")
+}
+
+func applyETWFileEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	event.Operation = fileOperation(eventName)
+	event.PID = firstInt(object, "etw_pid")
+	event.ActorPID = event.PID
+}
+
+func applyETWNetworkEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	event.Operation = "connect"
+	if strings.Contains(strings.ToLower(eventName), "udp") {
+		event.Operation = "datagram"
+	}
+	event.PID = firstInt(object, "etw_pid", "pid")
+	event.ActorPID = event.PID
+}
+
+func applyETWAuditEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	event.Operation = auditOperation(event.EventID)
+	event.PID = firstInt(object, "etw_pid")
+	event.ActorPID = event.PID
+	event.Event = auditAPIName(event.EventID, eventName)
+	event.TargetPID = firstInt(object, "targetprocessid")
+	event.TargetTID = firstInt(object, "targetthreadid")
+}
+
+func applyETWMemoryEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	event.Operation = etwtiOperation(eventName)
+	event.PID = firstInt(object, "callingprocessid", "etw_pid")
+	event.ActorPID = event.PID
+	event.TargetPID = firstInt(object, "targetprocessid")
+	event.TargetTID = firstInt(object, "targetthreadid")
+	event.Process = strings.Trim(firstString(object, "process_name"), `"`)
+	event.Protection = firstString(object, "protectionmask", "vadavallocationprotect")
+	event.Status = firstString(object, "operationstatus")
+	if strings.EqualFold(eventName, "KERNEL_THREATINT_TASK_WRITEVM") {
+		event.Bytes = firstInt(object, "bytescopied")
+	}
+}
+
+func applyETWDefenderEvent(event *telemetryEvent, object map[string]any, eventName string) {
+	event.Operation = "scan"
+	event.PID = firstInt(object, "pid", "etw_pid")
+	event.ActorPID = firstInt(object, "etw_pid", "pid")
+	event.TargetPID = firstInt(object, "targetpid")
+	event.Path = firstString(object, "filename", "path", "name", "imagepath", "basepath")
+	event.Image = firstString(object, "imagepath", "basepath")
+	event.Process = firstString(object, "etw_process", "process_name")
+	event.ParentPID = firstInt(object, "parentpid")
+	event.Command = firstString(object, "commandline")
+	if strings.Contains(strings.ToLower(eventName), "processcreate") {
+		event.Operation = "create"
+	}
+	if name := defenderThreatName(eventName, object); name != "" {
+		event.Severity = "critical"
+		event.Event = name
+	}
 }
 
 func normalizeDefenderObserverEvent(object map[string]any) telemetryEvent {
@@ -1292,9 +1320,9 @@ func (t *TelemetryDB) Stats(ctx context.Context, traceID int64) (TelemetryStats,
 // just enough raw attrs to rebuild every event, so existing traces stay usable
 // without detonating the payload again.
 func migrateTelemetrySchema(db *sql.DB) error {
-	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		return fmt.Errorf("read telemetry schema version: %w", err)
+	version, err := readTelemetrySchemaVersion(db)
+	if err != nil {
+		return err
 	}
 	if version >= TelemetrySchemaVersion {
 		return nil
@@ -1302,59 +1330,98 @@ func migrateTelemetrySchema(db *sql.DB) error {
 	if version >= 2 {
 		// v3 only adds traces.platform, which ensureColumn already created.
 		// Backfill it from the module instead of re-running the v2 event scan.
-		tx, err := db.Begin()
-		if err != nil {
-			return fmt.Errorf("begin telemetry migration: %w", err)
-		}
-		defer tx.Rollback()
-		if _, err := tx.Exec(`UPDATE traces SET platform = 'linux' WHERE module = 'stager_linux' AND platform = ''`); err != nil {
-			return fmt.Errorf("backfill telemetry platform: %w", err)
-		}
-		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, TelemetrySchemaVersion)); err != nil {
-			return fmt.Errorf("write telemetry schema version: %w", err)
-		}
-		return tx.Commit()
+		return migrateTelemetryPlatformOnly(db)
 	}
+	return migrateTelemetryFull(db)
+}
+
+func readTelemetrySchemaVersion(db *sql.DB) (int, error) {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("read telemetry schema version: %w", err)
+	}
+	return version, nil
+}
+
+func migrateTelemetryPlatformOnly(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin telemetry migration: %w", err)
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT id, source, meta FROM traces ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("read traces for migration: %w", err)
-	}
-	type traceRow struct {
-		id, source, meta string
-	}
-	var traces []traceRow
-	for rows.Next() {
-		var id int64
-		var source, meta string
-		if err := rows.Scan(&id, &source, &meta); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan trace for migration: %w", err)
-		}
-		traces = append(traces, traceRow{id: strconv.FormatInt(id, 10), source: source, meta: meta})
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	if err := backfillTelemetryPlatform(tx); err != nil {
 		return err
 	}
-	rows.Close()
+	if err := writeTelemetrySchemaVersion(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateTelemetryFull(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin telemetry migration: %w", err)
+	}
+	defer tx.Rollback()
+	traces, err := readTelemetryMigrationTraces(tx)
+	if err != nil {
+		return err
+	}
 	for _, trace := range traces {
 		if err := migrateTraceEvents(tx, trace.id, trace.source, trace.meta); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE traces SET platform = 'linux' WHERE module = 'stager_linux' AND platform = ''`); err != nil {
-		return fmt.Errorf("backfill telemetry platform: %w", err)
+	if err := backfillTelemetryPlatform(tx); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, TelemetrySchemaVersion)); err != nil {
-		return fmt.Errorf("write telemetry schema version: %w", err)
+	if err := writeTelemetrySchemaVersion(tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit telemetry migration: %w", err)
+	}
+	return nil
+}
+
+type telemetryMigrationTrace struct {
+	id, source, meta string
+}
+
+func readTelemetryMigrationTraces(tx *sql.Tx) ([]telemetryMigrationTrace, error) {
+	rows, err := tx.Query(`SELECT id, source, meta FROM traces ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("read traces for migration: %w", err)
+	}
+	var traces []telemetryMigrationTrace
+	for rows.Next() {
+		var id int64
+		var source, meta string
+		if err := rows.Scan(&id, &source, &meta); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan trace for migration: %w", err)
+		}
+		traces = append(traces, telemetryMigrationTrace{id: strconv.FormatInt(id, 10), source: source, meta: meta})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return traces, nil
+}
+
+func backfillTelemetryPlatform(tx *sql.Tx) error {
+	if _, err := tx.Exec(`UPDATE traces SET platform = 'linux' WHERE module = 'stager_linux' AND platform = ''`); err != nil {
+		return fmt.Errorf("backfill telemetry platform: %w", err)
+	}
+	return nil
+}
+
+func writeTelemetrySchemaVersion(tx *sql.Tx) error {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, TelemetrySchemaVersion)); err != nil {
+		return fmt.Errorf("write telemetry schema version: %w", err)
 	}
 	return nil
 }
@@ -1364,32 +1431,10 @@ func migrateTraceEvents(tx *sql.Tx, traceID, source, metaRaw string) error {
 	if err := tx.QueryRow(`SELECT COALESCE(payload_id, 0) FROM traces WHERE id = ?`, traceID).Scan(&payloadID); err != nil {
 		return fmt.Errorf("load trace %s: %w", traceID, err)
 	}
-	rows, err := tx.Query(`SELECT id, attrs FROM events WHERE trace_pk = ? ORDER BY id`, traceID)
+	stored, events, err := loadTelemetryStoredEvents(tx, traceID, source)
 	if err != nil {
-		return fmt.Errorf("load trace %s events: %w", traceID, err)
-	}
-	type storedEvent struct {
-		id      int64
-		attrs   string
-		derived []telemetryEvent
-	}
-	var stored []storedEvent
-	var events []telemetryEvent
-	for rows.Next() {
-		var row storedEvent
-		if err := rows.Scan(&row.id, &row.attrs); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan trace %s event: %w", traceID, err)
-		}
-		row.derived = deriveTelemetryFromStored(source, row.attrs)
-		stored = append(stored, row)
-		events = append(events, row.derived...)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
 		return err
 	}
-	rows.Close()
 	parsed := parsedTelemetry{Source: source, Events: events, Meta: map[string]any{}}
 	if metaRaw != "" {
 		dec := json.NewDecoder(strings.NewReader(metaRaw))
@@ -1397,10 +1442,50 @@ func migrateTraceEvents(tx *sql.Tx, traceID, source, metaRaw string) error {
 		_ = dec.Decode(&parsed.Meta)
 	}
 	prepareTelemetry(&parsed)
-	// prepareTelemetry copies events while deduplicating and classifying them;
-	// map the classified result back onto each stored row before writing.
-	classified := make(map[string]telemetryEvent, len(parsed.Events))
-	for _, event := range parsed.Events {
+	applyClassifiedTelemetryEvents(stored, parsed.Events)
+	if err := updateMigratedTrace(tx, traceID, parsed); err != nil {
+		return err
+	}
+	return writeMigratedEvents(tx, traceID, payloadID, source, stored)
+}
+
+type telemetryStoredEvent struct {
+	id      int64
+	attrs   string
+	derived []telemetryEvent
+}
+
+func loadTelemetryStoredEvents(tx *sql.Tx, traceID, source string) ([]telemetryStoredEvent, []telemetryEvent, error) {
+	rows, err := tx.Query(`SELECT id, attrs FROM events WHERE trace_pk = ? ORDER BY id`, traceID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load trace %s events: %w", traceID, err)
+	}
+	var stored []telemetryStoredEvent
+	var events []telemetryEvent
+	for rows.Next() {
+		var row telemetryStoredEvent
+		if err := rows.Scan(&row.id, &row.attrs); err != nil {
+			rows.Close()
+			return nil, nil, fmt.Errorf("scan trace %s event: %w", traceID, err)
+		}
+		row.derived = deriveTelemetryFromStored(source, row.attrs)
+		stored = append(stored, row)
+		events = append(events, row.derived...)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	rows.Close()
+	return stored, events, nil
+}
+
+// applyClassifiedTelemetryEvents maps the classified result back onto each
+// stored row before writing, since prepareTelemetry copies events while
+// deduplicating and classifying them.
+func applyClassifiedTelemetryEvents(stored []telemetryStoredEvent, events []telemetryEvent) {
+	classified := make(map[string]telemetryEvent, len(events))
+	for _, event := range events {
 		classified[event.EventKey] = event
 	}
 	for index := range stored {
@@ -1410,6 +1495,9 @@ func migrateTraceEvents(tx *sql.Tx, traceID, source, metaRaw string) error {
 			}
 		}
 	}
+}
+
+func updateMigratedTrace(tx *sql.Tx, traceID string, parsed parsedTelemetry) error {
 	coverage, _ := json.Marshal(parsed.Coverage)
 	parsed.Meta["payload_pid"] = parsed.PayloadPID
 	parsed.Meta["payload_image"] = parsed.PayloadImage
@@ -1425,6 +1513,10 @@ func migrateTraceEvents(tx *sql.Tx, traceID, source, metaRaw string) error {
 	if _, err := tx.Exec(`DELETE FROM findings WHERE trace_pk = ?`, traceID); err != nil {
 		return fmt.Errorf("clear trace %s findings: %w", traceID, err)
 	}
+	return nil
+}
+
+func writeMigratedEvents(tx *sql.Tx, traceID string, payloadID int64, source string, stored []telemetryStoredEvent) error {
 	update, err := tx.Prepare(`UPDATE events SET source = ?, event_key = ?, ts_ns = ?, type = ?,
 		event = ?, provider = ?, event_id = ?, pid = ?, tid = ?, actor_pid = ?, target_pid = ?,
 		target_tid = ?, parent_pid = ?, operation = ?, process = ?, target_image = ?, path = ?,
@@ -1452,33 +1544,63 @@ func migrateTraceEvents(tx *sql.Tx, traceID, source, metaRaw string) error {
 			}
 			continue
 		}
-		first := row.derived[0]
-		if _, err := update.Exec(source, first.EventKey, nullableTS(first.TS), first.Type, first.Event,
-			first.Provider, nullableInt(first.EventID), nullableInt(first.PID), nullableInt(first.TID),
-			nullableInt(first.ActorPID), nullableInt(first.TargetPID), nullableInt(first.TargetTID),
-			nullableInt(first.ParentPID), first.Operation, first.Process, first.TargetImage,
-			first.Path, first.Image, nullableInt(first.Address), nullableInt(first.Size),
-			first.Protection, nullableInt(first.Access), first.Status, first.Command, first.Proto,
-			first.SrcAddr, nullableInt(first.SrcPort), first.DstAddr, nullableInt(first.DstPort),
-			nullableInt(first.Bytes), first.Stack, first.Category, first.Severity, first.Signal,
-			first.Role, row.id); err != nil {
-			return fmt.Errorf("update event %d: %w", row.id, err)
+		if err := updateMigratedEvent(update, row, source); err != nil {
+			return err
 		}
 		for _, extra := range row.derived[1:] {
-			if _, err := insert.Exec(payloadID, traceID, source, extra.EventKey, nullableTS(extra.TS),
-				extra.Type, extra.Event, extra.Provider, nullableInt(extra.EventID), nullableInt(extra.PID),
-				nullableInt(extra.TID), nullableInt(extra.ActorPID), nullableInt(extra.TargetPID),
-				nullableInt(extra.TargetTID), nullableInt(extra.ParentPID), extra.Operation,
-				extra.Process, extra.TargetImage, extra.Path, extra.Image, nullableInt(extra.Address),
-				nullableInt(extra.Size), extra.Protection, nullableInt(extra.Access), extra.Status,
-				extra.Command, extra.Proto, extra.SrcAddr, nullableInt(extra.SrcPort), extra.DstAddr,
-				nullableInt(extra.DstPort), nullableInt(extra.Bytes), extra.Stack, extra.Category,
-				extra.Severity, extra.Signal, extra.Role, extra.Attrs); err != nil {
-				return fmt.Errorf("insert migrated event: %w", err)
+			if err := insertMigratedEvent(insert, traceID, payloadID, source, extra); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func updateMigratedEvent(update *sql.Stmt, row telemetryStoredEvent, source string) error {
+	first := row.derived[0]
+	if _, err := update.Exec(source, first.EventKey, nullableTS(first.TS), first.Type, first.Event,
+		first.Provider, nullableInt(first.EventID), nullableInt(first.PID), nullableInt(first.TID),
+		nullableInt(first.ActorPID), nullableInt(first.TargetPID), nullableInt(first.TargetTID),
+		nullableInt(first.ParentPID), first.Operation, first.Process, first.TargetImage,
+		first.Path, first.Image, nullableInt(first.Address), nullableInt(first.Size),
+		first.Protection, nullableInt(first.Access), first.Status, first.Command, first.Proto,
+		first.SrcAddr, nullableInt(first.SrcPort), first.DstAddr, nullableInt(first.DstPort),
+		nullableInt(first.Bytes), first.Stack, first.Category, first.Severity, first.Signal,
+		first.Role, row.id); err != nil {
+		return fmt.Errorf("update event %d: %w", row.id, err)
+	}
+	return nil
+}
+
+func insertMigratedEvent(insert *sql.Stmt, traceID string, payloadID int64, source string, event telemetryEvent) error {
+	if _, err := insert.Exec(payloadID, traceID, source, event.EventKey, nullableTS(event.TS),
+		event.Type, event.Event, event.Provider, nullableInt(event.EventID), nullableInt(event.PID),
+		nullableInt(event.TID), nullableInt(event.ActorPID), nullableInt(event.TargetPID),
+		nullableInt(event.TargetTID), nullableInt(event.ParentPID), event.Operation,
+		event.Process, event.TargetImage, event.Path, event.Image, nullableInt(event.Address),
+		nullableInt(event.Size), event.Protection, nullableInt(event.Access), event.Status,
+		event.Command, event.Proto, event.SrcAddr, nullableInt(event.SrcPort), event.DstAddr,
+		nullableInt(event.DstPort), nullableInt(event.Bytes), event.Stack, event.Category,
+		event.Severity, event.Signal, event.Role, event.Attrs); err != nil {
+		return fmt.Errorf("insert migrated event: %w", err)
+	}
+	return nil
+}
+
+func telemetryEventTimeRange(events []telemetryEvent) (time.Time, time.Time) {
+	var first, last time.Time
+	for _, event := range events {
+		if event.TS.IsZero() {
+			continue
+		}
+		if first.IsZero() || event.TS.Before(first) {
+			first = event.TS
+		}
+		if last.IsZero() || event.TS.After(last) {
+			last = event.TS
+		}
+	}
+	return first, last
 }
 
 func nullableTS(ts time.Time) any {

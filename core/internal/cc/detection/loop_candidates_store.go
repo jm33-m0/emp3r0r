@@ -25,6 +25,7 @@ type RoundRecord struct {
 	ChampionCandidate int64  `json:"champion_candidate,omitempty"`
 	Verdict           string `json:"verdict,omitempty"`
 	Note              string `json:"note,omitempty"`
+	Mechanism         string `json:"mechanism,omitempty"`
 	// Sigma is the replicate spread and Band the delta a candidate had to beat
 	// to count as progress. They are stored with the measurement so a decision
 	// made from a reloaded round sees the same numbers the host classified it
@@ -255,8 +256,8 @@ func (t *TelemetryDB) SaveRound(ctx context.Context, record RoundRecord) error {
 	_, err := t.db.ExecContext(ctx, `
 		INSERT INTO loop_rounds
 			(loop_id, round, plan, decision, champion_before, champion_after,
-			 champion_candidate, verdict, note, sigma, band, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 champion_candidate, verdict, note, mechanism, sigma, band, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop_id, round) DO UPDATE SET
 			plan = excluded.plan,
 			decision = excluded.decision,
@@ -265,11 +266,12 @@ func (t *TelemetryDB) SaveRound(ctx context.Context, record RoundRecord) error {
 			champion_candidate = excluded.champion_candidate,
 			verdict = excluded.verdict,
 			note = excluded.note,
+			mechanism = CASE WHEN excluded.mechanism != '' THEN excluded.mechanism ELSE mechanism END,
 			sigma = CASE WHEN excluded.band > 0 THEN excluded.sigma ELSE sigma END,
 			band = CASE WHEN excluded.band > 0 THEN excluded.band ELSE band END`,
 		record.LoopID, record.Round, record.Plan, record.Decision, record.ChampionBefore,
 		record.ChampionAfter, record.ChampionCandidate, record.Verdict, record.Note,
-		record.Sigma, record.Band, time.Now().UnixMilli())
+		strings.TrimSpace(record.Mechanism), record.Sigma, record.Band, time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("save round %d: %w", record.Round, err)
 	}
@@ -393,99 +395,17 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 	if ok && strings.TrimSpace(stored.CommitSHA) != "" {
 		result.Champion = stored
 	}
-	rows, err := t.db.QueryContext(ctx, `
-		SELECT id, name, round, base_commit, trait_names, composition_commits, tree_sha,
-		       build_options, producer_options, state, verdict, reason
-		FROM loop_candidates WHERE loop_id = ? AND round = ? AND verdict <> '' ORDER BY id`, loopID, round)
+	loaded, err := t.loadRoundCandidates(ctx, loopID, round)
 	if err != nil {
-		return result, fmt.Errorf("round candidates: %w", err)
-	}
-	defer rows.Close()
-	var loaded []Candidate
-	for rows.Next() {
-		var candidate Candidate
-		var names, commits, buildOpts, producerOpts string
-		if err := rows.Scan(&candidate.ID, &candidate.Name, &candidate.Round, &candidate.BaseCommit,
-			&names, &commits, &candidate.TreeSHA, &buildOpts, &producerOpts,
-			&candidate.State, &candidate.Verdict, &candidate.Reason); err != nil {
-			return result, fmt.Errorf("scan candidate: %w", err)
-		}
-		candidate.TraitNames = decodeStored[[]string](names)
-		candidate.CompositionCommits = decodeStored[[]string](commits)
-		candidate.BuildOptions = decodeStored[map[string]string](buildOpts)
-		candidate.ProducerOptions = decodeStored[map[string]string](producerOpts)
-		candidate.LoopID = loopID
-		loaded = append(loaded, candidate)
-	}
-	if err := rows.Err(); err != nil {
-		return result, fmt.Errorf("round candidates: %w", err)
+		return result, err
 	}
 	for _, candidate := range loaded {
 		evaluations, err := t.Evaluations(ctx, candidate.ID)
 		if err != nil {
 			return result, err
 		}
-		scores := make([]float64, 0, len(evaluations))
-		noScore := 0
-		var findings []string
-		verified, newHigh := false, false
-		execution := ""
-		scoreModel := ""
-		var coverage *TelemetryCoverage
-		for _, evaluation := range evaluations {
-			if evaluation.Model != "" {
-				scores = append(scores, evaluation.Score)
-				if scoreModel == "" {
-					scoreModel = evaluation.Model
-				}
-			} else {
-				noScore++
-			}
-			if executionRank(evaluation.Execution) >= executionRank(execution) {
-				execution = evaluation.Execution
-				if evaluation.Coverage != nil {
-					coverage = evaluation.Coverage
-				}
-			}
-			for _, finding := range evaluation.Findings {
-				findings = appendUnique(findings, finding)
-			}
-			verified = verified || evaluation.Verified
-			newHigh = newHigh || evaluation.DetectionHigh
-		}
-		summary := summarizeReplicates(scores)
-		summary.NoScore = noScore
-		candidateResult := CandidateResult{
-			Candidate:        candidate,
-			Summary:          summary,
-			ScoreModel:       scoreModel,
-			Coverage:         coverage,
-			Verdict:          CandidateVerdict(candidate.Verdict),
-			Verified:         verified,
-			DetectionHigh:    newHigh,
-			NewDetectionHigh: newHigh && !verified,
-			Execution:        execution,
-			Findings:         findings,
-		}
-		if len(candidate.TraitNames) == 0 {
-			if result.Champion.CommitSHA == "" {
-				result.Champion.CommitSHA = candidate.BaseCommit
-			}
-			if candidate.State != CandidateStateInvalid && candidateResult.Summary.N > 0 &&
-				baselineComparable(result.Champion, candidate) {
-				switch candidateResult.Execution {
-				case executionVerified, executionBlocked, executionStatic:
-					result.Champion.Measured = true
-					result.Champion.Score = candidateResult.Summary.Median
-					result.Champion.ScoreModel = candidateResult.ScoreModel
-					result.Champion.Execution = candidateResult.Execution
-					result.Champion.Findings = candidateResult.Findings
-					result.Champion.High = candidateResult.DetectionHigh
-					result.Champion.BuildOptions = candidate.BuildOptions
-					result.Champion.ProducerOptions = candidate.ProducerOptions
-				}
-			}
-		}
+		candidateResult := loadCandidateResult(candidate, evaluations)
+		applyLoadedBaselineMeasurement(&result.Champion, candidate, candidateResult)
 		result.Candidates = append(result.Candidates, candidateResult)
 	}
 	if result.Champion.CommitSHA == "" {
@@ -496,24 +416,8 @@ func (t *TelemetryDB) LoadRound(ctx context.Context, loopID string, round int) (
 			}
 		}
 	}
-	// The acceptance band is stored with the measurement. Recomputing it needs
-	// the round's replicate count, and a round loaded without one told the
-	// planner "band 0.000" for candidates the host had classified against a
-	// real band.
-	if err := t.db.QueryRowContext(ctx,
-		`SELECT sigma, band FROM loop_rounds WHERE loop_id = ? AND round = ?`,
-		loopID, round).Scan(&result.Sigma, &result.Band); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return result, fmt.Errorf("load round band: %w", err)
-	}
-	if result.Band <= 0 {
-		// Rounds measured before the band was recorded: rebuild both from the
-		// replicate spread the candidate rows still carry.
-		result.Sigma = estimateSigma(result.Candidates)
-		replicates := 1
-		for _, candidate := range result.Candidates {
-			replicates = max(replicates, candidate.Summary.N)
-		}
-		result.Band = acceptanceBand(result.Sigma, replicates)
+	if err := t.loadRoundBand(ctx, loopID, round, &result); err != nil {
+		return result, err
 	}
 	result.Champion.LoopID = loopID
 	return result, nil
@@ -526,7 +430,7 @@ func (t *TelemetryDB) Rounds(ctx context.Context, loopID string) ([]RoundRecord,
 	}
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT loop_id, round, plan, decision, champion_before, champion_after,
-		       champion_candidate, verdict, note, sigma, band
+		       champion_candidate, verdict, note, mechanism, sigma, band
 		FROM loop_rounds WHERE loop_id = ? ORDER BY round`, loopID)
 	if err != nil {
 		return nil, fmt.Errorf("rounds: %w", err)
@@ -537,7 +441,7 @@ func (t *TelemetryDB) Rounds(ctx context.Context, loopID string) ([]RoundRecord,
 		var record RoundRecord
 		if err := rows.Scan(&record.LoopID, &record.Round, &record.Plan, &record.Decision,
 			&record.ChampionBefore, &record.ChampionAfter, &record.ChampionCandidate,
-			&record.Verdict, &record.Note, &record.Sigma, &record.Band); err != nil {
+			&record.Verdict, &record.Note, &record.Mechanism, &record.Sigma, &record.Band); err != nil {
 			return nil, fmt.Errorf("scan round: %w", err)
 		}
 		out = append(out, record)

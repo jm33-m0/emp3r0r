@@ -242,24 +242,16 @@ func newSingleRoot(dir string) *sourceRoots {
 func newSourceRoots(def string, roots ...sourceRoot) (*sourceRoots, error) {
 	out := &sourceRoots{def: def, roots: map[string]sourceRoot{}}
 	for _, root := range roots {
-		name := strings.ToLower(strings.TrimSpace(root.Name))
-		if !sourceRootName.MatchString(name) {
-			return nil, fmt.Errorf("invalid source root name %q", root.Name)
+		name, err := normalizeSourceRootName(root.Name)
+		if err != nil {
+			return nil, err
 		}
 		if _, exists := out.roots[name]; exists {
 			return nil, fmt.Errorf("duplicate source root %q", name)
 		}
-		dir, err := filepath.Abs(strings.TrimSpace(root.Dir))
+		real, err := resolveSourceRootDir(name, root.Dir)
 		if err != nil {
-			return nil, fmt.Errorf("resolve source root %s: %w", name, err)
-		}
-		real, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return nil, fmt.Errorf("resolve source root %s: %w", name, err)
-		}
-		info, err := os.Stat(real)
-		if err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("source root %s is not a directory: %s", name, dir)
+			return nil, err
 		}
 		out.roots[name] = sourceRoot{Name: name, Dir: real, Writable: root.Writable}
 		out.names = append(out.names, name)
@@ -269,6 +261,30 @@ func newSourceRoots(def string, roots ...sourceRoot) (*sourceRoots, error) {
 		out.def = out.names[0]
 	}
 	return out, nil
+}
+
+func normalizeSourceRootName(raw string) (string, error) {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if !sourceRootName.MatchString(name) {
+		return "", fmt.Errorf("invalid source root name %q", raw)
+	}
+	return name, nil
+}
+
+func resolveSourceRootDir(name, rawDir string) (string, error) {
+	dir, err := filepath.Abs(strings.TrimSpace(rawDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve source root %s: %w", name, err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve source root %s: %w", name, err)
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("source root %s is not a directory: %s", name, dir)
+	}
+	return real, nil
 }
 
 func (s *sourceRoots) pick(name string) (sourceRoot, error) {
@@ -289,12 +305,7 @@ func (s *sourceRoots) pick(name string) (sourceRoot, error) {
 func (s *sourceRoots) resolve(name, supplied string) (sourceRoot, string, error) {
 	supplied = strings.TrimSpace(strings.ReplaceAll(supplied, "\\", "/"))
 	name = strings.ToLower(strings.TrimSpace(name))
-	if prefix, rest, ok := strings.Cut(supplied, "/"); ok {
-		prefix = strings.ToLower(prefix)
-		if _, exists := s.roots[prefix]; exists && (name == "" || name == prefix) {
-			name, supplied = prefix, rest
-		}
-	}
+	name, supplied = s.splitRootPrefixedPath(name, supplied)
 	root, err := s.pick(name)
 	if err != nil {
 		return sourceRoot{}, "", err
@@ -304,6 +315,18 @@ func (s *sourceRoots) resolve(name, supplied string) (sourceRoot, string, error)
 		return sourceRoot{}, "", fmt.Errorf("%w; %s", err, s.rootHint(root))
 	}
 	return root, path, nil
+}
+
+func (s *sourceRoots) splitRootPrefixedPath(name, supplied string) (string, string) {
+	prefix, rest, ok := strings.Cut(supplied, "/")
+	if !ok {
+		return name, supplied
+	}
+	prefix = strings.ToLower(prefix)
+	if _, exists := s.roots[prefix]; exists && (name == "" || name == prefix) {
+		return prefix, rest
+	}
+	return name, supplied
 }
 
 // rootHint explains a path failure without dumping the root's contents.
@@ -545,83 +568,104 @@ func moduleSearchTool(trees *sourceRoots) tool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			var args struct {
-				Module  string `json:"module"`
-				Pattern string `json:"pattern"`
-				Path    string `json:"path"`
-			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
-			}
-			if len(args.Pattern) > 200 {
-				return tool.Errorf("pattern is too long"), nil
-			}
-			re, err := regexp.Compile(args.Pattern)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("invalid pattern: %v", err)), nil
-			}
-			root, err := trees.pick(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			files := newSourceIndex(root.Dir).files
-			if args.Path != "" {
-				_, path, err := trees.resolve(args.Module, args.Path)
-				if err != nil {
-					return tool.Errorf(fmt.Sprintf("%v", err)), nil
-				}
-				info, err := os.Stat(path)
-				if err != nil {
-					return tool.Errorf(fmt.Sprintf("read %s: %v", args.Path, err)), nil
-				}
-				if info.IsDir() {
-					rel, err := filepath.Rel(root.Dir, path)
-					if err != nil {
-						return tool.Errorf(fmt.Sprintf("resolve %s: %v", args.Path, err)), nil
-					}
-					prefix := filepath.ToSlash(rel)
-					if prefix == "." {
-						prefix = ""
-					} else {
-						prefix = strings.TrimSuffix(prefix, "/") + "/"
-					}
-					scoped := make([]sourceFile, 0, len(files))
-					for _, file := range files {
-						if prefix == "" || strings.HasPrefix(file.rel, prefix) {
-							scoped = append(scoped, file)
-						}
-					}
-					if len(scoped) == 0 {
-						return tool.Text(fmt.Sprintf("no source files under %s", args.Path)), nil
-					}
-					files = scoped
-				} else {
-					data, err := readBoundedSource(path)
-					if err != nil {
-						return tool.Errorf(fmt.Sprintf("read %s: %v", args.Path, err)), nil
-					}
-					rel, _ := filepath.Rel(root.Dir, path)
-					files = []sourceFile{{rel: filepath.ToSlash(rel), lines: strings.Split(string(data), "\n")}}
-				}
-			}
-			var b strings.Builder
-			hits := 0
-			for _, file := range files {
-				for lineNo, line := range file.lines {
-					if !re.MatchString(line) {
-						continue
-					}
-					hits++
-					fmt.Fprintf(&b, "%s:%d: %s\n", file.rel, lineNo+1, clipUTF8(strings.TrimSpace(line), 300))
-					if hits >= maxAnalystHits {
-						return tool.Text(b.String()), nil
-					}
-				}
-			}
-			if hits == 0 {
-				return tool.Text("no match"), nil
-			}
-			return tool.Text(b.String()), nil
+			return runModuleSearch(trees, raw)
 		},
 	})
+}
+
+func runModuleSearch(trees *sourceRoots, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module  string `json:"module"`
+		Pattern string `json:"pattern"`
+		Path    string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if len(args.Pattern) > 200 {
+		return tool.Errorf("pattern is too long"), nil
+	}
+	re, err := regexp.Compile(args.Pattern)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("invalid pattern: %v", err)), nil
+	}
+	root, err := trees.pick(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	files, emptyMsg, err := moduleSearchFiles(trees, root, args.Module, args.Path)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if emptyMsg != "" {
+		return tool.Text(emptyMsg), nil
+	}
+	return tool.Text(searchSourceFiles(files, re)), nil
+}
+
+func moduleSearchFiles(trees *sourceRoots, root sourceRoot, module, pathArg string) ([]sourceFile, string, error) {
+	if pathArg == "" {
+		return newSourceIndex(root.Dir).files, "", nil
+	}
+	resolvedRoot, path, err := trees.resolve(module, pathArg)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", pathArg, err)
+	}
+	if !info.IsDir() {
+		data, err := readBoundedSource(path)
+		if err != nil {
+			return nil, "", fmt.Errorf("read %s: %w", pathArg, err)
+		}
+		rel, err := filepath.Rel(resolvedRoot.Dir, path)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve %s: %w", pathArg, err)
+		}
+		return []sourceFile{{rel: filepath.ToSlash(rel), lines: strings.Split(string(data), "\n")}}, "", nil
+	}
+	files := newSourceIndex(resolvedRoot.Dir).files
+	rel, err := filepath.Rel(resolvedRoot.Dir, path)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve %s: %w", pathArg, err)
+	}
+	prefix := filepath.ToSlash(rel)
+	if prefix == "." {
+		prefix = ""
+	} else {
+		prefix = strings.TrimSuffix(prefix, "/") + "/"
+	}
+	scoped := make([]sourceFile, 0, len(files))
+	for _, file := range files {
+		if prefix == "" || strings.HasPrefix(file.rel, prefix) {
+			scoped = append(scoped, file)
+		}
+	}
+	if len(scoped) == 0 {
+		return nil, fmt.Sprintf("no source files under %s", pathArg), nil
+	}
+	return scoped, "", nil
+}
+
+func searchSourceFiles(files []sourceFile, re *regexp.Regexp) string {
+	var b strings.Builder
+	hits := 0
+	for _, file := range files {
+		for lineNo, line := range file.lines {
+			if !re.MatchString(line) {
+				continue
+			}
+			hits++
+			fmt.Fprintf(&b, "%s:%d: %s\n", file.rel, lineNo+1, clipUTF8(strings.TrimSpace(line), 300))
+			if hits >= maxAnalystHits {
+				return b.String()
+			}
+		}
+	}
+	if hits == 0 {
+		return "no match"
+	}
+	return b.String()
 }
