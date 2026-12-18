@@ -63,6 +63,7 @@ func (e *evolver) roundEngine(round int) (*roundEngine, error) {
 		build:                  e.buildRoundCandidate,
 		detonate:               e.detonateRoundCandidate,
 		prepare:                e.prepareRoundCandidate,
+		retry:                  e.retrySandboxOperation,
 	}, nil
 }
 
@@ -146,6 +147,30 @@ func (e *evolver) buildRoundCandidate(ctx context.Context, candidate Candidate, 
 		}
 	}
 	return artifact.Path, nil
+}
+
+func (e *evolver) retrySandboxOperation(ctx context.Context, what string, operation func() error) error {
+	var lastErr error
+	for attempt := 1; attempt <= maxSandboxRetries; attempt++ {
+		if e.operatorPromptPending() {
+			return fmt.Errorf("%w: interrupted by operator prompt before %s", ErrSandboxUnreachable, what)
+		}
+		err := operation()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil || !isSandboxInfrastructureError(err) {
+			return err
+		}
+		lastErr = err
+		if attempt >= maxSandboxRetries {
+			break
+		}
+		if waitErr := e.sandboxBackoff(ctx, attempt, what+": "+clip(err.Error(), 300)); waitErr != nil {
+			return waitErr
+		}
+	}
+	return fmt.Errorf("%w: %s failed after %d attempts: %w", ErrSandboxUnreachable, what, maxSandboxRetries, lastErr)
 }
 
 // detonateRoundCandidate detonates one candidate artifact and reports the

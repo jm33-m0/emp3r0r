@@ -1016,6 +1016,7 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 		Arch: opts.Arch, Platform: plan.Platform, SourceDir: plan.SourceDir,
 		BuildTags: opts.AgentTags,
 		Glibc:     opts.AgentGlibc, Dynload: opts.AgentDynload, Libc: opts.AgentLibc,
+		Spoof: detection.AgentSpoofProvider(plan.Platform, opts.Arch, opts.SMW),
 	}, client.SignAgent)
 	generationMu.Unlock()
 	if err != nil {

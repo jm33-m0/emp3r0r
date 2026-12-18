@@ -96,16 +96,6 @@ func TestTraitRejectsShadowedBuildOptionDefault(t *testing.T) {
 	}
 }
 
-func TestDynamicDetonationRejectsDLLFormat(t *testing.T) {
-	e := &evolver{cfg: EvolveConfig{Stages: []string{"edr"}, Module: "loader_windows"}}
-	if err := e.validateDetonationOption("format", "dll"); err == nil {
-		t.Fatal("format=dll was accepted for dynamic detonation")
-	}
-	if err := e.validateDetonationOption("format", "exe"); err != nil {
-		t.Fatalf("format=exe rejected: %v", err)
-	}
-}
-
 func TestKnowledgeListExposesMethodologyDocs(t *testing.T) {
 	docs := methodologyDocInfos("windows")
 	if len(docs) == 0 {

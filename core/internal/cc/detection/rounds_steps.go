@@ -2,7 +2,6 @@ package detection
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -429,9 +428,52 @@ func (r *roundEngine) executeReplicates(ctx context.Context, candidate *Candidat
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		artifact, err := r.prepareReplicate(ctx, candidate, dir)
-		if err != nil {
+		var (
+			artifact   string
+			evaluation CandidateEvaluation
+			buildErr   error
+		)
+		attempt := func() error {
+			buildErr = nil
+			built, err := r.prepareReplicate(ctx, candidate, dir)
+			if err != nil {
+				buildErr = err
+				return nil
+			}
+			artifact = built
+			ev, err := r.detonate(ctx, *candidate, artifact)
+			if err != nil {
+				return err
+			}
+			evaluation = ev
+			return nil
+		}
+		var err error
+		if r.retry != nil {
+			err = r.retry(ctx, "measure candidate "+candidate.Name, attempt)
+		} else {
+			err = attempt()
+		}
+		if buildErr != nil {
 			if stats.scored > 0 {
+				break
+			}
+			return buildErr.Error(), true, nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", false, err
+			}
+			if isSandboxInfrastructureError(err) {
+				// A busy or unreachable sandbox is not a candidate failure. Abort the
+				// round so the trait stays committed and can be measured again;
+				// rejecting it here would teach the planner a false loss.
+				return "", false, fmt.Errorf("candidate %s: %w", candidate.Name, err)
+			}
+			if stats.scored > 0 {
+				// A later replicate failed in the sandbox or its analyzer
+				// fetch. Keep the scans that produced a classifier verdict;
+				// discarding them would lose the candidate and the round.
 				break
 			}
 			return err.Error(), true, nil
@@ -445,25 +487,6 @@ func (r *roundEngine) executeReplicates(ctx context.Context, candidate *Candidat
 				return "", false, err
 			}
 			stats.persisted = true
-		}
-		evaluation, err := r.detonate(ctx, *candidate, artifact)
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", false, err
-			}
-			if stats.scored > 0 {
-				// A later replicate failed in the sandbox or its analyzer
-				// fetch. Keep the scans that produced a classifier verdict;
-				// discarding them would lose the candidate and the round.
-				break
-			}
-			if errors.Is(err, ErrSandboxUnreachable) {
-				// An unreachable sandbox is not a candidate failure. Abort the
-				// round so the trait stays committed and can be measured again;
-				// rejecting it here would teach the planner a false loss.
-				return "", false, fmt.Errorf("candidate %s: %w", candidate.Name, err)
-			}
-			return err.Error(), true, nil
 		}
 		evaluation.CandidateID = candidate.ID
 		evaluation.Replicate = replicate

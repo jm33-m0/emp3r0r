@@ -151,6 +151,7 @@ func TestLoggingProviderStreamsModelOutput(t *testing.T) {
 	var lines []entry
 	provider := &loggingProvider{
 		next: scriptedProvider{answer: "hello model"},
+		role: rolePlanner,
 		logf: func(class logging.Class, format string, a ...any) {
 			lines = append(lines, entry{class: class, text: fmt.Sprintf(format, a...)})
 		},
@@ -161,8 +162,46 @@ func TestLoggingProviderStreamsModelOutput(t *testing.T) {
 		}
 		_ = event
 	}
-	if len(lines) != 1 || lines[0].class != logging.ClassModel || lines[0].text != "hello model" {
+	if len(lines) != 1 || lines[0].class != logging.ClassModel || lines[0].text != "planner: hello model" {
 		t.Fatalf("lines = %+v", lines)
+	}
+}
+
+func TestLoggingProviderPrefixesToolCallsAndThinking(t *testing.T) {
+	type entry struct {
+		class logging.Class
+		text  string
+	}
+	var lines []entry
+	provider := (&loggingProvider{
+		next: scriptedProvider{answer: ""},
+		logf: func(class logging.Class, format string, a ...any) {
+			lines = append(lines, entry{class: class, text: fmt.Sprintf(format, a...)})
+		},
+	}).withRole(roleDebugger).(*loggingProvider)
+	provider.observe(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: "check dump"})
+	provider.observe(llm.StreamEvent{Type: llm.SEToolUseStart, ToolName: "GuestSSH"})
+	provider.observe(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"action":"exec"}`})
+	provider.flush()
+	if len(lines) != 2 ||
+		lines[0].class != logging.ClassThinking || lines[0].text != "debugger: check dump" ||
+		lines[1].class != logging.ClassTool || lines[1].text != `debugger: GuestSSH {"action":"exec"}` {
+		t.Fatalf("lines = %+v", lines)
+	}
+}
+
+func TestWorkerProviderScopesLoggingRole(t *testing.T) {
+	e := &evolver{logf: func(logging.Class, string, ...any) {}}
+	c := newCoordinator(e, &loggingProvider{
+		next: scriptedProvider{answer: ""},
+		logf: e.logf,
+	}, "scripted", "")
+	provider, ok := c.workerProvider(roleEditor).(*loggingProvider)
+	if !ok || provider.role != roleEditor {
+		t.Fatalf("worker provider = %#v, want editor-scoped logging provider", provider)
+	}
+	if provider.next == nil {
+		t.Fatal("worker provider lost its underlying model provider")
 	}
 }
 

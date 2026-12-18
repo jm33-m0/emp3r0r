@@ -40,6 +40,8 @@ func (q *OperatorPromptQueue) Add(text string) (int, error) {
 	if q.prompts == nil {
 		return 0, fmt.Errorf("operator prompt queue is not initialized")
 	}
+	q.drainMu.Lock()
+	defer q.drainMu.Unlock()
 	select {
 	case q.prompts <- text:
 		count := int(q.count.Add(1))

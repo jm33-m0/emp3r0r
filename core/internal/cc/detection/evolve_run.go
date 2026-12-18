@@ -138,6 +138,9 @@ func newEvolverFromConfig(cfg EvolveConfig, loop *Loop) *evolver {
 		e.logf = func(logging.Class, string, ...any) {}
 	}
 	e.initBuildOptions(initialBuildOptions(cfg))
+	if e.shellcodeGenerated || strings.TrimSpace(e.expectedAgentUUID) != "" {
+		e.setActiveAgentSpoof(e.agentSpoofProvider())
+	}
 	return e
 }
 

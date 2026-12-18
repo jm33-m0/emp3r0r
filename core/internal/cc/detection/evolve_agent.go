@@ -132,7 +132,7 @@ func (e *evolver) ensureFreshAgent(ctx context.Context) error {
 	uuid := strings.TrimSpace(e.expectedAgentUUID)
 	_, shellUsed := e.testedShellcodes.Load(shellcode)
 	_, uuidUsed := e.testedAgentUUIDs.Load(uuid)
-	fresh := shellcode != "" && !shellUsed && !uuidUsed && !e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load()
+	fresh := shellcode != "" && !shellUsed && !uuidUsed && !e.agentSourceDirty.Load() && !e.agentNeedsWrap.Load() && !e.agentSpoofStale()
 	// An operator-supplied raw shellcode has no loop-owned agent identity to
 	// rotate. Reuse it instead of requiring a producer the operator does not
 	// have; a generated beacon still rotates through the configured builder.
@@ -228,12 +228,70 @@ func (e *evolver) rotateAgentIsPico(agentType string) bool {
 	return e.picoBeacon() || strings.EqualFold(agentType, builder.PayloadTypeWindowsPICO)
 }
 
+// AgentSpoofProvider returns the C agent spoof provider for a platform, arch,
+// and smw build option. Only Windows amd64/x64 supports smw; "off" selects
+// "none", and any other value selects "smw".
+func AgentSpoofProvider(platform, arch, smw string) string {
+	if !strings.EqualFold(strings.TrimSpace(platform), platformWindows) {
+		return ""
+	}
+	arch = strings.ToLower(strings.TrimSpace(arch))
+	if arch != "" && arch != "amd64" && arch != "x64" {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(smw), "off") {
+		return "none"
+	}
+	return "smw"
+}
+
+func (e *evolver) agentSpoofProviderFor(platform, arch string) string {
+	return AgentSpoofProvider(platform, arch, e.buildOptionsSnapshot()["smw"])
+}
+
+func (e *evolver) agentSpoofProvider() string {
+	return e.agentSpoofProviderFor(e.platform(), rotateAgentArch(e))
+}
+
+func (e *evolver) setActiveAgentSpoof(spoof string) {
+	e.activeAgentSpoof.Store(strings.ToLower(strings.TrimSpace(spoof)))
+}
+
+func (e *evolver) activeAgentSpoofValue() string {
+	if value := e.activeAgentSpoof.Load(); value != nil {
+		if spoof, ok := value.(string); ok {
+			return spoof
+		}
+	}
+	return ""
+}
+
+// agentSpoofStale reports whether the active C/PICO beacon was built with a
+// different spoof provider than the current smw build option requests.
+func (e *evolver) agentSpoofStale() bool {
+	if !e.picoBeacon() && !strings.EqualFold(strings.TrimSpace(e.cfg.AgentRuntime), "c") {
+		return false
+	}
+	if !e.shellcodeGenerated && !e.initialShellcodeGenerated && strings.TrimSpace(e.expectedAgentUUID) == "" {
+		return false
+	}
+	want := e.agentSpoofProvider()
+	if want == "" {
+		return false
+	}
+	built := e.activeAgentSpoofValue()
+	if built == "" {
+		return strings.TrimSpace(e.buildOptionsSnapshot()["smw"]) != ""
+	}
+	return built != want
+}
+
 func (e *evolver) rotateAgentBuild(agentType, arch string) (*AgentBuildResult, error) {
 	result, err := e.cfg.BuildAgent(AgentBuildOptions{
 		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: BeaconKindFromType(agentType),
 		Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
 		Glibc: e.agentGlibc, Dynload: e.agentDynload, Libc: e.agentLibc,
-		BuildTags: e.cfg.AgentTags,
+		BuildTags: e.cfg.AgentTags, Spoof: e.agentSpoofProviderFor(e.platform(), arch),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("rotate agent: %w", err)
@@ -339,6 +397,7 @@ func (e *evolver) rotateAgentBuildProducer(ctx context.Context, agentType, artif
 
 func (e *evolver) rotateAgentCommit(agentType, arch, newUUID string) {
 	e.agentSourceDirty.Store(false)
+	e.setActiveAgentSpoof(e.agentSpoofProviderFor(e.platform(), arch))
 	e.expectedAgentUUID = newUUID
 	e.payloadSeenOnline.Store(false)
 	e.cfg.AgentType = agentType

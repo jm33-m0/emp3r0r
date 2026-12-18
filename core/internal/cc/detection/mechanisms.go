@@ -229,6 +229,18 @@ func normalizeMechanism(name string) string {
 	return "other"
 }
 
+// mechanismAppliesSourceFix reports whether a planned mechanism edits source.
+// A debugger source-fix requirement rejects option-only, hygiene-only, and
+// producer-swap plans until the required source fix has been measured.
+func mechanismAppliesSourceFix(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "baseline", "build-flags", "static-hygiene", "producer-swap":
+		return false
+	default:
+		return true
+	}
+}
+
 // mechanismSpecFor returns the catalog entry, specialized with the active
 // producer's declared input option and agent type when the mechanism touches a
 // producer. The specialization comes from the module's config.json, not from a

@@ -43,12 +43,16 @@ func TestExecutionRequiresVerifiedHighAndPromotionFixes(t *testing.T) {
 			DetectionHigh: true,
 		},
 		{
-			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"gate-a", "gate-b"}},
+			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"unscored-crash"}},
 			Execution: executionOffline,
 		},
 		{
+			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"gate-a", "gate-b"}},
+			Execution: executionOffline, Summary: replicateSummary{N: 1}, ScoreModel: "endpointpe-v4-model",
+		},
+		{
 			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"gate-small"}},
-			Execution: executionOffline,
+			Execution: executionOffline, Summary: replicateSummary{N: 1}, ScoreModel: "endpointpe-v4-model",
 		},
 	}}
 	if got := executionRequires(blocked, mixed); strings.Join(got, ",") != "gate-small" {
@@ -70,7 +74,20 @@ func TestExecutionRequiresVerifiedHighAndPromotionFixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
-		CandidateID: enablerID, Replicate: 0, Execution: executionOffline, DetectionHigh: false,
+		CandidateID: enablerID, Replicate: 0, Model: "endpointpe-v4-model", Score: 0.2,
+		Execution: executionOffline, DetectionHigh: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crashID, err := db.SaveCandidate(ctx, Candidate{
+		LoopID: loopID, Name: "unmeasured-crash", Round: 3, BaseCommit: "base",
+		TraitNames: []string{"crash-only"}, State: CandidateStateEvaluated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
+		CandidateID: crashID, Replicate: 0, Execution: executionOffline, DetectionHigh: false,
 	}); err != nil {
 		t.Fatal(err)
 	}

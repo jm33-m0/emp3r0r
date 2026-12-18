@@ -76,6 +76,74 @@ type CandidateResult struct {
 	PayloadKey  string
 }
 
+// debuggerFixRequirement is a source fix the candidate debugger has briefed.
+// It stays active across planner plans and editor rounds until a measured
+// round resolves the failure without another source-fix diagnosis.
+type debuggerFixRequirement struct {
+	Cause          string `json:"cause"`
+	EditorBrief    string `json:"editor_brief,omitempty"`
+	ExceptionCode  string `json:"exception_code,omitempty"`
+	FaultingModule string `json:"faulting_module,omitempty"`
+}
+
+func (r *debuggerFixRequirement) summary() string {
+	if r == nil {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if r.Cause != "" {
+		parts = append(parts, "cause="+clip(sanitizeLine(r.Cause), 400))
+	}
+	if r.ExceptionCode != "" {
+		parts = append(parts, "exception="+clip(sanitizeLine(r.ExceptionCode), 80))
+	}
+	if r.FaultingModule != "" {
+		parts = append(parts, "faulting_module="+clip(sanitizeLine(r.FaultingModule), 200))
+	}
+	if r.EditorBrief != "" {
+		parts = append(parts, "editor_brief="+clip(sanitizeLine(r.EditorBrief), 700))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// debuggerFixFromDiagnosis returns the source fix the debugger briefed, or nil
+// when the diagnosis does not require a source fix.
+func debuggerFixFromDiagnosis(diag *debugDiagnosis) *debuggerFixRequirement {
+	if diag == nil || !diag.SourceFixRequired {
+		return nil
+	}
+	req := &debuggerFixRequirement{
+		Cause:       clip(sanitizeLine(diag.Cause), 500),
+		EditorBrief: clip(sanitizeLine(diag.EditorBrief), 800),
+	}
+	if diag.DebuggerEvidence != nil {
+		req.ExceptionCode = clip(sanitizeLine(diag.DebuggerEvidence.ExceptionCode), 80)
+		req.FaultingModule = clip(sanitizeLine(diag.DebuggerEvidence.FaultingModule), 200)
+	}
+	if req.Cause == "" {
+		req.Cause = "debugger reported a required source fix"
+	}
+	return req
+}
+
+func (e *evolver) setRequiredDebugFix(req *debuggerFixRequirement) {
+	e.debugFix.Store(req)
+}
+
+func (e *evolver) clearRequiredDebugFix() {
+	e.debugFix.Store(nil)
+}
+
+func (e *evolver) requiredDebugFix() *debuggerFixRequirement {
+	return e.debugFix.Load()
+}
+
+// executionResolvesCrashFix reports whether promoting a candidate proved that
+// the payload executed and checked in cleanly.
+func executionResolvesCrashFix(execution string) bool {
+	return execution == executionVerified
+}
+
 // debugTarget names one round candidate that never checked in. The debugger
 // brief carries these fields so the model reads the sandbox trace and the
 // guest staging instead of re-deriving the artifact from the source.
@@ -235,6 +303,9 @@ type roundEngine struct {
 	// prepare rotates the agent before each build so a run never reuses an
 	// identity the C2 has already pinned.
 	prepare candidatePrepareFunc
+	// retry wraps one replicate's prepare+build+detonate cycle on transient
+	// sandbox infrastructure failures so each retry rotates any spent UUID.
+	retry func(ctx context.Context, what string, operation func() error) error
 }
 
 // Blocked reports whether the endpoint stopped the candidate before it ran.
@@ -524,6 +595,9 @@ func executionRequires(base ChampionState, result RoundResult) []string {
 		switch candidate.Execution {
 		case executionOffline, executionUnverified, executionVerified:
 		default:
+			continue
+		}
+		if candidate.Execution != executionVerified && candidate.Summary.N == 0 && candidate.ScoreModel == "" {
 			continue
 		}
 		traits := pruneRequires(candidate.Candidate.TraitNames, base.Traits)

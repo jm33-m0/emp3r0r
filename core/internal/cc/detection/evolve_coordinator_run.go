@@ -80,6 +80,18 @@ func (c *coordinator) nextPlan(ctx context.Context) (plan plannerPlan, retry boo
 }
 
 func (c *coordinator) dispatchPlan(ctx context.Context, plan plannerPlan) (map[string]any, error) {
+	if plan.syntheticFinal {
+		return plan.Final, nil
+	}
+	if err := c.validateRequiredDebugFixPlan(plan); err != nil {
+		c.rejectedPlans++
+		c.plannerNote = err.Error() + ". Return one corrected planner JSON plan now."
+		c.e.logClass(logging.ClassWarning, "planner plan rejected: %v", err)
+		if c.rejectedPlans >= maxRejectedPlans {
+			return c.coordinatorStopFinal("the planner refused to fix the debugger-reported failure: " + clip(err.Error(), 500)), nil
+		}
+		return nil, nil
+	}
 	switch plan.Action {
 	case "stop":
 		return c.stopPlanFinal(ctx, plan)
@@ -227,12 +239,15 @@ func (c *coordinator) plan(ctx context.Context) (plannerPlan, error) {
 			parseErr = c.e.validateNarrativeRuleClaims(ctx, plan.narrative())
 		}
 		if parseErr == nil {
+			parseErr = c.validateRequiredDebugFixPlan(plan)
+		}
+		if parseErr == nil {
 			c.e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Technique))
 			return plan, nil
 		}
 		c.e.logClass(logging.ClassWarning, "planner answer was rejected: %v", parseErr)
-		if attempt >= maxPlanRetries || c.e.usedRounds() >= c.e.cfg.Iterations {
-			return plannerPlan{Action: "stop", Final: c.planFailureFinal(result.text, parseErr)}, nil
+		if attempt >= maxPlanRetries || (c.e.cfg.Iterations > 0 && c.e.usedRounds() >= c.e.cfg.Iterations) {
+			return plannerPlan{Action: "stop", Final: c.planFailureFinal(result.text, parseErr), syntheticFinal: true}, nil
 		}
 		if !c.e.backoff(ctx, attempt, "invalid planner answer") {
 			return plannerPlan{}, ctx.Err()
@@ -246,14 +261,41 @@ func (c *coordinator) planFailureFinal(text string, err error) map[string]any {
 	if summary == "" {
 		summary = "the planner did not return a plan"
 	}
+	residual := []string{"the planner did not return the required JSON object: " + clip(err.Error(), 1000)}
+	if req := c.e.requiredDebugFix(); req != nil {
+		residual = append(residual, "the debugger required a source fix that was not planned: "+req.summary())
+	}
 	final := map[string]any{
 		"summary":     clip(summary, 4000),
 		"edits":       []any{},
-		"residual":    []string{"the planner did not return the required JSON object: " + clip(err.Error(), 1000)},
+		"residual":    residual,
 		"parse_error": "the planner did not return the required JSON object",
 	}
 	c.e.lastAnswer = final
 	return final
+}
+
+// validateRequiredDebugFixPlan rejects a plan that abandons or cannot apply
+// the source fix the candidate debugger briefed. The planner must return a
+// test plan with a source-editing mechanism and an editor brief.
+func (c *coordinator) validateRequiredDebugFixPlan(plan plannerPlan) error {
+	req := c.e.requiredDebugFix()
+	if req == nil {
+		return nil
+	}
+	if plan.Action == "stop" && c.e.cfg.Iterations > 0 && c.e.usedRounds() >= c.e.cfg.Iterations {
+		return nil
+	}
+	if plan.Action != "test" {
+		return fmt.Errorf("the debugger reported a required source fix (%s); the next plan must be action=test to fix it, not %q", clip(req.summary(), 400), plan.Action)
+	}
+	if strings.TrimSpace(plan.EditorBrief) == "" {
+		return fmt.Errorf("the debugger reported a required source fix (%s); the plan must include editor_brief describing that fix", clip(req.summary(), 400))
+	}
+	if !mechanismAppliesSourceFix(plan.Mechanism) {
+		return fmt.Errorf("the debugger reported a required source fix (%s); mechanism %q cannot apply a source fix", clip(req.summary(), 400), plan.Mechanism)
+	}
+	return nil
 }
 
 func (c *coordinator) edit(ctx context.Context, plan plannerPlan) error {
@@ -262,6 +304,7 @@ func (c *coordinator) edit(ctx context.Context, plan plannerPlan) error {
 	c.e.setRoundMechanism(plan.Mechanism)
 	c.refreshKnowledge(ctx, plan.Mechanism)
 	c.e.sessionCycles.Store(0)
+	c.e.sessionPayloadUpdated.Store(false)
 	defer func() {
 		if c.e.sessionCycles.Load() == 0 {
 			c.e.setRoundMechanism(prevMechanism)
@@ -330,8 +373,11 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 			return &diag, nil
 		}
 		c.e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", validationErr)
-		if attempt >= 1 {
+		if attempt >= maxDebugRetries || c.debuggerCannotGatherMoreEvidence(jsonErr, validationErr) {
 			return nil, validationErr
+		}
+		if !c.e.backoff(ctx, attempt, "invalid debugger answer") {
+			return nil, ctx.Err()
 		}
 		if jsonErr != nil {
 			prompt = "Your previous answer was not the required debugger JSON object: " + jsonErr.Error() + ". Return exactly one JSON object now."
@@ -340,6 +386,19 @@ func (c *coordinator) debug(ctx context.Context, req debugRequest) (*debugDiagno
 				". Re-read the observed trace evidence and return exactly one corrected JSON object."
 		}
 	}
+}
+
+// debuggerCannotGatherMoreEvidence reports when retrying the debugger cannot
+// succeed because its tool budget is exhausted and no guest evidence exists.
+func (c *coordinator) debuggerCannotGatherMoreEvidence(jsonErr, validationErr error) bool {
+	if jsonErr != nil || validationErr == nil {
+		return false
+	}
+	budget := c.e.cfg.DebuggerToolBudget
+	if budget <= 0 || int(c.e.debuggerToolCalls.Load()) < budget {
+		return false
+	}
+	return len(c.e.debuggerGuestEvidenceSnapshot()) == 0
 }
 
 // sanitizeCandidateDiagnosis strips any debug-assisted check-in from a

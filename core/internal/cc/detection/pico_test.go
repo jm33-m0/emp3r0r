@@ -34,7 +34,7 @@ func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
 			AgentType: builder.PayloadTypeWindowsPICO, AgentKind: builder.BeaconKindPICO,
 			AgentRuntime: "c", AgentArch: "amd64",
 			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
-				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" {
+				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" || opts.Spoof != "smw" {
 					return nil, os.ErrInvalid
 				}
 				return &AgentBuildResult{
@@ -69,6 +69,51 @@ func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
 	}
 }
 
+func TestAgentSpoofProviderFollowsSMWBuildOption(t *testing.T) {
+	e := &evolver{
+		cfg:  EvolveConfig{Platform: platformWindows, AgentArch: "amd64"},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.buildOpts.Store("smw", "off")
+	if got := e.agentSpoofProvider(); got != "none" {
+		t.Fatalf("spoof provider with smw=off = %q, want none", got)
+	}
+	e.buildOpts.Store("smw", "on")
+	if got := e.agentSpoofProvider(); got != "smw" {
+		t.Fatalf("spoof provider with smw=on = %q, want smw", got)
+	}
+	e.cfg.Platform = platformLinux
+	if got := e.agentSpoofProvider(); got != "" {
+		t.Fatalf("linux spoof provider = %q, want empty", got)
+	}
+}
+
+func TestRotateAgentBuildPassesSpoofProvider(t *testing.T) {
+	var got []string
+	e := &evolver{
+		cfg: EvolveConfig{
+			Platform: platformWindows, AgentArch: "amd64", AgentRuntime: "c",
+			AgentType: builder.PayloadTypeWindowsPICO,
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				got = append(got, opts.Spoof)
+				return &AgentBuildResult{ArtifactPath: "/tmp/agent.pico", AgentUUID: "uuid"}, nil
+			},
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.buildOpts.Store("smw", "off")
+	if _, err := e.rotateAgentBuild(builder.PayloadTypeWindowsPICO, "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	e.buildOpts.Store("smw", "on")
+	if _, err := e.rotateAgentBuild(builder.PayloadTypeWindowsPICO, "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "none" || got[1] != "smw" {
+		t.Fatalf("BuildAgent spoof providers = %v, want [none smw]", got)
+	}
+}
+
 func TestRotateAgentPICOWithoutProducer(t *testing.T) {
 	base := t.TempDir()
 	storeRoot := filepath.Join(base, "detection")
@@ -85,7 +130,7 @@ func TestRotateAgentPICOWithoutProducer(t *testing.T) {
 			StoreRoot: storeRoot, AgentType: builder.PayloadTypeWindowsPICO,
 			AgentKind: builder.BeaconKindPICO, AgentRuntime: "c", AgentArch: "amd64",
 			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
-				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" {
+				if opts.Type != builder.PayloadTypeWindowsPICO || opts.Kind != builder.BeaconKindPICO || opts.Runtime != "c" || opts.Spoof != "smw" {
 					return nil, os.ErrInvalid
 				}
 				return &AgentBuildResult{

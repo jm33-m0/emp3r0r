@@ -66,9 +66,16 @@ type workerSession struct {
 	sess *agentcore.Session
 }
 
+func (c *coordinator) workerProvider(role evolveRole) llm.Provider {
+	if provider, ok := c.provider.(interface{ withRole(evolveRole) llm.Provider }); ok {
+		return provider.withRole(role)
+	}
+	return c.provider
+}
+
 func (c *coordinator) newWorkerSession(role evolveRole) *workerSession {
 	opts := agentcore.Options{
-		Provider:               c.provider,
+		Provider:               c.workerProvider(role),
 		SystemPrompt:           []string{c.e.systemPrompt(role)},
 		Tools:                  c.e.toolsFor(role),
 		PermissionMode:         permission.ModeDontAsk,
@@ -419,6 +426,6 @@ func isInfrastructureFailure(err error) bool {
 	}
 	return errors.Is(err, errWorkerEmpty) ||
 		errors.Is(err, errSessionRestarts) ||
-		errors.Is(err, ErrSandboxUnreachable) ||
-		errors.Is(err, context.DeadlineExceeded)
+		errors.Is(err, context.DeadlineExceeded) ||
+		isSandboxInfrastructureError(err)
 }

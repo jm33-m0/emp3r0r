@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -134,6 +135,10 @@ func (c *coordinator) plannerBriefDiagnosis(w *coordinatorBriefBuilder) {
 	if c.lastEditorError != "" {
 		w.printf("\nLast editor error: %s\n", clip(c.lastEditorError, 1200))
 	}
+	if req := c.e.requiredDebugFix(); req != nil {
+		w.printf("\nRequired debugger fix: %s\n", req.summary())
+		w.write("The host requires the next plan to fix this failure before any other mechanism: action=test, a source-editing mechanism, and a non-empty editor_brief. Build-option-only, static-hygiene, producer-swap, and stop plans are rejected until the fix is measured.\n")
+	}
 	if c.lastDiagnosis == nil {
 		return
 	}
@@ -166,20 +171,36 @@ func (c *coordinator) plannerBriefHistory(w *coordinatorBriefBuilder) {
 	}
 }
 
-// backfillChampionRequires derives execution prerequisites from the latest
-// candidate that ran past the static gate when the champion does not have
-// them yet. It runs before worker briefs so the planner and editor see the
-// prerequisites from the start of the round.
+func (e *evolver) resolvedChampionRequires(ctx context.Context, champion ChampionState) ([]string, error) {
+	if champion.Execution == executionVerified {
+		return nil, nil
+	}
+	if champion.Execution != executionBlocked {
+		return pruneRequires(champion.Requires, champion.Traits), nil
+	}
+	if e.db == nil {
+		return pruneRequires(champion.Requires, champion.Traits), nil
+	}
+	enablers, err := e.db.executionEnablerTraitsFor(ctx, e.roundLoopID(), champion.Traits)
+	if err != nil {
+		return nil, fmt.Errorf("load execution enabler traits: %w", err)
+	}
+	return enablers, nil
+}
+
+// backfillChampionRequires derives execution prerequisites from the smallest
+// qualifying candidate that ran past the static gate. It runs before worker
+// briefs so the planner and editor see the prerequisites from the start of the
+// round.
 func (e *evolver) backfillChampionRequires(ctx context.Context, champion ChampionState) (ChampionState, error) {
-	if e.db == nil || len(champion.Requires) > 0 || champion.Execution != executionBlocked {
+	if e.db == nil {
 		return champion, nil
 	}
-	enablers, err := e.db.ExecutionEnablerTraits(ctx, e.roundLoopID())
+	requires, err := e.resolvedChampionRequires(ctx, champion)
 	if err != nil {
-		return champion, fmt.Errorf("load execution enabler traits: %w", err)
+		return champion, err
 	}
-	requires := pruneRequires(enablers, champion.Traits)
-	if len(requires) == 0 {
+	if slices.Equal(requires, champion.Requires) {
 		return champion, nil
 	}
 	champion.Requires = requires
@@ -199,15 +220,8 @@ func (e *evolver) championRequirementBrief() string {
 	if err != nil || !ok {
 		return ""
 	}
-	requires := pruneRequires(champion.Requires, champion.Traits)
-	if len(requires) == 0 && champion.Execution == executionBlocked {
-		enablers, err := e.db.ExecutionEnablerTraits(ctx, e.roundLoopID())
-		if err != nil {
-			return ""
-		}
-		requires = pruneRequires(enablers, champion.Traits)
-	}
-	if len(requires) == 0 {
+	requires, err := e.resolvedChampionRequires(ctx, champion)
+	if err != nil || len(requires) == 0 {
 		return ""
 	}
 	descriptions := make([]string, 0, len(requires))
@@ -348,6 +362,10 @@ func (c *coordinator) editorBriefGuidance(w *coordinatorBriefBuilder, plan plann
 	}
 	if c.knowledgeBrief != "" {
 		w.printf("\nRetrieved knowledge (host-side; read a summary before searching):\n%s", c.knowledgeBrief)
+	}
+	if req := c.e.requiredDebugFix(); req != nil {
+		w.printf("Host requirement: fix the debugger-reported failure before any other mechanism: %s\n", req.summary())
+		w.write("Declare at least one non-hygiene source trait in this round; build-option-only and static-hygiene rounds are rejected.\n")
 	}
 	if c.lastDiagnosis == nil {
 		return

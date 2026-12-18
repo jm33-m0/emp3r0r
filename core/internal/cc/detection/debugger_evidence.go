@@ -69,6 +69,7 @@ func (e *evolver) resetDebuggerEvidence() {
 	e.debuggerMu.Lock()
 	e.debuggerGuest = nil
 	e.debuggerMu.Unlock()
+	e.debuggerToolCalls.Store(0)
 }
 
 func (e *evolver) recordDebuggerGuestExchange(command, output string) {

@@ -25,7 +25,8 @@ func TestChampionRequiresBackfilledBeforeWorkerBriefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
-		CandidateID: candidateID, Replicate: 1, Execution: executionOffline, DetectionHigh: false,
+		CandidateID: candidateID, Replicate: 1, Model: "endpointpe-v4-model", Score: 0.2,
+		Execution: executionOffline, DetectionHigh: false,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,10 @@ func TestExecutionRequiresKeepsStaticGateTrait(t *testing.T) {
 	result := RoundResult{Candidates: []CandidateResult{
 		{
 			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"overlay-zero-interleave"}},
+			Execution: executionOffline, Summary: replicateSummary{N: 1}, ScoreModel: "endpointpe-v4-model",
+		},
+		{
+			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"unscored-crash"}},
 			Execution: executionOffline,
 		},
 		{
@@ -115,7 +120,10 @@ func TestKeepDecisionRetainsExecutionPrerequisite(t *testing.T) {
 	const loopID = "loop-requires-keep"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
 		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
-			return CandidateEvaluation{Execution: executionOffline}, nil
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.2,
+				Execution: executionOffline,
+			}, nil
 		})
 	defer db.Close()
 	base := roundTestTraitBase(t, db, loopID)
@@ -139,6 +147,55 @@ func TestKeepDecisionRetainsExecutionPrerequisite(t *testing.T) {
 	}
 	if strings.Join(stored.Requires, ",") != "alpha" {
 		t.Fatalf("stored requires = %v, want alpha", stored.Requires)
+	}
+}
+
+func TestStaleUnmeasuredOfflineRequirementIsCleared(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const loopID = "loop-stale-requires"
+	candidateID, err := db.SaveCandidate(ctx, Candidate{
+		LoopID: loopID, Name: "ovl4-framing-agreement", Round: 5, BaseCommit: "base",
+		TraitNames: []string{"ovl4-framing-agreement"}, State: CandidateStateEvaluated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{
+		CandidateID: candidateID, Replicate: 0, Execution: executionOffline, DetectionHigh: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	champion := ChampionState{
+		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.58,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+		Requires: []string{"ovl4-framing-agreement"},
+	}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: loopID, Module: "loader_windows", StoreRoot: t.TempDir()},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	reconciled, err := e.backfillChampionRequires(ctx, champion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reconciled.Requires) != 0 {
+		t.Fatalf("reconciled Requires = %v, want empty for an unmeasured offline crash", reconciled.Requires)
+	}
+	stored, ok, err := db.Champion(ctx, loopID)
+	if err != nil || !ok {
+		t.Fatalf("reload champion: %v", err)
+	}
+	if len(stored.Requires) != 0 {
+		t.Fatalf("stored Requires = %v, want stale requirement cleared", stored.Requires)
 	}
 }
 

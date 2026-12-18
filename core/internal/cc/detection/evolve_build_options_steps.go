@@ -80,11 +80,6 @@ func (e *evolver) applyBuildOptionSets(moduleName string, declared def.ModOption
 		if err := modconfig.ValidateOption(opt, value); err != nil {
 			return false, fmt.Errorf("%s option %q: %w", moduleName, name, err)
 		}
-		if !isProducer && strings.EqualFold(moduleName, e.cfg.Module) {
-			if err := e.validateDetonationOption(name, value); err != nil {
-				return false, err
-			}
-		}
 		if value == "" {
 			e.deleteBuildOption(moduleName, name, isProducer)
 			delete(current, name)

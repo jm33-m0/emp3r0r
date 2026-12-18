@@ -22,6 +22,8 @@ const (
 	maxInfraFailures = 3
 	// maxPlanRetries bounds parse repair inside one planner session.
 	maxPlanRetries = 2
+	// maxDebugRetries bounds parse and evidence repair inside one debugger pass.
+	maxDebugRetries = 3
 	// maxForcedResumes bounds how many times a stopping planner is sent back
 	// because actionable findings remain.
 	maxForcedResumes = 4

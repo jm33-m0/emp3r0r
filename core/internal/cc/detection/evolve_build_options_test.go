@@ -140,6 +140,18 @@ func TestBuildOptionsListsAndSetsPayloadFlags(t *testing.T) {
 	}
 }
 
+func TestBuildOptionsAllowsDLLFormatForDynamicRun(t *testing.T) {
+	e := newBuildOptionTestEvolver(t)
+	e.cfg.Stages = []string{"edr"}
+	set := callBuildOptions(t, e, `{"options":{"format":"dll","inject":"self"}}`)
+	if set.isError {
+		t.Fatalf("format=dll was rejected: %s", set.text)
+	}
+	if got := e.buildOptionsSnapshot(); got["format"] != "dll" || got["inject"] != "self" {
+		t.Fatalf("options = %+v, want format=dll inject=self", got)
+	}
+}
+
 func TestBuildOptionsProducerPersistence(t *testing.T) {
 	e := newBuildOptionTestEvolver(t)
 	set := callBuildOptions(t, e, `{"module":"crystal_pack","options":{"link_options":"+shatter +regdance"}}`)

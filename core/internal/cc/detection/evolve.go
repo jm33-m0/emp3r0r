@@ -502,6 +502,9 @@ type AgentBuildOptions struct {
 	Glibc   string
 	Dynload string
 	Libc    string
+	// Spoof selects the Windows amd64 C stack-spoof provider (smw|none).
+	// Empty keeps the builder default (smw for amd64).
+	Spoof string
 	// PollInterval and Jitter override the detection lab's beacon timing.
 	// Zero keeps the lab profile, whose first check-in fits the sandbox
 	// capture window.
@@ -549,6 +552,7 @@ type evolver struct {
 	logf           func(logging.Class, string, ...any)
 	iter           atomic.Int64
 	debugTargets   atomic.Pointer[[]debugTarget]
+	debugFix       atomic.Pointer[debuggerFixRequirement]
 	roundMechanism atomic.Value
 	last           *Cycle
 	cycles         []Cycle
@@ -664,6 +668,16 @@ type evolver struct {
 	// not yet wrapped into the active shellcode. A cycle must not reuse the
 	// previous shellcode while this is set.
 	agentNeedsWrap atomic.Bool
+	// activeAgentSpoof holds the spoof provider ("smw", "none", or "") used
+	// to build the currently active beacon/PICO artifact.
+	activeAgentSpoof atomic.Value
+	// sessionPayloadUpdated is set when the active editor session rebuilds the
+	// beacon or shellcode producer artifact, allowing crash-fix rounds that
+	// change c_agent or producer code without payload-module traits.
+	sessionPayloadUpdated atomic.Bool
+	// debuggerToolCalls tracks tool calls executed during the active debugger
+	// pass so coordinator.debug stops retrying once the tool budget is spent.
+	debuggerToolCalls atomic.Int32
 	// guest is the debugger's sandbox surface. Nil when SSH is not configured.
 	guest GuestRunner
 	// git records source commits in shadow repositories. Nil when disabled.
@@ -909,33 +923,95 @@ func (e *evolver) probeRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt) * base
 }
 
-// waitSandbox probes the sandbox up to planProbeAttempts times to absorb
-// transient outages before returning ErrSandboxUnreachable so an infrastructure
-// hiccup does not become a candidate or hypothesis failure.
+const (
+	// maxSandboxWaitAttempts bounds health probes before a round starts so a
+	// permanently unavailable sandbox fails cleanly instead of hanging.
+	maxSandboxWaitAttempts = 8
+	// maxSandboxRetries bounds transient sandbox retries per replicate.
+	maxSandboxRetries = 6
+)
+
+func (e *evolver) operatorPromptPending() bool {
+	return e != nil && e.operatorPrompts != nil && e.operatorPrompts.Len() > 0
+}
+
+func (e *evolver) backoffDelay(attempt int) time.Duration {
+	delay := e.cfg.RetryBase
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	for i := 0; i < attempt && delay < 30*time.Second; i++ {
+		delay = delay * 3 / 2
+	}
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
+}
+
+// sandboxBackoff waits like backoff while yielding promptly if an operator
+// instruction arrives so RoundEvaluate does not block prompt interruption.
+func (e *evolver) sandboxBackoff(ctx context.Context, attempt int, reason string) error {
+	if e.operatorPromptPending() {
+		return fmt.Errorf("%w: interrupted by operator prompt while %s", ErrSandboxUnreachable, reason)
+	}
+	delay := e.backoffDelay(attempt)
+	e.logClass(logging.ClassWarning, "%s (attempt %d); retrying in %s", reason, attempt+1, delay)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	if e.operatorPrompts == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	poll := time.NewTicker(min(delay, 100*time.Millisecond))
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-poll.C:
+			if e.operatorPromptPending() {
+				return fmt.Errorf("%w: interrupted by operator prompt while %s", ErrSandboxUnreachable, reason)
+			}
+		}
+	}
+}
+
+// waitSandbox probes until the sandbox is healthy again or the retry bound is
+// reached. A round must never become an invalid candidate because the
+// infrastructure was busy, nor hang indefinitely if the sandbox stays down.
 func (e *evolver) waitSandbox(ctx context.Context) (Health, error) {
-	var health Health
-	for attempt := 1; attempt <= planProbeAttempts; attempt++ {
-		health = e.loop.AvailableFor(ctx, e.platform())
+	var lastReason string
+	for attempt := 1; attempt <= maxSandboxWaitAttempts; attempt++ {
+		if e.operatorPromptPending() {
+			return Health{}, fmt.Errorf("%w: interrupted by operator prompt while waiting for sandbox", ErrSandboxUnreachable)
+		}
+		health := e.loop.AvailableFor(ctx, e.platform())
 		if health.Available {
 			return health, nil
 		}
-		if attempt == planProbeAttempts {
+		reason := strings.TrimSpace(health.Error)
+		if reason == "" {
+			reason = strings.Join(health.Issues, "; ")
+		}
+		if reason == "" {
+			reason = "health probe failed"
+		}
+		lastReason = reason
+		if attempt >= maxSandboxWaitAttempts {
 			break
 		}
-		select {
-		case <-ctx.Done():
-			return Health{}, ctx.Err()
-		case <-time.After(e.probeRetryDelay(attempt)):
+		if err := e.sandboxBackoff(ctx, attempt, "waiting for sandbox: "+reason); err != nil {
+			return Health{}, err
 		}
 	}
-	reason := strings.TrimSpace(health.Error)
-	if reason == "" {
-		reason = strings.Join(health.Issues, "; ")
-	}
-	if reason == "" {
-		reason = "health probe failed"
-	}
-	return Health{}, fmt.Errorf("%w: %s: %s", ErrSandboxUnreachable, health.URL, reason)
+	return Health{}, fmt.Errorf("%w: sandbox unavailable after %d attempts: %s", ErrSandboxUnreachable, maxSandboxWaitAttempts, lastReason)
 }
 
 // recover logs a failure and waits before the caller retries. Callers bound
@@ -948,16 +1024,7 @@ func (e *evolver) recover(ctx context.Context, attempt int, what string, err err
 // without progress cannot spin the loop. It returns false only when the loop
 // context is done.
 func (e *evolver) backoff(ctx context.Context, attempt int, reason string) bool {
-	delay := e.cfg.RetryBase
-	if delay <= 0 {
-		delay = 2 * time.Second
-	}
-	for i := 0; i < attempt && delay < 30*time.Second; i++ {
-		delay = delay * 3 / 2
-	}
-	if delay > 30*time.Second {
-		delay = 30 * time.Second
-	}
+	delay := e.backoffDelay(attempt)
 	e.logClass(logging.ClassWarning, "%s (attempt %d); retrying in %s", reason, attempt+1, delay)
 	select {
 	case <-ctx.Done():
@@ -2169,11 +2236,14 @@ func (e *evolver) roundObjective() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	state := e.loadRoundState(ctx)
-	if !state.hasChampion {
-		return firstRound
-	}
 	if state.undecided > 0 {
 		return fmt.Sprintf("Decide round %d before changing anything: the planner calls RoundDecision with the candidate id that becomes the champion and the traits to keep or drop.", state.undecided)
+	}
+	if req := e.requiredDebugFix(); req != nil {
+		return "Fix the debugger-reported crash/source failure before any other mechanism: " + req.summary() + ". Apply a source fix and measure it this round; build-option-only, static-hygiene, producer-swap, and stop plans are rejected until then."
+	}
+	if !state.hasChampion {
+		return firstRound
 	}
 	champion := state.champion
 	rows := strings.Join(limitStrings(state.reducible, 4), "; ")
@@ -3066,10 +3136,23 @@ func feedbackSummary(feedback Feedback, runID, payloadKey string, edits []EditRe
 type loggingProvider struct {
 	next     llm.Provider
 	logf     func(logging.Class, string, ...any)
+	role     evolveRole
 	text     strings.Builder
 	think    strings.Builder
 	tool     strings.Builder
 	toolName string
+}
+
+func (p *loggingProvider) withRole(role evolveRole) llm.Provider {
+	return &loggingProvider{next: p.next, logf: p.logf, role: role}
+}
+
+func (p *loggingProvider) logClass(class logging.Class, format string, a ...any) {
+	if label := p.role.label(); label != "" {
+		p.logf(class, label+": "+format, a...)
+		return
+	}
+	p.logf(class, format, a...)
 }
 
 func (p *loggingProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -3134,6 +3217,14 @@ func (p *loggingProvider) flushBlock(b *strings.Builder, class logging.Class) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
+	if label := p.role.label(); label != "" {
+		lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+		for i, line := range lines {
+			lines[i] = label + ": " + line
+		}
+		p.logf(class, "%s", strings.Join(lines, "\n"))
+		return
+	}
 	p.logf(class, "%s", text)
 }
 
@@ -3144,9 +3235,9 @@ func (p *loggingProvider) flushTool() {
 	}
 	args := strings.TrimSpace(p.tool.String())
 	if args == "" {
-		p.logf(logging.ClassTool, "%s", p.toolName)
+		p.logClass(logging.ClassTool, "%s", p.toolName)
 	} else {
-		p.logf(logging.ClassTool, "%s %s", p.toolName, args)
+		p.logClass(logging.ClassTool, "%s %s", p.toolName, args)
 	}
 	p.toolName = ""
 	p.tool.Reset()

@@ -309,13 +309,6 @@ func moduleOptions(dir, name string) (def.ModOptions, error) {
 	return nil, fmt.Errorf("%s is not defined in %s/config.json", name, dir)
 }
 
-// validateRoundBuildOptions rejects option sets the sandbox cannot detonate
-// before a round starts. The sandbox launches an executable path; a DLL needs
-// an entry point in executable_args, which the sandbox request does not carry.
-func (e *evolver) validateRoundBuildOptions() error {
-	return e.validateDetonationOption("format", e.buildOptionsSnapshot()["format"])
-}
-
 // validateOptionOnlyRound permits a round with no source trait only when it
 // changes a build or producer option relative to the champion, or the champion
 // has not been measured yet.
@@ -332,18 +325,8 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	}
 	buildChanged := !optionsEqual(champion.BuildOptions, e.buildOptionsSnapshot())
 	producerChanged := !optionsEqual(champion.ProducerOptions, e.activeProducerOptions())
-	if !buildChanged && !producerChanged {
+	if !buildChanged && !producerChanged && !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
 		return fmt.Errorf("a round needs source traits or a build/producer option change; Set BuildOptions (or reset an option) before calling RoundEvaluate")
-	}
-	return nil
-}
-
-func (e *evolver) validateDetonationOption(name, value string) error {
-	if !e.dynamicEnabled() || !strings.EqualFold(strings.TrimSpace(name), "format") {
-		return nil
-	}
-	if strings.EqualFold(strings.TrimSpace(value), "dll") {
-		return fmt.Errorf("format=dll cannot be detonated: the sandbox requires an executable entry point; use format=exe or service")
 	}
 	return nil
 }

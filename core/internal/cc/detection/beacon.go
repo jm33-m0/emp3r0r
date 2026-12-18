@@ -258,7 +258,7 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 	if dynload == "" {
 		dynload = "auto"
 	}
-	providers := builder.CAgentProviders{Arch: arch}
+	providers := builder.CAgentProviders{Arch: arch, Spoof: opts.Spoof}
 	if plan.Platform == platformLinux {
 		dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
 		providers.Libc = libc

@@ -184,7 +184,7 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 	if len(args.Candidates) > maxPlannedCandidates {
 		return tool.Errorf(fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), maxPlannedCandidates)), false
 	}
-	if err := e.validateRoundBuildOptions(); err != nil {
+	if err := e.validateRequiredDebugFixRound(args); err != nil {
 		return toolFailure(err), false
 	}
 	if len(args.Traits) == 0 {
@@ -211,6 +211,40 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 		return tool.Errorf(fmt.Sprintf("round %d was measured but never decided; call RoundDecision before measuring another round", pending)), false
 	}
 	return tool.Result{}, true
+}
+
+// hasExternalCrashFixChange reports whether this round fixes a crash outside
+// the payload module tree (for example c_agent edits, a rebuilt beacon or
+// producer shellcode, or toggling smw for a PICO rebuild).
+func (e *evolver) hasExternalCrashFixChange() bool {
+	switch strings.ToLower(strings.TrimSpace(e.currentRoundMechanism())) {
+	case "agent", "producer":
+		return true
+	}
+	return e.agentSourceDirty.Load() || e.sessionPayloadUpdated.Load() || e.agentSpoofStale()
+}
+
+// validateRequiredDebugFixRound rejects an option-only or hygiene-only round
+// while the debugger has briefed a crash/source fix, unless the round carries
+// a c_agent/producer/beacon crash fix outside the payload module.
+func (e *evolver) validateRequiredDebugFixRound(args roundEvaluateArgs) error {
+	req := e.requiredDebugFix()
+	if req == nil {
+		return nil
+	}
+	if len(args.Traits) == 0 {
+		if e.hasExternalCrashFixChange() {
+			return nil
+		}
+		return fmt.Errorf("the debugger reported a required source fix (%s); a build-option-only round cannot fix it; declare source traits or update the beacon/producer", clip(req.summary(), 400))
+	}
+	for _, trait := range args.Traits {
+		if strings.EqualFold(strings.TrimSpace(trait.EffectClass), TraitEffectHygiene) {
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("the debugger reported a required source fix (%s); a static-hygiene round cannot fix it; declare at least one non-hygiene source trait", clip(req.summary(), 400))
 }
 
 func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, error) {
@@ -528,6 +562,11 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 			if err != nil {
 				return toolFailure(err), nil
 			}
+			if args.Champion > 0 {
+				if chosen, ok := findCandidate(result, args.Champion); ok && !isBaselineCandidate(chosen.Candidate) && executionResolvesCrashFix(state.Execution) {
+					e.clearRequiredDebugFix()
+				}
+			}
 			if strings.TrimSpace(result.Mechanism) == "" {
 				result.Mechanism = e.currentRoundMechanism()
 			}
@@ -729,6 +768,9 @@ func (c *coordinator) afterRound(ctx context.Context) error {
 		switch {
 		case debugErr != nil:
 			note += " The candidate debugger failed: " + clip(debugErr.Error(), 400) + "."
+			if req := c.e.requiredDebugFix(); req != nil {
+				note += " The required debugger fix remains outstanding: " + req.summary() + "."
+			}
 		case diag != nil:
 			names := make([]string, 0, len(targets))
 			for _, target := range targets {
@@ -739,7 +781,17 @@ func (c *coordinator) afterRound(ctx context.Context) error {
 			if diag.EditorBrief != "" {
 				note += " Editor brief: " + clip(sanitizeLine(diag.EditorBrief), 700) + "."
 			}
+			if req := debuggerFixFromDiagnosis(diag); req != nil {
+				c.e.setRequiredDebugFix(req)
+				note += " The host requires the next plan to fix this failure before any other mechanism: action=test with a source-editing mechanism and a non-empty editor_brief."
+			} else {
+				c.e.clearRequiredDebugFix()
+			}
+		default:
+			c.e.clearRequiredDebugFix()
 		}
+	} else {
+		c.e.clearRequiredDebugFix()
 	}
 	c.plannerNote = note
 	return nil

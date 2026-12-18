@@ -346,33 +346,66 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 	return nil
 }
 
-// ExecutionEnablerTraits returns the traits of the newest candidate that ran
-// past the static gate without a detection high. A resumed loop uses this when
-// its champion predates the requires column.
+// ExecutionEnablerTraits returns the smallest qualifying trait set that ran
+// past the static gate without any detection high. Ties prefer higher
+// execution rank and then the newest candidate.
 func (t *TelemetryDB) ExecutionEnablerTraits(ctx context.Context, loopID string) ([]string, error) {
+	return t.executionEnablerTraitsFor(ctx, loopID, nil)
+}
+
+func (t *TelemetryDB) executionEnablerTraitsFor(ctx context.Context, loopID string, championTraits []string) ([]string, error) {
 	if err := t.ready(); err != nil {
 		return nil, err
 	}
-	var traits string
-	err := t.db.QueryRowContext(ctx, `
-		SELECT c.trait_names
+	rows, err := t.db.QueryContext(ctx, `
+		SELECT c.trait_names,
+		       MAX(CASE e.execution
+		             WHEN 'verified' THEN 5
+		             WHEN 'blocked' THEN 4
+		             WHEN 'static' THEN 3
+		             WHEN 'offline' THEN 2
+		             WHEN 'unverified' THEN 1
+		             ELSE 0 END) AS exec_rank,
+		       MAX(CASE WHEN e.verified = 1
+		                  OR trim(coalesce(e.ml_model, '')) <> ''
+		                  OR e.ml_score > 0 THEN 1 ELSE 0 END) AS has_signal
 		FROM loop_candidates c
+		JOIN loop_evaluations e ON e.candidate_id = c.id
 		WHERE c.loop_id = ? AND c.state = 'evaluated'
 		  AND json_type(c.trait_names) = 'array'
 		  AND json_array_length(c.trait_names) > 0
-		  AND EXISTS (
-			SELECT 1 FROM loop_evaluations e
-			WHERE e.candidate_id = c.id
-			  AND e.execution IN ('offline', 'unverified', 'verified')
-			  AND e.detection_high = 0)
-		ORDER BY c.id DESC LIMIT 1`, loopID).Scan(&traits)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+		  AND NOT EXISTS (
+			SELECT 1 FROM loop_evaluations eh
+			WHERE eh.candidate_id = c.id AND eh.detection_high != 0)
+		GROUP BY c.id
+		HAVING exec_rank IN (1, 2, 5)
+		   AND (exec_rank = 5 OR has_signal = 1)
+		ORDER BY c.id DESC`, loopID)
 	if err != nil {
 		return nil, fmt.Errorf("execution enabler traits for %s: %w", loopID, err)
 	}
-	return decodeStored[[]string](traits), nil
+	defer rows.Close()
+	var best []string
+	bestRank := -1
+	for rows.Next() {
+		var rawTraits string
+		var rank, hasSignal int
+		if err := rows.Scan(&rawTraits, &rank, &hasSignal); err != nil {
+			return nil, fmt.Errorf("scan execution enabler traits for %s: %w", loopID, err)
+		}
+		traits := pruneRequires(decodeStored[[]string](rawTraits), championTraits)
+		if len(traits) == 0 {
+			continue
+		}
+		if len(best) == 0 || len(traits) < len(best) || (len(traits) == len(best) && rank > bestRank) {
+			best = traits
+			bestRank = rank
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate execution enabler traits for %s: %w", loopID, err)
+	}
+	return best, nil
 }
 
 // NextRound returns the next round number for a loop.

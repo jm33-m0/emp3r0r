@@ -40,13 +40,14 @@ func (r evolveRole) label() string {
 // plannerPlan is the coordinator's instruction. The planner never mutates
 // source or runs a cycle; it chooses the hypothesis and the next worker.
 type plannerPlan struct {
-	Action      string         `json:"action"`
-	Reason      string         `json:"reason,omitempty"`
-	Mechanism   string         `json:"mechanism,omitempty"`
-	Technique   string         `json:"technique,omitempty"`
-	Prediction  string         `json:"prediction,omitempty"`
-	EditorBrief string         `json:"editor_brief,omitempty"`
-	Final       map[string]any `json:"final,omitempty"`
+	Action         string         `json:"action"`
+	Reason         string         `json:"reason,omitempty"`
+	Mechanism      string         `json:"mechanism,omitempty"`
+	Technique      string         `json:"technique,omitempty"`
+	Prediction     string         `json:"prediction,omitempty"`
+	EditorBrief    string         `json:"editor_brief,omitempty"`
+	Final          map[string]any `json:"final,omitempty"`
+	syntheticFinal bool
 }
 
 func (plan plannerPlan) narrative() string {
@@ -273,6 +274,9 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.activeTools.Add(1)
 		totalCalls.Add(1)
+		if role == roleDebugger {
+			e.debuggerToolCalls.Add(1)
+		}
 		if readOnlyToolName(event.ToolName) {
 			readOnlyCalls.Add(1)
 		}

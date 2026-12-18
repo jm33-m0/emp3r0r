@@ -158,7 +158,7 @@ func (e *evolver) beaconToolBuild(plan beaconBuildPlan) (*AgentBuildResult, erro
 	result, err := e.cfg.BuildAgent(AgentBuildOptions{
 		Type: plan.PayloadType, Runtime: plan.Runtime, Kind: plan.Kind, Arch: plan.Arch, Platform: plan.Platform,
 		SourceDir: e.cfg.AgentSourceDir, Glibc: plan.Glibc, Dynload: plan.Dynload, Libc: plan.Libc,
-		BuildTags: plan.BuildTags,
+		BuildTags: plan.BuildTags, Spoof: e.agentSpoofProviderFor(plan.Platform, plan.Arch),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build beacon: %w", err)
@@ -236,6 +236,8 @@ func (e *evolver) beaconToolApply(ctx context.Context, plan beaconBuildPlan, res
 		e.cfg.AgentTags = plan.BuildTags
 	}
 	e.agentSourceDirty.Store(false)
+	e.setActiveAgentSpoof(e.agentSpoofProviderFor(plan.Platform, plan.Arch))
+	e.sessionPayloadUpdated.Store(true)
 	if plan.Kind == builder.BeaconKindPICO {
 		// A PICO is already position-independent shellcode: it becomes
 		// the active payload without a producer or a wrap step.
