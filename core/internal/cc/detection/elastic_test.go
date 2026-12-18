@@ -73,8 +73,8 @@ func TestEDRMalwareVerdict(t *testing.T) {
 		Kind: StageEDR, Tool: "elastic", Status: "completed",
 		Raw: json.RawMessage(elasticAlertFixture),
 	}})
-	if model != "endpointpe-v4-model" {
-		t.Fatalf("model = %q", model)
+	if model != "endpointpe-v4-model@4.0.73000" {
+		t.Fatalf("model = %q, want endpointpe-v4-model@4.0.73000", model)
 	}
 	if score != 0.9792921543121338 || threshold != 0.58 {
 		t.Fatalf("score/threshold = %v/%v", score, threshold)

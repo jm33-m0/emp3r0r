@@ -820,6 +820,20 @@ func edrDetection(stages []StageResult) (bool, string) {
 	return detected, reason
 }
 
+// malwareModelKey combines a classifier identifier and version so scores from
+// different model releases are never compared or merged in memory.
+func malwareModelKey(identifier, version string) string {
+	identifier = strings.TrimSpace(identifier)
+	version = strings.TrimSpace(version)
+	if identifier == "" {
+		return ""
+	}
+	if version == "" {
+		return identifier
+	}
+	return identifier + "@" + version
+}
+
 func edrAlertVerdict(alert elasticAlert) (bool, string) {
 	severity, _ := elasticSeverity(alert.Severity, alert.Details.RiskScore)
 	ml := alert.Raw.File.Ext.MalwareClassification
@@ -830,8 +844,8 @@ func edrAlertVerdict(alert elasticAlert) (bool, string) {
 	}
 	reason := firstNonEmpty(alert.Title, alert.Details.Reason,
 		alert.Details.RuleDescription, alert.Details.EventCode, "EDR alert")
-	if ml.Identifier != "" {
-		reason = fmt.Sprintf("%s (ml=%s score=%.3f threshold=%.3f)", reason, ml.Identifier, ml.Score, ml.Threshold)
+	if modelKey := malwareModelKey(ml.Identifier, ml.Version); modelKey != "" {
+		reason = fmt.Sprintf("%s (ml=%s score=%.3f threshold=%.3f)", reason, modelKey, ml.Score, ml.Threshold)
 	}
 	return true, strings.TrimSpace(reason)
 }
@@ -843,8 +857,8 @@ func edrMalwareVerdict(stages []StageResult) (model string, score, threshold flo
 	edrCompletedBlocks(stages, func(block elasticBlock) bool {
 		for _, alert := range block.Alerts {
 			ml := alert.Raw.File.Ext.MalwareClassification
-			if ml.Identifier != "" && ml.Score > score {
-				model, score, threshold = ml.Identifier, ml.Score, ml.Threshold
+			if modelKey := malwareModelKey(ml.Identifier, ml.Version); modelKey != "" && ml.Score > score {
+				model, score, threshold = modelKey, ml.Score, ml.Threshold
 			}
 		}
 		return false
