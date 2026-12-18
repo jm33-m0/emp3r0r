@@ -124,22 +124,56 @@ static uint32_t load_le32(const uint8_t *p) {
          ((uint32_t)p[3] << 24);
 }
 
-/* A clean x64 Nt stub is `mov r10, rcx; mov eax, imm32; syscall; ret`. A hook
- * replaces the prelude, so its immediate is not the service number. The
- * returned address is the stub's own syscall instruction: entering the kernel
- * there leaves the caller's return address inside the export that implements
- * the call, so a stack walk matches the syscall to its function. */
-static int read_ssn(void *ntdll, uint32_t hash, uint32_t *out, uint8_t **stub) {
-  const uint8_t *p = (const uint8_t *)c2_win_module_symbol_hash(ntdll, hash, 0);
+/* A clean x64 Nt stub is `mov r10, rcx; mov eax, imm32; syscall; ret`, with
+ * optional test/jne instructions before syscall on Windows 10. A hook replaces
+ * the prelude, so its immediate is not the service number. The returned
+ * address is the stub's own syscall instruction: entering the kernel there
+ * leaves the caller's return address inside the export that implements the
+ * call, so a stack walk matches the syscall to its function. */
+static int parse_nt_stub(const uint8_t *p, uint32_t *out, uint8_t **stub) {
   if (p == NULL)
     return -1;
-  if (p[0] != 0x4c || p[1] != 0x8b || p[2] != 0xd1 || p[3] != 0xb8)
+  for (int off = 0; off <= 12; off++) {
+    if (p[off] != 0x4c || p[off + 1] != 0x8b || p[off + 2] != 0xd1 ||
+        p[off + 3] != 0xb8)
+      continue;
+    for (int sys = off + 8; sys <= off + 24; sys++) {
+      if (p[sys] == 0x0f && p[sys + 1] == 0x05 && p[sys + 2] == 0xc3) {
+        if (out != NULL)
+          *out = load_le32(p + off + 4);
+        if (stub != NULL)
+          *stub = (uint8_t *)p + sys;
+        return 0;
+      }
+    }
     return -1;
-  if (p[18] != 0x0f || p[19] != 0x05 || p[20] != 0xc3)
+  }
+  return -1;
+}
+
+static int stub_in_image(void *ntdll, const uint8_t *p, size_t need) {
+  if (ntdll == NULL || p == NULL)
+    return 0;
+  const uint8_t *image = (const uint8_t *)ntdll;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)image;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+    return 0;
+  const IMAGE_NT_HEADERS *nt =
+      (const IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE)
+    return 0;
+  size_t image_size = (size_t)nt->OptionalHeader.SizeOfImage;
+  if ((uintptr_t)p < (uintptr_t)image)
+    return 0;
+  size_t off = (size_t)((uintptr_t)p - (uintptr_t)image);
+  return off < image_size && image_size - off >= need;
+}
+
+static int read_ssn(void *ntdll, uint32_t hash, uint32_t *out, uint8_t **stub) {
+  const uint8_t *p = (const uint8_t *)c2_win_module_symbol_hash(ntdll, hash, 0);
+  if (!stub_in_image(ntdll, p, 40))
     return -1;
-  *out = load_le32(p + 4);
-  *stub = (uint8_t *)p + 18;
-  return 0;
+  return parse_nt_stub(p, out, stub);
 }
 
 /* Whether ntdll's image pages still come from its file. A module loaded from
@@ -156,6 +190,8 @@ static int image_backed_from_disk(void *module) {
 
 static uint8_t *find_syscall_gadget(void *ntdll) {
 #if defined(_M_X64) || defined(__x86_64__)
+  if (ntdll == NULL)
+    return NULL;
   const uint8_t *image = (const uint8_t *)ntdll;
   const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)image;
   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
@@ -164,13 +200,16 @@ static uint8_t *find_syscall_gadget(void *ntdll) {
       (const IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
   if (nt->Signature != IMAGE_NT_SIGNATURE)
     return NULL;
+  uint32_t image_size = nt->OptionalHeader.SizeOfImage;
   const IMAGE_DATA_DIRECTORY *dir =
       &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-  if (dir->VirtualAddress == 0 || dir->Size < sizeof(IMAGE_EXPORT_DIRECTORY))
+  if (dir->VirtualAddress == 0 || dir->Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+      dir->VirtualAddress >= image_size ||
+      image_size - dir->VirtualAddress < sizeof(IMAGE_EXPORT_DIRECTORY))
     return NULL;
   const IMAGE_EXPORT_DIRECTORY *exp =
       (const IMAGE_EXPORT_DIRECTORY *)(image + dir->VirtualAddress);
-  if (exp->NumberOfNames == 0)
+  if (exp->NumberOfNames == 0 || exp->NumberOfFunctions == 0)
     return NULL;
   const uint16_t *ordinals =
       (const uint16_t *)(image + exp->AddressOfNameOrdinals);
@@ -180,13 +219,12 @@ static uint8_t *find_syscall_gadget(void *ntdll) {
     if (ordinals[i] >= exp->NumberOfFunctions)
       continue;
     uint32_t rva = functions[ordinals[i]];
-    if (rva == 0 || rva >= nt->OptionalHeader.SizeOfImage)
+    if (rva == 0 || rva >= image_size || image_size - rva < 40)
       continue;
     const uint8_t *p = image + rva;
-    if (p[0] == 0x4c && p[1] == 0x8b && p[2] == 0xd1 && p[3] == 0xb8)
-      p += 8;
-    if (p[0] == 0x0f && p[1] == 0x05 && p[2] == 0xc3)
-      return (uint8_t *)p;
+    uint8_t *syscall = NULL;
+    if (parse_nt_stub(p, NULL, &syscall) == 0)
+      return syscall;
   }
 #else
   (void)ntdll;

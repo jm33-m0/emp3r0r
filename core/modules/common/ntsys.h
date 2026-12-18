@@ -1,9 +1,9 @@
 /*
  * ntsys - indirect NT syscalls and PE/PEB utilities shared by payload
- * modules (Windows x64). Ported from core/lib/syscall (Go): the PEB is
- * walked to locate modules, SSNs are derived by ranking ntdll's Zw* exports
- * by address, and syscalls are executed through a `syscall; ret` gadget in
- * ntdll. This bypasses kernel32/kernelbase wrappers (whose high-level paths,
+ * modules (Windows x64). The PEB is walked to locate modules, SSNs are read
+ * from the ntdll syscall stubs (with an address-ranked Zw* fallback), and
+ * syscalls are executed through a `syscall; ret` gadget in ntdll. This
+ * bypasses kernel32/kernelbase wrappers (whose high-level paths,
  * e.g. QueueUserAPC -> NtQueueApcThreadEx2, are unreliable on hardened
  * hosts) and leaves no hooked-export call trail.
  *
@@ -35,11 +35,12 @@ uintptr_t ntsys_module_base(const wchar_t *module);
 uintptr_t ntsys_export(uintptr_t base, const char *name);
 
 /*
- * Resolve the SSN of an Nt* routine by ranking its Zw* twin among all Zw
- * exports sorted by address. Results are cached. Returns
- * NTSYS_SSN_INVALID on failure.
+ * Resolve the SSN of an Nt* routine from its FNV-1a export-name hash. The
+ * hash lookup keeps plaintext Nt* names out of the image. The SSN is read
+ * from the ntdll stub and, if the stub is hooked, from the export's rank
+ * among Zw* stubs. Results are cached. Returns NTSYS_SSN_INVALID on failure.
  */
-unsigned int ntsys_ssn(const char *nt_name);
+unsigned int ntsys_ssn_hash(unsigned int name_hash);
 
 /* Locate a `syscall; ret` gadget in ntdll's executable sections (cached). */
 uintptr_t ntsys_gadget(void);

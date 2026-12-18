@@ -446,7 +446,7 @@ cp "$SCRIPT_DIR"/loader.c "$SCRIPT_DIR"/selfload.c "$SCRIPT_DIR"/stager.c "$SCRI
 	"$SCRIPT_DIR"/overlay_read.h "$SCRIPT_DIR"/config.h \
 	"$SCRIPT_DIR"/winapi.c "$SCRIPT_DIR"/winapi.h \
 	"$SCRIPT_DIR"/winapi_types.h "$SCRIPT_DIR"/wl_hashes.h \
-	"$SCRIPT_DIR"/wide.h "$SCRIPT_DIR"/loader_compat.c \
+	"$SCRIPT_DIR"/wide.h \
 	"$SCRIPT_DIR"/../../c_agent/src/freestanding/rc4.c \
 	"$SCRIPT_DIR"/../common/ntsys.c "$SCRIPT_DIR"/../common/ntsys.h \
 	"$SCRIPT_DIR"/../../c_agent/src/pe_identity/pe_identity.c \
@@ -517,8 +517,7 @@ if [[ "$ARCH" == x64 || "$ARCH" == amd64 ]]; then
 	C2_OBJS="$C2_OBJS syscall_amd64.o"
 fi
 "${CC_CMD[@]}" $C2_CFLAGS -c winapi.c -o winapi.o
-"${CC_CMD[@]}" $C2_CFLAGS -c loader_compat.c -o loader_compat.o
-C2_OBJS="$C2_OBJS winapi.o loader_compat.o"
+C2_OBJS="$C2_OBJS winapi.o"
 
 link_pe() {
 	local out="$1" subsystem="$2" entry="$3" dll="$4"
