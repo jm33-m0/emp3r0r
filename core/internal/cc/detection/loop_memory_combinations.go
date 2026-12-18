@@ -31,9 +31,25 @@ type memoryCombination struct {
 	LastExecution string          `json:"last_execution,omitempty"`
 	LastMLScore   float64         `json:"last_ml_score,omitempty"`
 	BestMLScore   float64         `json:"best_ml_score,omitempty"`
+	Outcome       string          `json:"outcome,omitempty"`
 	Direction     string          `json:"direction,omitempty"`
 	Count         int             `json:"count,omitempty"`
 	Examples      []memoryExample `json:"examples,omitempty"`
+}
+
+func combinationOutcomeLabel(wins, losses, neutral int) string {
+	switch {
+	case wins > 0 && wins > losses:
+		return "known-good"
+	case wins > 0 && wins == losses:
+		return "mixed"
+	case losses > wins:
+		return "known-bad"
+	case neutral > 0:
+		return "neutral"
+	default:
+		return "unmeasured"
+	}
 }
 
 // combinationOutcome is one combination's measured result in this loop.
@@ -409,10 +425,13 @@ func combinationSearchQuery(rule, mechanism, query string, limit int) (string, [
 		args = append(args, mechanism)
 	}
 	if filtered {
-		b.WriteString(" GROUP BY c.id ORDER BY CASE WHEN MAX(CASE cf.direction WHEN 'removed' THEN 1 ELSE 0 END) = 1 THEN 0 ELSE 1 END, CASE WHEN EXISTS (SELECT 1 FROM loop_memory_combination_evidence ce WHERE ce.combination_id = c.id AND ce.execution = 'verified') THEN 0 WHEN c.best_ml_score > 0 THEN 1 ELSE 2 END, CASE WHEN c.best_ml_score > 0 THEN c.best_ml_score END ASC, c.wins DESC, CASE WHEN c.avg_score > 0 THEN c.avg_score END ASC, c.updated_at DESC LIMIT ?")
-	} else {
-		b.WriteString(" ORDER BY CASE WHEN EXISTS (SELECT 1 FROM loop_memory_combination_evidence ce WHERE ce.combination_id = c.id AND ce.execution = 'verified') THEN 0 WHEN c.best_ml_score > 0 THEN 1 ELSE 2 END, CASE WHEN c.best_ml_score > 0 THEN c.best_ml_score END ASC, c.wins DESC, CASE WHEN c.avg_score > 0 THEN c.avg_score END ASC, c.updated_at DESC LIMIT ?")
+		b.WriteString(" GROUP BY c.id")
 	}
+	b.WriteString(" ORDER BY (c.wins - c.losses) DESC, c.wins DESC, c.neutral ASC, ")
+	if filtered {
+		b.WriteString("CASE WHEN MAX(CASE cf.direction WHEN 'removed' THEN 1 ELSE 0 END) = 1 THEN 0 ELSE 1 END, ")
+	}
+	b.WriteString("CASE WHEN EXISTS (SELECT 1 FROM loop_memory_combination_evidence ce WHERE ce.combination_id = c.id AND ce.execution = 'verified') THEN 0 ELSE 1 END, CASE WHEN c.best_ml_score > 0 THEN 0 ELSE 1 END, CASE WHEN c.best_ml_score > 0 THEN c.best_ml_score END ASC, CASE WHEN c.avg_score > 0 THEN 0 ELSE 1 END, CASE WHEN c.avg_score > 0 THEN c.avg_score END ASC, c.updated_at DESC LIMIT ?")
 	args = append(args, limit)
 	return b.String(), args
 }
@@ -519,6 +538,7 @@ func (e *evolver) scanCombinationRows(ctx context.Context, rows *sql.Rows) ([]me
 		item.Note = sanitizeMemoryText(item.Note, 4000)
 		item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 		item.Direction = sanitizeMemoryText(item.Direction, 20)
+		item.Outcome = combinationOutcomeLabel(item.Wins, item.Losses, item.Neutral)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {

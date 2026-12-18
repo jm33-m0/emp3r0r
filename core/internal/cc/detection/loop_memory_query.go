@@ -367,8 +367,12 @@ func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []
 }
 
 func memoryCombinationBriefLine(combo memoryCombination) string {
-	line := fmt.Sprintf("- combination `%s` (%s): %d win(s)/%d run(s)",
-		strings.Join(combo.Traits, " + "), combo.Mechanism, combo.Wins, combo.Samples)
+	outcome := combo.Outcome
+	if outcome == "" {
+		outcome = combinationOutcomeLabel(combo.Wins, combo.Losses, combo.Neutral)
+	}
+	line := fmt.Sprintf("- combination `%s` (%s, %s): %d win(s)/%d run(s)",
+		strings.Join(combo.Traits, " + "), combo.Mechanism, outcome, combo.Wins, combo.Samples)
 	if combo.Neutral > 0 {
 		line += fmt.Sprintf(", %d neutral", combo.Neutral)
 	}

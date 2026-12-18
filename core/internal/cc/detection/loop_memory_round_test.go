@@ -340,7 +340,7 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 		cfg:  EvolveConfig{LoopID: loopID},
 		logf: func(logging.Class, string, ...any) {},
 	}
-	for _, name := range []string{"a", "b", "c", "d", "synergy_x", "synergy_y"} {
+	for _, name := range []string{"a", "b", "c", "d", "n1", "n2", "synergy_x", "synergy_y"} {
 		if _, err := db.SaveTrait(ctx, Trait{
 			LoopID: loopID, Name: name, Kind: TraitKindSourcePatch, Module: "loader_windows",
 			Files: []string{name + ".c"}, Status: TraitStatusCommitted, Round: 1,
@@ -396,8 +396,17 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Record a neutral combo with a much lower absolute score; a neutral score must not outrank net winners.
 	e.recordTraitOutcomes(ctx, RoundResult{
 		Round: 3, Mechanism: "pe-image",
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{LoopID: loopID, Round: 3, TraitNames: []string{"n1", "n2"}, State: CandidateStateEvaluated},
+			Verdict:   CandidateVerdictNeutral, Summary: replicateSummary{Median: 0.10, N: 1},
+			Execution: executionBlocked,
+		}},
+	})
+	e.recordTraitOutcomes(ctx, RoundResult{
+		Round: 4, Mechanism: "pe-image",
 		Candidates: []CandidateResult{{
 			Candidate: Candidate{LoopID: loopID, Round: 3, TraitNames: []string{"a", "b"}, State: CandidateStateEvaluated},
 			Verdict:   CandidateVerdictRejected, Summary: replicateSummary{Median: 0.55, N: 1},
@@ -420,16 +429,22 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 		}},
 	})
 
-	// 1) Multi-finding rule search deduplicates [a, b] and ranks lower avg_score first.
+	// 1) Multi-finding rule search deduplicates and ranks net-positive combos above neutral and net-negative ones.
 	byRule, err := e.memoryCombinationSearch(ctx, "pe/entropy", "", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(byRule) != 2 {
-		t.Fatalf("rule search returned %d rows (%+v), want 2 deduplicated rows", len(byRule), byRule)
+	if len(byRule) != 3 {
+		t.Fatalf("rule search returned %d rows (%+v), want 3 deduplicated rows", len(byRule), byRule)
 	}
-	if strings.Join(byRule[0].Traits, "+") != "a+b" {
-		t.Fatalf("first combo = %v (avg %.3f), want a+b (lower avg_score)", byRule[0].Traits, byRule[0].AvgScore)
+	if strings.Join(byRule[0].Traits, "+") != "c+d" || byRule[0].Outcome != "mixed" {
+		t.Fatalf("first combo = %+v, want c+d (net-neutral mixed combo ahead of a net-negative one)", byRule[0])
+	}
+	if strings.Join(byRule[1].Traits, "+") != "n1+n2" || byRule[1].Outcome != "neutral" {
+		t.Fatalf("second combo = %+v, want neutral n1+n2 ahead of known-bad a+b despite score 0.10", byRule[1])
+	}
+	if strings.Join(byRule[2].Traits, "+") != "a+b" || byRule[2].Outcome != "known-bad" {
+		t.Fatalf("last combo = %+v, want known-bad a+b ranked below neutral combo", byRule[2])
 	}
 
 	// 2) Query-only search finds finding-less combination [synergy_x, synergy_y].
@@ -463,5 +478,24 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 	fallbackBrief := e.loopMemoryBrief()
 	if !strings.Contains(fallbackBrief, "combination `synergy_x + synergy_y`") {
 		t.Fatalf("loopMemoryBrief did not fall back to global combinations:\n%s", fallbackBrief)
+	}
+}
+
+func TestCombinationOutcomeLabels(t *testing.T) {
+	cases := []struct {
+		wins, losses, neutral int
+		want                  string
+	}{
+		{1, 0, 0, "known-good"},
+		{2, 1, 0, "known-good"},
+		{1, 1, 0, "mixed"},
+		{0, 1, 0, "known-bad"},
+		{0, 0, 1, "neutral"},
+		{0, 0, 0, "unmeasured"},
+	}
+	for _, tc := range cases {
+		if got := combinationOutcomeLabel(tc.wins, tc.losses, tc.neutral); got != tc.want {
+			t.Fatalf("combinationOutcomeLabel(%d, %d, %d) = %q, want %q", tc.wins, tc.losses, tc.neutral, got, tc.want)
+		}
 	}
 }

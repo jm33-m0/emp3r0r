@@ -440,7 +440,9 @@ func (e *evolver) loopMemoryTool() tool.CoreTool {
 			"pe/sections, telemetry/thread-suspend) or free text. Returns techniques that removed or added the " +
 			"finding, wins and losses, the last execution and endpoint malware score, actionable notes, and " +
 			"example source edits (old/new), plus measured trait combinations (stacks) with their wins, " +
-			"losses, scores, and edits. A loss or a worse endpoint score is a proven-bad variant for the " +
+			"losses, scores, outcome, and edits. Combinations are ranked by net wins and wins first; use " +
+			"outcome=known-good combinations as the starting stack, not a neutral combination " +
+			"with a lower absolute score. A loss or a worse endpoint score is a proven-bad variant for the " +
 			"same context; inspect the examples and do not repeat the losing variant unchanged. A blocked run " +
 			"with a lower endpoint score is progress evidence, not a verified execution. This is the loop's own " +
 			"tested memory, not the remote cache.",
@@ -480,7 +482,7 @@ func (e *evolver) loopMemoryTool() tool.CoreTool {
 			data, _ := json.Marshal(map[string]any{
 				"rule": args.Rule, "mechanism": args.Mechanism, "query": args.Query,
 				"techniques": techniques, "combinations": combinations,
-				"note": "local loop memory: verified execution and blocked endpoint outcomes are both recorded; example edits are the exact source changes that produced the result",
+				"note": "local loop memory: combinations are ranked by net wins (wins-losses) then wins; outcome=known-good is a winning stack. A neutral score is not a win even when its absolute score is lower. Example edits are the exact source changes that produced the result",
 			})
 			return tool.Text(string(data)), nil
 		},
