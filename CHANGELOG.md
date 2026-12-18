@@ -13,6 +13,28 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.16.0](https://github.com/jm33-m0/emp3r0r/compare/v5.15.0...v5.16.0) (2026-12-18)
+
+
+### Features
+
+* **c_agent:** implement agent in PICO ([d075330](https://github.com/jm33-m0/emp3r0r/commit/d075330758148d8932101f065b957077295b3387))
+
+
+### Bug Fixes
+
+* **c_agent:** harden PICO build, container validation, and symbol uniqueness ([5e5daf4](https://github.com/jm33-m0/emp3r0r/commit/5e5daf4faa6b5962db2b135d3d683c20e1b03e8a))
+* **detect_loop:** debugger must provide evident of actual debugging instead of speculation ([fee14ad](https://github.com/jm33-m0/emp3r0r/commit/fee14ade0556dea956720b7b36c36386c0d66b70))
+* **detect_loop:** do not require shellcode producer for PICO agents ([9ff1ecd](https://github.com/jm33-m0/emp3r0r/commit/9ff1ecd84b125df5d0acbbb8746079200a155ae4))
+* **detect_loop:** harden debugger fixes, prerequisites, retries, smw, and logging ([e6afadd](https://github.com/jm33-m0/emp3r0r/commit/e6afadd39184d06b8e3a046a4af3cbe9878ce0ac))
+* **detect_loop:** harden round prerequisites, debugger evidence, and prompt interruption ([26bc82f](https://github.com/jm33-m0/emp3r0r/commit/26bc82f1bb88424c17ad5ef76ab312f3a87ebc52))
+* **detect_loop:** include malware classifier version in score model key ([1e743d8](https://github.com/jm33-m0/emp3r0r/commit/1e743d80d5c443a4c8563f6669da35261307c634))
+* **detect_loop:** partition LoopMemory by score_model and block no-op ([aaa27fc](https://github.com/jm33-m0/emp3r0r/commit/aaa27fc0f0ddd2f460db0f8f96026ecebc4014f4))
+* **detect_loop:** rank LoopMemory winners and sort scored combinations first ([042d141](https://github.com/jm33-m0/emp3r0r/commit/042d141c4c47990096809d5683e9e3229e809015))
+* **detect_loop:** refactor codebase ([4ca902f](https://github.com/jm33-m0/emp3r0r/commit/4ca902ff23a44d98f36781a798c81ac55b616951))
+* **detect_loop:** support DLL sandbox args and classify sandbox infra errors ([714626e](https://github.com/jm33-m0/emp3r0r/commit/714626e5a4c541348845d2345c35b74a91bcc8ed))
+* **loader_windows:** hash SSN lookup and harden PE/stub bounds checks ([6bd0957](https://github.com/jm33-m0/emp3r0r/commit/6bd095725a9858f57ddcd311fd90f7111caea423))
+
 ## [5.15.0](https://github.com/jm33-m0/emp3r0r/compare/v5.14.3...v5.15.0) (2026-12-15)
 
 
