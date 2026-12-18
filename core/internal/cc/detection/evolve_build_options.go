@@ -323,12 +323,51 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	if !ok || !champion.Measured {
 		return nil
 	}
-	buildChanged := !optionsEqual(champion.BuildOptions, e.buildOptionsSnapshot())
-	producerChanged := !optionsEqual(champion.ProducerOptions, e.activeProducerOptions())
+	buildOpts := e.buildOptionsSnapshot()
+	producerOpts := e.activeProducerOptions()
+	buildChanged := !optionsEqual(champion.BuildOptions, buildOpts)
+	producerChanged := !optionsEqual(champion.ProducerOptions, producerOpts)
 	if !buildChanged && !producerChanged && !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
 		return fmt.Errorf("a round needs source traits or a build/producer option change; Set BuildOptions (or reset an option) before calling RoundEvaluate")
 	}
+	if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() && strings.TrimSpace(champion.CommitSHA) != "" {
+		if round, dup := e.duplicateOptionRoundOnChampion(ctx, champion.CommitSHA, buildOpts, producerOpts); dup {
+			return fmt.Errorf("build-options set (%s) was already measured on champion %s in round %d; choose an untested option set or a source change",
+				formatBuildOptions(buildOpts), shortSHA(champion.CommitSHA), round)
+		}
+	}
 	return nil
+}
+
+// duplicateOptionRoundOnChampion reports whether the exact build/producer
+// option set was already evaluated on commitSHA in this loop.
+func (e *evolver) duplicateOptionRoundOnChampion(ctx context.Context, commitSHA string, buildOpts, producerOpts map[string]string) (int, bool) {
+	if e == nil || e.db == nil || e.db.db == nil {
+		return 0, false
+	}
+	rows, err := e.db.db.QueryContext(ctx, `
+		SELECT round, build_options, producer_options
+		FROM loop_candidates
+		WHERE loop_id = ? AND base_commit = ? AND state = 'evaluated'
+		  AND (name = ? OR name = ?)
+		ORDER BY id DESC`,
+		e.roundLoopID(), commitSHA, buildOptionsCandidateName, baselineCandidateName)
+	if err != nil {
+		return 0, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var round int
+		var rawBuild, rawProd string
+		if err := rows.Scan(&round, &rawBuild, &rawProd); err != nil {
+			return 0, false
+		}
+		if optionsEqual(decodeStored[map[string]string](rawBuild), buildOpts) &&
+			optionsEqual(decodeStored[map[string]string](rawProd), producerOpts) {
+			return round, true
+		}
+	}
+	return 0, false
 }
 
 // hostOwnedBuildOption reports options the loop fills on every build. They are

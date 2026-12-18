@@ -37,7 +37,7 @@ func (c *coordinator) plannerBrief(ctx context.Context) string {
 	c.plannerBriefBuild(w, objective)
 	c.plannerBriefBudget(w)
 	c.writeExecutionPrerequisites(w, "Every planned candidate that must run must include these prerequisite traits alongside the new technique; the editor must reproduce their source changes and declare their files.")
-	c.plannerBriefSignals(w)
+	c.plannerBriefSignals(ctx, w)
 	c.plannerBriefDossier(w)
 	c.plannerBriefDiagnosis(w)
 	c.plannerBriefHistory(w)
@@ -98,12 +98,15 @@ func (c *coordinator) plannerBriefBudget(w *coordinatorBriefBuilder) {
 	}
 }
 
-func (c *coordinator) plannerBriefSignals(w *coordinatorBriefBuilder) {
+func (c *coordinator) plannerBriefSignals(ctx context.Context, w *coordinatorBriefBuilder) {
 	if hint := c.e.coverageHint(); hint != "" {
 		w.write(hint + "\n")
 	}
 	if outcomes := c.e.traitOutcomeBrief(); outcomes != "" {
 		w.write(outcomes + "\n")
+	}
+	if plateau := c.e.plateauBrief(ctx); plateau != "" {
+		w.write(plateau + "\n")
 	}
 	if memory := c.e.loopMemoryBrief(); memory != "" {
 		w.write(memory + "\n")
@@ -353,6 +356,9 @@ func (c *coordinator) editorBriefGuidance(w *coordinatorBriefBuilder, plan plann
 	}
 	if outcomes := c.e.traitOutcomeBrief(); outcomes != "" {
 		w.write(outcomes + "\n")
+	}
+	if plateau := c.e.plateauBrief(context.Background()); plateau != "" {
+		w.write(plateau + "\n")
 	}
 	if memory := c.e.loopMemoryBrief(); memory != "" {
 		w.write(memory + "\n")

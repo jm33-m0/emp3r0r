@@ -26,7 +26,7 @@ import (
 
 const (
 	// TelemetrySchemaVersion is the SQLite schema version this package writes.
-	TelemetrySchemaVersion = 3
+	TelemetrySchemaVersion = 4
 	// maxTelemetryBytes bounds one imported telemetry file.
 	maxTelemetryBytes = 64 << 20
 	// maxTelemetryEvents bounds one trace.
@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_techniques (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	mechanism TEXT NOT NULL DEFAULT '',
 	name TEXT NOT NULL DEFAULT '',
+	score_model TEXT NOT NULL DEFAULT '',
 	module TEXT NOT NULL DEFAULT '',
 	files TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
@@ -249,8 +250,11 @@ CREATE TABLE IF NOT EXISTS loop_memory_techniques (
 	last_loop TEXT NOT NULL DEFAULT '',
 	last_iteration INTEGER NOT NULL DEFAULT 0,
 	last_trace INTEGER NOT NULL DEFAULT 0,
+	last_execution TEXT NOT NULL DEFAULT '',
+	last_ml_score REAL NOT NULL DEFAULT 0,
+	best_ml_score REAL NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL DEFAULT 0,
-	UNIQUE(mechanism, name)
+	UNIQUE(mechanism, name, score_model)
 );
 CREATE TABLE IF NOT EXISTS loop_memory_links (
 	technique_id INTEGER NOT NULL REFERENCES loop_memory_techniques(id),
@@ -268,6 +272,8 @@ CREATE TABLE IF NOT EXISTS loop_memory_evidence (
 	iteration INTEGER NOT NULL DEFAULT 0,
 	trace_id INTEGER NOT NULL DEFAULT 0,
 	score REAL NOT NULL DEFAULT 0,
+	ml_score REAL NOT NULL DEFAULT 0,
+	score_model TEXT NOT NULL DEFAULT '',
 	execution TEXT NOT NULL DEFAULT '',
 	coverage TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
@@ -287,6 +293,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_combinations (
 	mechanism TEXT NOT NULL DEFAULT '',
 	module TEXT NOT NULL DEFAULT '',
 	traits TEXT NOT NULL DEFAULT '[]',
+	score_model TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
 	samples INTEGER NOT NULL DEFAULT 0,
 	wins INTEGER NOT NULL DEFAULT 0,
@@ -301,7 +308,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_combinations (
 	last_ml_score REAL NOT NULL DEFAULT 0,
 	best_ml_score REAL NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL DEFAULT 0,
-	UNIQUE(mechanism, module, traits)
+	UNIQUE(mechanism, module, traits, score_model)
 );
 CREATE TABLE IF NOT EXISTS loop_memory_combination_techniques (
 	combination_id INTEGER NOT NULL REFERENCES loop_memory_combinations(id),
@@ -330,6 +337,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_combination_evidence (
 	trace_id INTEGER NOT NULL DEFAULT 0,
 	score REAL NOT NULL DEFAULT 0,
 	ml_score REAL NOT NULL DEFAULT 0,
+	score_model TEXT NOT NULL DEFAULT '',
 	execution TEXT NOT NULL DEFAULT '',
 	coverage TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
@@ -624,11 +632,15 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_cycles", "agent_online", "INTEGER"},
 		{"loop_cycles", "network_events", "INTEGER NOT NULL DEFAULT 0"},
 		{"loop_memory_techniques", "neutral", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_memory_techniques", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_techniques", "last_execution", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_techniques", "last_ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_combinations", "neutral", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_memory_combinations", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_memory_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_memory_combination_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},

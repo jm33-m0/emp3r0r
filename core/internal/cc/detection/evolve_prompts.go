@@ -286,7 +286,7 @@ func plannerRulesFor(dynamic, edr bool) string {
 
 func plannerRulesForPipeline(dynamic, edr, hasProducer bool) string {
 	lines := []string{
-		"- Return one hypothesis: one mechanism, one to four techniques, one falsifiable prediction. The round measures every single trait and every pair, so a stack is proven pair by pair. Name a known-good trait from LoopMemory again when this loop's champion does not carry it. Do not design the edit; the editor does that.",
+		"- Return one hypothesis: one mechanism, one to four techniques, one falsifiable prediction. The round measures every single trait and every pair, so a stack is proven pair by pair. Never re-propose a trait already carried by the champion, already bundled in the live source, or already measured neutral/rejected on the current champion. Do not design the edit; the editor does that.",
 		"- Plan action=test while an actionable finding remains and the round budget has room. Name the concrete mechanism from: " + mechanismPromptListFor(platformWindows, hasProducer) + ".",
 	}
 	if dynamic || edr {
@@ -297,8 +297,8 @@ func plannerRulesForPipeline(dynamic, edr, hasProducer bool) string {
 		lines = append(lines, "- A blocked run with a worse last endpoint score than the best is a loss for that variant. Do not repeat the losing variant unchanged; inspect the examples and prefer a winning variant with a lower score.")
 	}
 	lines = append(lines,
-		"- Before planning a fix for a known rule, call LoopMemory with rule=<exact rule>. Reuse a winning technique and its example edit. When a technique has losses, inspect the note and examples: a losing variant must not be repeated unchanged, and its winning variant is the better starting point.",
-		"- LoopMemory also returns measured trait combinations ordered by net wins and wins first, with outcome=known-good/mixed/neutral/known-bad. Reuse a known-good combination (more wins than losses) as the starting stack. Never choose a neutral combination because its absolute score is lower than a winning one; do not re-propose a known-bad combination unchanged.",
+		"- LoopMemory is partitioned by score_model version and provides prior-loop hints, not marching orders. Ignore entries flagged already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores are partial reductions from another stack, not verified execution bypasses.",
+		"- LoopMemory combinations are ranked by net wins (wins-losses) then wins; never pick a neutral combination for its raw score, never repeat a known-bad combination unchanged, and when the loop is on a blocked plateau pivot to a new structural mechanism instead of repeating blocked PE tweaks.",
 	)
 	if hasProducer {
 		lines = append(lines,

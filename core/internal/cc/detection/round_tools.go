@@ -682,24 +682,197 @@ func (e *evolver) restoreRoundState(guard roundStateGuard) {
 	}
 }
 
-// championBrief names the retained commit and its measured state.
+const (
+	// plateauWarningRounds starts surfacing plateau status and suppressing
+	// blocked-only LoopMemory hints after this many consecutive rounds without
+	// a champion promotion.
+	plateauWarningRounds = 3
+	// plateauDeepRounds enables deep-plateau mechanism-pivot enforcement and
+	// lets the planner stop cleanly without forced resume loops.
+	plateauDeepRounds = 6
+	// plateauMechanismRepeatLimit is the maximum consecutive decided rounds on
+	// the same stalled mechanism during a deep plateau before forcing a pivot.
+	plateauMechanismRepeatLimit = 3
+	// plateauStaticOptionLimit bounds build-options rounds on a static-ML
+	// blocked champion before rejecting non-format runtime-only flags.
+	plateauStaticOptionLimit = 2
+)
+
+type roundPlateauState struct {
+	champion                 ChampionState
+	hasChampion              bool
+	roundsSincePromotion     int
+	optionRoundsOnChampion   int
+	mechanismsOnChampion     map[string]int
+	consecutiveSameMechanism int
+	lastMechanism            string
+	verifiedCount            int
+	championThreshold        float64
+	staticMLBlocked          bool
+}
+
+func (e *evolver) roundPlateauState(ctx context.Context) roundPlateauState {
+	var st roundPlateauState
+	if e == nil || e.db == nil {
+		return st
+	}
+	loopID := e.roundLoopID()
+	champion, ok, err := e.db.Champion(ctx, loopID)
+	if err == nil && ok {
+		st.champion = champion
+		st.hasChampion = true
+		st.staticMLBlocked = champion.Execution == executionBlocked && scoreTier(champion.ScoreModel) == 3
+		if champion.Candidate > 0 {
+			st.championThreshold = e.lastEvaluation(ctx, champion.Candidate).Threshold
+		}
+	}
+	rounds, err := e.db.Rounds(ctx, loopID)
+	if err != nil {
+		return st
+	}
+	st.mechanismsOnChampion = map[string]int{}
+	for i := len(rounds) - 1; i >= 0; i-- {
+		rec := rounds[i]
+		if rec.Verdict == RoundVerdictEvaluated {
+			continue
+		}
+		if rec.Verdict == string(CandidateVerdictAccepted) {
+			break
+		}
+		st.roundsSincePromotion++
+		mech := strings.ToLower(strings.TrimSpace(rec.Mechanism))
+		if mech != "" {
+			st.mechanismsOnChampion[mech]++
+			if st.lastMechanism == "" {
+				st.lastMechanism = mech
+				st.consecutiveSameMechanism = 1
+			} else if st.lastMechanism == mech && st.consecutiveSameMechanism == st.roundsSincePromotion-1 {
+				st.consecutiveSameMechanism++
+			}
+		}
+	}
+	if e.db.db != nil {
+		if st.hasChampion && strings.TrimSpace(champion.CommitSHA) != "" {
+			_ = e.db.db.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM loop_candidates
+				WHERE loop_id = ? AND base_commit = ? AND name = ? AND state = 'evaluated'`,
+				loopID, champion.CommitSHA, buildOptionsCandidateName).Scan(&st.optionRoundsOnChampion)
+		}
+		_ = e.db.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM loop_evaluations ev
+			JOIN loop_candidates c ON c.id = ev.candidate_id
+			WHERE c.loop_id = ? AND ev.verified = 1`, loopID).Scan(&st.verifiedCount)
+	}
+	return st
+}
+
+// plateauBrief summarizes prolonged stalls on the current champion so the
+// planner stops cycling incremental tweaks and pivots structurally.
+func (e *evolver) plateauBrief(ctx context.Context) string {
+	st := e.roundPlateauState(ctx)
+	if st.roundsSincePromotion < plateauWarningRounds || !st.hasChampion {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plateau status: %d consecutive round(s) since the last champion promotion (%d verified execution(s) in this loop).",
+		st.roundsSincePromotion, st.verifiedCount)
+	if st.champion.Measured {
+		fmt.Fprintf(&b, "\n- Champion %s: score %.3f", shortSHA(st.champion.CommitSHA), st.champion.Score)
+		if st.championThreshold > 0 {
+			fmt.Fprintf(&b, " vs threshold %.3f (gap %+.3f)", st.championThreshold, st.champion.Score-st.championThreshold)
+		}
+		fmt.Fprintf(&b, ", execution %s", headerOrNone(st.champion.Execution))
+		if strings.TrimSpace(st.champion.ScoreModel) != "" {
+			fmt.Fprintf(&b, ", model %s", st.champion.ScoreModel)
+		}
+		b.WriteByte('.')
+	}
+	if len(st.mechanismsOnChampion) > 0 {
+		parts := make([]string, 0, len(st.mechanismsOnChampion))
+		for _, mech := range slices.Sorted(maps.Keys(st.mechanismsOnChampion)) {
+			parts = append(parts, fmt.Sprintf("%s (%d)", mech, st.mechanismsOnChampion[mech]))
+		}
+		fmt.Fprintf(&b, "\n- Mechanisms tried since last promotion: %s.", strings.Join(parts, ", "))
+	}
+	if st.staticMLBlocked {
+		b.WriteString("\n- Static ML prevention plateau: incremental PE header/section tweaks and runtime-only build-flags (inject, smw, process) rarely cross a large static classifier gap. Pivot to an untested structural container/packaging change (such as container format exe/dll, payload staging/layout, producer/linker structure, or import/resource profile), or return action=stop with the residual if available structural options are exhausted.")
+	} else {
+		b.WriteString("\n- Pivot to a different mechanism or structural change rather than repeating minor variants; if all viable mechanisms have been tried, return action=stop with the residual.")
+	}
+	return b.String()
+}
+
+// isTechniqueInLiveSource reports whether LoopMemory holds a technique matching
+// slug whose recorded winning edit is already present verbatim in the live tree.
+func (e *evolver) isTechniqueInLiveSource(ctx context.Context, slug string) (string, bool) {
+	if e == nil || e.db == nil || e.db.db == nil || strings.TrimSpace(e.cfg.ModuleDir) == "" {
+		return "", false
+	}
+	slug = memoryTraitSlug(slug)
+	if slug == "" {
+		return "", false
+	}
+	rows, err := e.db.db.QueryContext(ctx, `
+		SELECT id, name FROM loop_memory_techniques
+		WHERE lower(name) = ? OR lower(name) = ?
+		ORDER BY updated_at DESC LIMIT 8`, "trait|"+slug, slug)
+	if err != nil {
+		return "", false
+	}
+	type ref struct {
+		id   int64
+		name string
+	}
+	var refs []ref
+	for rows.Next() {
+		var r ref
+		if err := rows.Scan(&r.id, &r.name); err == nil {
+			refs = append(refs, r)
+		}
+	}
+	rows.Close()
+	for _, r := range refs {
+		examples := e.memoryExamples(ctx, r.id)
+		if len(examples) == 0 {
+			continue
+		}
+		if e.memoryTechniqueAlreadyInLiveSource(memoryTechnique{ID: r.id, Name: r.name, Examples: examples}) {
+			files := make([]string, 0, len(examples))
+			for _, ex := range examples {
+				if ex.File != "" {
+					files = appendUnique(files, ex.File)
+				}
+			}
+			return strings.Join(files, ", "), true
+		}
+	}
+	return "", false
+}
+
+// championBrief names the retained commit, its measured state, and what each
+// retained champion trait already implements in the live source.
 func (e *evolver) championBrief(ctx context.Context) string {
 	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
 	if err != nil || !ok || champion.CommitSHA == "" {
 		return ""
+	}
+	storedByName := map[string]Trait{}
+	if stored, err := e.db.TraitsInLoop(ctx, e.roundLoopID()); err == nil {
+		for _, trait := range stored {
+			storedByName[trait.Name] = trait
+		}
 	}
 	traits := champion.Traits
 	if len(traits) == 0 {
 		// The champion row's own list can lag the trait table: a decision that
 		// reloaded the round without the retained row wrote an empty set. The
 		// accepted traits are what the commit actually contains.
-		if stored, err := e.db.TraitsInLoop(ctx, e.roundLoopID()); err == nil {
-			for _, trait := range stored {
-				if trait.Status == TraitStatusAccepted {
-					traits = append(traits, trait.Name)
-				}
+		for _, trait := range storedByName {
+			if trait.Status == TraitStatusAccepted {
+				traits = append(traits, trait.Name)
 			}
 		}
+		slices.Sort(traits)
 	}
 	carry := ""
 	if len(champion.Carry) > 0 {
@@ -719,8 +892,44 @@ func (e *evolver) championBrief(ctx context.Context) string {
 			score = "unmeasured (the retained source has not detonated successfully)"
 		}
 	}
-	return fmt.Sprintf("Champion %s %s; traits: %s%s\n",
-		shortSHA(champion.CommitSHA), score, headerOrNone(strings.Join(traits, ", ")), carry)
+	meta := ""
+	if strings.TrimSpace(champion.ScoreModel) != "" || strings.TrimSpace(champion.Execution) != "" {
+		var parts []string
+		if strings.TrimSpace(champion.ScoreModel) != "" {
+			parts = append(parts, "model "+champion.ScoreModel)
+		}
+		if strings.TrimSpace(champion.Execution) != "" {
+			parts = append(parts, "execution "+champion.Execution)
+		}
+		meta = " (" + strings.Join(parts, ", ") + ")"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Champion %s %s%s; traits: %s%s\n",
+		shortSHA(champion.CommitSHA), score, meta, headerOrNone(strings.Join(traits, ", ")), carry)
+	if len(traits) > 0 {
+		var details []string
+		for _, name := range traits {
+			trait, found := storedByName[name]
+			if !found {
+				continue
+			}
+			line := fmt.Sprintf("- `%s`", name)
+			if len(trait.Files) > 0 {
+				line += " (files: " + strings.Join(trait.Files, ", ") + ")"
+			}
+			if note := clip(sanitizeLine(trait.Note), 220); note != "" {
+				line += ": " + note
+			}
+			details = append(details, line)
+		}
+		if len(details) > 0 {
+			b.WriteString("Retained champion traits already applied in live source (do not re-propose or re-bundle):\n")
+			for _, line := range details {
+				b.WriteString(line + "\n")
+			}
+		}
+	}
+	return b.String()
 }
 
 // roundTableBrief renders the measured round a planner has not decided yet.

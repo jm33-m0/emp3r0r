@@ -17,15 +17,16 @@ type memoryTraitMeasurement struct {
 }
 
 // memorySearchTechniques runs the filtered or unfiltered technique query and
-// returns sanitized rows.
-func (e *evolver) memorySearchTechniques(ctx context.Context, rule, mechanism, query string, limit int) ([]memoryTechnique, error) {
+// returns sanitized rows, partitioned by scoreModel when non-empty.
+func (e *evolver) memorySearchTechniques(ctx context.Context, rule, mechanism, query, scoreModel string, limit int) ([]memoryTechnique, error) {
 	var rows *sql.Rows
 	var err error
 	if rule != "" || query != "" {
-		statement, args := memorySearchFilteredSQL(rule, mechanism, query, limit)
+		statement, args := memorySearchFilteredSQL(rule, mechanism, query, scoreModel, limit)
 		rows, err = e.db.db.QueryContext(ctx, statement, args...)
 	} else {
-		rows, err = e.db.db.QueryContext(ctx, memorySearchAllSQL, limit)
+		statement, args := memorySearchAllSQLQuery(mechanism, scoreModel, limit)
+		rows, err = e.db.db.QueryContext(ctx, statement, args...)
 	}
 	if err != nil {
 		return nil, err
@@ -39,7 +40,7 @@ func (e *evolver) memorySearchTechniques(ctx context.Context, rule, mechanism, q
 }
 
 // memorySearchFilteredSQL builds the rule/query filtered technique query.
-func memorySearchFilteredSQL(rule, mechanism, query string, limit int) (string, []any) {
+func memorySearchFilteredSQL(rule, mechanism, query, scoreModel string, limit int) (string, []any) {
 	where := []string{}
 	args := []any{}
 	if rule != "" {
@@ -69,9 +70,13 @@ func memorySearchFilteredSQL(rule, mechanism, query string, limit int) (string, 
 		where = append(where, "t.mechanism = ?")
 		args = append(args, mechanism)
 	}
+	if scoreModel = strings.TrimSpace(scoreModel); scoreModel != "" {
+		where = append(where, "t.score_model = ?")
+		args = append(args, scoreModel)
+	}
 	args = append(args, limit)
 	return `
-			SELECT t.id, t.mechanism, t.name, t.module, t.files, t.note,
+			SELECT t.id, t.mechanism, t.name, t.score_model, t.module, t.files, t.note,
 			       t.samples, t.wins, t.losses, t.neutral, t.avg_score, t.best_score,
 			       t.last_loop, t.last_iteration, t.last_execution,
 			       t.last_ml_score, t.best_ml_score, l.direction, l.count
@@ -79,41 +84,55 @@ func memorySearchFilteredSQL(rule, mechanism, query string, limit int) (string, 
 			JOIN loop_memory_links l ON l.finding_id = f.id
 			JOIN loop_memory_techniques t ON t.id = l.technique_id
 			WHERE ` + strings.Join(where, " AND ") + `
-			ORDER BY CASE l.direction WHEN 'removed' THEN 0 ELSE 1 END,
-			         CASE WHEN EXISTS (
+			ORDER BY CASE WHEN EXISTS (
 			             SELECT 1 FROM loop_memory_evidence ev
 			             WHERE ev.technique_id = t.id AND ev.execution = 'verified'
-			         ) THEN 0
-			         WHEN t.best_ml_score > 0 THEN 1
-			         ELSE 2 END,
+			         ) OR t.last_execution = 'verified' THEN 0 ELSE 1 END,
+			         (t.wins - t.losses) DESC, t.wins DESC, t.neutral ASC,
+			         CASE l.direction WHEN 'removed' THEN 0 ELSE 1 END,
+			         CASE WHEN t.best_ml_score > 0 THEN 0 ELSE 1 END,
 			         CASE WHEN t.best_ml_score > 0 THEN t.best_ml_score END ASC,
-			         t.wins DESC, t.avg_score DESC, t.updated_at DESC
+			         t.avg_score DESC, t.updated_at DESC
 			LIMIT ?`, args
 }
 
-// memorySearchAllSQL is the unfiltered highest-scoring technique query.
-const memorySearchAllSQL = `
-			SELECT id, mechanism, name, module, files, note,
+// memorySearchAllSQLQuery builds the unfiltered highest-ranked technique query.
+func memorySearchAllSQLQuery(mechanism, scoreModel string, limit int) (string, []any) {
+	where := []string{"1=1"}
+	args := []any{}
+	if mechanism != "" {
+		where = append(where, "mechanism = ?")
+		args = append(args, mechanism)
+	}
+	if scoreModel = strings.TrimSpace(scoreModel); scoreModel != "" {
+		where = append(where, "score_model = ?")
+		args = append(args, scoreModel)
+	}
+	args = append(args, limit)
+	return `
+			SELECT id, mechanism, name, score_model, module, files, note,
 			       samples, wins, losses, neutral, avg_score, best_score,
 			       last_loop, last_iteration, last_execution,
 			       last_ml_score, best_ml_score, '', 0
 			FROM loop_memory_techniques
+			WHERE ` + strings.Join(where, " AND ") + `
 			ORDER BY CASE WHEN EXISTS (
 			             SELECT 1 FROM loop_memory_evidence ev
 			             WHERE ev.technique_id = loop_memory_techniques.id AND ev.execution = 'verified'
-			         ) THEN 0
-			         WHEN best_ml_score > 0 THEN 1
-			         ELSE 2 END,
+			         ) OR last_execution = 'verified' THEN 0 ELSE 1 END,
+			         (wins - losses) DESC, wins DESC, neutral ASC,
+			         CASE WHEN best_ml_score > 0 THEN 0 ELSE 1 END,
 			         CASE WHEN best_ml_score > 0 THEN best_ml_score END ASC,
-			         wins DESC, avg_score DESC, updated_at DESC
-			LIMIT ?`
+			         avg_score DESC, updated_at DESC
+			LIMIT ?`, args
+}
 
 // scanMemorySearchRows scans and sanitizes technique query rows.
 func scanMemorySearchRows(rows *sql.Rows) ([]memoryTechnique, error) {
 	var out []memoryTechnique
 	for rows.Next() {
 		var item memoryTechnique
-		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.Module, &item.Files, &item.Note,
+		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.ScoreModel, &item.Module, &item.Files, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
@@ -132,6 +151,7 @@ func scanMemorySearchRows(rows *sql.Rows) ([]memoryTechnique, error) {
 func sanitizeMemoryTechnique(item *memoryTechnique) {
 	item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 	item.Name = sanitizeMemoryText(item.Name, 300)
+	item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
 	item.Module = sanitizeMemoryText(item.Module, 200)
 	item.Files = sanitizeMemoryText(item.Files, 500)
 	item.Note = sanitizeMemoryText(item.Note, 4000)
@@ -293,22 +313,24 @@ func memoryTechniqueBriefLine(rule string, technique memoryTechnique, noteLimit 
 	return line
 }
 
-// memoryBriefRuleLines returns up to three techniques for the champion's
-// findings.
-func (e *evolver) memoryBriefRuleLines(ctx context.Context, candidates []memoryFinding) []string {
+// memoryBriefRuleLines returns up to three eligible techniques for the
+// champion's findings.
+func (e *evolver) memoryBriefRuleLines(ctx context.Context, candidates []memoryFinding, _ ChampionState, suppressBlocked bool) []string {
 	var lines []string
 	seen := map[string]bool{}
 	for _, finding := range candidates {
-		techniques, err := e.memorySearch(ctx, finding.Rule, "", "", 1)
+		techniques, err := e.memorySearch(ctx, finding.Rule, "", "", 5)
 		if err != nil || len(techniques) == 0 {
 			continue
 		}
-		technique := techniques[0]
-		if seen[technique.Name] {
-			continue
+		for _, technique := range techniques {
+			if seen[technique.Name] || !memoryBriefTechniqueEligible(technique, suppressBlocked) {
+				continue
+			}
+			seen[technique.Name] = true
+			lines = append(lines, memoryTechniqueBriefLine(finding.Rule, technique, 220))
+			break
 		}
-		seen[technique.Name] = true
-		lines = append(lines, memoryTechniqueBriefLine(finding.Rule, technique, 220))
 		if len(lines) >= 3 {
 			break
 		}
@@ -316,29 +338,36 @@ func (e *evolver) memoryBriefRuleLines(ctx context.Context, candidates []memoryF
 	return lines
 }
 
-// memoryBriefFallbackLines returns the global top two techniques when no
-// champion rule matched.
-func (e *evolver) memoryBriefFallbackLines(ctx context.Context) []string {
-	techniques, err := e.memorySearch(ctx, "", "", "", 2)
+// memoryBriefFallbackLines returns up to two eligible global techniques when
+// no champion rule matched.
+func (e *evolver) memoryBriefFallbackLines(ctx context.Context, _ ChampionState, suppressBlocked bool) []string {
+	techniques, err := e.memorySearch(ctx, "", "", "", 6)
 	if err != nil {
 		return nil
 	}
 	var lines []string
 	for _, technique := range techniques {
+		if !memoryBriefTechniqueEligible(technique, suppressBlocked) {
+			continue
+		}
 		lines = append(lines, memoryTechniqueBriefLine("", technique, 200))
+		if len(lines) >= 2 {
+			break
+		}
 	}
 	return lines
 }
 
-// memoryBriefCombinationLines returns up to two combination lines matching the
-// champion's findings, falling back to unfiltered top combinations when no
-// finding rule matches.
-func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []memoryFinding) []string {
+// memoryBriefCombinationLines returns up to two eligible combination lines
+// matching the champion's findings, falling back to unfiltered combinations
+// when no finding rule matches.
+func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []memoryFinding, champion ChampionState, suppressBlocked bool) []string {
 	var lines []string
 	seen := map[int64]bool{}
+	tested := e.testedSingleTraitsOnChampion(ctx, champion)
 	appendCombos := func(combos []memoryCombination) {
 		for _, combo := range combos {
-			if len(combo.Traits) < 2 || seen[combo.ID] {
+			if len(combo.Traits) < 2 || seen[combo.ID] || !memoryBriefCombinationEligible(combo, champion, tested, suppressBlocked) {
 				continue
 			}
 			seen[combo.ID] = true
@@ -349,7 +378,7 @@ func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []
 		}
 	}
 	for _, finding := range candidates {
-		combos, err := e.memoryCombinationSearch(ctx, finding.Rule, "", "", 2)
+		combos, err := e.memoryCombinationSearch(ctx, finding.Rule, "", "", 5)
 		if err != nil || len(combos) == 0 {
 			continue
 		}
@@ -359,7 +388,7 @@ func (e *evolver) memoryBriefCombinationLines(ctx context.Context, candidates []
 		}
 	}
 	if len(lines) == 0 {
-		if combos, err := e.memoryCombinationSearch(ctx, "", "", "", 2); err == nil {
+		if combos, err := e.memoryCombinationSearch(ctx, "", "", "", 5); err == nil {
 			appendCombos(combos)
 		}
 	}
@@ -379,6 +408,9 @@ func memoryCombinationBriefLine(combo memoryCombination) string {
 	if combo.LastMLScore > 0 {
 		line += fmt.Sprintf("; %s endpoint score %.3f",
 			headerOrNone(combo.LastExecution), combo.LastMLScore)
+		if combo.LastExecution == executionBlocked {
+			line += " (did not bypass)"
+		}
 	}
 	if note := clipUTF8(combo.Note, 200); note != "" {
 		line += "; " + note

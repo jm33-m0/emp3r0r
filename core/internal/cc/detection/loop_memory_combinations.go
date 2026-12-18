@@ -19,6 +19,8 @@ type memoryCombination struct {
 	Mechanism     string          `json:"mechanism"`
 	Module        string          `json:"module,omitempty"`
 	Traits        []string        `json:"traits"`
+	ScoreModel    string          `json:"score_model,omitempty"`
+	StaleModel    bool            `json:"stale_model,omitempty"`
 	Note          string          `json:"note,omitempty"`
 	Samples       int             `json:"samples"`
 	Wins          int             `json:"wins"`
@@ -84,7 +86,7 @@ func canonicalTraitNames(names []string) []string {
 // recordCombinationOutcome stores one measured multi-trait candidate as a
 // first-class combination, linked to its constituent techniques, rule, edits,
 // and evidence, so a pair win is not flattened into independent trait wins.
-func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism string, target memoryFinding, stored map[string]Trait, candidate CandidateResult, win, loss, neutral int, now int64) {
+func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel string, baseScore float64, target memoryFinding, stored map[string]Trait, candidate CandidateResult, win, loss, neutral int, now int64) {
 	traits := canonicalTraitNames(candidate.Candidate.TraitNames)
 	if len(traits) < 2 {
 		return
@@ -93,6 +95,7 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 	if mechanism == "" {
 		mechanism = "round-combo"
 	}
+	scoreModel = sanitizeMemoryText(strings.TrimSpace(scoreModel), 160)
 	module := ""
 	var notes []string
 	for _, name := range traits {
@@ -114,18 +117,23 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 	}
 	note += "combination " + strings.Join(traits, " + ")
 	if score > 0 {
-		note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
-			note, score, headerOrNone(string(candidate.Verdict)), candidate.Summary.N))
+		if baseScore > 0 {
+			note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f vs base %.3f (%+.3f, %s, %d scans)",
+				note, score, baseScore, score-baseScore, headerOrNone(string(candidate.Verdict)), candidate.Summary.N))
+		} else {
+			note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
+				note, score, headerOrNone(string(candidate.Verdict)), candidate.Summary.N))
+		}
 	}
 	note = sanitizeMemoryText(note, 1000)
 	execution := headerOrNone(candidate.Execution)
 	traitsKey := encodeStored(traits)
 	if _, err := e.db.db.ExecContext(ctx, `
 		INSERT INTO loop_memory_combinations
-			(mechanism, module, traits, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
+			(mechanism, module, traits, score_model, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 			 last_loop, last_iteration, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(mechanism, module, traits) DO UPDATE SET
+		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(mechanism, module, traits, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
 			losses = losses + excluded.losses,
@@ -149,7 +157,7 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		mechanism, module, traitsKey, note,
+		mechanism, module, traitsKey, scoreModel, note,
 		win, loss, neutral, score, score, score,
 		loopID, round, execution, score, score, now); err != nil {
 		e.logClass(logging.ClassWarning, "round memory: combination %s: %v", strings.Join(traits, "+"), err)
@@ -158,8 +166,8 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 	var combinationID int64
 	if err := e.db.db.QueryRowContext(ctx, `
 		SELECT id FROM loop_memory_combinations
-		WHERE mechanism = ? AND module = ? AND traits = ?`,
-		mechanism, module, traitsKey).Scan(&combinationID); err != nil {
+		WHERE mechanism = ? AND module = ? AND traits = ? AND score_model = ?`,
+		mechanism, module, traitsKey, scoreModel).Scan(&combinationID); err != nil {
 		e.logClass(logging.ClassWarning, "round memory: combination id %s: %v", strings.Join(traits, "+"), err)
 		return
 	}
@@ -167,8 +175,8 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 		name := clipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
 		var techniqueID int64
 		if err := e.db.db.QueryRowContext(ctx, `
-			SELECT id FROM loop_memory_techniques WHERE mechanism = 'round-trait' AND name = ?`,
-			name).Scan(&techniqueID); err != nil {
+			SELECT id FROM loop_memory_techniques WHERE mechanism = 'round-trait' AND name = ? AND score_model = ?`,
+			name, scoreModel).Scan(&techniqueID); err != nil {
 			continue
 		}
 		if _, err := e.db.db.ExecContext(ctx, `
@@ -201,9 +209,9 @@ func (e *evolver) recordCombinationOutcome(ctx context.Context, loopID string, r
 	}
 	if _, err := e.db.db.ExecContext(ctx, `
 		INSERT INTO loop_memory_combination_evidence
-			(combination_id, loop_id, iteration, trace_id, score, ml_score, execution, coverage, note, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		combinationID, loopID, round, candidate.TracePK, score, score, candidate.Execution,
+			(combination_id, loop_id, iteration, trace_id, score, ml_score, score_model, execution, coverage, note, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		combinationID, loopID, round, candidate.TracePK, score, score, scoreModel, candidate.Execution,
 		delivered, sanitizeMemoryText(candidate.Candidate.Name, 300), now); err != nil {
 		e.logClass(logging.ClassWarning, "round memory: combination evidence: %v", err)
 		return
@@ -277,22 +285,24 @@ func (e *evolver) linkCombinationEdits(ctx context.Context, combinationID int64,
 }
 
 // knownBadCombinations loads trait sets whose net LoopMemory record for the
-// active module and mechanism has more losses than wins.
+// active module, mechanism, and score_model has more losses than wins.
 func (e *evolver) knownBadCombinations(ctx context.Context) (map[string]string, error) {
 	if e == nil || e.db == nil || e.db.db == nil {
 		return nil, nil
 	}
 	module := strings.TrimSpace(e.cfg.Module)
 	mechanism := strings.TrimSpace(e.currentRoundMechanism())
+	scoreModel := e.activeScoreModel(ctx)
 	rows, err := e.db.db.QueryContext(ctx, `
 		SELECT traits, SUM(wins), SUM(losses), MAX(mechanism)
 		FROM loop_memory_combinations
 		WHERE (? = '' OR module = ?)
 		  AND (? = '' OR mechanism = ?)
+		  AND (? = '' OR score_model = ?)
 		GROUP BY traits
 		HAVING SUM(losses) > SUM(wins)
 		ORDER BY MAX(updated_at) DESC LIMIT 500`,
-		module, module, mechanism, mechanism)
+		module, module, mechanism, mechanism, scoreModel, scoreModel)
 	if err != nil {
 		return nil, fmt.Errorf("query known-bad combinations: %w", err)
 	}
@@ -363,27 +373,38 @@ func (e *evolver) knownBadCandidateError(ctx context.Context, planned []plannedC
 }
 
 // memoryCombinationSearch returns measured combinations for a rule, a free
-// text query, or the highest-scoring combinations when neither is given.
+// text query, or the highest-scoring combinations when neither is given,
+// scoped to the active score_model when one is known.
 func (e *evolver) memoryCombinationSearch(ctx context.Context, rule, mechanism, query string, limit int) ([]memoryCombination, error) {
+	return e.memoryCombinationSearchWithOptions(ctx, rule, mechanism, query, limit, false)
+}
+
+func (e *evolver) memoryCombinationSearchWithOptions(ctx context.Context, rule, mechanism, query string, limit int, allModels bool) ([]memoryCombination, error) {
 	if e == nil || e.db == nil || e.db.db == nil {
 		return nil, fmt.Errorf("loop memory is unavailable")
 	}
 	if limit <= 0 || limit > 10 {
 		limit = 5
 	}
-	sqlText, args := combinationSearchQuery(rule, mechanism, query, limit)
+	activeModel := e.activeScoreModel(ctx)
+	filterModel := activeModel
+	if allModels {
+		filterModel = ""
+	}
+	sqlText, args := combinationSearchQuery(rule, mechanism, query, filterModel, limit)
 	rows, err := e.db.db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
 	}
-	return e.scanCombinationRows(ctx, rows)
+	return e.scanCombinationRows(ctx, rows, activeModel)
 }
 
-func combinationSearchQuery(rule, mechanism, query string, limit int) (string, []any) {
+func combinationSearchQuery(rule, mechanism, query, scoreModel string, limit int) (string, []any) {
 	rule = strings.TrimSpace(rule)
 	mechanism = strings.TrimSpace(mechanism)
 	query = strings.TrimSpace(query)
-	columns := `c.id, c.mechanism, c.module, c.traits, c.note,
+	scoreModel = strings.TrimSpace(scoreModel)
+	columns := `c.id, c.mechanism, c.module, c.traits, c.score_model, c.note,
 		c.samples, c.wins, c.losses, c.neutral, c.avg_score, c.best_score,
 		c.last_loop, c.last_iteration, c.last_execution,
 		c.last_ml_score, c.best_ml_score`
@@ -423,6 +444,10 @@ func combinationSearchQuery(rule, mechanism, query string, limit int) (string, [
 	if mechanism != "" {
 		b.WriteString(" AND c.mechanism = ?")
 		args = append(args, mechanism)
+	}
+	if scoreModel != "" {
+		b.WriteString(" AND c.score_model = ?")
+		args = append(args, scoreModel)
 	}
 	if filtered {
 		b.WriteString(" GROUP BY c.id")
@@ -517,13 +542,13 @@ func (e *evolver) combinationExamples(ctx context.Context, combinationID int64) 
 	return out
 }
 
-func (e *evolver) scanCombinationRows(ctx context.Context, rows *sql.Rows) ([]memoryCombination, error) {
+func (e *evolver) scanCombinationRows(ctx context.Context, rows *sql.Rows, activeModel string) ([]memoryCombination, error) {
 	defer rows.Close()
 	out := []memoryCombination{}
 	for rows.Next() {
 		var item memoryCombination
 		var traits string
-		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &item.Note,
+		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &item.ScoreModel, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
@@ -535,6 +560,8 @@ func (e *evolver) scanCombinationRows(ctx context.Context, rows *sql.Rows) ([]me
 		}
 		item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 		item.Module = sanitizeMemoryText(item.Module, 200)
+		item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
+		item.StaleModel = activeModel != "" && item.ScoreModel != activeModel
 		item.Note = sanitizeMemoryText(item.Note, 4000)
 		item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 		item.Direction = sanitizeMemoryText(item.Direction, 20)

@@ -1327,12 +1327,152 @@ func migrateTelemetrySchema(db *sql.DB) error {
 	if version >= TelemetrySchemaVersion {
 		return nil
 	}
-	if version >= 2 {
-		// v3 only adds traces.platform, which ensureColumn already created.
-		// Backfill it from the module instead of re-running the v2 event scan.
-		return migrateTelemetryPlatformOnly(db)
+	if version >= 3 {
+		return migrateTelemetryMemoryScoreModelOnly(db)
 	}
-	return migrateTelemetryFull(db)
+	if version >= 2 {
+		// v3 adds traces.platform, v4 partitions LoopMemory by score_model.
+		if err := migrateTelemetryPlatformOnly(db); err != nil {
+			return err
+		}
+		return migrateTelemetryMemoryScoreModelOnly(db)
+	}
+	if err := migrateTelemetryFull(db); err != nil {
+		return err
+	}
+	return migrateTelemetryMemoryScoreModelOnly(db)
+}
+
+func migrateTelemetryMemoryScoreModelOnly(db *sql.DB) error {
+	// Rebuilding parent tables referenced by foreign keys requires foreign key
+	// enforcement off outside the transaction on this single-connection handle.
+	if _, err := db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+		return fmt.Errorf("disable foreign keys for v4 migration: %w", err)
+	}
+	defer func() { _, _ = db.Exec(`PRAGMA foreign_keys=ON`) }()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin v4 telemetry migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := rebuildMemoryTechniquesForScoreModel(tx); err != nil {
+		return err
+	}
+	if err := rebuildMemoryCombinationsForScoreModel(tx); err != nil {
+		return err
+	}
+	if err := writeTelemetrySchemaVersion(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v4 telemetry migration: %w", err)
+	}
+	return nil
+}
+
+func rebuildMemoryTechniquesForScoreModel(tx *sql.Tx) error {
+	var ddl string
+	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'loop_memory_techniques'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect loop_memory_techniques ddl: %w", err)
+	}
+	if strings.Contains(ddl, "UNIQUE(mechanism, name, score_model)") {
+		return nil
+	}
+	stmts := []string{
+		`CREATE TABLE loop_memory_techniques_v4 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			mechanism TEXT NOT NULL DEFAULT '',
+			name TEXT NOT NULL DEFAULT '',
+			score_model TEXT NOT NULL DEFAULT '',
+			module TEXT NOT NULL DEFAULT '',
+			files TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			samples INTEGER NOT NULL DEFAULT 0,
+			wins INTEGER NOT NULL DEFAULT 0,
+			losses INTEGER NOT NULL DEFAULT 0,
+			neutral INTEGER NOT NULL DEFAULT 0,
+			avg_score REAL NOT NULL DEFAULT 0,
+			best_score REAL NOT NULL DEFAULT 0,
+			last_score REAL NOT NULL DEFAULT 0,
+			last_loop TEXT NOT NULL DEFAULT '',
+			last_iteration INTEGER NOT NULL DEFAULT 0,
+			last_trace INTEGER NOT NULL DEFAULT 0,
+			last_execution TEXT NOT NULL DEFAULT '',
+			last_ml_score REAL NOT NULL DEFAULT 0,
+			best_ml_score REAL NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(mechanism, name, score_model)
+		)`,
+		`INSERT INTO loop_memory_techniques_v4
+			(id, mechanism, name, score_model, module, files, note, samples, wins, losses, neutral,
+			 avg_score, best_score, last_score, last_loop, last_iteration, last_trace,
+			 last_execution, last_ml_score, best_ml_score, updated_at)
+		SELECT id, mechanism, name, score_model, module, files, note, samples, wins, losses, neutral,
+		       avg_score, best_score, last_score, last_loop, last_iteration, last_trace,
+		       last_execution, last_ml_score, best_ml_score, updated_at
+		FROM loop_memory_techniques`,
+		`DROP TABLE loop_memory_techniques`,
+		`ALTER TABLE loop_memory_techniques_v4 RENAME TO loop_memory_techniques`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate loop_memory_techniques: %w", err)
+		}
+	}
+	return nil
+}
+
+func rebuildMemoryCombinationsForScoreModel(tx *sql.Tx) error {
+	var ddl string
+	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'loop_memory_combinations'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect loop_memory_combinations ddl: %w", err)
+	}
+	if strings.Contains(ddl, "UNIQUE(mechanism, module, traits, score_model)") {
+		return nil
+	}
+	stmts := []string{
+		`CREATE TABLE loop_memory_combinations_v4 (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			mechanism TEXT NOT NULL DEFAULT '',
+			module TEXT NOT NULL DEFAULT '',
+			traits TEXT NOT NULL DEFAULT '[]',
+			score_model TEXT NOT NULL DEFAULT '',
+			note TEXT NOT NULL DEFAULT '',
+			samples INTEGER NOT NULL DEFAULT 0,
+			wins INTEGER NOT NULL DEFAULT 0,
+			losses INTEGER NOT NULL DEFAULT 0,
+			neutral INTEGER NOT NULL DEFAULT 0,
+			avg_score REAL NOT NULL DEFAULT 0,
+			best_score REAL NOT NULL DEFAULT 0,
+			last_score REAL NOT NULL DEFAULT 0,
+			last_loop TEXT NOT NULL DEFAULT '',
+			last_iteration INTEGER NOT NULL DEFAULT 0,
+			last_execution TEXT NOT NULL DEFAULT '',
+			last_ml_score REAL NOT NULL DEFAULT 0,
+			best_ml_score REAL NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(mechanism, module, traits, score_model)
+		)`,
+		`INSERT INTO loop_memory_combinations_v4
+			(id, mechanism, module, traits, score_model, note, samples, wins, losses, neutral,
+			 avg_score, best_score, last_score, last_loop, last_iteration,
+			 last_execution, last_ml_score, best_ml_score, updated_at)
+		SELECT id, mechanism, module, traits, score_model, note, samples, wins, losses, neutral,
+		       avg_score, best_score, last_score, last_loop, last_iteration,
+		       last_execution, last_ml_score, best_ml_score, updated_at
+		FROM loop_memory_combinations`,
+		`DROP TABLE loop_memory_combinations`,
+		`ALTER TABLE loop_memory_combinations_v4 RENAME TO loop_memory_combinations`,
+		`CREATE INDEX IF NOT EXISTS loop_memory_combinations_updated ON loop_memory_combinations(updated_at)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate loop_memory_combinations: %w", err)
+		}
+	}
+	return nil
 }
 
 func readTelemetrySchemaVersion(db *sql.DB) (int, error) {

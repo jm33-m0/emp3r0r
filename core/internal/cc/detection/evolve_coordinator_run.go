@@ -83,12 +83,12 @@ func (c *coordinator) dispatchPlan(ctx context.Context, plan plannerPlan) (map[s
 	if plan.syntheticFinal {
 		return plan.Final, nil
 	}
-	if err := c.validateRequiredDebugFixPlan(plan); err != nil {
+	if err := c.validatePlannerPlan(ctx, plan); err != nil {
 		c.rejectedPlans++
 		c.plannerNote = err.Error() + ". Return one corrected planner JSON plan now."
 		c.e.logClass(logging.ClassWarning, "planner plan rejected: %v", err)
 		if c.rejectedPlans >= maxRejectedPlans {
-			return c.coordinatorStopFinal("the planner refused to fix the debugger-reported failure: " + clip(err.Error(), 500)), nil
+			return c.coordinatorStopFinal("the planner repeated a rejected plan: " + clip(err.Error(), 500)), nil
 		}
 		return nil, nil
 	}
@@ -112,6 +112,10 @@ func (c *coordinator) stopPlanFinal(ctx context.Context, plan plannerPlan) (map[
 	}
 	c.e.lastAnswer = final
 	if c.e.usedRounds() < c.e.cfg.Iterations && c.e.needsMoreWork(ctx) {
+		if c.acceptStopOnDeepPlateau(ctx) {
+			c.e.logClass(logging.ClassWarning, "planner stopped after deep plateau; accepting stop")
+			return final, nil
+		}
 		if c.stopResumes >= maxForcedResumes {
 			c.e.logClass(logging.ClassWarning, "planner stopped again with work remaining; accepting the stop")
 			return final, nil
@@ -239,7 +243,7 @@ func (c *coordinator) plan(ctx context.Context) (plannerPlan, error) {
 			parseErr = c.e.validateNarrativeRuleClaims(ctx, plan.narrative())
 		}
 		if parseErr == nil {
-			parseErr = c.validateRequiredDebugFixPlan(plan)
+			parseErr = c.validatePlannerPlan(ctx, plan)
 		}
 		if parseErr == nil {
 			c.e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, headerOrNone(plan.Mechanism), headerOrNone(plan.Technique))
@@ -294,6 +298,97 @@ func (c *coordinator) validateRequiredDebugFixPlan(plan plannerPlan) error {
 	}
 	if !mechanismAppliesSourceFix(plan.Mechanism) {
 		return fmt.Errorf("the debugger reported a required source fix (%s); mechanism %q cannot apply a source fix", clip(req.summary(), 400), plan.Mechanism)
+	}
+	return nil
+}
+
+func (c *coordinator) acceptStopOnDeepPlateau(ctx context.Context) bool {
+	if c.e.requiredDebugFix() != nil {
+		return false
+	}
+	state := c.e.loadRoundState(ctx)
+	if state.undecided > 0 {
+		return false
+	}
+	return c.e.roundPlateauState(ctx).roundsSincePromotion >= plateauDeepRounds
+}
+
+func (c *coordinator) validatePlannerPlan(ctx context.Context, plan plannerPlan) error {
+	if err := c.validateRequiredDebugFixPlan(plan); err != nil {
+		return err
+	}
+	if plan.Action != "test" {
+		return nil
+	}
+	if err := c.validateRedundantPlan(ctx, plan); err != nil {
+		return err
+	}
+	return c.validatePlateauPlan(ctx, plan)
+}
+
+// validateRedundantPlan rejects plans that re-propose a trait already carried
+// by the champion, already measured neutral/rejected on the current champion
+// commit, or already present verbatim in the live module source.
+func (c *coordinator) validateRedundantPlan(ctx context.Context, plan plannerPlan) error {
+	if c.e == nil || c.e.db == nil {
+		return nil
+	}
+	mech := strings.ToLower(strings.TrimSpace(plan.Mechanism))
+	if mech == "baseline" || mech == "build-flags" {
+		return nil
+	}
+	slug := memoryTraitSlug(plan.Technique)
+	if slug == "" {
+		return nil
+	}
+	champion, ok, err := c.e.db.Champion(ctx, c.e.roundLoopID())
+	if err != nil || !ok || strings.TrimSpace(champion.CommitSHA) == "" {
+		return nil
+	}
+	for _, carried := range champion.Traits {
+		if memoryTraitSlug(carried) == slug {
+			return fmt.Errorf("technique %q is already carried by champion %s; propose a genuinely new technique", plan.Technique, shortSHA(champion.CommitSHA))
+		}
+	}
+	if tested := c.e.testedSingleTraitsOnChampion(ctx, champion); len(tested) > 0 {
+		if rec, exists := tested[slug]; exists &&
+			(rec.verdict == string(CandidateVerdictNeutral) || rec.verdict == string(CandidateVerdictRejected)) {
+			return fmt.Errorf("technique %q was already measured on current champion %s in round %d (%s); do not repeat a no-op or rejected trait on the same champion",
+				plan.Technique, shortSHA(champion.CommitSHA), rec.round, rec.verdict)
+		}
+	}
+	if files, present := c.e.isTechniqueInLiveSource(ctx, slug); present {
+		return fmt.Errorf("technique %q is already present in the live champion source (%s); do not re-propose a trait already bundled in the champion",
+			plan.Technique, headerOrNone(files))
+	}
+	return nil
+}
+
+// validatePlateauPlan stops the planner from cycling runtime-only build-flags
+// against a static ML block or repeating the same stalled mechanism during a
+// deep plateau.
+func (c *coordinator) validatePlateauPlan(ctx context.Context, plan plannerPlan) error {
+	if c.e == nil || c.e.db == nil || c.e.requiredDebugFix() != nil {
+		return nil
+	}
+	plateau := c.e.roundPlateauState(ctx)
+	if !plateau.hasChampion {
+		return nil
+	}
+	mech := strings.ToLower(strings.TrimSpace(plan.Mechanism))
+	if plateau.staticMLBlocked && mech == "build-flags" && plateau.optionRoundsOnChampion >= plateauStaticOptionLimit {
+		narrative := strings.ToLower(plan.Technique + " " + plan.EditorBrief + " " + plan.Prediction)
+		if !strings.Contains(narrative, "format") && !strings.Contains(narrative, "dll") &&
+			!strings.Contains(narrative, "exe") && !strings.Contains(narrative, "service") {
+			return fmt.Errorf("champion %s is blocked statically by %s (score %.3f) and %d build-options rounds already failed to promote it; runtime-only build-flags (inject, smw, process) cannot clear a static PE block — pivot to a structural source or container-format change, or action=stop",
+				shortSHA(plateau.champion.CommitSHA), headerOrNone(plateau.champion.ScoreModel), plateau.champion.Score, plateau.optionRoundsOnChampion)
+		}
+	}
+	if plateau.roundsSincePromotion >= plateauDeepRounds &&
+		plateau.consecutiveSameMechanism >= plateauMechanismRepeatLimit &&
+		mech != "" && mech == plateau.lastMechanism {
+		return fmt.Errorf("plateau guard: mechanism %q failed to promote champion %s in %d consecutive rounds (%d rounds since last promotion); switch to a different mechanism or return action=stop",
+			plan.Mechanism, shortSHA(plateau.champion.CommitSHA), plateau.consecutiveSameMechanism, plateau.roundsSincePromotion)
 	}
 	return nil
 }

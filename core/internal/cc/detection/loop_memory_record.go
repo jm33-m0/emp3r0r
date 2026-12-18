@@ -20,20 +20,21 @@ type memoryRecordEdit struct {
 
 // memoryRecordTechnique carries the values written to the technique row.
 type memoryRecordTechnique struct {
-	mechanism string
-	name      string
-	module    string
-	files     string
-	note      string
-	loopID    string
-	iteration int
-	traceID   int64
-	execution string
-	score     float64
-	mlScore   float64
-	win       int
-	loss      int
-	now       int64
+	mechanism  string
+	name       string
+	scoreModel string
+	module     string
+	files      string
+	note       string
+	loopID     string
+	iteration  int
+	traceID    int64
+	execution  string
+	score      float64
+	mlScore    float64
+	win        int
+	loss       int
+	now        int64
 }
 
 // memoryRecordResult is the scored outcome of one recorded observation.
@@ -232,11 +233,12 @@ func memoryRecordScore(previousCounts, currentCounts findingCounts, previousSumm
 // memoryRecordUpsertTechnique inserts or updates the technique row and returns
 // its id.
 func (e *evolver) memoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, item memoryRecordTechnique) (int64, bool) {
+	scoreModel := sanitizeMemoryText(item.scoreModel, 160)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques
-			(mechanism, name, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(mechanism, name) DO UPDATE SET
+			(mechanism, name, score_model, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
 			losses = losses + excluded.losses,
@@ -260,14 +262,14 @@ func (e *evolver) memoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, i
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		item.mechanism, item.name, item.module, item.files, item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
+		item.mechanism, item.name, scoreModel, item.module, item.files, item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
 		e.logClass(logging.ClassWarning, "loop memory: upsert technique: %v", err)
 		return 0, false
 	}
 	var techniqueID int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT id FROM loop_memory_techniques WHERE mechanism = ? AND name = ?`,
-		item.mechanism, item.name).Scan(&techniqueID); err != nil {
+		`SELECT id FROM loop_memory_techniques WHERE mechanism = ? AND name = ? AND score_model = ?`,
+		item.mechanism, item.name, scoreModel).Scan(&techniqueID); err != nil {
 		e.logClass(logging.ClassWarning, "loop memory: technique id: %v", err)
 		return 0, false
 	}
