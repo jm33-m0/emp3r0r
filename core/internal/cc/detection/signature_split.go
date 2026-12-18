@@ -108,7 +108,7 @@ func (e *evolver) signatureDivideTool() tool.CoreTool {
 				}
 				chunk.MD5 = upload.MD5
 				chunk.UploadName = upload.Name
-				static, analyzeErr := client.Analyze(ctx, upload.MD5, StageStatic, true)
+				static, analyzeErr := client.Analyze(ctx, upload.MD5, StageStatic, true, nil)
 				if analyzeErr != nil {
 					chunk.Error = clip(analyzeErr.Error(), 300)
 					chunks = append(chunks, chunk)

@@ -7,12 +7,14 @@
 package detection
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +35,45 @@ const (
 	maxUploadBytes     = 100 << 20
 	maxErrorExcerpt    = 512
 )
+
+// SandboxHTTPError preserves the HTTP status so the loop can distinguish a
+// retryable sandbox outage or lock contention from a real analysis failure.
+type SandboxHTTPError struct {
+	Method string
+	Path   string
+	Status int
+	Body   string
+}
+
+func (e *SandboxHTTPError) Error() string {
+	return fmt.Sprintf("sandbox %s %s: HTTP %d: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
+func (e *SandboxHTTPError) Retryable() bool {
+	switch e.Status {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusLocked, http.StatusTooManyRequests:
+		return true
+	}
+	return e.Status >= http.StatusInternalServerError
+}
+
+// isSandboxInfrastructureError reports a failure that says nothing about the
+// candidate: unreachable transport, a busy sandbox lock, or a transient 5xx.
+func isSandboxInfrastructureError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrSandboxUnreachable) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var httpErr *SandboxHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Retryable()
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
 
 // StageKind is one class of sandbox test.
 type StageKind string
@@ -191,7 +232,9 @@ func (c *Client) doOnce(ctx context.Context, method, path, contentType string, b
 		return nil, resp.StatusCode, fmt.Errorf("sandbox response exceeds %d bytes", maxSandboxResponse), false
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return data, resp.StatusCode, fmt.Errorf("sandbox %s %s: HTTP %d: %s", method, path, resp.StatusCode, excerpt(data)), false
+		return data, resp.StatusCode, &SandboxHTTPError{
+			Method: method, Path: path, Status: resp.StatusCode, Body: excerpt(data),
+		}, false
 	}
 	return data, resp.StatusCode, nil, false
 }
@@ -348,14 +391,36 @@ func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
 	return upload, nil
 }
 
+// analysisArgsBody encodes the sandbox analysis command-line arguments. DLL
+// payloads need the exported entry point as the first argument so LitterBox
+// and Whiskers can launch them through rundll32.
+func analysisArgsBody(args []string) (io.Reader, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	data, err := json.Marshal(map[string][]string{"args": args})
+	if err != nil {
+		return nil, fmt.Errorf("encode sandbox analysis arguments: %w", err)
+	}
+	return bytes.NewReader(data), nil
+}
+
 // Analyze runs a passive (static) or active (dynamic) analysis and returns the
 // saved result block.
-func (c *Client) Analyze(ctx context.Context, md5 string, kind StageKind, wait bool) (json.RawMessage, error) {
+func (c *Client) Analyze(ctx context.Context, md5 string, kind StageKind, wait bool, args []string) (json.RawMessage, error) {
 	if kind != StageStatic && kind != StageDynamic {
 		return nil, fmt.Errorf("unsupported analysis kind %q", kind)
 	}
 	path := fmt.Sprintf("/analyze/%s/%s?wait=%d", kind, url.PathEscape(md5), boolInt(wait))
-	data, _, err := c.do(ctx, http.MethodPost, path, "application/json", nil)
+	var body io.Reader
+	if kind == StageDynamic {
+		var err error
+		body, err = analysisArgsBody(args)
+		if err != nil {
+			return nil, err
+		}
+	}
+	data, _, err := c.do(ctx, http.MethodPost, path, "application/json", body)
 	if err != nil {
 		return nil, err
 	}
@@ -501,8 +566,9 @@ func (c *Client) Info(ctx context.Context, md5 string) (json.RawMessage, error) 
 }
 
 // AnalyzeEDR dispatches the artifact to one EDR profile and waits for the saved
-// correlation result.
-func (c *Client) AnalyzeEDR(ctx context.Context, profile, md5 string, timeout time.Duration) (json.RawMessage, error) {
+// correlation result. args carries the DLL entry point when the artifact is a
+// DLL; LitterBox forwards it to the Whiskers executable_args field.
+func (c *Client) AnalyzeEDR(ctx context.Context, profile, md5 string, timeout time.Duration, args []string) (json.RawMessage, error) {
 	if strings.TrimSpace(profile) == "" {
 		return nil, errors.New("EDR profile is required")
 	}
@@ -510,7 +576,11 @@ func (c *Client) AnalyzeEDR(ctx context.Context, profile, md5 string, timeout ti
 		timeout = 3 * time.Minute
 	}
 	path := fmt.Sprintf("/analyze/edr/%s/%s", url.PathEscape(profile), url.PathEscape(md5))
-	data, _, err := c.do(ctx, http.MethodPost, path, "application/json", nil)
+	body, err := analysisArgsBody(args)
+	if err != nil {
+		return nil, err
+	}
+	data, _, err := c.do(ctx, http.MethodPost, path, "application/json", body)
 	if err != nil {
 		return nil, err
 	}

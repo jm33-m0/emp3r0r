@@ -98,6 +98,9 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact Artifact, iterat
 	stopWatch()
 	observation.Run = run
 	if runErr != nil {
+		if isSandboxInfrastructureError(runErr) {
+			return observation, fmt.Errorf("%w: detection run %s: %w (%s)", ErrSandboxUnreachable, headerOrNone(run.ID), runErr, runDiagnostics(run))
+		}
 		return observation, fmt.Errorf("detection run %s: %w (%s)", headerOrNone(run.ID), runErr, runDiagnostics(run))
 	}
 	if run.Telemetry == nil {

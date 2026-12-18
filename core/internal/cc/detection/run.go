@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
+
+const dllRunEntry = "Run"
 
 const (
 	// maxStageResultBytes bounds one persisted sandbox result.
@@ -34,6 +37,9 @@ type RunOptions struct {
 	// ParentKey links the artifact's telemetry payload to the payload it
 	// replaced, so per-payload diffs show the effect of the edit.
 	ParentKey string
+	// Args are command-line arguments passed to the sandbox payload. DLL
+	// payloads need the exported entry point as the first argument.
+	Args []string
 }
 
 // DefaultRunOptions runs every passive stage.
@@ -112,6 +118,7 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 	if err != nil {
 		return Run{}, err
 	}
+	opts = opts.withDLLArgs(plan.Artifact)
 	client := l.ClientFor(plan.Platform)
 	run := Run{
 		ID:        newRunID(plan.Module, plan.Artifact.SHA256),
@@ -143,7 +150,9 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 	run.Upload = &upload
 
 	var cache runPlanAnalysisCache
-	runPlanExecuteStages(ctx, client, upload.MD5, selected, opts, &run, &cache)
+	if err := runPlanExecuteStages(ctx, client, upload.MD5, selected, opts, &run, &cache); err != nil {
+		return fail(err)
+	}
 	runPlanFetchMetadata(ctx, client, upload.MD5, &run)
 	l.runPlanImportTelemetry(ctx, client, upload.MD5, opts, plan, &run, cache)
 	sort.SliceStable(run.Stages, func(i, j int) bool {
@@ -154,6 +163,21 @@ func (l *Loop) RunPlan(ctx context.Context, plan Plan, opts RunOptions) (Run, er
 	})
 	run.FinishedAt = time.Now().UTC()
 	return l.Store.Save(run)
+}
+
+// withDLLArgs supplies the loader_windows DLL entry point when a dynamic or
+// EDR run targets a DLL and the caller did not specify arguments explicitly.
+func (o RunOptions) withDLLArgs(artifact Artifact) RunOptions {
+	if !o.Dynamic && !o.EDR || len(o.Args) > 0 {
+		return o
+	}
+	for _, name := range []string{artifact.Path, artifact.Name} {
+		if strings.EqualFold(filepath.Ext(name), ".dll") {
+			o.Args = []string{dllRunEntry}
+			return o
+		}
+	}
+	return o
 }
 
 func runPlanNormalizeOptions(opts RunOptions) (RunOptions, error) {
@@ -213,22 +237,33 @@ type runPlanAnalysisCache struct {
 	staticDone, dynamicDone bool
 }
 
-func runPlanExecuteStages(ctx context.Context, client *Client, md5 string, selected []Stage, opts RunOptions, run *Run, cache *runPlanAnalysisCache) {
+func runPlanExecuteStages(ctx context.Context, client *Client, md5 string, selected []Stage, opts RunOptions, run *Run, cache *runPlanAnalysisCache) error {
 	for _, stage := range selected {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		result := StageResult{Kind: stage.Kind, Tool: stage.Tool, Executes: stage.Executes}
 		raw, stageErr := cache.analyzeStage(ctx, client, md5, stage, opts)
 		if stageErr != nil {
 			result.Status = "error"
 			result.Error = stageErr.Error()
-		} else {
-			result.Status = "completed"
-			result.Raw = trimRaw(raw)
-			if stage.Kind == StageDynamic || stage.Kind == StageEDR {
-				run.Executed = true
+			run.Stages = append(run.Stages, result)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			if isSandboxInfrastructureError(stageErr) {
+				return fmt.Errorf("sandbox %s stage %s: %w", stage.Kind, stage.Tool, stageErr)
+			}
+			continue
+		}
+		result.Status = "completed"
+		result.Raw = trimRaw(raw)
+		if stage.Kind == StageDynamic || stage.Kind == StageEDR {
+			run.Executed = true
 		}
 		run.Stages = append(run.Stages, result)
 	}
+	return nil
 }
 
 func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *Client, md5 string, stage Stage, opts RunOptions) (json.RawMessage, error) {
@@ -236,7 +271,7 @@ func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *Client,
 	case StageStatic:
 		if !c.staticDone {
 			stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-			c.staticRaw, c.staticErr = client.Analyze(stageCtx, md5, StageStatic, true)
+			c.staticRaw, c.staticErr = client.Analyze(stageCtx, md5, StageStatic, true, nil)
 			cancel()
 			c.staticDone = true
 		}
@@ -244,14 +279,14 @@ func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *Client,
 	case StageDynamic:
 		if !c.dynamicDone {
 			stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-			c.dynamicRaw, c.dynamicErr = client.Analyze(stageCtx, md5, StageDynamic, true)
+			c.dynamicRaw, c.dynamicErr = client.Analyze(stageCtx, md5, StageDynamic, true, opts.Args)
 			cancel()
 			c.dynamicDone = true
 		}
 		return c.dynamicRaw, c.dynamicErr
 	case StageEDR:
 		stageCtx, cancel := context.WithTimeout(ctx, opts.EDRTimeout+30*time.Second)
-		raw, err := client.AnalyzeEDR(stageCtx, stage.Tool, md5, opts.EDRTimeout)
+		raw, err := client.AnalyzeEDR(stageCtx, stage.Tool, md5, opts.EDRTimeout, opts.Args)
 		cancel()
 		return raw, err
 	default:

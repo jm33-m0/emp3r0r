@@ -290,8 +290,8 @@ func TestRunExecutedFalseWhenEDRStageFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := loop.RunPlan(t.Context(), plan, RunOptions{EDR: true, EDRProfile: "elastic", ApproveExecution: true})
-	if err != nil {
-		t.Fatal(err)
+	if !isSandboxInfrastructureError(err) {
+		t.Fatalf("RunPlan error = %v, want a retryable sandbox infrastructure error", err)
 	}
 	if run.Executed {
 		t.Fatalf("run.Executed = true after HTTP 502 EDR dispatch error, want false; stages=%+v", run.Stages)
