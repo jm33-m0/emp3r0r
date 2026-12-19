@@ -20,6 +20,9 @@ func (c *coordinator) AfterRound(ctx context.Context) error {
 	if err != nil || !ok {
 		return err
 	}
+	// A newly measured round supersedes any previous round's diagnosis so a
+	// resolved crash brief cannot leak into later planner or editor prompts.
+	c.LastDiagnosis = nil
 	note := fmt.Sprintf("Round %d was measured and is awaiting a decision: call RoundDecision with the candidate id that should become the champion (0 keeps the current one) and the traits to keep or drop, then plan the next round.", round)
 	targets := e.takeDebugTargets()
 	if c.DebuggerPolicy() == debuggerPolicyCandidate && len(targets) > 0 {

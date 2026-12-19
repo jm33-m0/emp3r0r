@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
@@ -65,14 +66,18 @@ func (e *evolver) signatureArtifact(ctx context.Context) (string, error) {
 			iteration = cycles[0].Iteration
 		}
 	}
-	record, ok, err := e.db.BuildForIteration(ctx, e.cfg.LoopID, iteration)
-	if err != nil {
-		return "", err
+	if record, ok, err := e.db.BuildForIteration(ctx, e.cfg.LoopID, iteration); err == nil && ok && strings.TrimSpace(record.Artifact) != "" {
+		return record.Artifact, nil
 	}
-	if !ok || strings.TrimSpace(record.Artifact) == "" {
-		return "", fmt.Errorf("no build artifact for cycle %d", iteration)
+	if artifact, err := e.db.LatestArtifactForLoop(ctx, e.roundLoopID(), iteration); err == nil && strings.TrimSpace(artifact) != "" {
+		return artifact, nil
 	}
-	return record.Artifact, nil
+	if artifact, _ := e.debugArtifact(); strings.TrimSpace(artifact) != "" {
+		if info, err := os.Stat(artifact); err == nil && !info.IsDir() {
+			return artifact, nil
+		}
+	}
+	return "", fmt.Errorf("no build artifact for cycle %d", iteration)
 }
 
 func (e *evolver) mechanismCatalogBrief() string {

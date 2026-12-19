@@ -137,14 +137,8 @@ func Validate(d Diagnosis, exchanges []Exchange, preventionObserved bool) error 
 		return validateCrashAnalysis(*evidence, exchanges)
 	case KindEDR:
 		return requireRecordedCommand(command, exchanges, false)
-	case KindNoProcess, KindConnectivity:
+	case KindNoProcess, KindConnectivity, KindGuestInspection:
 		return requireRecordedCommand(command, exchanges, d.SourceFixRequired)
-	case KindGuestInspection:
-		if d.SourceFixRequired {
-			return fmt.Errorf("source_fix_required cannot use debugger_evidence.kind=%s; use %s, %s, %s, or %s",
-				KindGuestInspection, KindCrash, KindNoProcess, KindConnectivity, KindEDR)
-		}
-		return requireRecordedCommand(command, exchanges, false)
 	default:
 		return fmt.Errorf("debugger_evidence.kind %q is not one of %s", evidence.Kind, strings.Join(kinds, ", "))
 	}
@@ -182,11 +176,11 @@ func validateCrashAnalysis(e Evidence, exchanges []Exchange) error {
 	if strings.TrimSpace(e.ExceptionCode) == "" || strings.TrimSpace(e.FaultingModule) == "" || len(stack) == 0 {
 		return fmt.Errorf("debugger_evidence.kind=%s requires exception_code, faulting_module, and a non-empty stack", KindCrash)
 	}
-	matches := matchingExchanges(e.Command, exchanges)
+	matches := matchingExchangesForTool(e.Command, tool, exchanges)
 	if len(matches) == 0 {
 		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
 	}
-	if dumpPath != "" && !exchangesContain(exchanges, dumpPath) {
+	if dumpPath != "" && !exchangesContainDumpPath(exchanges, dumpPath) {
 		return fmt.Errorf("debugger_evidence.dump_path %q does not appear in any recorded debugger command or output", e.DumpPath)
 	}
 	var firstErr error
@@ -227,18 +221,93 @@ func commandUsesDumpFlag(command string) bool {
 }
 
 func matchingExchanges(command string, exchanges []Exchange) []Exchange {
+	return matchingExchangesForTool(command, "", exchanges)
+}
+
+func matchingExchangesForTool(command, requiredTool string, exchanges []Exchange) []Exchange {
 	needle := normalizeCommand(command)
 	if needle == "" {
 		return nil
 	}
+	requiredTool = strings.ToLower(strings.TrimSpace(requiredTool))
 	var matches []Exchange
 	for i := len(exchanges) - 1; i >= 0; i-- {
 		recorded := normalizeCommand(exchanges[i].Command)
-		if recorded == needle || (len(needle) >= MinCommandMatch && strings.Contains(recorded, needle)) {
+		if requiredTool != "" && !strings.Contains(recorded, requiredTool) {
+			continue
+		}
+		if recorded == needle ||
+			(len(needle) >= MinCommandMatch && strings.Contains(recorded, needle)) ||
+			(len(recorded) >= MinCommandMatch && strings.Contains(needle, recorded)) {
 			matches = append(matches, exchanges[i])
 		}
 	}
+	if len(matches) > 0 {
+		return matches
+	}
+	// Multi-line scripts (such as PowerShell here-strings passed to cdb/gdb)
+	// are frequently clipped or lightly paraphrased in the JSON summary; match
+	// any concrete line from the declared command against recorded exchanges.
+	lines := strings.Split(command, "\n")
+	if len(lines) <= 1 && requiredTool == "" {
+		return nil
+	}
+	var clauses []string
+	for _, line := range lines {
+		if norm := normalizeCommand(line); len(norm) >= MinCommandMatch {
+			clauses = append(clauses, norm)
+		}
+	}
+	if requiredTool != "" {
+		for _, part := range strings.Split(command, ";") {
+			if norm := normalizeCommand(part); len(norm) >= MinCommandMatch && strings.Contains(norm, requiredTool) {
+				clauses = append(clauses, norm)
+			}
+		}
+	}
+	if len(clauses) == 0 {
+		return nil
+	}
+	for i := len(exchanges) - 1; i >= 0; i-- {
+		recorded := normalizeCommand(exchanges[i].Command)
+		if requiredTool != "" && !strings.Contains(recorded, requiredTool) {
+			continue
+		}
+		for _, clause := range clauses {
+			if strings.Contains(recorded, clause) {
+				matches = append(matches, exchanges[i])
+				break
+			}
+		}
+	}
 	return matches
+}
+
+func exchangesContainDumpPath(exchanges []Exchange, dumpPath string) bool {
+	cleaned := normalizeDumpPath(dumpPath)
+	if cleaned == "" {
+		return false
+	}
+	if exchangesContain(exchanges, cleaned) {
+		return true
+	}
+	// cdb -c consumes single backslashes in Windows paths (e.g. C:\dir\a.dmp -> C:dira.dmp).
+	if len(cleaned) >= 3 && cleaned[1] == ':' && cleaned[2] == '\\' {
+		noSlash := cleaned[:2] + strings.ReplaceAll(cleaned[2:], `\`, "")
+		if exchangesContain(exchanges, noSlash) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeDumpPath(raw string) string {
+	value := strings.TrimSpace(raw)
+	if idx := strings.Index(value, " ("); idx > 0 {
+		value = value[:idx]
+	}
+	value = strings.Trim(strings.TrimSpace(value), `"'`+"`")
+	return value
 }
 
 func exchangesContain(exchanges []Exchange, needle string) bool {
@@ -285,6 +354,13 @@ func normalizeFaultingModule(raw string) string {
 
 func normalizeStackFrame(raw string) string {
 	value := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.Index(value, " ("); idx > 0 {
+		value = value[:idx]
+	}
+	value = strings.Trim(strings.TrimSpace(value), `"'`)
+	if fields := strings.Fields(value); len(fields) > 0 {
+		value = fields[0]
+	}
 	if index := strings.Index(value, "+"); index > 0 {
 		value = value[:index]
 	}

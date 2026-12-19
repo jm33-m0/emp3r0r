@@ -1344,7 +1344,7 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 			"type": "object",
 			"properties": map[string]any{
 				"run_id":      map[string]any{"type": "string"},
-				"payload_key": map[string]any{"type": "string"},
+				"payload_key": map[string]any{"type": "string", "description": "Payload key, artifact SHA-256, git commit SHA, candidate ID, or candidate name."},
 			},
 		},
 		ReadOnly:   func(json.RawMessage) bool { return true },
@@ -1358,16 +1358,41 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 				PayloadKey string `json:"payload_key"`
 			}
 			_ = json.Unmarshal(raw, &args)
-			body, runID, payloadKey, err := e.loadFeedback(ctx, args.RunID, args.PayloadKey)
+			resolvedKey := strings.TrimSpace(args.PayloadKey)
+			if resolvedKey != "" {
+				if p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), resolvedKey); err == nil {
+					resolvedKey = p.Key
+				}
+			}
+			if body, runID, payloadKey, err := e.loadFeedback(ctx, args.RunID, resolvedKey); err == nil {
+				var feedback analysis.Feedback
+				if err := json.Unmarshal(body, &feedback); err != nil {
+					return tool.Errorf("decode feedback"), nil
+				}
+				edits, _ := e.db.EditsForPayload(ctx, payloadKey)
+				out := feedbackSummary(feedback, runID, payloadKey, edits)
+				data, _ := json.Marshal(out)
+				return tool.Text(string(data)), nil
+			}
+			roundFB, err := e.db.RoundFeedbackSummary(ctx, e.roundLoopID(), args.RunID, args.PayloadKey)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			var feedback analysis.Feedback
-			if err := json.Unmarshal(body, &feedback); err != nil {
-				return tool.Errorf("decode feedback"), nil
+			feedback := analysis.Feedback{
+				RunID:     roundFB.RunID,
+				Score:     roundFB.Score,
+				Level:     roundFB.Level,
+				Findings:  roundFB.Findings,
+				Telemetry: roundFB.Telemetry,
 			}
-			edits, _ := e.db.EditsForPayload(ctx, payloadKey)
-			out := feedbackSummary(feedback, runID, payloadKey, edits)
+			edits, _ := e.db.EditsForPayload(ctx, roundFB.Payload.Key)
+			out := feedbackSummary(feedback, roundFB.RunID, roundFB.Payload.Key, edits)
+			if roundFB.Execution != "" {
+				out["execution"] = roundFB.Execution
+			}
+			if roundFB.MLModel != "" {
+				out["ml_model"] = roundFB.MLModel
+			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil
 		},
@@ -1414,8 +1439,8 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"from": map[string]any{"type": "string", "description": "Previous payload key."},
-				"to":   map[string]any{"type": "string", "description": "Current payload key."},
+				"from": map[string]any{"type": "string", "description": "Previous payload key, commit SHA, candidate ID, or candidate name."},
+				"to":   map[string]any{"type": "string", "description": "Current payload key, commit SHA, candidate ID, or candidate name."},
 			},
 		},
 		ReadOnly:   func(json.RawMessage) bool { return true },
@@ -1429,7 +1454,21 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 				To   string `json:"to"`
 			}
 			_ = json.Unmarshal(raw, &args)
-			from, to := args.From, args.To
+			from, to := strings.TrimSpace(args.From), strings.TrimSpace(args.To)
+			if to != "" {
+				p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), to)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				to = p.Key
+			}
+			if from != "" {
+				p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), from)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				from = p.Key
+			}
 			if to == "" {
 				payloads, err := e.db.ListPayloads(ctx, 1)
 				if err == nil && len(payloads) == 1 {

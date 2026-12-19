@@ -154,7 +154,7 @@ func (c *coordinator) PlannerBriefDiagnosis(w *coordinatorBriefBuilder) {
 	if c.LastDiagnosis == nil {
 		return
 	}
-	w.printf("\nLast debugger diagnosis: cause=%s source_fix=%v online_after=%v\n",
+	w.printf("\nLast debugger diagnosis: cause=%s source_fix_applied=%v online_after=%v\n",
 		analysis.Clip(c.LastDiagnosis.Cause, 600), c.LastDiagnosis.SourceFixRequired, c.LastDiagnosis.AgentOnlineAfter)
 	for i, item := range c.LastDiagnosis.Evidence {
 		if i >= 6 {
@@ -388,7 +388,7 @@ func (c *coordinator) EditorBriefGuidance(w *coordinatorBriefBuilder, plan plann
 	if c.LastDiagnosis == nil {
 		return
 	}
-	w.printf("Debugger diagnosis: cause=%s source_fix=%v\n", analysis.Clip(c.LastDiagnosis.Cause, 600), c.LastDiagnosis.SourceFixRequired)
+	w.printf("Debugger diagnosis: cause=%s source_fix_applied=%v\n", analysis.Clip(c.LastDiagnosis.Cause, 600), c.LastDiagnosis.SourceFixRequired)
 	if c.LastDiagnosis.EditorBrief != "" {
 		w.printf("Debugger editor brief: %s\n", analysis.Clip(c.LastDiagnosis.EditorBrief, 1000))
 	}

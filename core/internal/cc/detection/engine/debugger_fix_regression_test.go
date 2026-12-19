@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -469,4 +470,123 @@ func TestNilEvolverMethodsDoNotPanic(t *testing.T) {
 	}
 	_ = e.peValidationPolicy()
 	_ = e.platform()
+}
+
+func TestAfterRoundClearsStaleLastDiagnosis(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop-clear", Round: 14, Verdict: RoundVerdictEvaluated}); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg:   EvolveConfig{LoopID: "loop-clear", Module: "mod", ModuleDir: t.TempDir(), StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate},
+		db:    db,
+		guest: &fakeGuestRunner{},
+		logf:  func(logging.Class, string, ...any) {},
+	}
+	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
+	c.LastDiagnosis = &debugDiagnosis{
+		Cause:             "stale round 13 overlay bug",
+		SourceFixRequired: true,
+		EditorBrief:       "old overlay_read.c brief",
+	}
+
+	// Round 14 finished cleanly with no offline targets; AfterRound must clear
+	// the stale round 13 diagnosis so later planner/editor briefs never see it.
+	if err := c.AfterRound(ctx); err != nil {
+		t.Fatalf("AfterRound: %v", err)
+	}
+	if c.LastDiagnosis != nil {
+		t.Fatalf("LastDiagnosis survived a clean subsequent round: %+v", c.LastDiagnosis)
+	}
+	if brief := c.PlannerBrief(ctx); strings.Contains(brief, "stale round 13 overlay bug") {
+		t.Fatalf("PlannerBrief still contains stale diagnosis:\n%s", brief)
+	}
+}
+
+func TestRoundToolsInspectFeedbackComparePayloadsAndSignatureArtifact(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		loopID    = "loop-tools-round"
+		commitSHA = "ee96933f8b92dace12852a689db543316d3536f7"
+		shaA      = "1111111111111111111111111111111111111111111111111111111111111111"
+		shaB      = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	artDir := t.TempDir()
+	artA := filepath.Join(artDir, "a.dll")
+	artB := filepath.Join(artDir, "b.dll")
+	if err := os.WriteFile(artA, []byte("MZ-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artB, []byte("MZ-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixA := `[{"type":"meta","func":"init","trace_id":1,"targets":["a.dll"],"event_time":10},{"type":"process_query","func":"peb","id":1,"pid":10,"image_path":"C:\\a.dll","trace_id":1,"event_time":11}]`
+	fixB := `[{"type":"meta","func":"init","trace_id":2,"targets":["b.dll"],"event_time":20},{"type":"process_query","func":"peb","id":2,"pid":20,"image_path":"C:\\b.dll","trace_id":2,"event_time":21}]`
+	trA, err := db.Import(ctx, []byte(fixA), ImportOptions{RunID: "run-a", Module: "mod", Path: artA, ArtifactSHA256: shaA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trB, err := db.Import(ctx, []byte(fixB), ImportOptions{RunID: "run-b", Module: "mod", Path: artB, ArtifactSHA256: shaB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candA, err := db.SaveCandidate(ctx, Candidate{LoopID: loopID, Round: 15, Name: "cand-a", State: CandidateStateEvaluated, Verdict: string(CandidateVerdictAccepted)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{CandidateID: candA, Replicate: 0, ArtifactSHA: "sha256:" + shaA, TracePK: trA.ID, Model: "ml", Score: 0.59, Execution: executionBlocked}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetChampion(ctx, ChampionState{LoopID: loopID, CommitSHA: commitSHA, Candidate: candA, Measured: true, Score: 0.59}); err != nil {
+		t.Fatal(err)
+	}
+	candB, err := db.SaveCandidate(ctx, Candidate{LoopID: loopID, Round: 17, Name: "cand-b", State: CandidateStateEvaluated, Verdict: string(CandidateVerdictNeutral)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, CandidateEvaluation{CandidateID: candB, Replicate: 0, ArtifactSHA: "sha256:" + shaB, TracePK: trB.ID, Model: "ml", Score: 0.58, Execution: executionBlocked}); err != nil {
+		t.Fatal(err)
+	}
+
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: loopID, Module: "mod", ModuleDir: t.TempDir(), StoreRoot: t.TempDir()},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.iter.Store(17)
+
+	// 1. InspectFeedback works with 0 rows in loop_feedback using a short git commit SHA.
+	res, err := e.inspectFeedbackTool().Call(ctx, json.RawMessage(`{"payload_key":"sha256:`+commitSHA[:12]+`"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("InspectFeedback(commitSHA) failed: err=%v res=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), `"payload_key":"sha256:`+shaA+`"`) {
+		t.Fatalf("InspectFeedback output = %s, want payload_key sha256:%s", res.Flatten(), shaA)
+	}
+
+	// 2. ComparePayloads accepts commit SHA and candidate ID seamlessly.
+	res, err = e.comparePayloadsTool().Call(ctx, json.RawMessage(`{"from":"`+commitSHA[:12]+`","to":"2"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("ComparePayloads(commitSHA, candID) failed: err=%v res=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), shaA) || !strings.Contains(res.Flatten(), shaB) {
+		t.Fatalf("ComparePayloads output missing resolved payloads: %s", res.Flatten())
+	}
+
+	// 3. signatureArtifact resolves round 17's artifact with 0 rows in loop_builds.
+	gotArt, err := e.signatureArtifact(ctx)
+	if err != nil || gotArt != artB {
+		t.Fatalf("signatureArtifact = (%q, %v), want (%q, nil)", gotArt, err, artB)
+	}
 }
