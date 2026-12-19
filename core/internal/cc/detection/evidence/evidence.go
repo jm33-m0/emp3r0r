@@ -332,8 +332,10 @@ func normalizeExceptionCode(raw string) string {
 	if strings.HasPrefix(value, "0x") {
 		value = strings.TrimPrefix(value, "0x")
 	}
-	if parsed, err := strconv.ParseInt(value, 10, 64); err == nil && strings.HasPrefix(value, "-") {
-		return fmt.Sprintf("%08x", uint32(parsed))
+	if strings.HasPrefix(value, "-") {
+		if parsed, err := strconv.ParseInt(value, 10, 32); err == nil && parsed < 0 {
+			return fmt.Sprintf("%08x", parsed+(int64(1)<<32))
+		}
 	}
 	return value
 }

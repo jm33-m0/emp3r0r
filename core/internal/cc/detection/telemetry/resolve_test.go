@@ -129,4 +129,12 @@ func TestResolvePayloadLatestArtifactAndRoundFeedback(t *testing.T) {
 	if fbByRun.Payload.Key != "sha256:"+shaB || fbByRun.Score != 0.589 {
 		t.Fatalf("RoundFeedbackSummary(run-b) = %+v", fbByRun)
 	}
+
+	stats, err := db.Stats(ctx, trA.ID)
+	if err != nil {
+		t.Fatalf("Stats(trA) error: %v", err)
+	}
+	if stats.TraceID != trA.ID || stats.Events == 0 {
+		t.Fatalf("Stats(trA) = %+v, want non-zero events", stats)
+	}
 }

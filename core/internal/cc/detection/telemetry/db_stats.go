@@ -18,42 +18,62 @@ func (t *TelemetryDB) Stats(ctx context.Context, traceID int64) (TelemetryStats,
 		Scan(&stats.Events, &stats.Findings); err != nil {
 		return TelemetryStats{}, fmt.Errorf("load trace stats: %w", err)
 	}
-	counts, err := t.rows(ctx, `SELECT payload_role, signal, category, provider, count(*) AS n
+	eventRows, err := t.db.QueryContext(ctx, `SELECT COALESCE(payload_role, ''), COALESCE(signal, ''), COALESCE(category, ''), COALESCE(provider, ''), count(*)
 		FROM events WHERE trace_pk = ? GROUP BY payload_role, signal, category, provider`, traceID)
 	if err != nil {
-		return TelemetryStats{}, err
+		return TelemetryStats{}, fmt.Errorf("load trace event stats: %w", err)
 	}
-	for _, row := range counts {
-		count := row.int("n")
-		if category := sanitizeLine(row.string("category")); category != "" {
-			stats.ByCategory[category] += int(count)
+	for eventRows.Next() {
+		var role, signal, category, provider string
+		var count int
+		if err := eventRows.Scan(&role, &signal, &category, &provider, &count); err != nil {
+			_ = eventRows.Close()
+			return TelemetryStats{}, fmt.Errorf("scan trace event stats: %w", err)
 		}
-		switch row.string("payload_role") {
+		if category = sanitizeLine(category); category != "" {
+			stats.ByCategory[category] += count
+		}
+		switch role {
 		case "payload", "payload-child":
-			stats.PayloadEvents += int(count)
+			stats.PayloadEvents += count
 		}
-		switch row.string("signal") {
+		switch signal {
 		case "signal":
-			stats.SignalEvents += int(count)
+			stats.SignalEvents += count
 		case "unattributed":
-			stats.UnattributedEvents += int(count)
-			if strings.Contains(row.string("provider"), "Threat-Intelligence") {
-				stats.ETWTIUnattributed += int(count)
+			stats.UnattributedEvents += count
+			if strings.Contains(provider, "Threat-Intelligence") {
+				stats.ETWTIUnattributed += count
 			}
 		}
 	}
-	findings, err := t.rows(ctx, `SELECT severity, rule, count(*) AS n
+	if err := eventRows.Err(); err != nil {
+		_ = eventRows.Close()
+		return TelemetryStats{}, fmt.Errorf("iterate trace event stats: %w", err)
+	}
+	_ = eventRows.Close()
+
+	findingRows, err := t.db.QueryContext(ctx, `SELECT COALESCE(severity, ''), COALESCE(rule, ''), count(*)
 		FROM findings WHERE trace_pk = ? GROUP BY severity, rule`, traceID)
 	if err != nil {
-		return TelemetryStats{}, err
+		return TelemetryStats{}, fmt.Errorf("load trace finding stats: %w", err)
 	}
-	for _, row := range findings {
-		if severity := sanitizeLine(row.string("severity")); severity != "" {
-			stats.BySeverity[severity] += int(row.int("n"))
+	defer findingRows.Close()
+	for findingRows.Next() {
+		var severity, rule string
+		var count int
+		if err := findingRows.Scan(&severity, &rule, &count); err != nil {
+			return TelemetryStats{}, fmt.Errorf("scan trace finding stats: %w", err)
 		}
-		if rule := sanitizeLine(row.string("rule")); rule != "" {
-			stats.ByRule[rule] += int(row.int("n"))
+		if severity = sanitizeLine(severity); severity != "" {
+			stats.BySeverity[severity] += count
 		}
+		if rule = sanitizeLine(rule); rule != "" {
+			stats.ByRule[rule] += count
+		}
+	}
+	if err := findingRows.Err(); err != nil {
+		return TelemetryStats{}, fmt.Errorf("iterate trace finding stats: %w", err)
 	}
 	var coverageRaw string
 	if err := t.db.QueryRowContext(ctx, `SELECT coverage FROM traces WHERE id = ?`, traceID).

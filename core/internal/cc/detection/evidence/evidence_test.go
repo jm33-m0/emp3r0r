@@ -102,3 +102,23 @@ func TestValidateAllowsGuestInspectionWithSourceFixWhenOutputRecorded(t *testing
 		t.Fatal("guest_inspection with empty output accepted for source_fix_required=true")
 	}
 }
+
+func TestNormalizeExceptionCode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"0xC0000005", "c0000005"},
+		{"-1073741819", "c0000005"},
+		{"-1073741795", "c000001d"},
+		{"-2147483648", "80000000"},
+		{"-1", "ffffffff"},
+		// Out-of-range 64-bit negative value must not be silently truncated.
+		{"-9223372036854775808", "-9223372036854775808"},
+	}
+	for _, tc := range cases {
+		if got := normalizeExceptionCode(tc.in); got != tc.want {
+			t.Errorf("normalizeExceptionCode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
