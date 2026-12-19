@@ -13,6 +13,14 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.16.1](https://github.com/jm33-m0/emp3r0r/compare/v5.16.0...v5.16.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **detect_loop:** clear stale debugger diagnosis, soften evidence matching, and wire round tools ([4dd03b4](https://github.com/jm33-m0/emp3r0r/commit/4dd03b417ff30caefdf4004d93e4f0822a669e9e))
+* **detect_loop:** refactor detection packages and harden debugger crash fixes ([3785a6e](https://github.com/jm33-m0/emp3r0r/commit/3785a6e51d19864bd1ee29d2af57180887fdd847))
+
 ## [5.16.0](https://github.com/jm33-m0/emp3r0r/compare/v5.15.0...v5.16.0) (2026-12-18)
 
 
