@@ -1,0 +1,410 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/norma/llm"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	detprovider "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/provider"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+)
+
+// RunEvolve builds a baseline artifact, then lets a Norma agent drive the
+// iteration. Bulk feedback, builds, and telemetry stay in SQLite; the model
+// context carries instructions and bounded tool results only.
+func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
+	if err := report.NormalizeEvolveConfig(&cfg); err != nil {
+		return nil, err
+	}
+	provider, model, err := resolveEvolveProvider(cfg)
+	if err != nil {
+		return nil, err
+	}
+	loop, err := openEvolveLoop(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer loop.Telemetry.Close()
+	e := newEvolverFromConfig(cfg, loop)
+	guest, closeGuest, err := openEvolveGuest(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if guest != nil {
+		e.guest = guest
+		defer closeGuest()
+	}
+	if err := e.initAttempt(ctx); err != nil {
+		return nil, err
+	}
+	if err := e.checkRoundBudget(cfg.Iterations); err != nil {
+		return nil, err
+	}
+	e.backfillLoopMemory(ctx)
+	e.logEvolveStart(cfg, model)
+	e.started = time.Now()
+	progressDone := make(chan struct{})
+	go e.progressLoop(ctx, progressDone)
+	defer close(progressDone)
+	completed := false
+	defer func() {
+		if !completed {
+			e.persistPartial()
+		}
+	}()
+	e.openKnowledge()
+	if e.knowledge != nil {
+		defer func() { _ = e.knowledge.Close() }()
+	}
+	e.openElasticRules()
+	if e.rules != nil {
+		defer func() { _ = e.rules.Close() }()
+	}
+	provider = wrapEvolveProvider(provider, e.logf)
+	c := newCoordinator(e, provider, model, e.knowledgeState(ctx))
+	answer, err := c.Run(ctx)
+	if err != nil {
+		return nil, err
+	}
+	answer = e.completeAnswer(ctx, cfg, c, answer)
+	e.applyFinalVerification(ctx, cfg, c, answer)
+	verified, _ := answer["payload_verified"].(bool)
+	answer["agent_online_seen"] = e.agentSeenOnline.Load()
+	usage := e.usage.Snapshot(cfg.Pricing)
+	answer["token_usage"] = usage
+	encoded, err := json.Marshal(answer)
+	if err != nil {
+		return nil, fmt.Errorf("encode loop answer: %w", err)
+	}
+	report, err := e.publishEvolveOutputs(ctx, cfg, answer, encoded)
+	if err != nil {
+		return nil, err
+	}
+	completed = true
+	return &EvolveResult{
+		LoopID: cfg.LoopID, BaseLoopID: e.baseLoopID, Attempt: e.attempt,
+		GlobalCycles: e.usedRounds(), SourceTreeHash: e.sourceTreeHash,
+		Answer: encoded, Report: report, Cycles: e.cycles,
+		PayloadVerified: verified, AgentOnlineSeen: e.agentSeenOnline.Load(),
+		ExpectedAgentUUID: e.expectedAgentUUID, TokenUsage: usage,
+	}, nil
+}
+
+func resolveEvolveProvider(cfg EvolveConfig) (llm.Provider, string, error) {
+	provider := cfg.Provider
+	model := cfg.Model
+	if provider == nil {
+		var err error
+		provider, model, err = report.ConfiguredProvider()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if provider == nil {
+		return nil, "", fmt.Errorf("detection loop has no model: set EMP3R0R_DETECTION_MODEL and the provider API key")
+	}
+	if model == "" {
+		model = "configured"
+	}
+	return provider, model, nil
+}
+
+func openEvolveLoop(cfg EvolveConfig) (*Loop, error) {
+	loop, err := NewLoop(LoopConfig{SandboxURL: cfg.SandboxURL, Platform: cfg.Platform, StoreRoot: cfg.StoreRoot})
+	if err != nil {
+		return nil, err
+	}
+	if loop.Telemetry == nil {
+		return nil, fmt.Errorf("telemetry database is not configured")
+	}
+	return loop, nil
+}
+
+func newEvolverFromConfig(cfg EvolveConfig, loop *Loop) *evolver {
+	e := &evolver{
+		cfg: cfg, loop: loop, db: loop.Telemetry, logf: cfg.Logf, shellcode: cfg.Shellcode,
+		agentArtifact:             strings.TrimSpace(cfg.InitialAgentArtifact),
+		initialShellcodeGenerated: cfg.InitialShellcodeGenerated,
+		shellcodeGenerated:        cfg.InitialShellcodeGenerated,
+		activeProducer:            strings.ToLower(strings.TrimSpace(cfg.InitialProducer)),
+		expectedAgentUUID:         strings.TrimSpace(cfg.ExpectedAgentUUID),
+		agentGlibc:                strings.TrimSpace(cfg.AgentGlibc),
+		agentDynload:              strings.TrimSpace(cfg.AgentDynload),
+		agentLibc:                 strings.TrimSpace(cfg.AgentLibc),
+	}
+	if e.logf == nil {
+		e.logf = func(logging.Class, string, ...any) {}
+	}
+	e.initBuildOptions(initialBuildOptions(cfg))
+	if e.shellcodeGenerated || strings.TrimSpace(e.expectedAgentUUID) != "" {
+		e.setActiveAgentSpoof(e.evolverAgentSpoofProvider())
+	}
+	return e
+}
+
+func openEvolveGuest(cfg EvolveConfig) (sandbox.GuestRunner, func(), error) {
+	switch {
+	case cfg.GuestRunner != nil:
+		return cfg.GuestRunner, func() { _ = cfg.GuestRunner.Close() }, nil
+	case cfg.Guest != nil:
+		guest, err := sandbox.NewGuestSSH(*cfg.Guest, cfg.StoreRoot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("guest SSH: %w", err)
+		}
+		return guest, func() { _ = guest.Close() }, nil
+	}
+	return nil, nil, nil
+}
+
+func (e *evolver) initAttempt(ctx context.Context) error {
+	e.baseLoopID = strings.TrimSpace(e.cfg.BaseLoopID)
+	if e.baseLoopID == "" {
+		e.baseLoopID = e.cfg.LoopID
+	}
+	e.attempt = e.cfg.Attempt
+	if e.attempt < 1 {
+		e.attempt = 1
+	}
+	e.operatorPrompts = e.cfg.Prompts
+	e.roots = e.sourceRoots()
+	if err := e.initGitRecorder(ctx); err != nil {
+		return err
+	}
+	e.sourceTreeHash = e.computeSourceTreeHash()
+	if e.attempt > 1 || e.baseLoopID != e.cfg.LoopID {
+		if err := e.loadAttemptState(ctx); err != nil {
+			return err
+		}
+	}
+	e.restoreRetainedChampion(ctx)
+	return nil
+}
+
+func (e *evolver) initGitRecorder(ctx context.Context) error {
+	recorder, gitErr := func() (*gitstore.Recorder, error) {
+		var allRoots []model.SourceRoot
+		if e.roots != nil {
+			for _, name := range e.roots.Names {
+				allRoots = append(allRoots, e.roots.Roots[name])
+			}
+		}
+		return gitstore.NewRecorder(e.cfg.StoreRoot, e.baseLoopID, allRoots, e.logf)
+	}()
+	if gitErr != nil {
+		return gitErr
+	}
+	if initErr := recorder.Init(ctx); initErr != nil {
+		return fmt.Errorf("git init: %w", initErr)
+	}
+	e.git = recorder
+	return nil
+}
+
+// restoreRetainedChampion makes a resumed attempt start from the retained
+// champion, never from the half-applied source a crash left behind.
+func (e *evolver) restoreRetainedChampion(ctx context.Context) {
+	if e.git == nil {
+		return
+	}
+	_, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil {
+		e.logClass(logging.ClassWarning, "read retained champion: %v", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	if err := e.restoreLiveChampion(ctx); err != nil {
+		e.logClass(logging.ClassWarning, "restore retained champion: %v", err)
+	}
+}
+
+func (e *evolver) checkRoundBudget(iterations int) error {
+	if e.usedRounds() < iterations {
+		return nil
+	}
+	return fmt.Errorf("%w: %d of %d rounds used across attempts", ErrRoundBudgetExhausted, e.usedRounds(), iterations)
+}
+
+func (e *evolver) backfillLoopMemory(ctx context.Context) {
+	stats, backfillErr := loopmem.BackfillLoopMemory(ctx, e.db, nil, false, e.logf)
+	if backfillErr != nil {
+		e.logClass(logging.ClassWarning, "loop memory backfill: %v", backfillErr)
+		return
+	}
+	if stats.Recorded > 0 {
+		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",
+			stats.Recorded, stats.Cycles)
+	}
+}
+
+func (e *evolver) logEvolveStart(cfg EvolveConfig, model string) {
+	e.log("detection loop %s: base=%s attempt=%d module=%s model=%s shellcode=%s",
+		cfg.LoopID, e.baseLoopID, e.attempt, cfg.Module, model, cfg.Shellcode)
+	e.logClass(logging.ClassWarning, "the loop executes model-chosen builds on this host; source review and prompt rules do not contain the model, so run it in a dedicated, disposable VM with no host credentials")
+	if roots := e.roots.Describe(); roots != "" {
+		e.log("source roots: %s", roots)
+	}
+	if e.sourceTreeHash != "" {
+		e.log("source tree: %s", e.sourceTreeHash)
+	}
+}
+
+func wrapEvolveProvider(provider llm.Provider, logf func(logging.Class, string, ...any)) llm.Provider {
+	provider = detprovider.NewResilientProvider(provider, logf)
+	return &loggingProvider{next: provider, logf: logf}
+}
+
+func (e *evolver) knowledgeState(ctx context.Context) string {
+	if e.knowledge == nil {
+		return "unavailable; ask the operator to run detect_loop knowledge-sync"
+	}
+	stats, statsErr := e.knowledge.Stats(ctx)
+	if statsErr != nil {
+		return "available: " + e.knowledge.Path() + " (coverage query failed; KnowledgeSearch still works)"
+	}
+	if stats.Documents == 0 {
+		return "empty at " + e.knowledge.Path() + "; continue with telemetry and source evidence, and ask the operator to run detect_loop knowledge-sync"
+	}
+	notebooks := make([]string, 0, 6)
+	for _, item := range stats.Notebooks {
+		if len(notebooks) >= 6 {
+			notebooks = append(notebooks, "...")
+			break
+		}
+		notebooks = append(notebooks, fmt.Sprintf("%s %d/%d content", item.Notebook, item.Contents, item.Documents))
+	}
+	return fmt.Sprintf("available: %d documents at %s (%d summaries, %d content); notebooks: %s; call KnowledgeStats before searching an unfamiliar surface",
+		stats.Documents, e.knowledge.Path(), stats.Summaries, stats.Contents, strings.Join(notebooks, ", "))
+}
+
+func (e *evolver) completeAnswer(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any) map[string]any {
+	if answer == nil {
+		answer = map[string]any{
+			"summary":  "the coordinator returned no answer",
+			"edits":    []any{},
+			"residual": []string{"no final answer"},
+		}
+	}
+	if coord.LastDiagnosis != nil {
+		answer["debugger_diagnosis"] = coord.LastDiagnosis
+	}
+	if e.git != nil {
+		if commits, gitErr := e.git.CommitAll(ctx, "final"); gitErr != nil {
+			e.logClass(logging.ClassWarning, "git final commit: %v", gitErr)
+		} else {
+			answer["git_heads"] = commits
+			answer["git_dir"] = e.git.BaseDir()
+		}
+	}
+	answer["loop_id"] = cfg.LoopID
+	answer["base_loop_id"] = e.baseLoopID
+	answer["attempt"] = e.attempt
+	answer["global_cycles"] = e.usedRounds()
+	answer["expected_agent_uuid"] = e.expectedAgentUUID
+	answer["shellcode"] = e.activeShellcode()
+	answer["producer"] = e.activeProducer
+	answer["shellcode_generated"] = e.shellcodeGenerated
+	e.sourceTreeHash = e.computeSourceTreeHash()
+	if e.sourceTreeHash != "" {
+		answer["source_tree_hash"] = e.sourceTreeHash
+	}
+	lastGood := e.lastExecuting
+	if lastGood == nil {
+		lastGood = e.priorLastGood
+	}
+	if lastGood != nil {
+		answer["last_executing_payload"] = lastGood.PayloadKey
+	}
+	if lastVerified := evolvecore.LastVerifiedCycle(e.recentCycles(0)); lastVerified != nil {
+		answer["last_verified_payload"] = lastVerified.PayloadKey
+	}
+	answer["cycles"] = e.cycles
+	return answer
+}
+
+func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any) {
+	if cfg.FinalVerify == nil {
+		return
+	}
+	if e.expectedAgentUUID == "" {
+		answer["payload_verified"] = false
+		answer["payload_verification_error"] = "no expected agent UUID"
+		return
+	}
+	output, verifyErr := cfg.FinalVerify(ctx, e.expectedAgentUUID)
+	payloadSeen := e.payloadSeenOnline.Load()
+	verified := finalPayloadVerified(output, verifyErr, payloadSeen)
+	if verified && (verifyErr != nil || strings.TrimSpace(output) == "") {
+		answer["payload_verification_note"] = "this payload checked in; BOF output is not required because the sandbox terminates the beacon after the capture window"
+	}
+	if !verified && e.guest != nil && !payloadSeen && coord.DebuggerPolicy() == debuggerPolicyFinal {
+		// A fresh agent restart cannot fix a guest-side execution fault. Let
+		// the debugger inspect the sandbox first, then retry the final check
+		// once when it reports a fix.
+		verified, output, verifyErr = e.retryFinalVerification(ctx, cfg, coord, answer, verified, output, verifyErr)
+	}
+	answer["payload_verified"] = verified
+	if verified {
+		e.agentSeenOnline.Store(true)
+	}
+	answer["payload_verification_output"] = analysis.Clip(output, 4000)
+	if verifyErr != nil {
+		answer["payload_verification_error"] = verifyErr.Error()
+	}
+	e.logClass(logging.ClassCycle, "final payload verification for %s: verified=%v", e.expectedAgentUUID, verified)
+}
+
+func (e *evolver) retryFinalVerification(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any, verified bool, output string, verifyErr error) (bool, string, error) {
+	diag, diagErr := coord.Debug(ctx, debugRequest{Trigger: "final payload verification"})
+	if diagErr != nil {
+		e.logClass(logging.ClassWarning, "final debugger: %v", diagErr)
+	}
+	if diag == nil {
+		return verified, output, verifyErr
+	}
+	answer["final_diagnosis"] = diag
+	if !diag.AgentOnlineAfter {
+		return verified, output, verifyErr
+	}
+	output, verifyErr = cfg.FinalVerify(ctx, e.expectedAgentUUID)
+	verified = verifyErr == nil && strings.TrimSpace(output) != ""
+	return verified, output, verifyErr
+}
+
+func (e *evolver) publishEvolveOutputs(ctx context.Context, cfg EvolveConfig, answer map[string]any, encoded []byte) (string, error) {
+	edits, _ := e.db.LoopEdits(ctx, cfg.LoopID)
+	report := e.loopReport(ctx, answer, edits)
+	reportPath, reportErr := evolvecore.WriteLoopReport(cfg.StoreRoot, cfg.LoopID, report)
+	if reportErr != nil {
+		e.logClass(logging.ClassError, "write report: %v", reportErr)
+	} else {
+		e.logClass(logging.ClassAnswer, "final report: %s", reportPath)
+	}
+	summary := e.loopSummary(ctx, answer, edits)
+	if summaryPath, summaryErr := evolvecore.WriteLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
+		e.logClass(logging.ClassError, "write executive summary: %v", summaryErr)
+	} else {
+		e.logClass(logging.ClassAnswer, "executive summary: %s", summaryPath)
+	}
+	e.logClass(logging.ClassReport, "%s", report)
+	if _, err := e.db.SQL().ExecContext(ctx, `
+		INSERT INTO loop_results(loop_id, answer, report, created_at) VALUES(?, ?, ?, ?)
+		ON CONFLICT(loop_id) DO UPDATE SET answer = excluded.answer, report = excluded.report, created_at = excluded.created_at`,
+		cfg.LoopID, string(encoded), report, time.Now().UTC().UnixMilli()); err != nil {
+		return "", fmt.Errorf("save loop result: %w", err)
+	}
+	return report, nil
+}

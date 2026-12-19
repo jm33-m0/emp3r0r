@@ -1,0 +1,557 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+)
+
+func (c *coordinator) Run(ctx context.Context) (map[string]any, error) {
+	e := c.e
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.Plans++
+		if c.Plans > e.cfg.Iterations*4+10 {
+			return c.PlanningBudgetFinal(), nil
+		}
+		plan, retry, final, err := c.NextPlan(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if final != nil {
+			return final, nil
+		}
+		if retry {
+			continue
+		}
+		final, err = c.DispatchPlan(ctx, plan)
+		if err != nil {
+			return nil, err
+		}
+		if final != nil {
+			return final, nil
+		}
+	}
+}
+
+func (c *coordinator) PlanningBudgetFinal() map[string]any {
+	final := c.FailureFinal("the coordinator exceeded its planning budget", fmt.Errorf("the planner repeated or produced plans without completing a cycle"))
+	if c.LastEditorError != "" {
+		appendFinalResidual(final, "last editor error: "+analysis.Clip(c.LastEditorError, 600))
+	}
+	return final
+}
+
+// nextPlan obtains the plan for one loop step. retry reports a handled
+// infrastructure failure that should simply start the next plan attempt.
+func (c *coordinator) NextPlan(ctx context.Context) (plan plannerPlan, retry bool, final map[string]any, err error) {
+	e := c.e
+	if c.PendingPlan != nil {
+		plan = *c.PendingPlan
+		c.PendingPlan = nil
+		return plan, false, nil, nil
+	}
+	plan, err = c.Plan(ctx)
+	if err == nil {
+		c.InfraFailures = 0
+		c.BuildRetries = 0
+		c.EditorNote = ""
+		return plan, false, nil, nil
+	}
+	if ctx.Err() != nil {
+		return plannerPlan{}, false, nil, ctx.Err()
+	}
+	if !isInfrastructureFailure(err) {
+		return plannerPlan{}, false, nil, err
+	}
+	c.InfraFailures++
+	e.logClass(logging.ClassWarning, "planner infrastructure failure: %v", err)
+	if c.InfraFailures >= maxInfraFailures {
+		return plannerPlan{}, false, c.FailureFinal("the planner worker could not produce a plan", err), nil
+	}
+	c.PlannerNote = "The previous planner session ended without a plan: " + analysis.Clip(err.Error(), 400)
+	if !e.backoff(ctx, c.InfraFailures, "planner infrastructure failure") {
+		return plannerPlan{}, false, nil, ctx.Err()
+	}
+	return plannerPlan{}, true, nil, nil
+}
+
+func (c *coordinator) DispatchPlan(ctx context.Context, plan plannerPlan) (map[string]any, error) {
+	e := c.e
+	if plan.syntheticFinal {
+		return plan.Final, nil
+	}
+	if err := c.ValidatePlannerPlan(ctx, plan); err != nil {
+		c.RejectedPlans++
+		c.PlannerNote = err.Error() + ". Return one corrected planner JSON plan now."
+		e.logClass(logging.ClassWarning, "planner plan rejected: %v", err)
+		if c.RejectedPlans >= maxRejectedPlans {
+			return c.CoordinatorStopFinal("the planner repeated a rejected plan: " + analysis.Clip(err.Error(), 500)), nil
+		}
+		return nil, nil
+	}
+	switch plan.Action {
+	case "stop":
+		return c.StopPlanFinal(ctx, plan)
+	case "test":
+		return c.TestPlan(ctx, plan)
+	default:
+		return nil, nil
+	}
+}
+
+func (c *coordinator) StopPlanFinal(ctx context.Context, plan plannerPlan) (map[string]any, error) {
+	e := c.e
+	final := plan.Final
+	if final == nil {
+		final = map[string]any{}
+	}
+	if _, ok := final["summary"]; !ok {
+		final["summary"] = "the planner stopped the loop"
+	}
+	e.lastAnswer = final
+	if e.usedRounds() < e.cfg.Iterations && e.needsMoreWork(ctx) {
+		if c.AcceptStopOnDeepPlateau(ctx) {
+			e.logClass(logging.ClassWarning, "planner stopped after deep plateau; accepting stop")
+			return final, nil
+		}
+		if c.StopResumes >= maxForcedResumes {
+			e.logClass(logging.ClassWarning, "planner stopped again with work remaining; accepting the stop")
+			return final, nil
+		}
+		c.StopResumes++
+		e.logClass(logging.ClassWarning, "planner stopped with work remaining; resuming")
+		c.PlannerNote = "an unmeasured round, an undecided round, or a reducible finding remains against the champion; continue with RoundEvaluate and RoundDecision."
+		c.EditorFailures = 0
+		if !e.backoff(ctx, c.EditorFailures, "the plan stopped while work remains") {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	return final, nil
+}
+
+func (c *coordinator) TestPlan(ctx context.Context, plan plannerPlan) (map[string]any, error) {
+	e := c.e
+	if e.usedRounds() >= e.cfg.Iterations {
+		c.PlannerNote = "the round budget is exhausted; return action=stop with the final JSON"
+		return nil, nil
+	}
+	if reason := c.ProducerMechanismUnavailable(plan.Mechanism); reason != "" {
+		c.RejectedPlans++
+		c.PlannerNote = reason + " Choose an available mechanism; do not ask the editor to use a producer the loop does not have."
+		e.logClass(logging.ClassWarning, "planner chose an unavailable producer mechanism: %s", reason)
+		if c.RejectedPlans >= maxRejectedPlans {
+			return c.CoordinatorStopFinal("the planner chose an unavailable producer mechanism"), nil
+		}
+		return nil, nil
+	}
+	before := e.iteration()
+	if err := c.Edit(ctx, plan); err != nil {
+		return c.TestPlanEditError(ctx, plan, err)
+	}
+	return c.FinishTestPlan(ctx, before)
+}
+
+func (c *coordinator) TestPlanEditError(ctx context.Context, plan plannerPlan, err error) (map[string]any, error) {
+	e := c.e
+	c.LastEditorError = err.Error()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, evolvecore.ErrBuildFailed) && c.BuildRetries < maxBuildRetries {
+		c.BuildRetries++
+		c.EditorFailures = 0
+		c.EditorNote = "The previous edit failed to build. The host restored the live source from the champion. Reapply a change that compiles, or choose a different fix; never resubmit the same change against a broken tree."
+		e.logClass(logging.ClassWarning,
+			"editor build failed (%d/%d); restored source, retrying the same plan",
+			c.BuildRetries, maxBuildRetries)
+		c.PendingPlan = &plan
+		return nil, nil
+	}
+	if isInfrastructureFailure(err) {
+		c.InfraFailures++
+		e.logClass(logging.ClassWarning, "editor infrastructure failure: %v", err)
+		if c.InfraFailures >= maxInfraFailures {
+			return c.EditorFailureFinal(err), nil
+		}
+		if !e.backoff(ctx, c.InfraFailures, "editor infrastructure failure") {
+			return nil, ctx.Err()
+		}
+		// The hypothesis is still valid; retry the same plan after
+		// the host recovers instead of spending a planner session.
+		c.PendingPlan = &plan
+		return nil, nil
+	}
+	c.EditorFailures++
+	e.logClass(logging.ClassWarning, "editor worker: %v", err)
+	if c.EditorFailures >= maxEditorFailures {
+		return c.EditorFailureFinal(err), nil
+	}
+	return nil, nil
+}
+
+func (c *coordinator) FinishTestPlan(ctx context.Context, before int) (map[string]any, error) {
+	e := c.e
+	if e.iteration() == before {
+		c.LastEditorError = "the editor returned without a completed " + evolvecore.ToolRoundEvaluate
+		c.EditorFailures++
+		e.logClass(logging.ClassWarning, "editor worker: %s", c.LastEditorError)
+		if c.EditorFailures >= maxEditorFailures {
+			return c.EditorFailureFinal(fmt.Errorf("%s", c.LastEditorError)), nil
+		}
+		return nil, nil
+	}
+	c.LastEditorError = ""
+	c.EditorFailures = 0
+	c.BuildRetries = 0
+	c.EditorNote = ""
+	c.InfraFailures = 0
+	c.RejectedPlans = 0
+	if err := c.AfterRound(ctx); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (c *coordinator) SyncChampionRequires(ctx context.Context) {
+	e := c.e
+	if e.db == nil {
+		return
+	}
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil || !ok {
+		return
+	}
+	if _, err := e.backfillChampionRequires(ctx, champion); err != nil {
+		e.logClass(logging.ClassWarning, "backfill champion requirements: %v", err)
+	}
+}
+
+func (c *coordinator) Plan(ctx context.Context) (plannerPlan, error) {
+	e := c.e
+	c.SyncChampionRequires(ctx)
+	c.RefreshKnowledge(ctx, "")
+	ws := c.NewWorkerSession(rolePlanner)
+	defer ws.close()
+	prompt := c.PlannerBrief(ctx)
+	for attempt := 0; ; attempt++ {
+		result, err := ws.run(ctx, prompt, c.PlannerResume)
+		c.RecordWorkerResult(ctx, rolePlanner, prompt, result, err)
+		if err != nil {
+			return plannerPlan{}, err
+		}
+		plan, parseErr := parsePlannerPlan(result.text)
+		if parseErr == nil {
+			parseErr = e.validateNarrativeRuleClaims(ctx, plan.narrative())
+		}
+		if parseErr == nil {
+			parseErr = c.ValidatePlannerPlan(ctx, plan)
+		}
+		if parseErr == nil {
+			e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, evolvecore.HeaderOrNone(plan.Mechanism), evolvecore.HeaderOrNone(plan.Technique))
+			return plan, nil
+		}
+		e.logClass(logging.ClassWarning, "planner answer was rejected: %v", parseErr)
+		if attempt >= maxPlanRetries || (e.cfg.Iterations > 0 && e.usedRounds() >= e.cfg.Iterations) {
+			return plannerPlan{Action: "stop", Final: c.PlanFailureFinal(result.text, parseErr), syntheticFinal: true}, nil
+		}
+		if !e.backoff(ctx, attempt, "invalid planner answer") {
+			return plannerPlan{}, ctx.Err()
+		}
+		prompt = "Your previous answer was rejected: " + parseErr.Error() + ". Return exactly one valid planner JSON object now; cite only rules observed in findings telemetry."
+	}
+}
+
+func (c *coordinator) PlanFailureFinal(text string, err error) map[string]any {
+	e := c.e
+	summary := strings.TrimSpace(text)
+	if summary == "" {
+		summary = "the planner did not return a plan"
+	}
+	residual := []string{"the planner did not return the required JSON object: " + analysis.Clip(err.Error(), 1000)}
+	final := map[string]any{
+		"summary":     analysis.Clip(summary, 4000),
+		"edits":       []any{},
+		"residual":    residual,
+		"parse_error": "the planner did not return the required JSON object",
+	}
+	e.lastAnswer = final
+	return final
+}
+
+func (c *coordinator) AcceptStopOnDeepPlateau(ctx context.Context) bool {
+	e := c.e
+	state := e.loadRoundState(ctx)
+	if state.Undecided > 0 {
+		return false
+	}
+	return e.roundPlateauState(ctx).RoundsSincePromotion >= evolvecore.PlateauDeepRounds
+}
+
+func (c *coordinator) ValidatePlannerPlan(ctx context.Context, plan plannerPlan) error {
+	if plan.Action != "test" {
+		return nil
+	}
+	if err := c.ValidateRedundantPlan(ctx, plan); err != nil {
+		return err
+	}
+	return c.ValidatePlateauPlan(ctx, plan)
+}
+
+// validateRedundantPlan rejects plans that re-propose a trait already carried
+// by the champion, already measured neutral/rejected on the current champion
+// commit, or already present verbatim in the live module source.
+func (c *coordinator) ValidateRedundantPlan(ctx context.Context, plan plannerPlan) error {
+	e := c.e
+	if e == nil || e.db == nil {
+		return nil
+	}
+	mech := strings.ToLower(strings.TrimSpace(plan.Mechanism))
+	if mech == "baseline" || mech == "build-flags" {
+		return nil
+	}
+	slug := loopmem.MemoryTraitSlug(plan.Technique)
+	if slug == "" {
+		return nil
+	}
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil || !ok || strings.TrimSpace(champion.CommitSHA) == "" {
+		return nil
+	}
+	for _, carried := range champion.Traits {
+		if loopmem.MemoryTraitSlug(carried) == slug {
+			return fmt.Errorf("technique %q is already carried by champion %s; propose a genuinely new technique", plan.Technique, pathutil.ShortSHA(champion.CommitSHA))
+		}
+	}
+	if tested := e.memory().TestedSingleTraitsOnChampion(ctx, champion); len(tested) > 0 {
+		if rec, exists := tested[slug]; exists &&
+			(rec.Verdict == string(model.CandidateVerdictNeutral) || rec.Verdict == string(model.CandidateVerdictRejected)) {
+			return fmt.Errorf("technique %q was already measured on current champion %s in round %d (%s); do not repeat a no-op or rejected trait on the same champion",
+				plan.Technique, pathutil.ShortSHA(champion.CommitSHA), rec.Round, rec.Verdict)
+		}
+	}
+	if files, present := e.isTechniqueInLiveSource(ctx, slug); present {
+		return fmt.Errorf("technique %q is already present in the live champion source (%s); do not re-propose a trait already bundled in the champion",
+			plan.Technique, evolvecore.HeaderOrNone(files))
+	}
+	return nil
+}
+
+// validatePlateauPlan stops the planner from cycling runtime-only build-flags
+// against a static ML block or repeating the same stalled mechanism during a
+// deep plateau.
+func (c *coordinator) ValidatePlateauPlan(ctx context.Context, plan plannerPlan) error {
+	e := c.e
+	if e == nil || e.db == nil {
+		return nil
+	}
+	plateau := e.roundPlateauState(ctx)
+	if !plateau.HasChampion {
+		return nil
+	}
+	mech := strings.ToLower(strings.TrimSpace(plan.Mechanism))
+	if plateau.StaticMLBlocked && mech == "build-flags" && plateau.OptionRoundsOnChampion >= evolvecore.PlateauStaticOptionLimit {
+		narrative := strings.ToLower(plan.Technique + " " + plan.EditorBrief + " " + plan.Prediction)
+		if !strings.Contains(narrative, "format") && !strings.Contains(narrative, "dll") &&
+			!strings.Contains(narrative, "exe") && !strings.Contains(narrative, "service") {
+			return fmt.Errorf("champion %s is blocked statically by %s (score %.3f) and %d build-options rounds already failed to promote it; runtime-only build-flags (inject, smw, process) cannot clear a static PE block — pivot to a structural source or container-format change, or action=stop",
+				pathutil.ShortSHA(plateau.Champion.CommitSHA), evolvecore.HeaderOrNone(plateau.Champion.ScoreModel), plateau.Champion.Score, plateau.OptionRoundsOnChampion)
+		}
+	}
+	if plateau.RoundsSincePromotion >= evolvecore.PlateauDeepRounds &&
+		plateau.ConsecutiveSameMechanism >= evolvecore.PlateauMechanismRepeatLimit &&
+		mech != "" && mech == plateau.LastMechanism {
+		return fmt.Errorf("plateau guard: mechanism %q failed to promote champion %s in %d consecutive rounds (%d rounds since last promotion); switch to a different mechanism or return action=stop",
+			plan.Mechanism, pathutil.ShortSHA(plateau.Champion.CommitSHA), plateau.ConsecutiveSameMechanism, plateau.RoundsSincePromotion)
+	}
+	return nil
+}
+
+func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
+	e := c.e
+	prevMechanism := e.currentRoundMechanism()
+	c.CurrentPlan = plan
+	e.setRoundMechanism(plan.Mechanism)
+	c.RefreshKnowledge(ctx, plan.Mechanism)
+	e.sessionCycles.Store(0)
+	e.sessionPayloadUpdated.Store(false)
+	defer func() {
+		if e.sessionCycles.Load() == 0 {
+			e.setRoundMechanism(prevMechanism)
+		}
+	}()
+	c.SyncChampionRequires(ctx)
+	prompt := c.EditorBrief(plan)
+	ws := c.NewWorkerSession(roleEditor)
+	defer ws.close()
+	result, err := ws.run(ctx, prompt, c.EditorResume)
+	c.RecordWorkerResult(ctx, roleEditor, prompt, result, err)
+	if err != nil {
+		return err
+	}
+	e.logClass(logging.ClassAnswer, "%s", analysis.Clip(result.text, 6000))
+	if e.sessionCycles.Load() == 0 {
+		return fmt.Errorf("the editor returned without running %s", evolvecore.ToolRoundEvaluate)
+	}
+	return nil
+}
+
+// debugRequest describes one debugger pass. Targets names the round
+// candidates that produced no verified check-in; the final verification pass
+// carries none.
+type debugRequest struct {
+	Trigger string
+	Targets []evolvecore.DebugTarget
+}
+
+func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagnosis, error) {
+	e := c.e
+	if e.guest == nil {
+		return nil, fmt.Errorf("guest SSH is not configured")
+	}
+	e.resetDebuggerEvidence()
+	for _, target := range req.Targets {
+		if strings.TrimSpace(target.Artifact) != "" {
+			e.setDebugTargetArtifact(target.Artifact)
+			break
+		}
+	}
+	beforeHashes := sourcetree.HashWritableRoots(e.roots)
+	backupDir, backupErr := os.MkdirTemp("", "detect-debug-backup-*")
+	var savedRoots []model.SourceRoot
+	if backupErr == nil {
+		defer func() { _ = os.RemoveAll(backupDir) }()
+		if saved, snapErr := e.snapshotWritableRootsForDebug(backupDir); snapErr == nil {
+			savedRoots = saved
+		} else {
+			e.logClass(logging.ClassWarning, "debugger pre-snapshot failed: %v", snapErr)
+		}
+	}
+	adopted := false
+	defer func() {
+		if adopted {
+			return
+		}
+		if e.debuggerSourceEdits.Load() == 0 && sourcetree.WritableRootHashesEqual(beforeHashes, sourcetree.HashWritableRoots(e.roots)) {
+			return
+		}
+		if restoreErr := e.restoreLiveAfterFailedDebug(ctx, backupDir, savedRoots); restoreErr != nil {
+			e.logClass(logging.ClassError, "restore live source after failed debugger pass: %v", restoreErr)
+		} else {
+			e.logClass(logging.ClassWarning, "debugger pass did not verify a fix; restored live source")
+		}
+	}()
+	var exclusion string
+	status, exclusionErr := e.guest.EnsureExclusion(ctx)
+	if exclusionErr != nil {
+		exclusion = "staging preparation failed: " + analysis.Clip(exclusionErr.Error(), 400)
+	} else {
+		exclusion = fmt.Sprintf("%s present (added=%v)", status.Path, status.Added)
+		e.audit("guest_exclusion", e.guestAddr(), fmt.Sprintf("path=%s added=%v", status.Path, status.Added))
+	}
+	e.logClass(logging.ClassLine, "guest debug staging: %s", exclusion)
+	prompt := c.DebuggerBrief(ctx, req) + "\nGuest staging: " + exclusion
+	ws := c.NewWorkerSession(roleDebugger)
+	defer ws.close()
+	for attempt := 0; ; attempt++ {
+		result, err := ws.run(ctx, prompt, c.DebuggerResume)
+		if err != nil {
+			c.RecordWorkerResult(ctx, roleDebugger, prompt, result, err)
+			return nil, err
+		}
+		diag, jsonErr := parseDebugDiagnosis(result.text)
+		validationErr := jsonErr
+		if jsonErr == nil {
+			validationErr = c.ValidateDebugDiagnosis(ctx, req, diag)
+		}
+		c.RecordWorkerResult(ctx, roleDebugger, prompt, result, validationErr)
+		if validationErr == nil {
+			if len(req.Targets) > 0 {
+				c.SanitizeCandidateDiagnosis(ctx, &diag)
+			}
+			if e.debuggerSourceEdits.Load() > 0 {
+				changedRoots := sourcetree.ChangedWritableRoots(beforeHashes, sourcetree.HashWritableRoots(e.roots))
+				if len(changedRoots) > 0 {
+					if fixErr := e.adoptDebugFix(ctx, diag.Cause); fixErr != nil {
+						return nil, fixErr
+					}
+				}
+			}
+			adopted = true
+			c.LastDiagnosis = &diag
+			e.logClass(logging.ClassCycle, "debugger: cause=%s source_fix=%v online=%v",
+				analysis.Clip(diag.Cause, 200), diag.SourceFixRequired, diag.AgentOnlineAfter)
+			return &diag, nil
+		}
+		e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", validationErr)
+		if attempt >= maxDebugRetries || c.DebuggerCannotGatherMoreEvidence(jsonErr, validationErr) {
+			return nil, validationErr
+		}
+		if !e.backoff(ctx, attempt, "invalid debugger answer") {
+			return nil, ctx.Err()
+		}
+		if jsonErr != nil {
+			prompt = "Your previous answer was not the required debugger JSON object: " + jsonErr.Error() + ". Return exactly one JSON object now."
+		} else {
+			prompt = "Your previous diagnosis was rejected: " + validationErr.Error() +
+				". Re-read the observed trace evidence and fix or verify the crash as required, then return exactly one corrected JSON object."
+		}
+	}
+}
+
+// debuggerCannotGatherMoreEvidence reports when retrying the debugger cannot
+// succeed because its tool budget is exhausted and no guest evidence exists.
+func (c *coordinator) DebuggerCannotGatherMoreEvidence(jsonErr, validationErr error) bool {
+	e := c.e
+	if jsonErr != nil || validationErr == nil {
+		return false
+	}
+	budget := e.cfg.DebuggerToolBudget
+	if budget <= 0 || int(e.debuggerToolCalls.Load()) < budget {
+		return false
+	}
+	return len(e.debuggerGuestEvidenceSnapshot()) == 0
+}
+
+// sanitizeCandidateDiagnosis strips any debug-assisted check-in from a
+// candidate debugger pass and forgets the pinned agent UUID if the debugger
+// relaunched a payload under it, preventing a debug-only check-in from
+// contaminating later execution verification.
+func (c *coordinator) SanitizeCandidateDiagnosis(ctx context.Context, diag *debugDiagnosis) {
+	e := c.e
+	uuid := strings.TrimSpace(e.expectedAgentUUID)
+	contaminated := diag.AgentOnlineAfter
+	if !contaminated && e.cfg.Verify != nil && uuid != "" {
+		if status, err := e.cfg.Verify.AgentStatus(ctx, uuid); err == nil && status != nil && status.Online {
+			contaminated = true
+		}
+	}
+	diag.AgentOnlineAfter = false
+	if !contaminated {
+		return
+	}
+	e.markActiveAgentUsed()
+	if uuid != "" {
+		e.logClass(logging.ClassWarning, "candidate debugger checked in pinned agent %s; forgetting contaminated identity", uuid)
+		if err := e.forgetAgent(ctx, uuid); err != nil {
+			e.logClass(logging.ClassWarning, "candidate debugger cleanup: forget %s: %v", uuid, err)
+			e.audit("cleanup_agent_denied", uuid, err.Error())
+		} else {
+			e.audit("cleanup_agent", uuid, "candidate debugger contamination")
+		}
+	}
+}

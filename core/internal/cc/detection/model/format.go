@@ -1,0 +1,157 @@
+package model
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/def"
+)
+
+func ClipUTF8(text string, limit int) string {
+	if limit <= 0 || len(text) <= limit {
+		return text
+	}
+	text = text[:limit]
+	for !utf8.ValidString(text) && len(text) > 0 {
+		text = text[:len(text)-1]
+	}
+	return text
+}
+
+func PlatformForModule(module string) string {
+	module = strings.ToLower(strings.TrimSpace(module))
+	mod, ok := def.GetModule(module)
+	if !ok || mod == nil {
+		return ""
+	}
+	return PlatformForManifest(mod)
+}
+
+func PlatformForManifest(mod *def.ModuleConfig) string {
+	if mod == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(mod.Platform)) {
+	case PlatformLinux:
+		return PlatformLinux
+	case PlatformWindows:
+		return PlatformWindows
+	}
+	return ""
+}
+
+const (
+	ScoreModelFindingsDetection = "findings/detection"
+	ScoreModelFindingsHygiene   = "findings/hygiene"
+	ExecutionVerified           = "verified"
+	ExecutionBlocked            = "blocked"
+	ExecutionStatic             = "static"
+	ExecutionOffline            = "offline"
+	ExecutionUnverified         = "unverified"
+)
+
+func ScoreTier(model string) int {
+	switch strings.TrimSpace(model) {
+	case "":
+		return 0
+	case ScoreModelFindingsHygiene:
+		return 1
+	case ScoreModelFindingsDetection:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func ExecutionRank(execution string) int {
+	switch execution {
+	case ExecutionVerified:
+		return 5
+	case ExecutionBlocked:
+		return 4
+	case ExecutionStatic:
+		return 3
+	case ExecutionOffline:
+		return 2
+	case ExecutionUnverified:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func CanonicalStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func OptionsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if b[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func BaselineComparable(champion ChampionState, baseline Candidate) bool {
+	champCommit := strings.TrimSpace(champion.CommitSHA)
+	baseCommit := strings.TrimSpace(baseline.BaseCommit)
+	if champCommit != "" && baseCommit != "" && champCommit != baseCommit {
+		return false
+	}
+	return !champion.Measured ||
+		(OptionsEqual(champion.BuildOptions, baseline.BuildOptions) &&
+			OptionsEqual(champion.ProducerOptions, baseline.ProducerOptions))
+}
+
+func BoolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func FileDigest(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+const MaxEvolveIterations = 1 << 16
+
+func LogicalAttempt(base, loopID string) int {
+	if loopID == base {
+		return 1
+	}
+	prefix := base + "-r"
+	if !strings.HasPrefix(loopID, prefix) {
+		return 1
+	}
+	value, err := strconv.ParseUint(strings.TrimPrefix(loopID, prefix), 10, 32)
+	if err != nil || value < 1 {
+		return 1
+	}
+	if value > MaxEvolveIterations {
+		return MaxEvolveIterations
+	}
+	return int(value)
+}

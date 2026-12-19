@@ -1,0 +1,235 @@
+package analysis
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+)
+
+const elasticAlertFixture = `{
+  "profile": "elastic",
+  "hostname": "LITTERB-AT109DE",
+  "status": "blocked_by_av",
+  "agent_info": {"agent_version": "0.1.0", "os_version": "Windows 10.0.19045"},
+  "execution": {
+    "exec_status": "virus",
+    "message": "Antivirus blocked spawn: Operation did not complete successfully because the file contains a virus or potentially unwanted software. (os error 225)"
+  },
+  "summary": {"total_alerts": 1, "high_severity_alerts": 1, "blocked_by_av": true},
+  "alerts": [{
+    "detected_at": "2026-12-08T22:20:19.449893Z",
+    "severity": "high",
+    "title": "Malware Prevention Alert",
+    "rule_id": "rule-abc",
+    "rule_uuid": "uuid-abc",
+    "details": {
+      "event_action": "execution",
+      "event_code": "malicious_file",
+      "event_outcome": "success",
+      "reason": "Malware Prevention Alert",
+      "risk_score": 73,
+      "file": {
+        "name": "4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
+        "path": "C:\\Whiskers\\samples\\4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
+        "sha256": "111e726dd0e3da3b6c36e4e899bc128ad58714038a8234ae83310e18ef24ce9d",
+        "size": 12604928,
+        "pe": {"architecture": "x64"}
+      },
+      "process": {
+        "name": "4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
+        "pid": 6792,
+        "command_line": "\"C:\\Whiskers\\samples\\4215ad16ba62329702b416fdad577484_sc-adb706-8.exe\"",
+        "executable": "C:\\Whiskers\\samples\\4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
+        "entity_id": "4Gqd/gb69A61Au4/gonZbg",
+        "integrity_level": "high",
+        "sha256": "111e726dd0e3da3b6c36e4e899bc128ad58714038a8234ae83310e18ef24ce9d"
+      },
+      "parent": {
+        "name": "Whiskers.exe",
+        "pid": 4576,
+        "command_line": "C:\\Whiskers\\Whiskers.exe"
+      },
+      "user": {"name": "litterbox", "domain": "LITTERB-AT109DE"}
+    },
+    "raw": {
+      "file": {
+        "Ext": {
+          "malware_classification": {
+            "identifier": "endpointpe-v4-model",
+            "score": 0.9792921543121338,
+            "threshold": 0.58,
+            "version": "4.0.73000"
+          },
+          "quarantine_message": "Not found"
+        }
+      }
+    }
+  }]
+}`
+
+func TestEDRMalwareVerdict(t *testing.T) {
+	modelName, score, threshold := edrMalwareVerdict([]StageResult{{
+		Kind: model.StageEDR, Tool: "elastic", Status: "completed",
+		Raw: json.RawMessage(elasticAlertFixture),
+	}})
+	if modelName != "endpointpe-v4-model@4.0.73000" {
+		t.Fatalf("model = %q, want endpointpe-v4-model@4.0.73000", modelName)
+	}
+	if score != 0.9792921543121338 || threshold != 0.58 {
+		t.Fatalf("score/threshold = %v/%v", score, threshold)
+	}
+	if modelName, _, _ := edrMalwareVerdict([]StageResult{{Kind: model.StageEDR, Status: "error", Raw: json.RawMessage(elasticAlertFixture)}}); modelName != "" {
+		t.Fatalf("an errored EDR stage produced a verdict: %q", modelName)
+	}
+}
+
+func TestEDRBlockedExecution(t *testing.T) {
+	blocked, reason := edrBlockedExecution([]StageResult{{
+		Kind: model.StageEDR, Tool: "elastic", Status: "completed",
+		Raw: json.RawMessage(elasticAlertFixture),
+	}})
+	if !blocked || !strings.Contains(reason, "Antivirus blocked spawn") {
+		t.Fatalf("blocked=%v reason=%q", blocked, reason)
+	}
+
+	unblocked := json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"ok"},"summary":{"blocked_by_av":false}}`)
+	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: model.StageEDR, Tool: "elastic", Status: "completed", Raw: unblocked}}); blocked {
+		t.Fatal("a completed run was reported as blocked")
+	}
+	crashed := json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"killed_by_edr","exit_code":-1073741819},"summary":{"blocked_by_av":false,"high_severity_alerts":0,"total_alerts":2},"alerts":[{"severity":"medium","title":"Process Termination followed by Deletion","details":{"event_action":"deletion","risk_score":47}}]}`)
+	crashStages := []StageResult{{Kind: model.StageEDR, Tool: "elastic", Status: "completed", Raw: crashed}}
+	if blocked, reason := edrBlockedExecution(crashStages); blocked {
+		t.Fatalf("a killed_by_edr crash without a detection was reported as blocked: %q", reason)
+	}
+	if detected, reason := edrDetection(crashStages); detected {
+		t.Fatalf("a medium cleanup alert was reported as a detection: %q", reason)
+	}
+	var crashBlock elasticBlock
+	if err := json.Unmarshal([]byte(`{"profile":"elastic","execution":{"exec_status":"killed_by_edr","exit_code":-1073741819,"message":"process exited"},"summary":{"blocked_by_av":false}}`), &crashBlock); err != nil {
+		t.Fatal(err)
+	}
+	if finding, ok := elasticExecStatusFinding(crashBlock, "elastic"); ok {
+		t.Fatalf("killed_by_edr produced a finding: %+v", finding)
+	}
+	if blocked, _ := edrBlockedExecution([]StageResult{{Kind: model.StageEDR, Tool: "elastic", Status: "error", Raw: json.RawMessage(elasticAlertFixture)}}); blocked {
+		t.Fatal("an EDR stage error was reported as a block")
+	}
+}
+
+func TestEDRDetectionFromHighAlert(t *testing.T) {
+	raw := json.RawMessage(`{
+  "profile": "elastic",
+  "status": "completed",
+  "execution": {"exec_status": "ok"},
+  "summary": {"total_alerts": 1, "high_severity_alerts": 1, "blocked_by_av": false},
+  "alerts": [{
+    "severity": "high",
+    "title": "Malware Prevention Alert",
+    "details": {"event_code": "malicious_file", "risk_score": 95, "reason": "Malware Prevention Alert"}
+  }]
+}`)
+	stages := []StageResult{{Kind: model.StageEDR, Tool: "elastic", Status: "completed", Raw: raw}}
+	if blocked, _ := edrBlockedExecution(stages); blocked {
+		t.Fatal("an alert-only result was reported as a harness-blocked spawn")
+	}
+	detected, reason := edrDetection(stages)
+	if !detected || !strings.Contains(reason, "Malware Prevention Alert") {
+		t.Fatalf("detected=%v reason=%q", detected, reason)
+	}
+	if detected, _ := edrDetection([]StageResult{{Kind: model.StageEDR, Tool: "elastic", Status: "error", Raw: raw}}); detected {
+		t.Fatal("an errored EDR stage produced a detection")
+	}
+}
+
+func TestElasticAlertsKeepTheirOwnEvidence(t *testing.T) {
+	findings := parseEDRResults("elastic", json.RawMessage(elasticAlertFixture))
+	if len(findings) != 2 {
+		t.Fatalf("findings = %+v, want the alert and the denied spawn", findings)
+	}
+	byRule := map[string]Finding{}
+	for _, finding := range findings {
+		byRule[finding.Rule] = finding
+	}
+	alert, ok := byRule["elastic/malware-prevention-alert"]
+	if !ok {
+		t.Fatalf("missing alert rule in %v", byRule)
+	}
+	if alert.Severity != "high" || alert.SeveritySource != "analyzer" {
+		t.Fatalf("alert severity = %q source = %q", alert.Severity, alert.SeveritySource)
+	}
+	if alert.Indicator != "Malware Prevention Alert" {
+		t.Fatalf("indicator = %q", alert.Indicator)
+	}
+	for _, want := range []string{
+		"risk=73",
+		"sha256=111e726dd0e3da3b6c36e4e899bc128ad58714038a8234ae83310e18ef24ce9d",
+		"pid=6792",
+		"process=4215ad16ba62329702b416fdad577484_sc-adb706-8.exe",
+		"parent=Whiskers.exe",
+		"host=LITTERB-AT109DE",
+		"ml=endpointpe-v4-model score=0.979 threshold=0.580",
+	} {
+		if !strings.Contains(alert.Detail, want) {
+			t.Fatalf("detail %q misses %q", alert.Detail, want)
+		}
+	}
+	spawn, ok := byRule["elastic/execution-virus"]
+	if !ok {
+		t.Fatalf("missing denied-spawn finding in %v", byRule)
+	}
+	if !strings.Contains(spawn.Indicator, "Antivirus blocked spawn") {
+		t.Fatalf("spawn indicator = %q", spawn.Indicator)
+	}
+}
+
+func TestElasticRuleUsesBlockProfile(t *testing.T) {
+	raw := json.RawMessage(`{"profile":"sentinel","alerts":[{"title":"Odd","severity":"low"}]}`)
+	findings := parseEDRResults("elastic", raw)
+	if len(findings) != 1 || findings[0].Rule != "sentinel/odd" {
+		t.Fatalf("findings = %+v", findings)
+	}
+}
+
+func TestElasticDetailIsBounded(t *testing.T) {
+	long := strings.Repeat("A", 2000)
+	raw := json.RawMessage(`{"profile":"elastic","alerts":[{"title":"Long","severity":"high",
+		"details":{"process":{"command_line":"` + long + `"}}}]}`)
+	findings := parseEDRResults("elastic", raw)
+	if len(findings) != 1 {
+		t.Fatalf("findings = %+v", findings)
+	}
+	if len(findings[0].Detail) > 1000 {
+		t.Fatalf("detail length = %d", len(findings[0].Detail))
+	}
+}
+
+func TestDedupeKeepsAnalyzerStageEvidence(t *testing.T) {
+	findings := []Finding{
+		{Stage: model.StageTelemetry, Severity: "high", Rule: "elastic/alert", Indicator: "alert"},
+		{Stage: model.StageEDR, Severity: "high", Rule: "elastic/alert", Indicator: "alert"},
+	}
+	out := dedupeFindings(findings)
+	if len(out) != 1 || out[0].Stage != model.StageEDR {
+		t.Fatalf("dedupe kept %+v", out)
+	}
+}
+
+func TestElasticHugeIntegersStillParse(t *testing.T) {
+	raw := json.RawMessage(`{"profile":"elastic","alerts":[{"title":"Huge Ids","severity":"high",
+		"details":{"process":{"pid":1e300},"parent":{"pid":1e300},
+		"file":{"size":1e300,"path":"C:\\Temp\\x.bin"}}}]}`)
+	findings := parseEDRResults("elastic", raw)
+	if len(findings) != 1 {
+		t.Fatalf("findings = %+v", findings)
+	}
+	for _, want := range []string{
+		"pid=9223372036854775807", "parent_pid=9223372036854775807",
+		"size=9223372036854775807",
+	} {
+		if !strings.Contains(findings[0].Detail, want) {
+			t.Fatalf("detail %q misses %q", findings[0].Detail, want)
+		}
+	}
+}

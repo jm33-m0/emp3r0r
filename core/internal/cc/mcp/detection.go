@@ -1369,7 +1369,7 @@ func (a *Actions) detectionReport(ctx context.Context, raw json.RawMessage) (any
 	if a.Detection == nil || a.Detection.Telemetry == nil {
 		return nil, fmt.Errorf("detection telemetry is not configured")
 	}
-	report, err := a.Detection.Telemetry.LoopReport(ctx, loopID)
+	report, err := detection.LoopReport(ctx, a.Detection.Telemetry, loopID)
 	if err != nil {
 		return nil, err
 	}
