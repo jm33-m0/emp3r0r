@@ -114,6 +114,9 @@ func (e *evolver) buildPayloadTool() tool.CoreTool {
 		Run: func(ctx context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			out, err := e.buildPayload(ctx)
 			if err != nil {
+				if ctx.Err() == nil && e.abortEditorBuild(ctx, err) {
+					return tool.Errorf(fmt.Sprintf("%v; the host restored the live source from the champion and ended this editor session", err)), nil
+				}
 				return tool.Errorf(err.Error()), nil
 			}
 			data, _ := json.Marshal(out)

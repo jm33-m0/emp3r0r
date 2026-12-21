@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -50,5 +51,38 @@ func TestRoundEvaluatePreflightBuildFailureDoesNotAllocateRound(t *testing.T) {
 	}
 	if e.sessionCycles.Load() != 0 {
 		t.Fatalf("preflight failure consumed sessionCycles: %d", e.sessionCycles.Load())
+	}
+}
+
+func TestPreflightBuildFailureAbortsActiveEditorSession(t *testing.T) {
+	db := openTestTelemetry(t)
+	defer db.Close()
+	moduleDir := t.TempDir()
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-preflight-abort", Module: "loader_windows", ModuleDir: moduleDir,
+			Shellcode: filepath.Join(t.TempDir(), "agent.bin"),
+			StoreRoot: t.TempDir(), Stages: []string{"edr"},
+			Build: func(string, map[string]string) (string, error) {
+				return "error: invalid PE resource directory", errors.New("build failed")
+			},
+		},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	state := e.beginWorkerAttempt(roleEditor, cancel)
+	res, err := e.executeRoundEvaluate(ctx, roundEvaluateArgs{Note: "resource move", Prediction: "score drops"})
+	if err != nil {
+		t.Fatalf("executeRoundEvaluate error: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "ended this editor session") {
+		t.Fatalf("preflight result = error:%v %s", res.IsError, res.Flatten())
+	}
+	if ctx.Err() == nil {
+		t.Fatal("preflight build failure did not cancel the active editor session")
+	}
+	if abortErr := e.endWorkerAttempt(state); !errors.Is(abortErr, errBuildFailed) {
+		t.Fatalf("worker abort error = %v, want ErrBuildFailed", abortErr)
 	}
 }

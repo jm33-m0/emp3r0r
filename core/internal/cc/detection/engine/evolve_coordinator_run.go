@@ -558,10 +558,14 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 	result, err := ws.run(ctx, prompt, c.EditorResume)
 	c.RecordWorkerResult(ctx, roleEditor, prompt, result, err)
 	if err != nil {
+		if e.sessionCycles.Load() == 0 {
+			e.restoreEditorSource(ctx)
+		}
 		return err
 	}
 	e.logClass(logging.ClassAnswer, "%s", analysis.Clip(result.text, 6000))
 	if e.sessionCycles.Load() == 0 {
+		e.restoreEditorSource(ctx)
 		return fmt.Errorf("the editor returned without running %s", evolvecore.ToolRoundEvaluate)
 	}
 	return nil

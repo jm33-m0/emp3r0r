@@ -50,6 +50,15 @@ var (
 	errSessionRestarts = errors.New("model session did not complete")
 )
 
+// workerAbortState lets a fatal tool failure cancel the active worker session
+// and hand a definite error back to the coordinator.
+type workerAbortState struct {
+	role    evolveRole
+	cancel  context.CancelFunc
+	err     error
+	aborted bool
+}
+
 // workerResult is the terminal state of one model turn.
 type workerResult struct {
 	text   string
@@ -112,6 +121,62 @@ func (ws *workerSession) close() {
 	_ = ws.sess.Close()
 }
 
+func (e *evolver) beginWorkerAttempt(role evolveRole, cancel context.CancelFunc) *workerAbortState {
+	state := &workerAbortState{role: role, cancel: cancel}
+	e.workerMu.Lock()
+	e.workerState = state
+	e.workerMu.Unlock()
+	return state
+}
+
+func (e *evolver) endWorkerAttempt(state *workerAbortState) error {
+	e.workerMu.Lock()
+	if e.workerState == state {
+		e.workerState = nil
+	}
+	err := state.err
+	aborted := state.aborted
+	e.workerMu.Unlock()
+	if aborted {
+		return err
+	}
+	return nil
+}
+
+func (e *evolver) restoreEditorSource(ctx context.Context) {
+	if e == nil || e.db == nil || e.git == nil || e.roots == nil {
+		return
+	}
+	restoreCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer stop()
+	if err := e.restoreLiveChampion(restoreCtx); err != nil {
+		e.logClass(logging.ClassWarning, "restore live source after editor failure: %v", err)
+	}
+}
+
+// abortEditorBuild reverts the live source and stops the active editor session.
+// Build failures are not a loop to grind through in one session with an
+// exhausted read budget; the coordinator starts a fresh attempt from champion.
+func (e *evolver) abortEditorBuild(ctx context.Context, cause error) bool {
+	e.workerMu.Lock()
+	state := e.workerState
+	if state == nil || state.role != roleEditor || state.aborted {
+		e.workerMu.Unlock()
+		return false
+	}
+	state.aborted = true
+	if errors.Is(cause, evolvecore.ErrBuildFailed) {
+		state.err = cause
+	} else {
+		state.err = fmt.Errorf("%w: %v", evolvecore.ErrBuildFailed, cause)
+	}
+	cancel := state.cancel
+	e.workerMu.Unlock()
+	e.restoreEditorSource(ctx)
+	cancel()
+	return true
+}
+
 // run executes one prompt and retries the same session when it is cut by a
 // deadline, provider error, or empty turn. Deadline and empty retries continue
 // the conversation; they never create a fresh session.
@@ -132,6 +197,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 	for {
 		e.sessions.Add(1)
 		sessionCtx, cancel := context.WithCancel(ctx)
+		attemptState := e.beginWorkerAttempt(ws.role, cancel)
 		var sessionExpired, idleExpired atomic.Bool
 		e.deadlineHit.Store(false)
 		e.operatorInterrupt.Store(false)
@@ -149,6 +215,10 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		close(promptDone)
 		<-operatorWatchDone
 		cancel()
+		abortErr := e.endWorkerAttempt(attemptState)
+		if abortErr != nil {
+			return result, abortErr
+		}
 		var operatorPrompt string
 		if operatorPrompts != nil {
 			select {

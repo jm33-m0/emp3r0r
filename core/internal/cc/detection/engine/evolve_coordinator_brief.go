@@ -317,7 +317,7 @@ func (c *coordinator) EditorBrief(plan plannerPlan) string {
 	c.EditorBriefGuidance(w, plan)
 	c.EditorBriefDossier(w)
 	w.printf("\nHost limits: %s read-only per plan; %d editor turns; %s decision window. The read budget is a total for the plan and is preserved across provider retries; edits and builds do not reset it. The host blocks a read only with an explicit read-budget error; do not assume the budget is exhausted and never edit from memory to save reads. Mutation, build, and cycle tools remain available.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
-	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error does not consume the round; fix the source and call %s again. End with the required JSON object.", evolvecore.ToolRoundEvaluate, evolvecore.ToolRoundEvaluate)
+	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error reverts the live source to the champion and ends this editor session without consuming the round. End with the required JSON object.", evolvecore.ToolRoundEvaluate)
 	return w.string()
 }
 

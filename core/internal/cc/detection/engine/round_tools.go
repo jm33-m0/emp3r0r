@@ -116,7 +116,7 @@ func (e *evolver) roundEvaluateTool() tool.CoreTool {
 		Name: evolvecore.ToolRoundEvaluate,
 		Description: "Measure one round of detection candidates. Edit the live module source once, then declare each " +
 			"technique as a trait with the exact files it owns. Every changed file must belong to exactly one trait. " +
-			"The host first preflights the edited live source build; a build failure returns an error without consuming the round so you can fix the source and call RoundEvaluate again. " +
+			"The host first preflights the edited live source build; a build failure reverts the live source to the champion and ends this editor session without consuming the round, so the coordinator starts a fresh attempt. " +
 			"Once the preflight passes, the host commits each trait separately, composes the single traits and their pairs, builds and detonates " +
 			"each candidate, and returns the score table. For a build-option-only round, set BuildOptions and call " +
 			"RoundEvaluate with no traits and no candidates; the host measures one build-options candidate against the champion. " +
@@ -235,12 +235,16 @@ func (e *evolver) hasExternalCrashFixChange() bool {
 }
 
 func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, error) {
-	// Preflight the edited live source before allocating a round. A compile or
-	// link error is an editor mistake to repair, not a detection result; the
-	// round stays unallocated so the editor can fix the source and retry.
+	// Preflight the edited live source before allocating a round. A build
+	// failure reverts the live source and ends the editor session so a fresh
+	// attempt starts from the champion instead of grinding on a broken tree.
 	if _, err := e.buildPayload(ctx); err != nil {
-		return toolFailure(fmt.Errorf("%w: preflight build failed before the round was allocated; fix the source and call %s again (this call did not consume the round): %v",
-			evolvecore.ErrBuildFailed, evolvecore.ToolRoundEvaluate, err)), nil
+		buildErr := fmt.Errorf("%w: preflight build failed before the round was allocated; fix the source and call %s again (this call did not consume the round): %v",
+			evolvecore.ErrBuildFailed, evolvecore.ToolRoundEvaluate, err)
+		if ctx.Err() == nil && e.abortEditorBuild(ctx, buildErr) {
+			buildErr = fmt.Errorf("%w; the host restored the live source from the champion and ended this editor session", buildErr)
+		}
+		return toolFailure(buildErr), nil
 	}
 	round, err := e.db.NextRound(ctx, e.roundLoopID())
 	if err != nil {

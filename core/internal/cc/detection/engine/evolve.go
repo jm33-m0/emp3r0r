@@ -375,6 +375,10 @@ type evolver struct {
 	// workerBudgets preserves a worker role's call counters across provider
 	// and infrastructure retries of the same logical step.
 	workerBudgets sync.Map
+	// workerMu guards the active worker session cancellation state so a fatal
+	// editor build failure can revert the live source and end the session.
+	workerMu    sync.Mutex
+	workerState *workerAbortState
 }
 
 func (e *evolver) dynamicEnabled() bool {
