@@ -215,9 +215,29 @@ int pico_container_looks_like(const uint8_t *blob, size_t size) {
   }
 }
 
-int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
-                         size_t code_cap, uint8_t *data, size_t data_cap,
-                         const pico_import_ops *ops) {
+int pico_container_has_imports(const uint8_t *blob, size_t size) {
+  pico_header h;
+  if (!pico_container_parse(blob, size, &h))
+    return 0;
+  size_t off = PICO_HEADER_SIZE;
+  while (off < (size_t)h.rsrc_offset) {
+    const uint8_t *d = blob + off;
+    uint8_t type = d[0];
+    uint16_t len = rd16le(d + 2);
+    if (type == PICO_INST_LL || type == PICO_INST_GPA ||
+        type == PICO_INST_PATCH_FUNC)
+      return 1;
+    if (type == PICO_INST_COMPLETE)
+      break;
+    off += len;
+  }
+  return 0;
+}
+
+int pico_container_apply_at(const uint8_t *blob, size_t size, uint8_t *code,
+                            size_t code_cap, uint8_t *data, size_t data_cap,
+                            uintptr_t code_base, uintptr_t data_base,
+                            const pico_import_ops *ops) {
   pico_header h;
   if (!pico_container_parse(blob, size, &h))
     return -1;
@@ -226,7 +246,7 @@ int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
     return -1;
 
   int32_t diff = 0;
-  if (!delta_ok((uintptr_t)code, (uintptr_t)data, &diff))
+  if (!delta_ok(code_base, data_base, &diff))
     return -1;
 
   uintptr_t module = 0;
@@ -250,9 +270,9 @@ int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
               : code;
       uintptr_t base;
       if (option == PICO_PATCH_TEXT_TEXT || option == PICO_PATCH_BASE_TEXT)
-        base = (uintptr_t)code;
+        base = code_base;
       else
-        base = (uintptr_t)data;
+        base = data_base;
       uintptr_t value;
       memcpy(&value, dst + offset, sizeof(value));
       value += base;
@@ -321,4 +341,11 @@ int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
     off += len;
   }
   return -1;
+}
+
+int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
+                         size_t code_cap, uint8_t *data, size_t data_cap,
+                         const pico_import_ops *ops) {
+  return pico_container_apply_at(blob, size, code, code_cap, data, data_cap,
+                                 (uintptr_t)code, (uintptr_t)data, ops);
 }

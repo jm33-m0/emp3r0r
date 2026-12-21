@@ -81,7 +81,7 @@ func memorySearchFilteredSQL(rule, mechanism, query, scoreModel string, limit in
 	}
 	args = append(args, limit)
 	return `
-			SELECT t.id, t.mechanism, t.name, t.score_model, t.module, t.files, t.note,
+			SELECT t.id, t.mechanism, t.name, t.score_model, t.module, t.files, t.commit_sha, t.note,
 			       t.samples, t.wins, t.losses, t.neutral, t.avg_score, t.best_score,
 			       t.last_loop, t.last_iteration, t.last_execution,
 			       t.last_ml_score, t.best_ml_score, l.direction, l.count
@@ -115,7 +115,7 @@ func memorySearchAllSQLQuery(mechanism, scoreModel string, limit int) (string, [
 	}
 	args = append(args, limit)
 	return `
-			SELECT id, mechanism, name, score_model, module, files, note,
+			SELECT id, mechanism, name, score_model, module, files, commit_sha, note,
 			       samples, wins, losses, neutral, avg_score, best_score,
 			       last_loop, last_iteration, last_execution,
 			       last_ml_score, best_ml_score, '', 0
@@ -137,7 +137,7 @@ func scanMemorySearchRows(rows *sql.Rows) ([]evolvecore.MemoryTechnique, error) 
 	var out []evolvecore.MemoryTechnique
 	for rows.Next() {
 		var item evolvecore.MemoryTechnique
-		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.ScoreModel, &item.Module, &item.Files, &item.Note,
+		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Name, &item.ScoreModel, &item.Module, &item.Files, &item.CommitSHA, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
@@ -159,6 +159,7 @@ func sanitizeMemoryTechnique(item *evolvecore.MemoryTechnique) {
 	item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
 	item.Module = sanitizeMemoryText(item.Module, 200)
 	item.Files = sanitizeMemoryText(item.Files, 500)
+	item.CommitSHA = sanitizeMemoryCommit(item.CommitSHA)
 	item.Note = sanitizeMemoryText(item.Note, 4000)
 	item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 	item.Direction = sanitizeMemoryText(item.Direction, 20)
@@ -180,6 +181,9 @@ func (e *Store) MemoryTraitMeasurements(ctx context.Context, loopID string) map[
 			continue
 		}
 		for _, candidate := range result.Candidates {
+			if !memoryCandidateMeasured(candidate) {
+				continue
+			}
 			for _, name := range candidate.Candidate.TraitNames {
 				if _, dup := measured[name]; dup {
 					continue
@@ -199,7 +203,7 @@ func (e *Store) MemoryTraitMeasurements(ctx context.Context, loopID string) map[
 func memoryTraitOutcome(trait model.Trait, measured map[string]memoryTraitMeasurement) traitOutcome {
 	item := traitOutcome{
 		Name: trait.Name, Status: trait.Status, Round: trait.Round,
-		Files: trait.Files, Note: trait.Note,
+		Files: trait.Files, CommitSHA: sanitizeMemoryCommit(trait.CommitSHA), Note: trait.Note,
 	}
 	value, ok := measured[trait.Name]
 	if !ok {
@@ -218,6 +222,11 @@ func memoryTraitOutcome(trait model.Trait, measured map[string]memoryTraitMeasur
 // and dropped line groups.
 func memoryTraitOutcomeLines(outcomes []traitOutcome) (good, bad, neutral []string) {
 	for _, item := range outcomes {
+		if item.Verdict == "" && item.Status != model.TraitStatusAccepted {
+			// An invalid build or unmeasured candidate is not a detection
+			// result; do not label it a known-bad or neutral measurement.
+			continue
+		}
 		line := memoryTraitOutcomeLine(item)
 		switch {
 		case item.Verdict == string(model.CandidateVerdictAccepted), item.Status == model.TraitStatusAccepted:
@@ -238,6 +247,9 @@ func memoryTraitOutcomeLine(item traitOutcome) string {
 	line := fmt.Sprintf("`%s` (round %d", item.Name, item.Round)
 	if item.Scans > 0 && item.Score > 0 {
 		line += fmt.Sprintf(", %s %.3f", evolvecore.HeaderOrNone(item.Verdict), item.Score)
+	}
+	if commit := memoryShortCommit(item.CommitSHA); commit != "" {
+		line += ", commit " + commit
 	}
 	line += ")"
 	if note := analysis.Clip(sanitize.SanitizeOneLine(item.Note), 160); note != "" && item.Status != model.TraitStatusAccepted {
@@ -266,6 +278,9 @@ func memoryCombinationOutcomeLine(item combinationOutcome) string {
 	line := fmt.Sprintf("`%s` (round %d", strings.Join(item.Traits, " + "), item.Round)
 	if item.Scans > 0 && item.Score > 0 {
 		line += fmt.Sprintf(", %s %.3f", evolvecore.HeaderOrNone(item.Verdict), item.Score)
+	}
+	if commits := memoryCommitsBrief(item.Commits); commits != "" {
+		line += ", commits " + commits
 	}
 	return line + ")"
 }
@@ -310,6 +325,9 @@ func memoryTechniqueBriefLine(rule string, technique evolvecore.MemoryTechnique,
 	}
 	if outcome := MemoryOutcome(technique); outcome != "" {
 		line += "; " + outcome
+	}
+	if commit := memoryShortCommit(technique.CommitSHA); commit != "" {
+		line += "; commit " + commit
 	}
 	line += "; " + model.ClipUTF8(technique.Note, noteLimit)
 	if reason := memoryExampleEditReason(technique); reason != "" {
@@ -416,6 +434,9 @@ func memoryCombinationBriefLine(combo MemoryCombination) string {
 		if combo.LastExecution == evolvecore.ExecutionBlocked {
 			line += " (did not bypass)"
 		}
+	}
+	if commits := memoryCommitsBrief(combo.Commits); commits != "" {
+		line += "; commits " + commits
 	}
 	if note := model.ClipUTF8(combo.Note, 200); note != "" {
 		line += "; " + note

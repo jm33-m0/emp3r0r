@@ -391,20 +391,22 @@ func TestKeepNamesCarriedTraits(t *testing.T) {
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base,
-		Traits: []string{"kept"},
-		Carry:  []string{"carried"},
+		Traits:   []string{"kept"},
+		Carry:    []string{"carried"},
+		Requires: []string{"required"},
 	}
 	if err := db.SetChampion(ctx, champion); err != nil {
 		t.Fatal(err)
 	}
 	state, err := engine.ApplyDecision(ctx, RoundResult{Round: 1, Champion: champion}, RoundDecision{
-		Champion: 0, Keep: []string{"kept", "carried"}, Rationale: "keep the champion",
+		Champion: 0, Keep: []string{"kept", "carried", "required"}, Rationale: "keep the champion",
 	})
 	if err != nil {
 		t.Fatalf("keep of carried traits failed: %v", err)
 	}
-	if !slices.Contains(state.Carry, "carried") || !slices.Contains(state.Traits, "kept") {
-		t.Fatalf("state = %+v, want the retained traits and the carry preserved", state)
+	if !slices.Contains(state.Carry, "carried") || !slices.Contains(state.Traits, "kept") ||
+		!slices.Contains(state.Requires, "required") {
+		t.Fatalf("state = %+v, want the retained traits, carry, and requirement preserved", state)
 	}
 }
 
@@ -788,7 +790,7 @@ func TestRoundsReportIncludesFindings(t *testing.T) {
 	}
 }
 
-func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
+func TestRoundReplicateKeepsBlockedOverOfflineAndRoutesDebugger(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-blocked-then-offline"
 	replicate := 0
@@ -825,8 +827,21 @@ func TestRoundReplicateKeepsBlockedOverOfflineAndSkipsDebugger(t *testing.T) {
 		t.Fatalf("evidence = (trace=%d sha=%q pk=%q), want replicate 0 (214, sha-blocked, pk-blocked)",
 			cand.TracePK, cand.ArtifactSHA, cand.PayloadKey)
 	}
-	if targets := offlineDebugTargets(roundResult); len(targets) != 0 {
-		t.Fatalf("offlineDebugTargets = %+v, want none for blocked candidate", targets)
+	targets := offlineDebugTargets(roundResult)
+	if len(targets) != 1 {
+		t.Fatalf("offlineDebugTargets = %+v, want the offline replicate behind the blocked one", targets)
+	}
+	want := targets[0]
+	if want.CandidateID != cand.Candidate.ID || want.Execution != executionOffline ||
+		want.TracePK != 215 || want.ArtifactSHA != "sha-offline" || want.PayloadKey != "pk-offline" {
+		t.Fatalf("offline target = %+v, want candidate %d replicate 1 (215, sha-offline, pk-offline)",
+			want, cand.Candidate.ID)
+	}
+	if !strings.HasSuffix(want.Artifact, "-rep1.bin") && !strings.HasSuffix(want.Artifact, ".rep1.bin") {
+		t.Fatalf("offline target artifact = %q, want preserved replicate 1 artifact", want.Artifact)
+	}
+	if body, err := os.ReadFile(want.Artifact); err != nil || string(body) != "alpha" {
+		t.Fatalf("preserved offline artifact = %q err=%v, want candidate bytes", body, err)
 	}
 }
 
@@ -1013,6 +1028,59 @@ func TestFailedDriftedBaselineKeepsRetainedChampionReference(t *testing.T) {
 	}
 }
 
+func TestEditorSnapshotRestoresForeignRootEdits(t *testing.T) {
+	payloadDir, foreignDir := t.TempDir(), t.TempDir()
+	header := filepath.Join(foreignDir, "src", "pe_identity.h")
+	if err := os.MkdirAll(filepath.Dir(header), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(header, []byte("#define BASE 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := newSourceRoots("loader_windows",
+		sourceRoot{Name: "loader_windows", Dir: payloadDir, Writable: true},
+		sourceRoot{Name: "c_agent", Dir: foreignDir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		roots: roots,
+		cfg: EvolveConfig{
+			Module: "loader_windows", ModuleDir: payloadDir,
+			StoreRoot: t.TempDir(), LoopID: "loop-foreign-snapshot",
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	payload, err := roots.Pick("loader_windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := e.snapshotForeignRoots(payload)
+	if err := os.WriteFile(header, []byte("#define LEAKED 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inner := e.snapshotForeignRoots(payload)
+	if err := os.WriteFile(header, []byte("#define LEAKED 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.restoreForeignRoots(inner)
+	got, err := os.ReadFile(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "#define LEAKED 1\n" {
+		t.Fatalf("foreign header after inner restore = %q, want inner snapshot", got)
+	}
+	e.restoreForeignRoots(outer)
+	got, err = os.ReadFile(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "#define BASE 1\n" {
+		t.Fatalf("foreign header after outer restore = %q, want original source", got)
+	}
+}
+
 func TestSnapshotRoundStateRestoresChampionOptionsNotEditorDrift(t *testing.T) {
 	e := &evolver{activeProducer: "crystal_pack"}
 	champion := ChampionState{
@@ -1135,9 +1203,9 @@ func TestFailedDriftedBaselineUnscoredCandidates(t *testing.T) {
 		want CandidateVerdict
 	}{
 		{
-			name: "offline unscored rejected",
+			name: "offline unscored inconclusive",
 			eval: CandidateEvaluation{Execution: executionOffline},
-			want: CandidateVerdictRejected,
+			want: CandidateVerdictNeutral,
 		},
 		{
 			name: "fresh high detection unscored rejected",
@@ -1565,6 +1633,9 @@ func TestTraitOutcomeBriefNamesKnownGoodAndKnownBad(t *testing.T) {
 	if !strings.Contains(brief, "0.700") || !strings.Contains(brief, "0.990") {
 		t.Fatalf("brief = %q, want both measured scores", brief)
 	}
+	if !strings.Contains(brief, "commit ") {
+		t.Fatalf("brief = %q, want trait commit references", brief)
+	}
 	for name, want := range map[string]struct {
 		wins, losses int
 		score        float64
@@ -1588,6 +1659,9 @@ func TestTraitOutcomeBriefNamesKnownGoodAndKnownBad(t *testing.T) {
 		}
 		if found.LastMLScore != want.score {
 			t.Fatalf("%s memory score = %v, want %v", name, found.LastMLScore, want.score)
+		}
+		if found.CommitSHA == "" {
+			t.Fatalf("%s memory has no commit_sha: %+v", name, found)
 		}
 	}
 }
@@ -1996,10 +2070,14 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 	if combo.Wins != 1 || combo.Losses != 0 {
 		t.Fatalf("combination = %d wins/%d losses, want 1/0", combo.Wins, combo.Losses)
 	}
+	if len(combo.Commits) != 2 || combo.Commits["alpha"] == "" || combo.Commits["beta"] == "" {
+		t.Fatalf("combination commits = %v, want both trait commits", combo.Commits)
+	}
 	brief := e.traitOutcomeBrief()
 	if !strings.Contains(brief, "Known good combinations") ||
-		!strings.Contains(brief, "`alpha + beta`") || !strings.Contains(brief, "0.600") {
-		t.Fatalf("brief = %q, want the winning combination with its score", brief)
+		!strings.Contains(brief, "`alpha + beta`") || !strings.Contains(brief, "0.600") ||
+		!strings.Contains(brief, "commits ") {
+		t.Fatalf("brief = %q, want the winning combination with its score and commits", brief)
 	}
 }
 
@@ -2617,7 +2695,7 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	}
 }
 
-func TestRoundRejectsAStaticScoreFromAnUnexecutedCandidate(t *testing.T) {
+func TestRoundMarksUnexecutedScoredCandidateInconclusive(t *testing.T) {
 	ctx := context.Background()
 	rec, root := newTraitTestRecorder(t)
 	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
@@ -2660,9 +2738,55 @@ func TestRoundRejectsAStaticScoreFromAnUnexecutedCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, candidate := range result.Candidates {
-		if candidate.Candidate.Name == "alpha" && candidate.Verdict != CandidateVerdictRejected {
-			t.Fatalf("alpha verdict = %q, want rejected: it never executed", candidate.Verdict)
+		if candidate.Candidate.Name == "alpha" && candidate.Verdict != CandidateVerdictNeutral {
+			t.Fatalf("alpha verdict = %q, want neutral: it never executed and has no champion reference", candidate.Verdict)
 		}
+	}
+}
+
+func TestOfflineVerdictKeepsBetterEDRResultForDebugger(t *testing.T) {
+	ctx := context.Background()
+	loopID := "loop-offline-compare"
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.9, Execution: executionBlocked,
+			}, nil
+		})
+	defer db.Close()
+	base := roundTestTraitBase(t, db, loopID)
+	engine.Detonate = func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+		switch candidate.Name {
+		case "alpha":
+			return CandidateEvaluation{
+				Model: scoreModelFindingsHygiene, Score: 4.0, Execution: executionOffline,
+			}, nil
+		default:
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.95, Execution: executionOffline, DetectionHigh: true,
+			}, nil
+		}
+	}
+	champion := ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}},
+		{Name: "beta", Traits: []string{"alpha"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := findTestCandidate(t, result, "alpha").Verdict; got != CandidateVerdictNeutral {
+		t.Fatalf("alpha verdict = %q, want neutral for clean offline result", got)
+	}
+	if got := findTestCandidate(t, result, "beta").Verdict; got != CandidateVerdictRejected {
+		t.Fatalf("beta verdict = %q, want rejected for worse offline result", got)
+	}
+	targets := offlineDebugTargets(result)
+	if len(targets) != 1 || targets[0].Name != "alpha" {
+		t.Fatalf("offlineDebugTargets = %+v, want only the better offline candidate alpha", targets)
 	}
 }
 
@@ -3028,6 +3152,10 @@ func TestExecutionRequiresKeepsStaticGateTrait(t *testing.T) {
 		{
 			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"unscored-crash"}},
 			Execution: executionOffline,
+		},
+		{
+			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"hygiene-only-gate"}},
+			Execution: executionOffline, Summary: replicateSummary{N: 1}, ScoreModel: scoreModelFindingsHygiene,
 		},
 		{
 			Candidate: Candidate{State: CandidateStateEvaluated, TraitNames: []string{"blocked-trait"}},

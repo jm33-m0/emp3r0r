@@ -19,6 +19,7 @@ type RoundFeedback struct {
 	Payload   Payload
 	RunID     string
 	Score     float64
+	Threshold float64
 	Level     string
 	Execution string
 	MLModel   string
@@ -151,22 +152,37 @@ func (t *TelemetryDB) payloadForCommitPrefix(ctx context.Context, loopID, prefix
 		baseArgs = append(baseArgs, loopID)
 	}
 
-	// Champion commit -> champion candidate_id.
+	// Champion commit -> champion candidate_id. A traitless baseline champion
+	// records candidate_id 0, so resolve its "champion" baseline candidate
+	// instead of letting the base_commit fallback pick the newest candidate
+	// that happens to share the base commit.
 	var candID int64
 	args := append([]any{like}, baseArgs...)
 	if err := t.db.QueryRowContext(ctx,
 		`SELECT candidate_id FROM loop_champion WHERE lower(commit_sha) LIKE ?`+loopFilter+` ORDER BY updated_at DESC LIMIT 1`,
-		args...).Scan(&candID); err == nil && candID > 0 {
-		if p, ok := t.payloadForCandidateID(ctx, loopID, candID); ok {
+		args...).Scan(&candID); err == nil {
+		if candID > 0 {
+			if p, ok := t.payloadForCandidateID(ctx, loopID, candID); ok {
+				return p, true
+			}
+		}
+		if p, ok := t.payloadForBaselineCandidate(ctx, loopID, prefix); ok {
 			return p, true
 		}
 	}
 
-	// Round champion_after -> champion_candidate.
+	// Round champion_after -> champion_candidate (or the baseline candidate
+	// when the round retained a traitless baseline with candidate id 0).
+	var roundCandID int64
 	if err := t.db.QueryRowContext(ctx,
-		`SELECT champion_candidate FROM loop_rounds WHERE lower(champion_after) LIKE ? AND champion_candidate > 0`+loopFilter+` ORDER BY round DESC LIMIT 1`,
-		args...).Scan(&candID); err == nil && candID > 0 {
-		if p, ok := t.payloadForCandidateID(ctx, loopID, candID); ok {
+		`SELECT champion_candidate FROM loop_rounds WHERE lower(champion_after) LIKE ?`+loopFilter+` ORDER BY round DESC LIMIT 1`,
+		args...).Scan(&roundCandID); err == nil {
+		if roundCandID > 0 {
+			if p, ok := t.payloadForCandidateID(ctx, loopID, roundCandID); ok {
+				return p, true
+			}
+		}
+		if p, ok := t.payloadForBaselineCandidate(ctx, loopID, prefix); ok {
 			return p, true
 		}
 	}
@@ -193,6 +209,25 @@ func (t *TelemetryDB) payloadForCommitPrefix(ctx context.Context, loopID, prefix
 		}
 	}
 	return Payload{}, false
+}
+
+// payloadForBaselineCandidate resolves a baseline commit prefix to the
+// traitless "champion" candidate built from that commit. Resolving the shared
+// base_commit directly would pick whichever later candidate was added last.
+func (t *TelemetryDB) payloadForBaselineCandidate(ctx context.Context, loopID, prefix string) (Payload, bool) {
+	query := `SELECT id FROM loop_candidates WHERE lower(name) = lower(?) AND lower(base_commit) LIKE ?`
+	args := []any{model.BaselineCandidateName, prefix + "%"}
+	if strings.TrimSpace(loopID) != "" {
+		query += ` AND loop_id = ?`
+		args = append(args, loopID)
+	}
+	query += ` ORDER BY id DESC LIMIT 1`
+	var candID int64
+	if err := t.db.QueryRowContext(ctx, query, args...).Scan(&candID); err != nil || candID <= 0 {
+		return Payload{}, false
+	}
+	p, ok := t.payloadForCandidateID(ctx, loopID, candID)
+	return p, ok
 }
 
 func (t *TelemetryDB) payloadForCandidateName(ctx context.Context, loopID, name string) (Payload, bool) {
@@ -355,14 +390,16 @@ func (t *TelemetryDB) RoundFeedbackSummary(ctx context.Context, loopID, runID, p
 		var (
 			mlModel   string
 			mlScore   float64
+			mlThresh  float64
 			execution string
 			detHigh   int
 		)
 		if err := t.db.QueryRowContext(ctx, `
-			SELECT COALESCE(ml_model, ''), ml_score, COALESCE(execution, ''), detection_high
+			SELECT COALESCE(ml_model, ''), ml_score, COALESCE(ml_threshold, 0), COALESCE(execution, ''), detection_high
 			FROM loop_evaluations WHERE trace_pk = ? ORDER BY id DESC LIMIT 1`, tracePK).Scan(
-			&mlModel, &mlScore, &execution, &detHigh); err == nil {
+			&mlModel, &mlScore, &mlThresh, &execution, &detHigh); err == nil {
 			fb.MLModel = mlModel
+			fb.Threshold = mlThresh
 			if mlScore > 0 {
 				fb.Score = mlScore
 			}

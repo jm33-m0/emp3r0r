@@ -143,6 +143,17 @@ type RoundRecord struct {
 	Band              float64 `json:"band,omitempty"`
 }
 
+type CandidateReplicate struct {
+	Execution     string
+	Artifact      string
+	ArtifactSHA   string
+	TracePK       int64
+	PayloadKey    string
+	Model         string
+	Score         float64
+	DetectionHigh bool
+}
+
 type CandidateResult struct {
 	Candidate        Candidate
 	Summary          ReplicateSummary
@@ -159,6 +170,7 @@ type CandidateResult struct {
 	ArtifactSHA      string
 	TracePK          int64
 	PayloadKey       string
+	Replicates       []CandidateReplicate
 }
 
 func (c CandidateResult) Blocked() bool { return c.Execution == "blocked" }

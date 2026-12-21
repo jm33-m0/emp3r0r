@@ -40,14 +40,16 @@ func roleLabel(r evolveRole) string { return r.Label() }
 // plannerPlan is the coordinator's instruction. The planner never mutates
 // source or runs a cycle; it chooses the hypothesis and the next worker.
 type plannerPlan struct {
-	Action         string         `json:"action"`
-	Reason         string         `json:"reason,omitempty"`
-	Mechanism      string         `json:"mechanism,omitempty"`
-	Technique      string         `json:"technique,omitempty"`
-	Prediction     string         `json:"prediction,omitempty"`
-	EditorBrief    string         `json:"editor_brief,omitempty"`
-	Final          map[string]any `json:"final,omitempty"`
-	syntheticFinal bool
+	Action          string            `json:"action"`
+	Reason          string            `json:"reason,omitempty"`
+	Mechanism       string            `json:"mechanism,omitempty"`
+	Technique       string            `json:"technique,omitempty"`
+	Prediction      string            `json:"prediction,omitempty"`
+	EditorBrief     string            `json:"editor_brief,omitempty"`
+	BuildOptions    map[string]string `json:"build_options,omitempty"`
+	ProducerOptions map[string]string `json:"producer_options,omitempty"`
+	Final           map[string]any    `json:"final,omitempty"`
+	syntheticFinal  bool
 }
 
 func (plan plannerPlan) narrative() string {
@@ -216,19 +218,6 @@ func readOnlyToolName(name string) bool {
 	return false
 }
 
-// mutatingToolName reports a tool that changes source, artifacts, or the
-// guest. A call to one of these ends the read-only streak.
-func mutatingToolName(name string) bool {
-	switch name {
-	case evolvecore.ToolEditSource, evolvecore.ToolSourceWrite, evolvecore.ToolSourceMultiEdit, evolvecore.ToolSourceDelete, evolvecore.ToolSourceMove,
-		evolvecore.ToolBuildOptions, evolvecore.ToolBuildShellcode, evolvecore.ToolBuildPayload, evolvecore.ToolRevertPayload,
-		evolvecore.ToolRoundEvaluate, evolvecore.ToolRoundDecision,
-		evolvecore.ToolBuildBeacon, evolvecore.ToolRunModule, evolvecore.ToolCleanupAgent, evolvecore.ToolAgent, evolvecore.ToolDebugRun:
-		return true
-	}
-	return false
-}
-
 func lastAssistantText(messages []llm.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == llm.RoleAssistant {
@@ -236,6 +225,26 @@ func lastAssistantText(messages []llm.Message) string {
 		}
 	}
 	return ""
+}
+
+type workerToolBudget struct {
+	totalCalls    atomic.Int32
+	readOnlyCalls atomic.Int32
+}
+
+func (e *evolver) workerBudgetFor(role evolveRole) *workerToolBudget {
+	if existing, ok := e.workerBudgets.Load(role); ok {
+		return existing.(*workerToolBudget)
+	}
+	budget := &workerToolBudget{}
+	actual, _ := e.workerBudgets.LoadOrStore(role, budget)
+	return actual.(*workerToolBudget)
+}
+
+func (e *evolver) resetWorkerBudget(role evolveRole) {
+	budget := e.workerBudgetFor(role)
+	budget.totalCalls.Store(0)
+	budget.readOnlyCalls.Store(0)
 }
 
 func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
@@ -246,19 +255,23 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 		plannerRead = evolvecore.PlannerReadBudget
 	}
 	editorRead := e.cfg.EditorReadBudget
-	if editorRead == 0 {
-		editorRead = evolvecore.EditorReadBudget
+	if editorRead == 0 || (role == roleDebugEditor && editorRead == evolvecore.EditorReadBudget) {
+		if role == roleDebugEditor {
+			editorRead = evolvecore.DebugEditorReadBudget
+		} else {
+			editorRead = evolvecore.EditorReadBudget
+		}
 	}
 	debuggerTools := e.cfg.DebuggerToolBudget
-	var totalCalls, readOnlyCalls atomic.Int32
+	budget := e.workerBudgetFor(role)
 	hooks := hook.NewRegistry()
 	// A queued operator prompt must reach the model at the next turn, not only
 	// at the next worker session. UserPromptSubmit covers session starts and
 	// deadline/provider retries; the Stop hook covers a model that pauses in
 	// the middle of a session.
 	hooks.On(hook.UserPromptSubmit, e.evolveRolesPromptHook())
-	hooks.On(hook.PreToolUse, e.evolveRolesPreToolUseHook(role, plannerRead, editorRead, debuggerTools, &totalCalls, &readOnlyCalls))
-	hooks.On(hook.PostToolUse, e.evolveRolesPostToolUseHook(role, &readOnlyCalls))
+	hooks.On(hook.PreToolUse, e.evolveRolesPreToolUseHook(role, plannerRead, editorRead, debuggerTools, &budget.totalCalls, &budget.readOnlyCalls))
+	hooks.On(hook.PostToolUse, e.evolveRolesPostToolUseHook(role, &budget.readOnlyCalls))
 	hooks.On(hook.Stop, e.evolveRolesStopHook(role))
 	return hooks
 }
@@ -360,14 +373,19 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 				e.recordDebuggerGuestExchange(args.Command, string(event.Result))
 			}
 		}
+		if role == roleDebugger && event.ToolName == "Agent" {
+			var args struct {
+				AgentType string `json:"agent_type"`
+			}
+			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.AgentType), "editor") {
+				// Each Agent invocation starts a fresh crash-fix editor
+				// subagent with no memory of the previous subagent's reads.
+				e.resetWorkerBudget(roleDebugEditor)
+			}
+		}
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.toolCalls.Add(1)
 		e.evolveRolesReleaseActiveTool()
-		if mutatingToolName(event.ToolName) {
-			// A mutation attempt ends the read-only streak even when it failed:
-			// the model may need one corrective read to fix the edit.
-			readOnlyCalls.Store(0)
-		}
 		e.evolveRolesLogToolResult(role, event)
 		return hook.Result{}
 	}
@@ -502,6 +520,8 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 	if value, ok := obj["editor_brief"].(string); ok {
 		plan.EditorBrief = analysis.Clip(value, 8000)
 	}
+	plan.BuildOptions = decodePlanOptions(obj["build_options"])
+	plan.ProducerOptions = decodePlanOptions(obj["producer_options"])
 	if value, ok := obj["final"].(map[string]any); ok {
 		plan.Final = value
 	}
@@ -550,6 +570,38 @@ var evolveMechanisms = func() map[string]bool {
 	out["baseline"] = true
 	return out
 }()
+
+// decodePlanOptions normalizes an optional planner option map. Only scalar
+// string values are accepted; an empty value clears an inherited option.
+func decodePlanOptions(value any) map[string]string {
+	raw, ok := value.(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]string, min(len(raw), 64))
+	for name, item := range raw {
+		if len(out) >= 64 {
+			break
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" || len(name) > 80 {
+			continue
+		}
+		text, ok := item.(string)
+		if !ok {
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if len(text) > 400 {
+			text = model.ClipUTF8(text, 400)
+		}
+		out[name] = text
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 func parseDebugDiagnosis(text string) (debugDiagnosis, error) {
 	obj, err := jsonObject(text)

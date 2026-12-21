@@ -108,9 +108,9 @@ dumps, and test C2 reachability. It cannot edit module source. The guest is the
 sandbox: the debugger may change its detection settings when they block
 execution and records every change; such a session is debug-assisted.
 
---debugger-policy selects whether the guest debugger runs: final (default)
-reserves the pass for a failed final payload verification, candidate runs one
-pass after a round whose candidates never checked in, and off disables it. A
+--debugger-policy selects whether the guest debugger runs: candidate (default)
+runs one pass after a round whose candidates never checked in, final reserves
+the pass for a failed final payload verification, and off disables it. A
 payload relaunched manually by the debugger does not become a verified
 baseline.
 
@@ -194,8 +194,8 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().Duration("editor-timeout", 15*time.Minute, "Decision window for one editor session; the editor is forced to apply the edit and call RoundEvaluate when it expires")
 	cmd.Flags().Int("editor-turns", 60, "Maximum editor turns per session")
 	cmd.Flags().Int("debugger-turns", 24, "Maximum debugger turns per session")
-	cmd.Flags().Duration("debugger-timeout", 15*time.Minute, "Wall-clock limit for one debugger pass")
-	cmd.Flags().String("debugger-policy", "final", "When the guest debugger runs: final (one pass for a failed final payload verification), candidate (one pass after a round with offline or unverified candidates), or off")
+	cmd.Flags().Duration("debugger-timeout", 30*time.Minute, "Wall-clock limit for one debugger pass")
+	cmd.Flags().String("debugger-policy", "candidate", "When the guest debugger runs: candidate (default: one pass after a round with offline or unverified candidates), final (one pass for a failed final payload verification), or off")
 	cmd.Flags().Float64("input-price", 0, "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset")
 	cmd.Flags().Float64("output-price", 0, "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset")
 	cmd.Flags().Float64("cache-read-price", 0, "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset")
@@ -823,9 +823,9 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		return
 	}
 	switch policy := strings.ToLower(strings.TrimSpace(opts.DebuggerPolicy)); policy {
-	case "", "final":
-		opts.DebuggerPolicy = "final"
-	case "candidate", "off":
+	case "":
+		opts.DebuggerPolicy = "candidate"
+	case "final", "candidate", "off":
 		opts.DebuggerPolicy = policy
 	default:
 		logging.Errorf("detect_loop: debugger policy must be final, candidate, or off")

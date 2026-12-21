@@ -1,8 +1,6 @@
 # loader_windows internals
 
-`loader_windows` is a local module that builds a self-unpacking Windows loader
-from a Donut sRDI shellcode blob. Operator help is in the module manifest:
-`run_module` with `module=loader_windows`, or `module_help` over MCP.
+`loader_windows` is a local module that builds a self-unpacking Windows loader from a Donut sRDI shellcode blob or a Crystal Palace PICO container (x64). Operator help is in the module manifest: `run_module` with `module=loader_windows`, or `module_help` over MCP.
 
 ## Source layout
 
@@ -21,11 +19,10 @@ from a Donut sRDI shellcode blob. Operator help is in the module manifest:
 - `winapi.c`, `winapi.h`, `winapi_types.h`, `wl_hashes.h` — hash-resolved loader Win32 entry points.
 - `wide.h`, `loader_compat.c` — wide-string and CRT shims for the import-free link.
 - `stage_abi.h`, `stage_data.h` — ABI shared with the packed stage.
+- `../Crystal-Kit/wrapper/pico_container.c`, `pico_container.h` — shared PICO container validator and relocator copied into the build directory and linked for x64 builds.
 - `build.sh` — the build contract used by `run_module`.
 
-Shared sources are mirrored into the operator workspace next to the module:
-RC4, `api`, `ndll`, `pe_export`, `crt`, and the indirect-syscall backend from
-`core/c_agent/`, plus `ntsys` and SilentMoonwalk from `core/modules/common/`.
+Shared sources are mirrored into the operator workspace next to the module: RC4, `api`, `ndll`, `pe_export`, `crt`, and the indirect-syscall backend from `core/c_agent/`, `ntsys` and SilentMoonwalk from `core/modules/common/`, and `pico_container.c`/`pico_container.h` from `core/modules/Crystal-Kit/wrapper/` for x64 builds.
 
 ## Build contract
 
@@ -34,7 +31,7 @@ artifact. The module runner passes every non-internal flag through unchanged, so
 a new option must be added to both `config.json` and `build.sh`, with a matching
 `--flag` case in the parser.
 
-The detection loop treats these flags as build options. `BuildOptions` can change `format`, `inject`, `process`, `process-args`, `smw`, `verify-ms`, `key`, and `debug` between cycles without editing source; the host fills `shellcode`, `output`, and `arch`, and the cycle summary records the effective values so a rollback restores them. `inject` selects the loading path (`self` is in-process, `apc` is early-bird, `ct` is `CreateRemoteThread`), `format` selects the host container, `process` selects the sacrificial image, and `smw` selects call-stack spoofing. Change one option set per cycle and verify that the expected agent checks in.
+The detection loop treats these flags as build options. `BuildOptions` can change `format`, `inject`, `process`, `process-args`, `smw`, `verify-ms`, `key`, and `debug` between cycles without editing source; the host fills `shellcode`, `output`, and `arch`, and the cycle summary records the effective values so a rollback restores them. `inject` selects the loading path (`self` is in-process, `apc` is early-bird, `ct` is `CreateRemoteThread`), `format` selects the host container, `process` selects the sacrificial image, and `smw` selects call-stack spoofing. PICO containers are supported on x64; injected `apc`/`ct` PICO payloads must be self-contained (relocation and copy directives only), because import directives cannot be resolved safely in the loader process. Change one option set per cycle and verify that the expected agent checks in.
 
 `--inject apc` and `--inject ct` build the host in two layers: the loader DLL is
 RC4-encrypted and embedded in the host with `.incbin` through `stage_data.S`.

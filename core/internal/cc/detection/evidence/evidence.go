@@ -178,6 +178,16 @@ func validateCrashAnalysis(e Evidence, exchanges []Exchange) error {
 	}
 	matches := matchingExchangesForTool(e.Command, tool, exchanges)
 	if len(matches) == 0 {
+		// The diagnosis often summarizes a long PowerShell/cdb invocation.
+		// Any recorded exchange that actually invoked the declared tool is
+		// valid evidence as long as its output verifies the crash fields.
+		for _, exchange := range exchanges {
+			if strings.Contains(strings.ToLower(exchange.Command), tool) {
+				matches = append(matches, exchange)
+			}
+		}
+	}
+	if len(matches) == 0 {
 		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
 	}
 	if dumpPath != "" && !exchangesContainDumpPath(exchanges, dumpPath) {

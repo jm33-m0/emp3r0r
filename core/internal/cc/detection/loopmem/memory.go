@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -87,6 +88,68 @@ func memoryDynamicFindings(summary evolvecore.CycleSummary) map[string]evolvecor
 func sanitizeMemoryText(text string, limit int) string {
 	text = strings.ReplaceAll(sanitize.SanitizeOneLine(strings.TrimSpace(text)), "`", "'")
 	return model.ClipUTF8(text, limit)
+}
+
+// sanitizeMemoryCommit keeps only a valid git object prefix in loop memory.
+// Commit references are pointers for GitHistory; source bodies stay in git.
+func sanitizeMemoryCommit(commit string) string {
+	return pathutil.NormalizeCommitSHA(commit)
+}
+
+func memoryShortCommit(commit string) string {
+	return pathutil.ShortCommitSHA(commit)
+}
+
+func encodeMemoryCommits(commits map[string]string) string {
+	if len(commits) == 0 {
+		return "{}"
+	}
+	return telemetry.EncodeStored(commits)
+}
+
+func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate model.CandidateResult) map[string]string {
+	commits := make(map[string]string, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if trait, ok := stored[name]; ok {
+			if commit := sanitizeMemoryCommit(trait.CommitSHA); commit != "" {
+				commits[name] = commit
+			}
+		}
+	}
+	for i, name := range candidate.Candidate.TraitNames {
+		name = strings.TrimSpace(name)
+		if name == "" || i >= len(candidate.Candidate.CompositionCommits) {
+			continue
+		}
+		if commit := sanitizeMemoryCommit(candidate.Candidate.CompositionCommits[i]); commit != "" {
+			commits[name] = commit
+		}
+	}
+	if len(commits) == 0 {
+		return nil
+	}
+	return commits
+}
+
+func memoryCommitsBrief(commits map[string]string) string {
+	if len(commits) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(commits))
+	for _, key := range slices.Sorted(maps.Keys(commits)) {
+		label := sanitizeMemoryText(key, 120)
+		if short := memoryShortCommit(commits[key]); short != "" && label != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s", label, short))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, ", ")
 }
 
 func sanitizeMemoryFinding(finding evolvecore.MemoryFinding) evolvecore.MemoryFinding {
@@ -228,6 +291,7 @@ func (e *Store) RecordTechniqueMemory(ctx context.Context, cycle model.Cycle, su
 	editSummary := memoryRecordSummarizeEdits(edits, summary.Note)
 	name := memoryTechniqueName(mechanism, target, direction, editSummary.files)
 	result := memoryRecordScore(previousCounts, currentCounts, previousSummary, summary, gate, blocked)
+	commit := memorySummaryCommit(e.Cfg.Module, summary)
 	now := time.Now().UnixMilli()
 
 	techniqueID, ok := e.MemoryRecordUpsertTechnique(ctx, tx, memoryRecordTechnique{
@@ -235,6 +299,7 @@ func (e *Store) RecordTechniqueMemory(ctx context.Context, cycle model.Cycle, su
 		name:      name,
 		module:    editSummary.module,
 		files:     strings.Join(editSummary.files, ","),
+		commit:    commit,
 		note:      editSummary.note,
 		loopID:    loopID,
 		iteration: cycle.Iteration,
@@ -497,17 +562,14 @@ func (e *Store) MemoryExamples(ctx context.Context, techniqueID int64) []evolvec
 func (e *Store) LoopMemoryTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolLoopMemory,
-		Description: "Query the loop's local technique memory by detection rule (for example pe/checksum, " +
-			"pe/sections, telemetry/thread-suspend) or free text. Returns techniques that removed or added the " +
-			"finding, wins and losses, the last execution and endpoint malware score, actionable notes, and " +
-			"example source edits (old/new), plus measured trait combinations (stacks) with their wins, " +
-			"losses, scores, outcome, and edits. Combinations are ranked by net wins and wins first; use " +
-			"outcome=known-good combinations as the starting stack, not a neutral combination " +
-			"with a lower absolute score. A loss or a worse endpoint score is a proven-bad variant for the " +
-			"same context; inspect the examples and do not repeat the losing variant unchanged. A blocked run " +
-			"with a lower endpoint score is progress evidence, not a verified execution. This is the loop's own " +
-			"tested memory, not the remote cache.",
-		Prompt: "Query this with rule=<exact rule> before planning or implementing a fix for a known detector rule.",
+		Description: "Query the loop's local verified record by detection rule (for example pe/checksum, " +
+			"pe/sections, telemetry/thread-suspend) or free text. Returns compact technique and trait-stack " +
+			"outcomes with wins, losses, scores, last execution, the loop that measured them, and notes. " +
+			"Examples list only file and reason; old/new source bodies are omitted so this record can never " +
+			"be used as a source cache. A loss or worse endpoint score is a proven-bad variant; do not repeat " +
+			"it unchanged. A blocked score below the champion is progress evidence, not verified execution. " +
+			"Combinations are ranked by net wins first. Each technique carries commit_sha and each combination carries commits (trait -> git object); pass that commit to GitHistory to read the exact source diff. This is the loop's own tested memory, not the remote cache.",
+		Prompt: "The brief embeds the compact loop memory record. Call this only when a specific rule or trait is missing from the brief, then pass commit_sha/commits to GitHistory to inspect the exact source change; do not query repeatedly to reconstruct old source.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -543,15 +605,41 @@ func (e *Store) LoopMemoryTool() tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("loop memory: %v", err)), nil
 			}
+			for i := range techniques {
+				techniques[i].Note = model.ClipUTF8(techniques[i].Note, 800)
+				techniques[i].Examples = compactMemoryExamples(techniques[i].Examples, 2)
+			}
+			for i := range combinations {
+				combinations[i].Note = model.ClipUTF8(combinations[i].Note, 800)
+				combinations[i].Examples = compactMemoryExamples(combinations[i].Examples, 2)
+			}
 			data, _ := json.Marshal(map[string]any{
 				"rule": args.Rule, "mechanism": args.Mechanism, "query": args.Query,
 				"score_model": activeModel,
 				"techniques":  techniques, "combinations": combinations,
-				"note": "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution.",
+				"note": "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution. commit_sha/commits point to git objects; query GitHistory with them to inspect source context.",
 			})
 			return tool.Text(string(data)), nil
 		},
 	})
+}
+
+// compactMemoryExamples keeps only the file and reason so tool output stays a
+// compact verified record instead of a truncated source dump.
+func compactMemoryExamples(examples []evolvecore.MemoryExample, limit int) []evolvecore.MemoryExample {
+	if len(examples) == 0 {
+		return nil
+	}
+	if limit > 0 && len(examples) > limit {
+		examples = examples[:limit]
+	}
+	out := make([]evolvecore.MemoryExample, 0, len(examples))
+	for _, example := range examples {
+		example.Old = ""
+		example.New = ""
+		out = append(out, example)
+	}
+	return out
 }
 
 func MemoryOutcome(technique evolvecore.MemoryTechnique) string {
@@ -587,14 +675,15 @@ func MemoryOutcome(technique evolvecore.MemoryTechnique) string {
 // technique is named before the model plans, instead of being rediscovered by
 // another detonation.
 type traitOutcome struct {
-	Name    string   `json:"name"`
-	Status  string   `json:"status"`
-	Round   int      `json:"round"`
-	Score   float64  `json:"score,omitempty"`
-	Scans   int      `json:"scans,omitempty"`
-	Verdict string   `json:"verdict,omitempty"`
-	Files   []string `json:"files,omitempty"`
-	Note    string   `json:"note,omitempty"`
+	Name      string   `json:"name"`
+	Status    string   `json:"status"`
+	Round     int      `json:"round"`
+	Score     float64  `json:"score,omitempty"`
+	Scans     int      `json:"scans,omitempty"`
+	Verdict   string   `json:"verdict,omitempty"`
+	Files     []string `json:"files,omitempty"`
+	CommitSHA string   `json:"commit_sha,omitempty"`
+	Note      string   `json:"note,omitempty"`
 }
 
 // traitOutcomes joins a loop's trait lifecycle with the candidate measurement
@@ -683,13 +772,9 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 	// planner the technique was tested and failed, so a family that never ran
 	// looks exhausted. Only a verified execution, a blocked endpoint scan, or
 	// a static-mode scan is a measurement.
-	measuredCandidate := func(candidate model.CandidateResult) bool {
-		return candidate.Candidate.State != model.CandidateStateInvalid &&
-			(candidate.Verified || candidate.Execution == evolvecore.ExecutionBlocked || candidate.Execution == evolvecore.ExecutionStatic)
-	}
 	ordered := make([]model.CandidateResult, 0, len(result.Candidates))
 	for _, candidate := range result.Candidates {
-		if !measuredCandidate(candidate) {
+		if !memoryCandidateMeasured(candidate) {
 			continue
 		}
 		switch candidate.Verdict {
@@ -735,6 +820,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 		} else if champion.Measured && champion.Score > 0 {
 			baseScore = champion.Score
 		}
+		candidateCommits := memoryTraitCommits(candidate.Candidate.TraitNames, stored, candidate)
 		for _, traitName := range candidate.Candidate.TraitNames {
 			if _, done := seen[traitName]; done {
 				continue
@@ -757,9 +843,9 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			name := model.ClipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
 			if _, err := e.DB.SQL().ExecContext(ctx, `
 			INSERT INTO loop_memory_techniques
-				(mechanism, name, score_model, module, files, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
+				(mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 				 last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-			VALUES('round-trait', ?, ?, '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+			VALUES('round-trait', ?, ?, '', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
 			ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 				samples = samples + 1,
 				wins = wins + excluded.wins,
@@ -767,6 +853,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				neutral = neutral + excluded.neutral,
 				avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
 				last_score = excluded.last_score,
+				commit_sha = CASE WHEN excluded.commit_sha <> '' THEN excluded.commit_sha ELSE commit_sha END,
 				note = CASE
 					WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
 					ELSE note END,
@@ -781,7 +868,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 					WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 					ELSE best_ml_score END,
 				updated_at = excluded.updated_at`,
-				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), note,
+				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), candidateCommits[traitName], note,
 				win, loss, neutral, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
 				loopID, result.Round, evolvecore.HeaderOrNone(candidate.Execution),
 				candidate.Summary.Median, candidate.Summary.Median, now); err != nil {
@@ -797,6 +884,13 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			e.RecordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, scoreModel, baseScore, target, stored, candidate, win, loss, neutral, now)
 		}
 	}
+}
+
+// memoryCandidateMeasured reports whether a candidate produced detection
+// evidence. Invalid builds and offline runs are not measurements.
+func memoryCandidateMeasured(candidate model.CandidateResult) bool {
+	return candidate.Candidate.State != model.CandidateStateInvalid &&
+		(candidate.Verified || candidate.Execution == evolvecore.ExecutionBlocked || candidate.Execution == evolvecore.ExecutionStatic)
 }
 
 // linkRoundTraitEdits attaches the source edits a trait declared to its memory

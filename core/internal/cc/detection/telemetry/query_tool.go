@@ -47,6 +47,14 @@ loop_traits(id, loop_id, name, kind, module, files JSON, effect_class, status,
 loop_champion(loop_id, commit_sha, candidate_id, traits JSON, carry JSON,
   measured, score, score_model, detection_high, findings JSON, execution,
   build_options JSON, producer_options JSON, updated_at)
+loop_memory_techniques(id, mechanism, name, score_model, module, files,
+  commit_sha, note, samples, wins, losses, neutral, avg_score, best_score,
+  last_loop, last_iteration, last_execution, last_ml_score, best_ml_score,
+  updated_at)
+loop_memory_combinations(id, mechanism, module, traits JSON, commits JSON,
+  score_model, note, samples, wins, losses, neutral, avg_score, best_score,
+  last_score, last_loop, last_iteration, last_execution, last_ml_score,
+  best_ml_score, updated_at)
 Views:
 cycle_history(loop_id, iteration, payload_id, payload_key, run_id, score,
   level, findings, verdicts, trace_id, executed, execution, agent_online,
@@ -70,7 +78,11 @@ and size.
 execution=verified means the generated agent checked in; offline means the
 payload never executed and its score must not be compared with an executing
 cycle; unverified means verification was not configured.
-json_extract(attrs,'$.field') reads raw ETW fields that have no column.`
+json_extract(attrs,'$.field') reads raw ETW fields that have no column.
+Loop tables: loop_candidates holds trait/verdict/state/reason/build_options only;
+scores, execution, blocked, and ml_model live in loop_evaluations joined by
+candidate_id. loop_cycles has no candidate_id; use cycle_history for loop
+history and payload_view for payload keys.`
 
 // QueryTool builds the read-only SQLite telemetry query tool.
 func QueryTool(db *TelemetryDB) tool.CoreTool {
@@ -104,7 +116,7 @@ func QueryTool(db *TelemetryDB) tool.CoreTool {
 			}
 			res, err := db.Query(ctx, args.SQL, args.Limit)
 			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				return tool.Errorf(db.ExplainQueryError(ctx, args.SQL, err)), nil
 			}
 			encoded, err := json.Marshal(res)
 			if err != nil {

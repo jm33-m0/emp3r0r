@@ -81,9 +81,11 @@ const buildOptionsPrompt = `Build options:
 - The active module's manifest declares its build options; the brief renders them with types, choices, and defaults. An option that changes the loading path names that path; otherwise use mechanism=build-flags.
 - BuildShellcode options belong to the active producer and persist across agent rotation.
 - Change one option set per round and predict its effect; revert a regression. debug is diagnostic, not evasion. Do not use an option to drop the payload: the host rejects an artifact too small to contain the active shellcode.
-- A build-option-only change is a measurable round candidate: call BuildOptions, then RoundEvaluate with no traits and no candidates. The host compares the build-options candidate with the champion. Do not add a dummy source edit to make a round.`
+- A build-option-only change is a measurable round candidate: call BuildOptions, then RoundEvaluate with no traits and no candidates. The host compares the build-options candidate with the champion. Do not add a dummy source edit to make a round.
+- Runtime-only knobs (process, process-args, smw, debug, verify-ms) and equivalent remote-injection modes (apc vs ct) do not change a pre-execution file-load verdict. Do not spend a round on them without a runtime finding that names that surface; change a file-shape option or the source container instead.`
 
 const staticHygieneRules = `- Static regions produced by the payload module's own build script or generated blob are payload-owned static hygiene; only regions produced by the active producer are mechanism=producer.
+- Imports, exports, certificates, resources, signatures, and version/vendor metadata are valid PE file-shape levers. Try them when a concrete finding names the property, the loader contract requires the table, or loop memory measured a win on the same score model; judge them by the measured detection result instead of treating them as forbidden.
 - Prefer a container change (overlay, resource, section move) over padding. Base64/hex or compression is allowed when the payload module decodes it and the agent still checks in; report size growth and any new finding. Never add random padding to dilute entropy.
 - Encoding layout (line wrapping, padding, line endings) is part of the artifact shape. A single-line whole-blob base64 layout is a packer tell: break the encoded text into lines or interleave random zero bytes, and strip them in the payload module. If one layout does not change the detection result, test another before concluding that encoding cannot help.
 - A change that only renames, reorders, encodes, packs, or hides the same behavior is static hygiene, not a new loading path.
@@ -107,14 +109,14 @@ func staticHygieneFor(detectionStage, edr bool) string {
 const PESoundness = `PE soundness (host preflight):
 - The host parses every Windows PE build before detonation. Invalid headers, overlapping or misaligned sections, an inconsistent SizeOfImage or SizeOfHeaders, a bad checksum, or a malformed resource tree stops the cycle; it is not a detection test.
 - The module manifest's preflight.pe block declares the identity checks this payload module must satisfy; the configured policy follows this block. A missing or malformed configured property is fatal preflight, not a finding to try later.
-- Forge the resource tree with a standards-correct writer (windres or a dedicated .rsrc builder). Never append a bare resource blob or leave a partially written tree; a malformed .rsrc is worse than none.
+- Forge the resource tree with a standards-correct writer (windres or a dedicated .rsrc builder). Never append a bare resource blob or leave a partially written tree; a malformed .rsrc is worse than none. Resource, version, certificate, or import-table edits are valid when a finding or measured prior win names them; keep the image standards-correct and measure the result, because some such changes lower it and some raise it.
 - The host reports PE hygiene findings (zero/1970 timestamp, malformed VS_VERSIONINFO, a base64 run over the configured limit) as static findings. Fix them before adding another detection-shape change.
 - A single-line whole-blob base64 layout is a packer tell: break the encoded text into lines or interleave random zero bytes, and strip them in the payload module.
 - The editor can call BuildPayload before the terminal cycle tool when the edit touches the PE image; it returns the same host PE issues without spending a detonation.
 - A resource or version-info edit is valid only after the artifact parses as a normal Windows image. Do not enrich a broken resource tree.`
 
 const HostLimits = `Host limits:
-- Read budgets are enforced; call tools until the host blocks you. The brief states the limits; do not stop early on an assumed budget.
+- Read budgets count total read-only calls for one plan; edits, builds, and provider retries do not reset the count. The host blocks a read only with an explicit read-budget error; do not count calls yourself, do not assume the budget is exhausted, and never edit from memory because you think it might be.
 - An empty turn or invalid JSON is retried in the same session; continue from evidence already in the conversation instead of re-reading.
 - Round budget and execution state are host facts; use the brief, not assumptions.`
 
@@ -140,8 +142,11 @@ const EDRVerdict = `EDR verdict:
 - The endpoint verdict is the primary objective while it is active. The run brief names the current objective; do not turn the after-clean static backlog into a second objective.
 - Sandbox cleanup alerts (the harness terminating and deleting its own sample) are baseline, not payload behavior.
 - A lower score is progress even if a static finding remains; a higher score is a regression even if static findings fall. The host reverts a score increase to the best-scoring source.
-- A malware-prevention finding carries ml=<model> score=<s> threshold=<t>. That score is the block reason; entropy and packed-blob findings are only hypotheses.
+- A malware-prevention finding carries ml=<model> score=<s> threshold=<t>. That score is the block reason; entropy and packed-blob findings are only hypotheses. The @version suffix in the model name is not the threshold; use the threshold reported in the brief and feedback (ml_threshold).
+- A pre-execution file-load or blocked-spawn verdict is decided from the file, so runtime-only knobs (process, process-args, smw, debug, verify-ms) and equivalent remote-injection modes (apc vs ct) cannot change it; only file shape or a genuinely different source-level loading path can.
 - Elastic exposes the model, score, and threshold, not the features. Use the score as a black-box fitness signal: change one PE feature family per round.
+- A change needs a reason: name the observed finding, structural lever, or measured prior result it targets and the direction the score should move. Untested alone is not a reason, but do not rule out a PE-visible property that has not been measured; host memory only rejects what is known bad.
+- Imports, exports, certificates, resources, signatures, and version/vendor metadata are legitimate PE file-shape levers. Use them when an observed finding names the property or loop memory measured a win on the same score model; do not add them only because they sound legitimate, and let the endpoint score decide.
 - Call ElasticRuleSearch for a public rule or signature when the alert carries a rule_id, title, process, image, or API. A cache-miss means the operator must run detect_loop elastic-rules-sync. ElasticRuleSearch returns catalog definitions only; never claim a catalog rule fired unless an observed finding or alert for the payload carries that rule_id.
 - For a YARA rule, call SignatureLocate with its rule_id. A hit localizes the static string: divide the payload or patch the exact bytes; changing PE shape does not remove it. A YARA match is a candidate, not proof the ML classifier fired.
 - If no cached YARA rule matches, call SignatureDivide. A clean split means the verdict is whole-PE/ML or the signature spans a chunk boundary.
@@ -195,11 +200,15 @@ func PlannerFor(stages []string, hasProducer bool, mechanisms string) string {
 const plannerJSON = `Return exactly one JSON object:
 {"action":"test","mechanism":"section-map","technique":"file-view","prediction":"pe-sieve no longer reports RX private memory for the payload","editor_brief":"what to change and why","reason":"why this is the next best move"}
 
+When the plan changes build or producer options, include the exact effective option set in "build_options":{"name":"value"} (and "producer_options":{"name":"value"} when relevant); omit those fields for source-only rounds.
+
 or
 
 {"action":"stop","reason":"budget exhausted","final":{"summary":"what changed and why","mechanism":"the loading path or producer under test","verdicts_before":["..."],"verdicts_after":["..."],"edits":[{"module":"...","file":"...","reason":"..."}],"residual":["..."],"cycles":3}}
 
-Stop honestly: a lower finding count is not success while verdicts remain or a new surface appeared. A guest-debugger recovery is not a monitored execution and is not a finding baseline.`
+Stop honestly: a lower finding count is not success while verdicts remain or a new surface appeared. A guest-debugger recovery is not a monitored execution and is not a finding baseline.
+
+The reason and editor_brief must name the observed finding or source evidence and the structural lever; do not propose an edit because it is untested or merely looks legitimate.`
 
 func plannerRulesFor(dynamic, edr bool, mechanisms string) string {
 	return plannerRulesForPipeline(dynamic, edr, true, mechanisms)
@@ -207,20 +216,18 @@ func plannerRulesFor(dynamic, edr bool, mechanisms string) string {
 
 func plannerRulesForPipeline(dynamic, edr, hasProducer bool, mechanisms string) string {
 	lines := []string{
-		"- Return one hypothesis: one mechanism, one to four techniques, one falsifiable prediction. The round measures every single trait and every pair, so a stack is proven pair by pair. Never re-propose a trait already carried by the champion, already bundled in the live source, or already measured neutral/rejected on the current champion. Do not design the edit; the editor does that.",
-		"- Plan action=test while an actionable finding remains and the round budget has room. Name the concrete mechanism from: " + mechanisms + ".",
+		"- Return one structural hypothesis: one mechanism, up to four source traits only as measurement metadata, one falsifiable prediction backed by observed evidence. The editor designs the edit; a trait is internal bookkeeping, not the search goal.",
+		"- Plan action=test only when an evidence-backed structural lever remains. Name a mechanism from: " + mechanisms + "; if none fits, use mechanism=other with a concrete loading path or redesign. If the plateau status shows repeated failure and no new evidence-backed lever remains, return action=stop with the residual.",
+		"- Host memory rejects exact dead ends and rejected option sets automatically. Do not enumerate memory or reconstruct old source. A prior-loop win is a hypothesis to re-verify, not a guaranteed replay. Include build_options when changing options; runtime-only knobs (process, smw, apc/ct) cannot change a pre-execution file verdict.",
+		"- Host memory rejects known-bad dead ends and option sets; do not invent additional bans. Imports, exports, certificates, resources, signatures, and version/vendor metadata are valid when backed by a finding or a measured prior win on this score model; test untested levers instead of guessing they are forbidden.",
+		"- Loop memory commit_sha/commits are git objects in this loop's shadow repository. When replicating a measured win or diagnosing a loss, pass that commit to GitHistory to read its unified source diff instead of re-querying LoopMemory for old source.",
 	}
 	if dynamic || edr {
 		lines = append(lines, "- An active detection is the objective before static hygiene. Static findings are residuals while it remains; do not plan a cleanup cycle for them.")
 	}
 	if edr {
-		lines = append(lines, "- While an EDR verdict is active, target the endpoint score, not static counts. A static-shape change is only a hypothesis for lowering the score; if the score does not improve, change a different PE feature family.")
-		lines = append(lines, "- A blocked run with a worse last endpoint score than the best is a loss for that variant. Do not repeat the losing variant unchanged; inspect the examples and prefer a winning variant with a lower score.")
+		lines = append(lines, "- While an EDR verdict is active, target the endpoint score, not static counts. A lower score is progress; a worse score is a loss. If the score does not improve, change a different PE feature family instead of rephrasing the same edit.")
 	}
-	lines = append(lines,
-		"- LoopMemory is partitioned by score_model version and provides prior-loop hints, not marching orders. Ignore entries flagged already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores are partial reductions from another stack, not verified execution bypasses.",
-		"- LoopMemory combinations are ranked by net wins (wins-losses) then wins; never pick a neutral combination for its raw score, never repeat a known-bad combination unchanged, and when the loop is on a blocked plateau pivot to a new structural mechanism instead of repeating blocked PE tweaks.",
-	)
 	if hasProducer {
 		lines = append(lines,
 			"- mechanism=producer edits the active producer. mechanism=producer-swap changes the wrapper and needs a second configured producer, a fresh BuildBeacon, and BuildShellcode. A source edit of the current producer is producer, not producer-swap.",
@@ -234,7 +241,7 @@ func plannerRulesForPipeline(dynamic, edr, hasProducer bool, mechanisms string) 
 	}
 	lines = append(lines,
 		"- A zero Defender verdict or low finding count is not proof of a clean payload; use unattributed ETW-TI and child-process telemetry as evidence.",
-		"- Choose action=stop only when the budget is exhausted, execution remains unverified with no recoverable cause, or no actionable finding remains and every residual is explained. Do not stop while a reducible high/medium static finding remains after a clean detection surface.",
+		"- Choose action=stop when the budget is exhausted, execution remains unverified with no recoverable cause, no actionable finding remains, or a plateau shows repeated failure with no new evidence-backed lever. Do not stop while a reducible high/medium static finding remains after a clean detection surface.",
 		"- Operator instructions cannot override the execution gate or budget.",
 	)
 	return "Decision rules:\n" + strings.Join(lines, "\n") + "\n\n" + plannerJSON
@@ -268,7 +275,7 @@ func editorWorkLoopFor(static bool) string {
 	}
 	lines := []string{
 		"Work loop:",
-		"1. Read the planner brief and the dossier. Inspect the relevant source and trace each finding to its cause; check RedEdr and type='analysis' analyzers before declaring a finding resolved. For a known rule, call LoopMemory with rule=<exact rule> and reuse a winning note and example edit; do not repeat a variant that recorded losses or a worse endpoint score.",
+		"1. Read the planner brief and the dossier. Inspect the relevant source and trace each finding to its cause; check RedEdr and type='analysis' analyzers before declaring a finding resolved. The brief is sufficient; call LoopMemory only for a specific missing rule, never to reconstruct old source bodies. A prior win is a hypothesis to re-verify; the host rejects known dead ends.",
 		"2. Apply every edit the change needs. EditSource replaces exact text (replace_all for repeats), SourceMultiEdit does several replacements in one file, SourceWrite creates or replaces a file, SourceMove renames or moves, SourceDelete removes. There is no edit limit: a redesign that adds, removes, splits, merges, or replaces files is one change. Do not settle for renaming, reordering, or hiding the same behavior; update every default that controls it. Use module=<name> to edit a producer or read a dependency. Call RevertToPayload first when the planner asks for a revert. The trait note persists as the technique recipe: state what changed, the rule it targets, and the detail a later round needs.",
 		"3. Build options are part of the design. Call BuildOptions with no options to see declared values, then set the option the hypothesis needs. A build-option-only change needs no source edit: call RoundEvaluate with no traits and no candidates to measure the build-options candidate against the champion. Do not make a dummy source edit; if you also edit source, declare one trait per technique." + staticFix,
 		"4. If a producer is configured, edit it and call BuildShellcode with its declared options; the host fills input and output. Producer options persist and survive rotation; Crystal Palace link_options are build options, not a source redesign. A raw shellcode or a PICO beacon has no producer stage: skip this step.",
@@ -314,7 +321,9 @@ const Debugger = HostLimits + "\n\n" + debuggerIntro + "\n\n" + debuggerRules + 
 
 // roundPlannerRules is appended in round mode.
 const RoundPlannerRules = `Round protocol:
-- The brief lists the traits and combinations proved for this rule, in this or an earlier loop: known good (won a round on the measured score) and known bad (rejected, with the measured score). A known-bad trait or combination must not be re-proposed unchanged. A known-good trait is in the champion only if this loop's rounds promoted it; otherwise name it again together with the next technique, because the round measures the pair, not the lone single. A known-good combination is a proven starting stack. Prefer outcome=known-good (net win) over a neutral score.
+- Host memory enforces the verified record: exact trait, stack, and option dead ends are rejected automatically, and invalid builds are not measurements. Do not enumerate memory; a prior-loop win is a hypothesis to re-verify on this base. Unmeasured invalid builds are not known bad.
+- Host memory already blocks known-bad traits and option sets; do not impose extra cosmetic bans. Imports, exports, certificates, resources, signatures, and version/vendor metadata can reduce the score when a finding or a measured prior win supports them. Name the observed finding and structural lever instead.
+- Loop memory commit_sha/commits are git objects. Pass a recorded commit to GitHistory to read that change's unified source diff; use it when replicating a measured win or understanding a losing trait instead of asking LoopMemory for source bodies.
 - Each round measures composed candidates: every single trait and every pair, unless the plan names its own candidate sets. An effect that needs two techniques only appears in the pair, so a neutral single is not a failed technique.
 - If the champion brief names requires, those traits are execution prerequisites. A candidate that must run has to include all of them; a runtime fix alone is stopped before it executes. Name the prerequisite and the runtime trait together in the plan.
 - The candidate debugger fixes execution crashes and rebuilds the sample inside its own session before returning. Treat its diagnosis as guest evidence, not as a fix the planner must spend another round implementing; plan the next detection mechanism from the retained champion.
@@ -323,15 +332,16 @@ const RoundPlannerRules = `Round protocol:
 - Keep a trait whose effect is unproven as a prerequisite candidate; do not require every technique to win alone.
 - The champion is a commit. A rejected candidate is never merged; the host restores the live source from the champion after every round.
 - A trait is a source patch of the payload module. A producer or agent source edit cannot be composed as a trait. A build-option-only change is measured with no traits: set BuildOptions and call RoundEvaluate with no traits and no candidates; the host returns a build-options candidate against the champion. Never ask for a dummy source edit to make an option change measurable.
-- A trait whose own candidate did not change the endpoint score at all is not evidence for another round on the same family. Change the feature family, not the encoding of the same change.`
+- A trait whose own candidate did not change the endpoint score at all is not evidence for another round on the same family. Change the structural mechanism, not the encoding of the same change. If no new evidence-backed lever remains, stop honestly.`
 
 // roundEditorRules is appended to the editor prompt.
 const RoundEditorRules = `Round protocol:
 - Edit the live module source once for every technique in the plan, and keep each technique's files disjoint. The host rejects a change that no trait declares. A trait must own at least one changed file in the payload module; an edit in a producer or agent root cannot be measured this round. If the plan changes only BuildOptions, make no source edit: call RoundEvaluate with no traits and no candidates to measure the build-options candidate.
-- The brief lists the traits this loop already proved: known good (retained) and known bad (rejected, with the measured score). Never implement a known-bad trait unchanged; if the plan asks for a variant, say which lever differs and why that lever was not measured.
+- The host rejects known-bad traits and option sets automatically; never retry a rejected option set. If BuildOptions warns or RoundEvaluate rejects, change the structural lever instead. Read until the host blocks a read with the explicit read-budget error; do not stop reading or edit from memory on a self-counted budget.
+- Do not add metadata merely because it sounds legitimate; when the plan targets a PE-visible property (identity, certificate, resource, exports, imports), implement it standards-correctly and let the measured endpoint score decide. Host memory rejects known-bad option sets automatically. Do not query LoopMemory to recover old source bodies; when a recorded commit_sha/commits points to a relevant prior change, call GitHistory with that commit to inspect its source diff, then apply the smallest source edit your hypothesis needs.
 - Call RoundEvaluate exactly once for the round. With source edits, declare one trait per technique: name, files, effect_class, requires, and a note that states the rule or finding it targets. For a build-option-only round, pass no traits and no candidates. Add one falsifiable prediction. A second RoundEvaluate in the same session is rejected.
 - If the brief reports a debugger diagnosis, the debugger already applied and verified any source crash fix inside its own session. Do not reintroduce or re-plan that fix; edit only the planned mechanism against the retained live source.
-- Set requires to the other trait names a technique needs in the same candidate (for example, the trait that adds its hook or call site); the host skips generated singles and pairs that omit a prerequisite.
+- Set requires to the other trait names a technique needs in the same candidate (for example, the trait that adds its hook or call site); the host skips generated singles and pairs that omit a prerequisite. Each trait must own every file needed for its own effect, including its call site. If two techniques need edits in the same file, combine them into one trait or assign the file to the trait whose effect depends on it; never place a prerequisite's call-site change in another trait's file, because that prerequisite's single candidate will be inert.
 - If the champion names execution prerequisites, include those trait specs in this round. The host adds them to requires and rejects a round that omits them, so a runtime fix is measured composed with the static-gate trait that lets it run.
 - The host commits each trait separately, composes every single trait and every pair, and detonates each candidate. A fresh detection high or a higher score rejects a candidate; a score inside the noise band is neutral, not a failure, and a trait may be a prerequisite for a pair.
 - After RoundEvaluate returns the table, return your result JSON. The planner decides the champion.`

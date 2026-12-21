@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -64,25 +66,40 @@ func (e *evolver) storeBuildOption(moduleName, name, value string, isProducer bo
 	e.buildOpts.Store(name, value)
 }
 
-func (e *evolver) applyBuildOptionSets(moduleName string, declared def.ModOptions, options map[string]string, isProducer bool, current map[string]string) (bool, error) {
-	changed := false
-	for name, value := range options {
-		name = strings.ToLower(strings.TrimSpace(name))
+func (e *evolver) validateBuildOptionSets(moduleName string, declared def.ModOptions, options map[string]string) (map[string]string, error) {
+	validated := make(map[string]string, len(options))
+	for _, rawName := range slices.Sorted(maps.Keys(options)) {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name == "" {
+			continue
+		}
 		opt, ok := declared[name]
 		if !ok || opt == nil {
-			return false, fmt.Errorf("%s has no build option %q; available: %s",
+			return nil, fmt.Errorf("%s has no build option %q; available: %s",
 				moduleName, name, producerOptionNames(declared))
 		}
 		if opt.Internal {
-			return false, fmt.Errorf("%s option %q is filled in by the C2", moduleName, name)
+			return nil, fmt.Errorf("%s option %q is filled in by the C2", moduleName, name)
 		}
 		if e.hostOwnedBuildOption(moduleName, declared, name) {
-			return false, fmt.Errorf("%s option %q is filled in by the host", moduleName, name)
+			return nil, fmt.Errorf("%s option %q is filled in by the host", moduleName, name)
 		}
-		value = strings.TrimSpace(value)
+		value := strings.TrimSpace(options[rawName])
 		if err := modconfig.ValidateOption(opt, value); err != nil {
-			return false, fmt.Errorf("%s option %q: %w", moduleName, name, err)
+			return nil, fmt.Errorf("%s option %q: %w", moduleName, name, err)
 		}
+		validated[name] = value
+	}
+	return validated, nil
+}
+
+func (e *evolver) applyBuildOptionSets(moduleName string, declared def.ModOptions, options map[string]string, isProducer bool, current map[string]string) (bool, error) {
+	validated, err := e.validateBuildOptionSets(moduleName, declared, options)
+	if err != nil {
+		return false, err
+	}
+	changed := false
+	for name, value := range validated {
 		if value == "" {
 			e.deleteBuildOption(moduleName, name, isProducer)
 			delete(current, name)
@@ -185,7 +202,7 @@ func buildOptionsToolSchema(moduleDescription string) map[string]any {
 	}
 }
 
-func (e *evolver) runBuildOptionsTool(raw json.RawMessage) (tool.Result, error) {
+func (e *evolver) runBuildOptionsTool(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 	args, err := decodeBuildOptionsRequest(raw)
 	if err != nil {
 		return tool.Errorf("invalid arguments"), nil
@@ -219,6 +236,12 @@ func (e *evolver) runBuildOptionsTool(raw json.RawMessage) (tool.Result, error) 
 		"available":    views,
 		"host_managed": hostManaged,
 		"message":      message,
+	}
+	if !isProducer && (optionsChanged || resetsChanged) {
+		if outcome, bad := e.memory().KnownBadOptionOutcome(ctx, e.buildOptionsSnapshot(), e.activeProducerOptions()); bad {
+			out["warning"] = fmt.Sprintf("this build-options set was already measured as %s (score %.3f) in %s round %d; a build-option-only round using it will be rejected",
+				evolvecore.HeaderOrNone(outcome.Verdict), outcome.Score, outcome.LoopID, outcome.Round)
+		}
 	}
 	data, _ := json.Marshal(out)
 	return tool.Text(string(data)), nil

@@ -111,68 +111,79 @@ func (e *evolver) buildPayloadTool() tool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(_ context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			if e.cfg.Build == nil && strings.TrimSpace(e.cfg.ModuleDir) == "" {
-				return tool.Errorf("payload build is not configured for this loop"), nil
-			}
-			shellcode := e.activeShellcode()
-			requiresShellcode := e.moduleRequiresShellcode()
-			if requiresShellcode && strings.TrimSpace(shellcode) == "" {
-				return tool.Errorf("no active shellcode; call BuildShellcode first"), nil
-			}
-			build := e.cfg.Build
-			if build == nil {
-				build = func(dir string, values map[string]string) (string, error) {
-					return modules.BuildLocalModuleAt(dir, e.cfg.Module, values)
-				}
-			}
-			buildLog, err := build(e.cfg.ModuleDir, e.payloadBuildFlags(shellcode, e.iteration()+1))
-			if len(buildLog) > maxEvolveBuildLog {
-				buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
-			}
-			e.logClass(logging.ClassBuild, "%s", buildLog)
+		Run: func(ctx context.Context, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			out, err := e.buildPayload(ctx)
 			if err != nil {
-				return tool.Errorf(fmt.Sprintf("build payload: %v\n%s", err, model.ClipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))), nil
-			}
-			payloads := artifacts.ParseGeneratedPayloads(buildLog)
-			if len(payloads) == 0 {
-				return tool.Errorf("payload build did not report a generated payload"), nil
-			}
-			artifact, err := artifacts.InspectArtifact(payloads[len(payloads)-1].Path)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("inspect carrier: %v", err)), nil
-			}
-			if requiresShellcode || strings.TrimSpace(shellcode) != "" {
-				if err := evolvecore.EnsurePayloadPreserved(shellcode, artifact); err != nil {
-					return tool.Errorf(fmt.Sprintf("%v", err)), nil
-				}
-			}
-			var peIssues []pe.PEIssue
-			if artifact.Kind == "pe" {
-				validation, validateErr := pe.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
-				if validateErr != nil {
-					return tool.Errorf(fmt.Sprintf("validate PE: %v", validateErr)), nil
-				}
-				if validation.Fatal() {
-					return tool.Errorf(fmt.Sprintf("PE preflight failed; fix the artifact before detonation:\n%s", validation.String())), nil
-				}
-				peIssues = validation.Issues
-			}
-			e.setDebugBuiltArtifact(artifact.Path)
-			out := map[string]any{
-				"payload_module": e.cfg.Module,
-				"carrier":        artifact.Path,
-				"sha256":         artifact.SHA256,
-				"size":           artifact.Size,
-				"runnable":       true,
-				"message":        "the payload module is built; RoundEvaluate measures the round's candidates",
-				"next":           map[string]any{"tool": evolvecore.ToolRoundEvaluate, "reason": "measure the round's candidates"},
-			}
-			if len(peIssues) > 0 {
-				out["pe_issues"] = peIssues
+				return tool.Errorf(err.Error()), nil
 			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil
 		},
 	})
+}
+
+func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.cfg.Build == nil && strings.TrimSpace(e.cfg.ModuleDir) == "" {
+		return nil, fmt.Errorf("payload build is not configured for this loop")
+	}
+	shellcode := e.activeShellcode()
+	requiresShellcode := e.moduleRequiresShellcode()
+	if requiresShellcode && strings.TrimSpace(shellcode) == "" {
+		return nil, fmt.Errorf("no active shellcode; call BuildShellcode first")
+	}
+	build := e.cfg.Build
+	if build == nil {
+		build = func(dir string, values map[string]string) (string, error) {
+			return modules.BuildLocalModuleAt(dir, e.cfg.Module, values)
+		}
+	}
+	buildLog, err := build(e.cfg.ModuleDir, e.payloadBuildFlags(shellcode, e.iteration()+1))
+	if len(buildLog) > maxEvolveBuildLog {
+		buildLog = model.ClipUTF8(buildLog, maxEvolveBuildLog) + "\n[build log truncated]\n"
+	}
+	e.logClass(logging.ClassBuild, "%s", buildLog)
+	if err != nil {
+		return nil, fmt.Errorf("build payload: %w\n%s", err, model.ClipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))
+	}
+	payloads := artifacts.ParseGeneratedPayloads(buildLog)
+	if len(payloads) == 0 {
+		return nil, fmt.Errorf("payload build did not report a generated payload")
+	}
+	artifact, err := artifacts.InspectArtifact(payloads[len(payloads)-1].Path)
+	if err != nil {
+		return nil, fmt.Errorf("inspect carrier: %w", err)
+	}
+	if requiresShellcode || strings.TrimSpace(shellcode) != "" {
+		if err := evolvecore.EnsurePayloadPreserved(shellcode, artifact); err != nil {
+			return nil, err
+		}
+	}
+	var peIssues []pe.PEIssue
+	if artifact.Kind == "pe" {
+		validation, validateErr := pe.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
+		if validateErr != nil {
+			return nil, fmt.Errorf("validate PE: %w", validateErr)
+		}
+		if validation.Fatal() {
+			return nil, fmt.Errorf("PE preflight failed; fix the artifact before detonation:\n%s", validation.String())
+		}
+		peIssues = validation.Issues
+	}
+	e.setDebugBuiltArtifact(artifact.Path)
+	out := map[string]any{
+		"payload_module": e.cfg.Module,
+		"carrier":        artifact.Path,
+		"sha256":         artifact.SHA256,
+		"size":           artifact.Size,
+		"runnable":       true,
+		"message":        "the payload module is built; RoundEvaluate measures the round's candidates",
+		"next":           map[string]any{"tool": evolvecore.ToolRoundEvaluate, "reason": "measure the round's candidates"},
+	}
+	if len(peIssues) > 0 {
+		out["pe_issues"] = peIssues
+	}
+	return out, nil
 }

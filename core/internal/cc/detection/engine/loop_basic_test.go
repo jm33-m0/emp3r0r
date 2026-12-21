@@ -440,14 +440,20 @@ func TestLoopMemoryPartitionedByScoreModelAndRanksByNetOutcome(t *testing.T) {
 		t.Fatalf("note = %q, want delta vs baseline recorded", got[0].Note)
 	}
 
-	// knownBadCombinations must NOT carry losses from 4.0.73000 into 4.0.74000.
+	// Known-bad records from 4.0.73000 must not leak into 4.0.74000, while
+	// the current-model single-trait loss is still a known-bad dead end.
 	e.setRoundMechanism("static-hygiene")
 	bad, err := e.knownBadCombinations(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bad) != 0 {
-		t.Fatalf("knownBadCombinations leaked 4.0.73000 loss into 4.0.74000: %+v", bad)
+	if _, ok := bad["opt-norm"]; !ok {
+		t.Fatalf("known-bad single trait missing on 4.0.74000: %+v", bad)
+	}
+	for _, stale := range []string{"stale-only", "bad-a\x00bad-b"} {
+		if _, leaked := bad[stale]; leaked {
+			t.Fatalf("knownBadCombinations leaked 4.0.73000 loss %q into 4.0.74000: %+v", stale, bad)
+		}
 	}
 
 	// Explicit all_models query surfaces historical entries tagged stale_model=true.
@@ -685,15 +691,16 @@ func TestPlateauDetectionBriefGuardsAndCleanStop(t *testing.T) {
 		}
 	}
 
-	// Insert one blocked-only LoopMemory entry and one verified LoopMemory entry on the current model.
+	// Insert blocked-only known-good and known-bad entries plus a verified entry on the current model.
 	now := time.Now().UnixMilli()
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques
 			(mechanism, name, score_model, note, samples, wins, losses, neutral, last_execution, last_ml_score, best_ml_score, updated_at)
 		VALUES
 			('round-trait', 'trait|blocked-tweak', 'endpointpe-v4-model@4.0.74000', 'blocked note', 1, 1, 0, 0, 'blocked', 0.70, 0.70, ?),
+			('round-trait', 'trait|known-bad-import', 'endpointpe-v4-model@4.0.74000', 'import regressed', 1, 0, 1, 0, 'blocked', 0.99, 0.99, ?),
 			('round-trait', 'trait|verified-bypass', 'endpointpe-v4-model@4.0.74000', 'verified note', 1, 1, 0, 0, 'verified', 0.30, 0.30, ?)`,
-		now, now); err != nil {
+		now, now, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -716,6 +723,11 @@ func TestPlateauDetectionBriefGuardsAndCleanStop(t *testing.T) {
 	}
 	if !strings.Contains(mb, "verified-bypass") {
 		t.Fatalf("loopMemoryBrief should retain verified bypasses during plateau:\n%s", mb)
+	}
+	if err := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "").ValidatePlannerPlan(ctx, plannerPlan{
+		Action: "test", Mechanism: "pe-image", Technique: "known-bad-import", EditorBrief: "add import profile",
+	}); err == nil || !strings.Contains(err.Error(), "already measured as a regression") {
+		t.Fatalf("known-bad trait plan = %v, want rejection", err)
 	}
 
 	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
@@ -749,6 +761,18 @@ func TestPlateauDetectionBriefGuardsAndCleanStop(t *testing.T) {
 	})
 	if err != nil || final == nil {
 		t.Fatalf("stopPlanFinal on deep plateau = (%+v, %v), want clean stop", final, err)
+	}
+}
+
+func TestCompletedRoundResetsForcedStopBudget(t *testing.T) {
+	e := &evolver{logf: func(logging.Class, string, ...any) {}}
+	e.iter.Store(2)
+	c := &coordinator{e: e, StopResumes: maxForcedResumes - 1}
+	if _, err := c.FinishTestPlan(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if c.StopResumes != 0 {
+		t.Fatalf("StopResumes = %d after a measured round, want 0", c.StopResumes)
 	}
 }
 
@@ -988,6 +1012,9 @@ func TestLoopMemoryRecordsCombinationAsFirstClassEntry(t *testing.T) {
 	text := result.Flatten()
 	if !strings.Contains(text, `"combinations"`) || !strings.Contains(text, `"alpha"`) || !strings.Contains(text, `"beta"`) {
 		t.Fatalf("LoopMemory output does not return the combination: %s", text)
+	}
+	if strings.Contains(text, `"old"`) || strings.Contains(text, `"new"`) {
+		t.Fatalf("LoopMemory output includes full source bodies: %s", text)
 	}
 }
 
@@ -1322,8 +1349,8 @@ func TestLoopMemoryRecordsAndQueriesVerifiedTechnique(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := result.Flatten(); !strings.Contains(text, "CheckSum") || !strings.Contains(text, "recomputed") {
-		t.Fatalf("tool output = %s", text)
+	if text := result.Flatten(); !strings.Contains(text, "CheckSum") || strings.Contains(text, `"new"`) {
+		t.Fatalf("tool output should be a compact record without source bodies: %s", text)
 	}
 
 	e.last = &Cycle{Summary: `{"execution":"verified"}`}

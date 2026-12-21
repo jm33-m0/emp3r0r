@@ -37,6 +37,7 @@ type (
 	Artifact              = model.Artifact
 	Candidate             = model.Candidate
 	CandidateEvaluation   = model.CandidateEvaluation
+	CandidateReplicate    = model.CandidateReplicate
 	CandidateIdentity     = evolvecore.CandidateIdentity
 	CandidateResult       = model.CandidateResult
 	CandidateVerdict      = model.CandidateVerdict

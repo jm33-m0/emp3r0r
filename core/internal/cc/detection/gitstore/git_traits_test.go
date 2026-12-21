@@ -101,6 +101,30 @@ func TestTraitCommitIsOneCommitOffTheChampion(t *testing.T) {
 	}
 }
 
+func TestLogShowsLiveChampionNotRejectedTrait(t *testing.T) {
+	ctx := context.Background()
+	rec, root := newTraitTestRecorder(t)
+	base, err := rec.ResolveCommit(root, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.MoveRef(root, championBranch, base.String()); err != nil {
+		t.Fatal(err)
+	}
+	dir := materializeTrait(t, rec, root, base.String())
+	writeTraitFile(t, dir, "a.c", "a1\n")
+	if _, err := rec.CommitTrait(ctx, root, "traits/rejected", dir, base.String(), traitCommitMessage("rejected", "rejected change"), []string{"a.c"}); err != nil {
+		t.Fatal(err)
+	}
+	log, err := rec.Log(ctx, root, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(log, "trait(rejected)") || !strings.Contains(log, base.String()) {
+		t.Fatalf("Log included a rejected trait or lost the champion commit:\n%s", log)
+	}
+}
+
 func TestTraitRejectsNoChangeAndUndeclaredFiles(t *testing.T) {
 	ctx := context.Background()
 	rec, root := newTraitTestRecorder(t)

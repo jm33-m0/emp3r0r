@@ -40,11 +40,22 @@ int pico_container_parse(const uint8_t *blob, size_t size, pico_header *out);
  */
 int pico_container_looks_like(const uint8_t *blob, size_t size);
 
+/* Return 1 when a valid container requires loader-process import resolution. */
+int pico_container_has_imports(const uint8_t *blob, size_t size);
+
 /*
  * Validate and apply all directives into caller-provided code/data buffers.
  * Returns 0 on success and -1 on invalid input, insufficient capacity, or an
  * unresolved import.
+ *
+ * pico_container_apply_at prepares the buffers for a different runtime image:
+ * relocations use code_base/data_base instead of the buffers' own addresses,
+ * so a host can patch an image locally and copy it into another process.
  */
+int pico_container_apply_at(const uint8_t *blob, size_t size, uint8_t *code,
+                            size_t code_cap, uint8_t *data, size_t data_cap,
+                            uintptr_t code_base, uintptr_t data_base,
+                            const pico_import_ops *ops);
 int pico_container_apply(const uint8_t *blob, size_t size, uint8_t *code,
                          size_t code_cap, uint8_t *data, size_t data_cap,
                          const pico_import_ops *ops);

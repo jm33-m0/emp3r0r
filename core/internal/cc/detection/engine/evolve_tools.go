@@ -451,11 +451,12 @@ func (e *evolver) revertLoopFilter() (string, string) {
 }
 
 func (e *evolver) revertToPayload(ctx context.Context, payloadKey string) (int, bool, error) {
-	payloadKey = strings.TrimSpace(payloadKey)
-	id, err := e.revertTargetID(ctx, payloadKey)
+	payload, err := e.resolveRevertPayload(ctx, strings.TrimSpace(payloadKey))
 	if err != nil {
 		return 0, false, err
 	}
+	payloadKey = payload.Key
+	id := payload.ID
 	target, err := e.cycleSummaryForPayload(ctx, payloadKey)
 	if err != nil {
 		return 0, false, err

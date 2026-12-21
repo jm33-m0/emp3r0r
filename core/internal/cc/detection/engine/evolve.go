@@ -47,9 +47,9 @@ const (
 	debuggerPolicyCandidate = evolvecore.DebuggerPolicyCandidate
 	debuggerPolicyFinal     = evolvecore.DebuggerPolicyFinal
 	debuggerPolicyOff       = evolvecore.DebuggerPolicyOff
-	// defaultDebuggerPolicy keeps the guest pass out of the measuring rounds
-	// unless the operator opts into candidate diagnosis.
-	defaultDebuggerPolicy = debuggerPolicyFinal
+	// defaultDebuggerPolicy debugs offline/unverified candidates by default so
+	// clean EDR results that never checked in are repaired instead of dropped.
+	defaultDebuggerPolicy = debuggerPolicyCandidate
 	// minAgentShellcodeBytes rejects a tiny blob that no real Go agent could
 	// have produced. It catches a build that drops the payload to reduce
 	// detections.
@@ -372,6 +372,9 @@ type evolver struct {
 	// sessionCycles counts completed RoundEvaluate calls in the current
 	// editor session; one plan produces one detonation.
 	sessionCycles atomic.Int32
+	// workerBudgets preserves a worker role's call counters across provider
+	// and infrastructure retries of the same logical step.
+	workerBudgets sync.Map
 }
 
 func (e *evolver) dynamicEnabled() bool {
@@ -1205,7 +1208,7 @@ func reducibleFindingLines(findings []string) []string {
 // Actions name their actor: the editor calls RoundEvaluate, the planner
 // applies RoundDecision.
 func (e *evolver) roundObjective() string {
-	const firstRound = "Plan the first round: name one to four techniques as payload-module source patches. A round composes every single trait and every pair it declares, so a second technique is how a stack is measured, and a known-good trait from an earlier loop is not in this loop's champion until a round promotes it. The editor applies the traits and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
+	const firstRound = "Plan the first round: name one to four techniques as payload-module source patches, or one build-option-only change. A round composes every single trait and every pair it declares, so a second technique is how a stack is measured, and a known-good trait from an earlier loop is not in this loop's champion until a round promotes it. The editor applies the traits (or sets BuildOptions for an option-only round) and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait or option candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
 	if e.db == nil {
 		return firstRound
 	}
@@ -1392,6 +1395,9 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 			}
 			if roundFB.MLModel != "" {
 				out["ml_model"] = roundFB.MLModel
+			}
+			if roundFB.Threshold > 0 {
+				out["ml_threshold"] = roundFB.Threshold
 			}
 			data, _ := json.Marshal(out)
 			return tool.Text(string(data)), nil

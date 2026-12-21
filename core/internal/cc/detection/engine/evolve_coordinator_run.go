@@ -62,6 +62,10 @@ func (c *coordinator) NextPlan(ctx context.Context) (plan plannerPlan, retry boo
 	if c.PendingPlan != nil {
 		plan = *c.PendingPlan
 		c.PendingPlan = nil
+		// A failed worker session leaves a fresh session with no context of
+		// the reads it already spent. Give the retried plan a clean read
+		// budget instead of stranding it with no way to re-read the source.
+		e.resetWorkerBudget(roleEditor)
 		return plan, false, nil, nil
 	}
 	plan, err = c.Plan(ctx)
@@ -69,6 +73,9 @@ func (c *coordinator) NextPlan(ctx context.Context) (plan plannerPlan, retry boo
 		c.InfraFailures = 0
 		c.BuildRetries = 0
 		c.EditorNote = ""
+		// A fresh plan starts new logical worker steps with fresh budgets.
+		e.resetWorkerBudget(rolePlanner)
+		e.resetWorkerBudget(roleEditor)
 		return plan, false, nil, nil
 	}
 	if ctx.Err() != nil {
@@ -221,6 +228,7 @@ func (c *coordinator) FinishTestPlan(ctx context.Context, before int) (map[strin
 	c.EditorNote = ""
 	c.InfraFailures = 0
 	c.RejectedPlans = 0
+	c.StopResumes = 0
 	if err := c.AfterRound(ctx); err != nil {
 		return nil, err
 	}
@@ -306,10 +314,118 @@ func (c *coordinator) ValidatePlannerPlan(ctx context.Context, plan plannerPlan)
 	if plan.Action != "test" {
 		return nil
 	}
+	if err := c.ValidateOptionPlan(ctx, plan); err != nil {
+		return err
+	}
 	if err := c.ValidateRedundantPlan(ctx, plan); err != nil {
 		return err
 	}
 	return c.ValidatePlateauPlan(ctx, plan)
+}
+
+// ValidateOptionPlan rejects a plan whose declared build/producer option set
+// was already measured as a rejected or neutral build-option-only candidate
+// for the active module and score model. This runs before the editor spends a
+// session instead of waiting for RoundEvaluate to catch the duplicate.
+func (c *coordinator) ValidateOptionPlan(ctx context.Context, plan plannerPlan) error {
+	e := c.e
+	if e == nil || e.db == nil || (len(plan.BuildOptions) == 0 && len(plan.ProducerOptions) == 0) {
+		return nil
+	}
+	for name := range plan.BuildOptions {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if e.hostOwnedBuildOption(e.cfg.Module, nil, key) {
+			return fmt.Errorf("build option %q is filled in by the host; set only model-changeable build options in the plan", key)
+		}
+	}
+	buildOpts, producerOpts, champion, measuredChampion, err := e.plannedOptionTargets(ctx, plan)
+	if err != nil {
+		return err
+	}
+	if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, "planned "); err != nil {
+		return err
+	}
+	if measuredChampion && champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
+		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
+			evolvecore.FormatBuildOptions(buildOpts))
+	}
+	return nil
+}
+
+// plannedOptionTargets validates optional planner overrides and layers them on
+// the champion option set. The returned champion flag reports whether the
+// champion was measured.
+func (e *evolver) plannedOptionTargets(ctx context.Context, plan plannerPlan) (buildOpts, producerOpts map[string]string, champion model.ChampionState, measured bool, err error) {
+	baseBuild, baseProducer := e.buildOptionsSnapshot(), e.activeProducerOptions()
+	if e.db != nil {
+		stored, ok, championErr := e.db.Champion(ctx, e.roundLoopID())
+		if championErr != nil {
+			return nil, nil, champion, false, fmt.Errorf("read champion for plan validation: %w", championErr)
+		}
+		if ok {
+			champion = stored
+		}
+		if ok && stored.Measured {
+			measured = true
+			baseBuild, baseProducer = stored.BuildOptions, stored.ProducerOptions
+		}
+	}
+	if len(plan.BuildOptions) > 0 && e.roots != nil {
+		moduleName, declared, _, targetErr := e.resolveBuildOptionsTarget("")
+		if targetErr != nil {
+			return nil, nil, champion, measured, targetErr
+		}
+		if _, err = e.validateBuildOptionSets(moduleName, declared, plan.BuildOptions); err != nil {
+			return nil, nil, champion, measured, err
+		}
+	}
+	if len(plan.ProducerOptions) > 0 {
+		if strings.TrimSpace(e.activeProducer) == "" {
+			return nil, nil, champion, measured, fmt.Errorf("producer_options requires an active producer")
+		}
+		if e.roots != nil {
+			moduleName, declared, _, targetErr := e.resolveBuildOptionsTarget(e.activeProducer)
+			if targetErr != nil {
+				return nil, nil, champion, measured, targetErr
+			}
+			if _, err = e.validateBuildOptionSets(moduleName, declared, plan.ProducerOptions); err != nil {
+				return nil, nil, champion, measured, err
+			}
+		}
+	}
+	return mergePlanOptions(baseBuild, plan.BuildOptions), mergePlanOptions(baseProducer, plan.ProducerOptions), champion, measured, nil
+}
+
+// mergePlanOptions layers explicit plan overrides on the champion's options.
+// An empty value clears the inherited option so the module default applies.
+func mergePlanOptions(base, override map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(override))
+	for name, value := range base {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		out[name] = value
+	}
+	for name, value := range override {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			delete(out, name)
+			continue
+		}
+		out[name] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // validateRedundantPlan rejects plans that re-propose a trait already carried
@@ -344,6 +460,10 @@ func (c *coordinator) ValidateRedundantPlan(ctx context.Context, plan plannerPla
 				plan.Technique, pathutil.ShortSHA(champion.CommitSHA), rec.Round, rec.Verdict)
 		}
 	}
+	if bad, found := e.memory().KnownBadPlanMatch(ctx, plan.Technique, plan.Prediction, plan.EditorBrief); found {
+		return fmt.Errorf("plan %q mentions known-bad trait or component %q already measured as a regression in %s round %d (score %.3f); remove that component or choose a different lever",
+			plan.Technique, loopmem.MemoryTraitSlug(bad.Name), bad.LastLoop, bad.LastIteration, bad.LastMLScore)
+	}
 	if files, present := e.isTechniqueInLiveSource(ctx, slug); present {
 		return fmt.Errorf("technique %q is already present in the live champion source (%s); do not re-propose a trait already bundled in the champion",
 			plan.Technique, evolvecore.HeaderOrNone(files))
@@ -364,6 +484,13 @@ func (c *coordinator) ValidatePlateauPlan(ctx context.Context, plan plannerPlan)
 		return nil
 	}
 	mech := strings.ToLower(strings.TrimSpace(plan.Mechanism))
+	if plateau.StaticMLBlocked && (len(plan.BuildOptions) > 0 || len(plan.ProducerOptions) > 0) {
+		targetBuild := mergePlanOptions(plateau.Champion.BuildOptions, plan.BuildOptions)
+		if runtimeOnlyBuildOptionChange(plateau.Champion.BuildOptions, targetBuild) {
+			return fmt.Errorf("champion %s is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
+				pathutil.ShortSHA(plateau.Champion.CommitSHA), evolvecore.FormatBuildOptions(targetBuild))
+		}
+	}
 	if plateau.StaticMLBlocked && mech == "build-flags" && plateau.OptionRoundsOnChampion >= evolvecore.PlateauStaticOptionLimit {
 		narrative := strings.ToLower(plan.Technique + " " + plan.EditorBrief + " " + plan.Prediction)
 		if !strings.Contains(narrative, "format") && !strings.Contains(narrative, "dll") &&
@@ -395,6 +522,36 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 		}
 	}()
 	c.SyncChampionRequires(ctx)
+	if len(plan.BuildOptions) > 0 || len(plan.ProducerOptions) > 0 {
+		buildOpts, producerOpts, _, _, err := e.plannedOptionTargets(ctx, plan)
+		if err != nil {
+			return err
+		}
+		prevBuild, prevProducerOptions := e.buildOptionsSnapshot(), e.activeProducerOptions()
+		if len(plan.BuildOptions) > 0 {
+			e.replaceBuildOptions(buildOpts)
+		}
+		if len(plan.ProducerOptions) > 0 && strings.TrimSpace(e.activeProducer) != "" {
+			e.replaceProducerOptions(e.activeProducer, producerOpts)
+		}
+		defer func() {
+			if e.sessionCycles.Load() != 0 {
+				return
+			}
+			if len(plan.BuildOptions) > 0 {
+				e.replaceBuildOptions(prevBuild)
+			}
+			if len(plan.ProducerOptions) > 0 && strings.TrimSpace(e.activeProducer) != "" {
+				e.replaceProducerOptions(e.activeProducer, prevProducerOptions)
+			}
+		}()
+	}
+	if e.roots != nil {
+		if root, err := e.roots.Pick(e.cfg.Module); err == nil {
+			foreign := e.snapshotForeignRoots(root)
+			defer e.restoreForeignRoots(foreign)
+		}
+	}
 	prompt := c.EditorBrief(plan)
 	ws := c.NewWorkerSession(roleEditor)
 	defer ws.close()
@@ -423,6 +580,8 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 	if e.guest == nil {
 		return nil, fmt.Errorf("guest SSH is not configured")
 	}
+	e.resetWorkerBudget(roleDebugger)
+	e.resetWorkerBudget(roleDebugEditor)
 	e.resetDebuggerEvidence()
 	for _, target := range req.Targets {
 		if strings.TrimSpace(target.Artifact) != "" {
@@ -441,9 +600,9 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			e.logClass(logging.ClassWarning, "debugger pre-snapshot failed: %v", snapErr)
 		}
 	}
-	adopted := false
+	keepLive := false
 	defer func() {
-		if adopted {
+		if keepLive {
 			return
 		}
 		if e.debuggerSourceEdits.Load() == 0 && sourcetree.WritableRootHashesEqual(beforeHashes, sourcetree.HashWritableRoots(e.roots)) {
@@ -455,6 +614,11 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			e.logClass(logging.ClassWarning, "debugger pass did not verify a fix; restored live source")
 		}
 	}()
+	if len(req.Targets) > 0 {
+		if err := e.materializeDebugTarget(ctx, req.Targets[0]); err != nil {
+			return nil, fmt.Errorf("prepare debugger candidate source: %w", err)
+		}
+	}
 	var exclusion string
 	status, exclusionErr := e.guest.EnsureExclusion(ctx)
 	if exclusionErr != nil {
@@ -486,12 +650,16 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			if e.debuggerSourceEdits.Load() > 0 {
 				changedRoots := sourcetree.ChangedWritableRoots(beforeHashes, sourcetree.HashWritableRoots(e.roots))
 				if len(changedRoots) > 0 {
-					if fixErr := e.adoptDebugFix(ctx, diag.Cause); fixErr != nil {
+					var traits []string
+					if len(req.Targets) > 0 {
+						traits = req.Targets[0].Traits
+					}
+					if fixErr := e.adoptDebugFix(ctx, diag.Cause, traits...); fixErr != nil {
 						return nil, fixErr
 					}
+					keepLive = true
 				}
 			}
-			adopted = true
 			c.LastDiagnosis = &diag
 			e.logClass(logging.ClassCycle, "debugger: cause=%s source_fix=%v online=%v",
 				analysis.Clip(diag.Cause, 200), diag.SourceFixRequired, diag.AgentOnlineAfter)

@@ -54,7 +54,7 @@ func TestResolvePayloadLatestArtifactAndRoundFeedback(t *testing.T) {
 	}
 	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
 		CandidateID: candA, Replicate: 0, ArtifactSHA: "sha256:" + shaA, TracePK: trA.ID,
-		Model: "endpointpe-v4-model", Score: 0.592, Execution: "blocked", DetectionHigh: true,
+		Model: "endpointpe-v4-model", Score: 0.592, Threshold: 0.58, Execution: "blocked", DetectionHigh: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestResolvePayloadLatestArtifactAndRoundFeedback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoundFeedbackSummary(commit) error: %v", err)
 	}
-	if fb.Payload.Key != "sha256:"+shaA || fb.RunID != "run-a" || fb.Score != 0.592 || fb.Execution != "blocked" || fb.MLModel != "endpointpe-v4-model" {
+	if fb.Payload.Key != "sha256:"+shaA || fb.RunID != "run-a" || fb.Score != 0.592 || fb.Threshold != 0.58 || fb.Execution != "blocked" || fb.MLModel != "endpointpe-v4-model" {
 		t.Fatalf("RoundFeedbackSummary(commit) = %+v", fb)
 	}
 	if fb.Telemetry == nil || fb.Telemetry.TraceID != trA.ID {
@@ -136,5 +136,91 @@ func TestResolvePayloadLatestArtifactAndRoundFeedback(t *testing.T) {
 	}
 	if stats.TraceID != trA.ID || stats.Events == 0 {
 		t.Fatalf("Stats(trA) = %+v, want non-zero events", stats)
+	}
+}
+
+// A traitless baseline champion records candidate_id 0. Resolving its commit
+// must return the baseline candidate's payload, not a later candidate that
+// merely shares the same base_commit.
+func TestResolvePayloadBaselineChampionCommitPrefersBaselineCandidate(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		loopID    = "loop-baseline-resolve"
+		commitSHA = "00d0855788d9da0f922a2068d7cc681a752229cb"
+		shaBase   = "1111111111111111111111111111111111111111111111111111111111111111"
+		shaLater  = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+	artDir := t.TempDir()
+	artBase := filepath.Join(artDir, "base.dll")
+	artLater := filepath.Join(artDir, "later.dll")
+	if err := os.WriteFile(artBase, []byte("MZ-base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artLater, []byte("MZ-later"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureBase := `[{"type":"meta","func":"init","trace_id":1,"targets":["base.dll"],"event_time":100},{"type":"process_query","func":"peb","id":1,"pid":10,"image_path":"C:\\base.dll","trace_id":1,"event_time":101}]`
+	fixtureLater := `[{"type":"meta","func":"init","trace_id":2,"targets":["later.dll"],"event_time":200},{"type":"process_query","func":"peb","id":2,"pid":20,"image_path":"C:\\later.dll","trace_id":2,"event_time":201}]`
+	trBase, err := db.Import(ctx, []byte(fixtureBase), ImportOptions{RunID: "run-base", Module: "loader_windows", Path: artBase, ArtifactSHA256: shaBase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trLater, err := db.Import(ctx, []byte(fixtureLater), ImportOptions{RunID: "run-later", Module: "loader_windows", Path: artLater, ArtifactSHA256: shaLater})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseID, err := db.SaveCandidate(ctx, model.Candidate{
+		LoopID: loopID, Round: 1, Name: model.BaselineCandidateName, BaseCommit: commitSHA,
+		State: model.CandidateStateEvaluated, Verdict: string(model.CandidateVerdictBaseline),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
+		CandidateID: baseID, Replicate: 0, ArtifactSHA: "sha256:" + shaBase, TracePK: trBase.ID,
+		Model: "endpointpe-v4-model@4.0.74000", Score: 0.738, Threshold: 0.58, Execution: "blocked", DetectionHigh: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	laterID, err := db.SaveCandidate(ctx, model.Candidate{
+		LoopID: loopID, Round: 2, Name: "later-candidate", BaseCommit: commitSHA,
+		State: model.CandidateStateEvaluated, Verdict: string(model.CandidateVerdictRejected),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
+		CandidateID: laterID, Replicate: 0, ArtifactSHA: "sha256:" + shaLater, TracePK: trLater.ID,
+		Model: "endpointpe-v4-model@4.0.74000", Score: 0.997, Threshold: 0.58, Execution: "blocked", DetectionHigh: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: loopID, CommitSHA: commitSHA, Candidate: 0, Measured: true, Score: 0.738,
+		ScoreModel: "endpointpe-v4-model@4.0.74000", Execution: "blocked",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.ResolvePayload(ctx, loopID, commitSHA[:12])
+	if err != nil {
+		t.Fatalf("ResolvePayload(commit) error: %v", err)
+	}
+	if got.Key != "sha256:"+shaBase {
+		t.Fatalf("ResolvePayload(commit) = %q, want baseline payload sha256:%s", got.Key, shaBase)
+	}
+	fb, err := db.RoundFeedbackSummary(ctx, loopID, "", commitSHA[:12])
+	if err != nil {
+		t.Fatalf("RoundFeedbackSummary(commit) error: %v", err)
+	}
+	if fb.Payload.Key != "sha256:"+shaBase || fb.Threshold != 0.58 {
+		t.Fatalf("RoundFeedbackSummary(commit) = payload %q threshold %v, want baseline threshold 0.58", fb.Payload.Key, fb.Threshold)
 	}
 }

@@ -3,7 +3,10 @@ package rounds
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -188,8 +191,13 @@ func (r *Engine) roundCandidateVerdict(candidate *model.CandidateResult, class r
 		// real score establishes it.
 		return classifyUnreferenced(*candidate)
 	case r.RequireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != evolvecore.ExecutionStatic:
-		// An offline or unverified run is not a detection measurement; a
-		// lower score from a payload that never ran is not progress.
+		// An offline run with a better EDR verdict is inconclusive, not a
+		// rejection: the candidate debugger gets it and repairs execution so
+		// the clean result can be re-measured. Only an offline run whose
+		// detection outcome is worse than the champion is rejected outright.
+		if _, ok := promisingOfflineReplicate(*candidate, base, class.band); ok {
+			return model.CandidateVerdictNeutral
+		}
 		return model.CandidateVerdictRejected
 	case candidate.Summary.N == 0:
 		// The run produced no score. A clean verified or static run that
@@ -347,6 +355,7 @@ type roundReplicateStats struct {
 	lastTrace        int64
 	lastPayloadKey   string
 	persisted        bool
+	replicates       []model.CandidateReplicate
 }
 
 func newRoundReplicateStats() *roundReplicateStats {
@@ -357,6 +366,16 @@ func newRoundReplicateStats() *roundReplicateStats {
 }
 
 func (s *roundReplicateStats) record(evaluation model.CandidateEvaluation, artifact string) {
+	s.replicates = append(s.replicates, model.CandidateReplicate{
+		Execution:     evaluation.Execution,
+		Artifact:      artifact,
+		ArtifactSHA:   evaluation.ArtifactSHA,
+		TracePK:       evaluation.TracePK,
+		PayloadKey:    evaluation.PayloadKey,
+		Model:         evaluation.Model,
+		Score:         evaluation.Score,
+		DetectionHigh: evaluation.DetectionHigh,
+	})
 	if evaluation.Model != "" {
 		s.scored++
 		if _, seen := s.scoresByModel[evaluation.Model]; !seen {
@@ -401,6 +420,7 @@ func (s *roundReplicateStats) candidateResult(candidate model.Candidate) model.C
 		ArtifactSHA:      s.lastArtifactSHA,
 		TracePK:          s.lastTrace,
 		PayloadKey:       s.lastPayloadKey,
+		Replicates:       append([]model.CandidateReplicate(nil), s.replicates...),
 	}
 	if scoreModel != "" {
 		result.Coverage = intersectCoverage(s.coveragesByModel[scoreModel])
@@ -502,12 +522,47 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 		if err := r.Store.SaveEvaluation(ctx, evaluation); err != nil {
 			return "", false, err
 		}
-		stats.record(evaluation, artifact)
+		recordedArtifact := artifact
+		if isDebugTargetExecution(evaluation.Execution) {
+			if preserved, err := preserveReplicateArtifact(artifact, replicate); err == nil {
+				recordedArtifact = preserved
+			}
+		}
+		stats.record(evaluation, recordedArtifact)
 	}
 	if !stats.persisted {
 		return "candidate produced no build", true, nil
 	}
 	return "", false, nil
+}
+
+// preserveReplicateArtifact keeps an offline or unverified replicate's binary
+// after the next replicate rebuild overwrites the shared build output path.
+func preserveReplicateArtifact(src string, replicate int) (string, error) {
+	if strings.TrimSpace(src) == "" {
+		return "", fmt.Errorf("empty artifact path")
+	}
+	ext := filepath.Ext(src)
+	dst := strings.TrimSuffix(src, ext) + fmt.Sprintf(".rep%d", replicate) + ext
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return "", err
+	}
+	return dst, nil
 }
 
 // applyKeepDecision retains the current champion, refusing to keep a worse

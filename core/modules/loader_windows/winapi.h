@@ -1,6 +1,7 @@
 #ifndef STAGED_LOADER_WINAPI_H
 #define STAGED_LOADER_WINAPI_H
 
+#include "pico_container.h"
 #include "winapi_types.h"
 
 #define CreateProcessW g_wl.create_process_w
@@ -27,6 +28,8 @@
 #define WriteProcessMemory g_wl.write_process_memory
 #define QueueUserAPC g_wl.queue_user_apc
 #define CreateRemoteThread g_wl.create_remote_thread
+#define LoadLibraryA g_wl.load_library_a
+#define GetProcAddress g_wl.get_proc_address
 
 #define OpenSCManagerW g_wl.open_sc_manager_w
 #define CreateServiceW g_wl.create_service_w
@@ -39,5 +42,7 @@
 #define RegisterServiceCtrlHandlerExW g_wl.register_service_ctrl_handler_ex_w
 #define SetServiceStatus g_wl.set_service_status
 #define StartServiceCtrlDispatcherW g_wl.start_service_ctrl_dispatcher_w
+
+int wl_pico_import_ops(pico_import_ops *ops);
 
 #endif

@@ -62,7 +62,7 @@ func (c *coordinator) PlannerBriefIdentity(w *coordinatorBriefBuilder) {
 	if agentSource := e.agentSourceBrief(); agentSource != "" {
 		w.write(agentSource + "\n")
 	}
-	w.printf("Build options requested: %s\nProducer options (%s): %s\n",
+	w.printf("Current build options: %s\nProducer options (%s): %s\n",
 		evolvecore.FormatBuildOptions(e.buildOptionsSnapshot()), evolvecore.HeaderOrNone(e.activeProducer),
 		evolvecore.FormatBuildOptions(e.activeProducerOptions()))
 	if choices := e.buildOptionChoiceBrief(); choices != "" {
@@ -114,14 +114,14 @@ func (c *coordinator) PlannerBriefSignals(ctx context.Context, w *coordinatorBri
 	if hint := e.coverageHint(); hint != "" {
 		w.write(hint + "\n")
 	}
-	if outcomes := e.memory().TraitOutcomeBrief(); outcomes != "" {
-		w.write(outcomes + "\n")
+	if recent := e.recentRoundsBrief(ctx); recent != "" {
+		w.write(recent + "\n")
+	}
+	if guard := e.memory().MemoryGuardBrief(ctx); guard != "" {
+		w.write(guard + "\n")
 	}
 	if plateau := e.plateauBrief(ctx); plateau != "" {
 		w.write(plateau + "\n")
-	}
-	if memory := e.memory().LoopMemoryBrief(); memory != "" {
-		w.write(memory + "\n")
 	}
 	w.write("\n" + e.mechanismCatalogBrief())
 	if c.KnowledgeBrief != "" {
@@ -135,7 +135,7 @@ func (c *coordinator) PlannerBriefSignals(ctx context.Context, w *coordinatorBri
 	default:
 		w.write("Guest debugger: fixes execution crashes inside its own session after offline candidates (candidate policy) or final verification; it delegates source edits to its crash-fix editor subagent, verifies the rebuilt sample in the guest exclusion directory with DebugRun, and never attempts evasion.\n")
 	}
-	w.printf("Host limits: %s read-only; %d planner turns; %s decision window. The host blocks read-only calls at the budget and requires the planner JSON at the window; do not count calls yourself.\n", limitCalls(e.cfg.PlannerReadBudget, "no read-only cap"), c.Turns(rolePlanner), e.cfg.PlannerTimeout)
+	w.printf("Host limits: %s read-only; %d planner turns; %s decision window. The host blocks read-only calls only with an explicit read-budget error and requires the planner JSON at the window; do not count calls yourself.\n", limitCalls(e.cfg.PlannerReadBudget, "no read-only cap"), c.Turns(rolePlanner), e.cfg.PlannerTimeout)
 	if e.cfg.Verify == nil {
 		w.write("C2 verification: disabled; execution is unverified.\n")
 	}
@@ -316,8 +316,8 @@ func (c *coordinator) EditorBrief(plan plannerPlan) string {
 	c.EditorBriefEnvironment(w, objective)
 	c.EditorBriefGuidance(w, plan)
 	c.EditorBriefDossier(w)
-	w.printf("\nHost limits: %s read-only without an edit; %d editor turns; %s decision window. The host blocks reading at the read budget; mutation, build, and cycle tools remain available.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
-	w.printf("\nApply every edit the change needs, then call %s exactly once. End with the required JSON object.", evolvecore.ToolRoundEvaluate)
+	w.printf("\nHost limits: %s read-only per plan; %d editor turns; %s decision window. The read budget is a total for the plan and is preserved across provider retries; edits and builds do not reset it. The host blocks a read only with an explicit read-budget error; do not assume the budget is exhausted and never edit from memory to save reads. Mutation, build, and cycle tools remain available.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
+	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error does not consume the round; fix the source and call %s again. End with the required JSON object.", evolvecore.ToolRoundEvaluate, evolvecore.ToolRoundEvaluate)
 	return w.string()
 }
 
@@ -330,6 +330,12 @@ func (c *coordinator) EditorBriefPlan(w *coordinatorBriefBuilder, plan plannerPl
 			evolvecore.HeaderOrNone(plan.Prediction), evolvecore.HeaderOrNone(plan.Reason))
 		if plan.EditorBrief != "" {
 			w.printf("Editor brief: %s\n", plan.EditorBrief)
+		}
+		if len(plan.BuildOptions) > 0 {
+			w.printf("Planned build options: %s\n", evolvecore.FormatBuildOptions(plan.BuildOptions))
+		}
+		if len(plan.ProducerOptions) > 0 {
+			w.printf("Planned producer options: %s\n", evolvecore.FormatBuildOptions(plan.ProducerOptions))
 		}
 	} else {
 		w.write("Plan: continue the current hypothesis from the dossier.\n")
@@ -344,7 +350,7 @@ func (c *coordinator) EditorBriefEnvironment(w *coordinatorBriefBuilder, objecti
 	if agentSource := e.agentSourceBrief(); agentSource != "" {
 		w.write(agentSource + "\n")
 	}
-	w.printf("Build options requested: %s\nProducer options (%s): %s\n",
+	w.printf("Current build options: %s\nProducer options (%s): %s\n",
 		evolvecore.FormatBuildOptions(e.buildOptionsSnapshot()), evolvecore.HeaderOrNone(e.activeProducer),
 		evolvecore.FormatBuildOptions(e.activeProducerOptions()))
 	if backlog := e.hygieneLines(); len(backlog) > 0 {
@@ -369,15 +375,6 @@ func (c *coordinator) EditorBriefGuidance(w *coordinatorBriefBuilder, plan plann
 	e := c.e
 	if hint := e.coverageHint(); hint != "" {
 		w.write(hint + "\n")
-	}
-	if outcomes := e.memory().TraitOutcomeBrief(); outcomes != "" {
-		w.write(outcomes + "\n")
-	}
-	if plateau := e.plateauBrief(context.Background()); plateau != "" {
-		w.write(plateau + "\n")
-	}
-	if memory := e.memory().LoopMemoryBrief(); memory != "" {
-		w.write(memory + "\n")
 	}
 	if plan.Mechanism != "" {
 		w.write("\n" + e.mechanismBrief(plan.Mechanism))
@@ -439,7 +436,7 @@ func (c *coordinator) DebuggerBriefTargets(w *coordinatorBriefBuilder, req debug
 			evolvecore.HeaderOrNone(target.Verdict), target.TracePK, evolvecore.HeaderOrNone(target.Artifact),
 			evolvecore.HeaderOrNone(analysis.Clip(target.ArtifactSHA, 16)), evolvecore.HeaderOrNone(target.PayloadKey))
 	}
-	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory. Do not attempt evasion and do not relaunch a payload under the pinned agent UUID.")
+	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory. Do not attempt evasion and do not relaunch a payload under the pinned agent UUID. The live source tree is materialized from the first target candidate; apply the fix there so the candidate traits and the fix are committed together for re-measurement.")
 }
 
 func (c *coordinator) DebuggerBriefLimits(w *coordinatorBriefBuilder, req debugRequest) {

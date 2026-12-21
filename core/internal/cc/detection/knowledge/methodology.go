@@ -118,7 +118,7 @@ var methodologyEntries = []methodologyEntry{
 			"Static hygiene does not change the loading path and cannot fix dynamic execution.",
 			"Base64/hex/compression is a producer container change, not a free static win: record the size increase, new findings, and check-in result. Do not pad solely to dilute entropy.",
 			"A PE overlay or resource section is a container-shape change, not an entropy fix; the classifier can read the whole file, so measure the endpoint score.",
-			"Add resource/version metadata only on top of the best-scoring container; metadata on a raw high-entropy blob can raise the score.",
+			"Resource/version metadata can lower or raise the score depending on the container. Add it on top of the best-scoring container unless a finding names a different interaction, and measure the result.",
 			"Record the exact encoding layout, container layering, and measured score in the technique note so a later cycle can reproduce a winning combination.",
 		},
 		Verification: "the targeted static finding disappears without a new high finding or an execution regression",

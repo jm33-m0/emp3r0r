@@ -29,7 +29,7 @@ const (
 	MaxWorkerTurns          = 1 << 12
 	MaxToolBudget           = 1 << 16
 	MaxLoopTimeout          = 7 * 24 * time.Hour
-	DefaultDebuggerTimeout  = 15 * time.Minute
+	DefaultDebuggerTimeout  = 30 * time.Minute
 	DefaultSessionTimeout   = 2 * time.Hour
 	DefaultToolIdleTimeout  = 30 * time.Minute
 	DefaultProgressInterval = 2 * time.Minute

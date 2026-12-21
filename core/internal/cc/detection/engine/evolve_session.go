@@ -127,16 +127,21 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 	emptyTurns := 0
 	restarts := 0
 	providerErrors := 0
+	stepStarted := time.Now()
+	forced := false
 	for {
 		e.sessions.Add(1)
 		sessionCtx, cancel := context.WithCancel(ctx)
 		var sessionExpired, idleExpired atomic.Bool
 		e.deadlineHit.Store(false)
 		e.operatorInterrupt.Store(false)
-		started := time.Now()
-		e.lastToolCall.Store(started.UnixNano())
+		attemptTimeout := sessionTimeout
+		if forced {
+			attemptTimeout = min(sessionTimeout, 5*time.Minute)
+		}
+		e.lastToolCall.Store(time.Now().UnixNano())
 		watchdogDone := make(chan struct{})
-		go c.Watchdog(sessionCtx, cancel, watchdogDone, hardSession, sessionTimeout, idleTimeout, started, &sessionExpired, &idleExpired)
+		go c.Watchdog(sessionCtx, cancel, watchdogDone, hardSession, attemptTimeout, idleTimeout, stepStarted, &sessionExpired, &idleExpired)
 		promptDone := make(chan struct{})
 		operatorPrompts, operatorWatchDone := c.InterruptOnOperatorPrompt(promptDone, cancel)
 		result, err := ws.prompt(sessionCtx, prompt)
@@ -181,6 +186,11 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			if restarts > maxSessionRestarts {
 				return result, fmt.Errorf("%w: %s stopped %d times (%s)", errSessionRestarts, ws.role.Label(), restarts, halted)
 			}
+			// The forced-answer continuation gets a fresh, shorter window;
+			// provider errors before the deadline keep stepStarted so they
+			// cannot reset the overall step clock.
+			forced = true
+			stepStarted = time.Now()
 			prompt = resume(halted)
 			continue
 		}

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"time"
 
@@ -16,51 +17,122 @@ import (
 // looks like a deliberate stop to the agent loop.
 const emptyResponseRetries = 2
 
+// defaultModelStreamIdleTimeout bounds a provider stream that opens but then
+// emits nothing. Without an idle bound a stalled connection can sit for the
+// entire worker decision window before the host notices.
+const defaultModelStreamIdleTimeout = 15 * time.Second
+
 // resilientProvider re-issues a model request when the upstream completes
 // without producing any content event. It buffers the non-content preamble so
 // a retry does not emit a duplicate message start.
 type ResilientProvider struct {
-	next llm.Provider
-	logf func(logging.Class, string, ...any)
+	next        llm.Provider
+	logf        func(logging.Class, string, ...any)
+	IdleTimeout time.Duration
 }
 
 func NewResilientProvider(next llm.Provider, logf func(logging.Class, string, ...any)) *ResilientProvider {
-	return &ResilientProvider{next: next, logf: logf}
+	return &ResilientProvider{next: next, logf: logf, IdleTimeout: defaultModelStreamIdleTimeout}
+}
+
+type providerStreamResult struct {
+	event llm.StreamEvent
+	err   error
 }
 
 func (p *ResilientProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		idle := p.IdleTimeout
+		if idle <= 0 {
+			idle = defaultModelStreamIdleTimeout
+		}
 		for attempt := 0; ; attempt++ {
 			var pending []llm.StreamEvent
 			emitted := false
-			for event, err := range p.next.Stream(ctx, req) {
-				if err != nil {
-					if !flushEvents(yield, pending) {
+			streamCtx, cancel := context.WithCancel(ctx)
+			events := make(chan providerStreamResult, 16)
+			go func() {
+				defer close(events)
+				for event, err := range p.next.Stream(streamCtx, req) {
+					select {
+					case events <- providerStreamResult{event: event, err: err}:
+					case <-streamCtx.Done():
 						return
 					}
-					yield(llm.StreamEvent{}, err)
-					return
+					if err != nil {
+						return
+					}
 				}
-				if contentEvent(event) {
-					if !emitted {
+			}()
+			timer := time.NewTimer(idle)
+			done := false
+			for !done {
+				select {
+				case result, ok := <-events:
+					if !ok {
+						done = true
+						continue
+					}
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(idle)
+					if result.err != nil {
+						cancel()
+						timer.Stop()
 						if !flushEvents(yield, pending) {
 							return
 						}
-						emitted = true
-					}
-					if !yield(event, nil) {
+						yield(llm.StreamEvent{}, result.err)
 						return
 					}
-					continue
-				}
-				if emitted {
-					if !yield(event, nil) {
+					if contentEvent(result.event) {
+						if !emitted {
+							if !flushEvents(yield, pending) {
+								cancel()
+								timer.Stop()
+								return
+							}
+							emitted = true
+						}
+						if !yield(result.event, nil) {
+							cancel()
+							timer.Stop()
+							return
+						}
+						continue
+					}
+					if emitted {
+						if !yield(result.event, nil) {
+							cancel()
+							timer.Stop()
+							return
+						}
+						continue
+					}
+					pending = append(pending, result.event)
+				case <-timer.C:
+					cancel()
+					if !flushEvents(yield, pending) {
 						return
 					}
-					continue
+					yield(llm.StreamEvent{}, fmt.Errorf("model stream idle for %s: %w", idle, context.DeadlineExceeded))
+					return
+				case <-ctx.Done():
+					cancel()
+					timer.Stop()
+					if !flushEvents(yield, pending) {
+						return
+					}
+					yield(llm.StreamEvent{}, ctx.Err())
+					return
 				}
-				pending = append(pending, event)
 			}
+			cancel()
+			timer.Stop()
 			if emitted {
 				return
 			}

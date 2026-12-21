@@ -28,6 +28,7 @@ type memoryRecordTechnique struct {
 	scoreModel string
 	module     string
 	files      string
+	commit     string
 	note       string
 	loopID     string
 	iteration  int
@@ -202,6 +203,32 @@ func memoryRecordSummarizeEdits(edits []memoryRecordEdit, summaryNote string) me
 	return memoryRecordEditSummary{files: files, module: module, note: note}
 }
 
+// memorySummaryCommit extracts the source commit recorded for a cycle's module.
+// Older cycles have no GitCommits map, so the reference stays empty rather than
+// inventing a hash.
+func memorySummaryCommit(module string, summary evolvecore.CycleSummary) string {
+	if len(summary.GitCommits) == 0 {
+		return ""
+	}
+	module = strings.TrimSpace(module)
+	if module != "" {
+		if commit := sanitizeMemoryCommit(summary.GitCommits[module]); commit != "" {
+			return commit
+		}
+	}
+	keys := make([]string, 0, len(summary.GitCommits))
+	for root := range summary.GitCommits {
+		keys = append(keys, root)
+	}
+	sort.Strings(keys)
+	for _, root := range keys {
+		if commit := sanitizeMemoryCommit(summary.GitCommits[root]); commit != "" {
+			return commit
+		}
+	}
+	return ""
+}
+
 // memoryRecordScore computes the stored metric and win/loss result. The
 // metric that ranks a technique must match the objective. For a blocked cycle
 // the real result is the endpoint score, so a lower score is the win and a
@@ -239,8 +266,8 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 	scoreModel := sanitizeMemoryText(item.scoreModel, 160)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques
-			(mechanism, name, score_model, module, files, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
@@ -248,6 +275,7 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 			avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
 			best_score = MAX(best_score, excluded.last_score),
 			last_score = excluded.last_score,
+			commit_sha = CASE WHEN excluded.commit_sha <> '' THEN excluded.commit_sha ELSE commit_sha END,
 			note = CASE
 				WHEN note = '' THEN excluded.note
 				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
@@ -265,7 +293,7 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		item.mechanism, item.name, scoreModel, item.module, item.files, item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
+		item.mechanism, item.name, scoreModel, item.module, item.files, sanitizeMemoryCommit(item.commit), item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
 		e.LogClass(logging.ClassWarning, "loop memory: upsert technique: %v", err)
 		return 0, false
 	}

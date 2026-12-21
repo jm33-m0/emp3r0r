@@ -443,6 +443,18 @@ func TestRoleDebugEditorLabelModelProviderAndBuildCounters(t *testing.T) {
 		t.Fatalf("debugAgentTool unexpectedly called the editor provider %d times", editorProv.calls.Load())
 	}
 
+	// A second Agent invocation gets a fresh crash-fix editor subagent and
+	// must not inherit the previous invocation's exhausted read budget.
+	e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Store(editorReadBudget)
+	var resetReadCalls atomic.Int32
+	_ = e.evolveRolesPostToolUseHook(roleDebugger, &resetReadCalls)(t.Context(), hook.Event{
+		ToolName: "Agent",
+		Input:    json.RawMessage(`{"agent_type":"editor","prompt":"second attempt"}`),
+	})
+	if got := e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Load(); got != 0 {
+		t.Fatalf("debug-editor read budget after Agent retry = %d, want 0", got)
+	}
+
 	// PostToolUse hook counts BuildPayload, BuildBeacon, and BuildShellcode during debug editing.
 	var readCalls atomic.Int32
 	for _, toolName := range []string{

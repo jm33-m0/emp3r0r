@@ -45,7 +45,7 @@ func AnalystPath(root, supplied string) (string, error) {
 		return "", fmt.Errorf("resolve module directory: %w", err)
 	}
 	clean := filepath.Clean(filepath.FromSlash(supplied))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("source path escapes the module directory")
 	}
 	candidate := filepath.Join(rootReal, clean)

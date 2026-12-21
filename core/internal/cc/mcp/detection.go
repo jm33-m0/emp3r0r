@@ -27,6 +27,10 @@ const (
 	maxDetectionProfile      = 128
 	maxDetectionSQL          = 20 << 10
 	maxDetectionTelemetryURL = 4096
+	// defaultDetectionLoopTimeout covers a full multi-round loop. The old
+	// one-hour cap truncated 8-round runs mid-round.
+	defaultDetectionLoopTimeout = 12 * time.Hour
+	maxDetectionLoopTimeout     = 24 * time.Hour
 	// detectionBuildBudget bounds the passive test that runs inline after a
 	// loader_windows or stager_linux build.
 	detectionBuildBudget = 3 * time.Minute
@@ -161,15 +165,17 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_tags":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": builder.AllAgentTags()}, "description": "Exact Go agent feature-tag set for rotation. Omit to derive from the operator transport; [] builds the slim agent."},
 						"planner_timeout":      IntegerProp("Planner decision window in seconds. Default 600."),
 						"editor_timeout":       IntegerProp("Editor decision window in seconds. Default 900."),
+						"debugger_timeout":     IntegerProp("Debugger decision window in seconds. Default 1800."),
 						"planner_read_budget":  IntegerProp("Read-only calls before the planner must return a plan. Default 12; negative disables."),
 						"editor_read_budget":   IntegerProp("Read-only calls without an edit before the editor loses read tools. Default 24; negative disables."),
 						"debugger_tool_budget": IntegerProp("Total calls per debugger pass. 0 means no cap; turn and time limits still apply."),
-						"debugger_policy":      map[string]any{"type": "string", "enum": []string{"final", "candidate", "off"}, "description": "When the guest debugger runs: final (one pass for a failed final payload verification, default), candidate (one pass after a round with offline or unverified candidates), or off."},
+						"debugger_policy":      map[string]any{"type": "string", "enum": []string{"final", "candidate", "off"}, "description": "When the guest debugger runs: candidate (default: one pass after a round with offline or unverified candidates), final (one pass for a failed final payload verification), or off."},
 						"input_price":          map[string]any{"type": "number", "description": "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset."},
 						"output_price":         map[string]any{"type": "number", "description": "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_read_price":     map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
 						"cache_write_price":    map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
 						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
+						"timeout_minutes":      IntegerProp("Overall loop timeout in minutes. Default 720 (12 hours); at most 1440."),
 						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; exactly one of dynamic or edr is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
 						"format":               StringProp("Windows loader host format: exe, dll, or service. stager_linux always builds an executable."),
@@ -260,6 +266,7 @@ type detectionArgs struct {
 	GuestSSHExclude    string    `json:"guest_ssh_exclude"`
 	PlannerTimeout     int       `json:"planner_timeout"`
 	EditorTimeout      int       `json:"editor_timeout"`
+	DebuggerTimeout    int       `json:"debugger_timeout"`
 	PlannerReadBudget  int       `json:"planner_read_budget"`
 	EditorReadBudget   int       `json:"editor_read_budget"`
 	DebuggerToolBudget int       `json:"debugger_tool_budget"`
@@ -269,6 +276,7 @@ type detectionArgs struct {
 	CacheReadPrice     float64   `json:"cache_read_price"`
 	CacheWritePrice    float64   `json:"cache_write_price"`
 	Iterations         int       `json:"iterations"`
+	TimeoutMinutes     int       `json:"timeout_minutes"`
 	Process            string    `json:"process"`
 	Format             string    `json:"format"`
 	Inject             string    `json:"inject"`
@@ -1028,7 +1036,11 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	if !decision.Allowed {
 		return actionBlocked("detection_loop", command, module, nil, review, decision, auditErr), nil
 	}
-	loopCtx, cancel := context.WithTimeout(ctx, 60*time.Minute)
+	timeout, err := resolveDetectionLoopTimeout(args.TimeoutMinutes)
+	if err != nil {
+		return nil, err
+	}
+	loopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var producers map[string]string
 	if platform == "linux" {
@@ -1139,7 +1151,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		cfg.Logf = func(class logging.Class, format string, args ...any) {
 			logMu.Lock()
 			defer logMu.Unlock()
-			fmt.Fprintf(logFile, "%s %v %s\n", time.Now().Format("15:04:05"), class, fmt.Sprintf(format, args...))
+			logging.ClassfToPlain(logFile, class, format, args...)
 		}
 	}
 	if args.PlannerTimeout > 0 {
@@ -1147,6 +1159,9 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	if args.EditorTimeout > 0 {
 		cfg.EditorTimeout = secondsTimeout(args.EditorTimeout)
+	}
+	if args.DebuggerTimeout > 0 {
+		cfg.DebuggerTimeout = secondsTimeout(args.DebuggerTimeout)
 	}
 	if args.PlannerReadBudget != 0 {
 		cfg.PlannerReadBudget = args.PlannerReadBudget
@@ -1173,6 +1188,20 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		"cycles": result.Cycles, "executed": true, "log_path": logPath,
 		"note": "full feedback and per-payload telemetry are in SQLite; use detection_payloads, detection_compare, or detection_query",
 	}, nil
+}
+
+func resolveDetectionLoopTimeout(minutes int) (time.Duration, error) {
+	if minutes < 0 {
+		return 0, fmt.Errorf("timeout_minutes must not be negative")
+	}
+	if minutes == 0 {
+		return defaultDetectionLoopTimeout, nil
+	}
+	maxMinutes := int64(maxDetectionLoopTimeout / time.Minute)
+	if int64(minutes) > maxMinutes {
+		return 0, fmt.Errorf("timeout_minutes is too large; maximum is %d", maxMinutes)
+	}
+	return time.Duration(minutes) * time.Minute, nil
 }
 
 // mcpVerifyOps performs the loop's scoped C2 checks over the same operator

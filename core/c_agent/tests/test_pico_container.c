@@ -259,6 +259,52 @@ static void test_copy_relocations_and_imports(void) {
   free(b.buf);
 }
 
+static void test_apply_at_uses_remote_bases(void) {
+  uint8_t rsrc[80];
+  memset(rsrc, 0, sizeof(rsrc));
+  uint64_t add_tt = 0x10, add_bt = 0x30, add_bb = 0x40;
+  uint32_t add_diff = 0x100;
+  memcpy(rsrc + 0, &add_tt, 8);
+  memcpy(rsrc + 16, &add_diff, 4);
+  memcpy(rsrc + 32, &add_bt, 8);
+  memcpy(rsrc + 40, &add_bb, 8);
+
+  pbuf b = {0};
+  pbuf_header(&b, 32, 48, 0);
+  pbuf_copy(&b, CTX_CODE, 0, 0, 32);
+  pbuf_copy(&b, CTX_DATA, 32, 0, 48);
+  pbuf_patch(&b, PATCH_TEXT_TEXT, 0);
+  pbuf_patch_diff(&b, 16);
+  pbuf_patch(&b, PATCH_BASE_TEXT, 0);
+  pbuf_patch(&b, PATCH_BASE_BASE, 8);
+  pbuf_complete(&b);
+  pbuf_set_rsrc_offset(&b);
+  pbuf_bytes(&b, rsrc, sizeof(rsrc));
+  CHECK_EQ_LONG(pico_container_has_imports(b.buf, b.len), 0);
+
+  uint8_t code[32] = {0};
+  uint8_t data[48] = {0};
+  const uintptr_t code_base = (uintptr_t)0x10000000u;
+  const uintptr_t data_base = (uintptr_t)0x20000000u;
+  pico_import_ops ops = {0};
+  CHECK_EQ_LONG(pico_container_apply_at(b.buf, b.len, code, sizeof(code), data,
+                                        sizeof(data), code_base, data_base,
+                                        &ops),
+                0);
+
+  uintptr_t got = 0;
+  memcpy(&got, code + 0, sizeof(got));
+  CHECK(got == code_base + 0x10u);
+  uint32_t got_diff = 0;
+  memcpy(&got_diff, code + 16, sizeof(got_diff));
+  CHECK_EQ_LONG(got_diff, 0x100u + (uint32_t)(data_base - code_base));
+  memcpy(&got, data + 0, sizeof(got));
+  CHECK(got == code_base + 0x30u);
+  memcpy(&got, data + 8, sizeof(got));
+  CHECK(got == data_base + 0x40u);
+  free(b.buf);
+}
+
 static void test_import_ordering_and_failures(void) {
   uint8_t code[16] = {0};
   uint8_t data[16] = {0};
@@ -286,6 +332,7 @@ static void test_import_ordering_and_failures(void) {
   pbuf_str_inst(&b, INST_GPA, "Foo");
   pbuf_complete(&b);
   pbuf_set_rsrc_offset(&b);
+  CHECK_EQ_LONG(pico_container_has_imports(b.buf, b.len), 1);
   memset(&m, 0, sizeof(m));
   m.fail_ll = 1;
   CHECK_EQ_LONG(pico_container_apply(b.buf, b.len, code, sizeof(code), data,
@@ -430,6 +477,7 @@ static void test_looks_like_heuristic(void) {
 
 int main(void) {
   test_copy_relocations_and_imports();
+  test_apply_at_uses_remote_bases();
   test_import_ordering_and_failures();
   test_parser_rejects_invalid_values();
   test_looks_like_heuristic();

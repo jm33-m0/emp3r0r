@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/Autumn-27/norma/permission"
@@ -46,11 +47,55 @@ func (e *evolver) setDebugTargetArtifact(path string) {
 	e.debugTargetArtifact.Store(&debugArtifactRef{Path: path})
 }
 
+// materializeDebugTarget loads the first offline candidate's composed source
+// into the live writable root before debugging. A successful source fix is
+// then committed on the champion base together with the candidate traits, so
+// the fixed candidate is re-measured instead of dropped or replaced by a
+// blocked one.
+func (e *evolver) materializeDebugTarget(ctx context.Context, target evolvecore.DebugTarget) error {
+	if e == nil || e.git == nil || e.roots == nil || len(target.CompositionCommits) == 0 {
+		return nil
+	}
+	primary, err := e.roots.Pick(e.cfg.Module)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimSpace(target.BaseCommit)
+	if base == "" {
+		return fmt.Errorf("debug target candidate %d has no base commit", target.CandidateID)
+	}
+	traits := make([]gitstore.ComposedTrait, 0, len(target.CompositionCommits))
+	for i, commit := range target.CompositionCommits {
+		name := fmt.Sprintf("trait-%d", i+1)
+		if i < len(target.Traits) && strings.TrimSpace(target.Traits[i]) != "" {
+			name = target.Traits[i]
+		}
+		traits = append(traits, gitstore.ComposedTrait{Name: name, Commit: commit})
+	}
+	tmpDir, err := os.MkdirTemp("", "detect-debug-target-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	conflicts, err := e.git.ComposeCandidate(ctx, primary, base, traits, tmpDir)
+	if err != nil {
+		return fmt.Errorf("compose debug target candidate %d: %w", target.CandidateID, err)
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("debug target candidate %d has %d trait conflicts", target.CandidateID, len(conflicts))
+	}
+	if err := sourcetree.ReplaceSourceFiles(tmpDir, primary.Dir); err != nil {
+		return fmt.Errorf("materialize debug target candidate %d: %w", target.CandidateID, err)
+	}
+	e.sourceTreeHash = e.computeSourceTreeHash()
+	return nil
+}
+
 // adoptDebugFix commits a verified live-source crash fix across all changed
 // writable roots onto the champion commit, moves refs/heads/champion, and
 // invalidates the stale measurement so the next round re-measures the fixed
 // baseline.
-func (e *evolver) adoptDebugFix(ctx context.Context, cause string) error {
+func (e *evolver) adoptDebugFix(ctx context.Context, cause string, targetTraits ...string) error {
 	if e == nil || e.git == nil || e.roots == nil || e.db == nil {
 		return nil
 	}
@@ -116,6 +161,11 @@ func (e *evolver) adoptDebugFix(ctx context.Context, cause string) error {
 	champion.Findings = nil
 	champion.High = false
 	champion.Requires = nil
+	for _, trait := range targetTraits {
+		if trait = strings.TrimSpace(trait); trait != "" {
+			champion.Traits = analysis.AppendUnique(champion.Traits, trait)
+		}
+	}
 	if err := e.db.SetChampion(ctx, champion); err != nil {
 		return fmt.Errorf("record debugger crash fix: %w", err)
 	}

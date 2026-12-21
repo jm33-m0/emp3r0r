@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -24,6 +24,7 @@ type MemoryCombination struct {
 	Mechanism     string                     `json:"mechanism"`
 	Module        string                     `json:"module,omitempty"`
 	Traits        []string                   `json:"traits"`
+	Commits       map[string]string          `json:"commits,omitempty"`
 	ScoreModel    string                     `json:"score_model,omitempty"`
 	StaleModel    bool                       `json:"stale_model,omitempty"`
 	Note          string                     `json:"note,omitempty"`
@@ -61,11 +62,12 @@ func CombinationOutcomeLabel(wins, losses, neutral int) string {
 
 // combinationOutcome is one combination's measured result in this loop.
 type combinationOutcome struct {
-	Traits  []string `json:"traits"`
-	Verdict string   `json:"verdict,omitempty"`
-	Round   int      `json:"round"`
-	Score   float64  `json:"score,omitempty"`
-	Scans   int      `json:"scans,omitempty"`
+	Traits  []string          `json:"traits"`
+	Commits map[string]string `json:"commits,omitempty"`
+	Verdict string            `json:"verdict,omitempty"`
+	Round   int               `json:"round"`
+	Score   float64           `json:"score,omitempty"`
+	Scans   int               `json:"scans,omitempty"`
 }
 
 // canonicalTraitNames returns the sorted, de-duplicated trait names that
@@ -84,7 +86,7 @@ func canonicalTraitNames(names []string) []string {
 		seen[name] = struct{}{}
 		out = append(out, name)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -92,6 +94,9 @@ func canonicalTraitNames(names []string) []string {
 // first-class combination, linked to its constituent techniques, rule, edits,
 // and evidence, so a pair win is not flattened into independent trait wins.
 func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel string, baseScore float64, target evolvecore.MemoryFinding, stored map[string]model.Trait, candidate model.CandidateResult, win, loss, neutral int, now int64) {
+	if e == nil || e.DB == nil || e.DB.SQL() == nil {
+		return
+	}
 	traits := canonicalTraitNames(candidate.Candidate.TraitNames)
 	if len(traits) < 2 {
 		return
@@ -133,11 +138,12 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 	note = sanitizeMemoryText(note, 1000)
 	execution := evolvecore.HeaderOrNone(candidate.Execution)
 	traitsKey := telemetry.EncodeStored(traits)
+	commitsKey := encodeMemoryCommits(memoryTraitCommits(traits, stored, candidate))
 	if _, err := e.DB.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_combinations
-			(mechanism, module, traits, score_model, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
+			(mechanism, module, traits, commits, score_model, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 			 last_loop, last_iteration, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, module, traits, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
@@ -149,6 +155,9 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 				WHEN best_score <= 0 OR excluded.last_score < best_score THEN excluded.last_score
 				ELSE best_score END,
 			last_score = excluded.last_score,
+			commits = CASE
+				WHEN excluded.commits IS NOT NULL AND excluded.commits NOT IN ('', '{}', 'null') THEN excluded.commits
+				ELSE commits END,
 			note = CASE
 				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
 				WHEN note = '' THEN excluded.note
@@ -162,7 +171,7 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		mechanism, module, traitsKey, scoreModel, note,
+		mechanism, module, traitsKey, commitsKey, scoreModel, note,
 		win, loss, neutral, score, score, score,
 		loopID, round, execution, score, score, now); err != nil {
 		e.LogClass(logging.ClassWarning, "round memory: combination %s: %v", strings.Join(traits, "+"), err)
@@ -289,8 +298,11 @@ func (e *Store) LinkCombinationEdits(ctx context.Context, combinationID int64, l
 	}
 }
 
-// knownBadCombinations loads trait sets whose net LoopMemory record for the
-// active module, mechanism, and score_model has more losses than wins.
+// KnownBadCombinations loads trait sets whose LoopMemory record for the
+// active module, mechanism, and score_model is a regression. It includes
+// single traits so an explicit or generated single-trait candidate cannot
+// re-test a prior rejection; a new stack containing that trait is still
+// allowed because the regression may be stack-specific.
 func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, error) {
 	if e == nil || e.DB == nil || e.DB.SQL() == nil {
 		return nil, nil
@@ -298,6 +310,7 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 	module := strings.TrimSpace(e.Cfg.Module)
 	mechanism := strings.TrimSpace(e.CurrentRoundMechanism())
 	scoreModel := e.ActiveScoreModel(ctx)
+	bad := map[string]string{}
 	rows, err := e.DB.SQL().QueryContext(ctx, `
 		SELECT traits, SUM(wins), SUM(losses), MAX(mechanism)
 		FROM loop_memory_combinations
@@ -311,23 +324,56 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 	if err != nil {
 		return nil, fmt.Errorf("query known-bad combinations: %w", err)
 	}
-	defer rows.Close()
-	bad := map[string]string{}
 	for rows.Next() {
 		var traits, mech string
-		var wins, losses int
+		var wins, losses int64
 		if err := rows.Scan(&traits, &wins, &losses, &mech); err != nil {
+			rows.Close()
 			return nil, fmt.Errorf("scan known-bad combination: %w", err)
 		}
 		names := canonicalTraitNames(telemetry.DecodeStored[[]string](traits))
 		if len(names) < 2 {
 			continue
 		}
+		mech = sanitizeMemoryText(mech, 80)
 		bad[model.TraitSetKey(names)] = fmt.Sprintf("%s: %d loss(es)/%d win(s)", mech, losses, wins)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, fmt.Errorf("iterate known-bad combinations: %w", err)
 	}
+	rows.Close()
+
+	traitRows, err := e.DB.SQL().QueryContext(ctx, `
+		SELECT name, wins, losses, last_loop, last_iteration, last_ml_score
+		FROM loop_memory_techniques
+		WHERE mechanism = 'round-trait' AND losses > wins
+		  AND (? = '' OR score_model = ?)
+		ORDER BY updated_at DESC LIMIT 500`, scoreModel, scoreModel)
+	if err != nil {
+		return nil, fmt.Errorf("query known-bad traits: %w", err)
+	}
+	for traitRows.Next() {
+		var name, lastLoop string
+		var wins, losses, iteration int64
+		var score float64
+		if err := traitRows.Scan(&name, &wins, &losses, &lastLoop, &iteration, &score); err != nil {
+			traitRows.Close()
+			return nil, fmt.Errorf("scan known-bad trait: %w", err)
+		}
+		slug := MemoryTraitSlug(name)
+		if slug == "" {
+			continue
+		}
+		lastLoop = sanitizeMemoryText(lastLoop, 160)
+		bad[model.TraitSetKey([]string{slug})] = fmt.Sprintf("trait %s: %d loss(es)/%d win(s), last %s round %d, score %.3f",
+			slug, losses, wins, lastLoop, iteration, score)
+	}
+	if err := traitRows.Err(); err != nil {
+		traitRows.Close()
+		return nil, fmt.Errorf("iterate known-bad traits: %w", err)
+	}
+	traitRows.Close()
 	return bad, nil
 }
 
@@ -349,14 +395,18 @@ func (e *Store) FilterKnownBadCandidates(ctx context.Context, planned []evolveco
 	kept := make([]evolvecore.PlannedCandidate, 0, len(planned))
 	var firstBadName, firstBadDetail string
 	for _, plan := range planned {
-		key := model.TraitSetKey(canonicalTraitNames(plan.Traits))
+		names := canonicalTraitNames(plan.Traits)
+		key := model.TraitSetKey(names)
+		if len(names) == 1 {
+			key = model.TraitSetKey([]string{MemoryTraitSlug(names[0])})
+		}
 		detail, isBad := bad[key]
 		if !isBad {
 			kept = append(kept, plan)
 			continue
 		}
 		if !generated {
-			return nil, fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", plan.Name, detail)
+			return nil, fmt.Errorf("candidate %q repeats a known-bad trait or combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", plan.Name, detail)
 		}
 		if firstBadName == "" {
 			firstBadName = plan.Name
@@ -364,7 +414,7 @@ func (e *Store) FilterKnownBadCandidates(ctx context.Context, planned []evolveco
 		}
 	}
 	if len(kept) == 0 {
-		return nil, fmt.Errorf("candidate %q repeats a known-bad combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", firstBadName, firstBadDetail)
+		return nil, fmt.Errorf("candidate %q repeats a known-bad trait or combination in LoopMemory (%s); change at least one trait or name candidate sets that test a new composition", firstBadName, firstBadDetail)
 	}
 	return kept, nil
 }
@@ -409,7 +459,7 @@ func combinationSearchQuery(rule, mechanism, query, scoreModel string, limit int
 	mechanism = strings.TrimSpace(mechanism)
 	query = strings.TrimSpace(query)
 	scoreModel = strings.TrimSpace(scoreModel)
-	columns := `c.id, c.mechanism, c.module, c.traits, c.score_model, c.note,
+	columns := `c.id, c.mechanism, c.module, c.traits, c.commits, c.score_model, c.note,
 		c.samples, c.wins, c.losses, c.neutral, c.avg_score, c.best_score,
 		c.last_loop, c.last_iteration, c.last_execution,
 		c.last_ml_score, c.best_ml_score`
@@ -552,8 +602,8 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 	out := []MemoryCombination{}
 	for rows.Next() {
 		var item MemoryCombination
-		var traits string
-		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &item.ScoreModel, &item.Note,
+		var traits, rawCommits string
+		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &rawCommits, &item.ScoreModel, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
@@ -562,6 +612,15 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 		item.Traits = telemetry.DecodeStored[[]string](traits)
 		for i := range item.Traits {
 			item.Traits[i] = sanitizeMemoryText(item.Traits[i], 120)
+		}
+		for name, commit := range telemetry.DecodeStored[map[string]string](rawCommits) {
+			name = sanitizeMemoryText(name, 120)
+			if commit = sanitizeMemoryCommit(commit); commit != "" {
+				if item.Commits == nil {
+					item.Commits = make(map[string]string)
+				}
+				item.Commits[name] = commit
+			}
 		}
 		item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 		item.Module = sanitizeMemoryText(item.Module, 200)
@@ -583,6 +642,15 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 }
 
 func (e *Store) CombinationOutcomes(ctx context.Context) []combinationOutcome {
+	if e == nil || e.DB == nil || e.DB.SQL() == nil {
+		return nil
+	}
+	storedTraits := map[string]model.Trait{}
+	if traits, err := e.DB.TraitsInLoop(ctx, e.RoundLoopID()); err == nil {
+		for _, trait := range traits {
+			storedTraits[trait.Name] = trait
+		}
+	}
 	rounds, err := e.DB.Rounds(ctx, e.RoundLoopID())
 	if err != nil {
 		return nil
@@ -611,6 +679,7 @@ func (e *Store) CombinationOutcomes(ctx context.Context) []combinationOutcome {
 			}
 			byKey[key] = combinationOutcome{
 				Traits:  names,
+				Commits: memoryTraitCommits(names, storedTraits, candidate),
 				Verdict: string(candidate.Verdict),
 				Round:   record.Round,
 				Score:   candidate.Summary.Median,

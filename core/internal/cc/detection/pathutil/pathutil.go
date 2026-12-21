@@ -50,6 +50,37 @@ func ShortSHA(sha string) string {
 	return sha
 }
 
+// NormalizeCommitSHA validates a 7 to 40 character hex git object prefix and
+// returns it lowercase. Invalid input returns an empty string.
+func NormalizeCommitSHA(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) < 7 || len(value) > 40 {
+		return ""
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return ""
+		}
+	}
+	return value
+}
+
+// IsFullCommitSHA reports whether value is a complete 40 character hex object
+// name.
+func IsFullCommitSHA(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	return len(value) == 40 && NormalizeCommitSHA(value) != ""
+}
+
+// ShortCommitSHA validates and abbreviates a commit reference for display.
+func ShortCommitSHA(value string) string {
+	value = NormalizeCommitSHA(value)
+	if len(value) > 12 {
+		return value[:12]
+	}
+	return value
+}
+
 // SanitizeName turns an identifier into a safe directory component.
 func SanitizeName(name string) string {
 	name = strings.ToLower(strings.TrimSpace(name))

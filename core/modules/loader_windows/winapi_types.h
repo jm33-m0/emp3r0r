@@ -35,6 +35,8 @@ typedef struct wl_winapi {
   __typeof__(&WriteProcessMemory) write_process_memory;
   __typeof__(&QueueUserAPC) queue_user_apc;
   __typeof__(&CreateRemoteThread) create_remote_thread;
+  __typeof__(&LoadLibraryA) load_library_a;
+  __typeof__(&GetProcAddress) get_proc_address;
 
   __typeof__(&OpenSCManagerW) open_sc_manager_w;
   __typeof__(&CreateServiceW) create_service_w;

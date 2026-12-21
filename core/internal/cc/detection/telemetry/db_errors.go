@@ -34,7 +34,7 @@ func (t *TelemetryDB) ExplainQueryError(ctx context.Context, statement string, e
 				fmt.Fprintf(&b, "\n%s columns: %s", name, strings.Join(columns, ", "))
 			}
 		}
-		b.WriteString("\nHint: findings has no attrs or source column; events has no tool column; payloads uses id, not payload_id; executed, execution, and agent_online are loop_cycles columns, not traces.")
+		b.WriteString("\nHint: findings has no attrs or source column; events has no tool column; payloads uses id, not payload_id; loop_candidates has no ml_score, blocked, or execution columns (join loop_evaluations on candidate_id); loop_cycles has no candidate_id (use cycle_history).")
 	case strings.Contains(msg, "no such table"):
 		if tables := t.TableNames(ctx); len(tables) > 0 {
 			fmt.Fprintf(&b, "\nTables and views: %s", strings.Join(tables, ", "))

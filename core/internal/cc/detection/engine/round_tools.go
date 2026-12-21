@@ -116,7 +116,8 @@ func (e *evolver) roundEvaluateTool() tool.CoreTool {
 		Name: evolvecore.ToolRoundEvaluate,
 		Description: "Measure one round of detection candidates. Edit the live module source once, then declare each " +
 			"technique as a trait with the exact files it owns. Every changed file must belong to exactly one trait. " +
-			"The host commits each trait separately, composes the single traits and their pairs, builds and detonates " +
+			"The host first preflights the edited live source build; a build failure returns an error without consuming the round so you can fix the source and call RoundEvaluate again. " +
+			"Once the preflight passes, the host commits each trait separately, composes the single traits and their pairs, builds and detonates " +
 			"each candidate, and returns the score table. For a build-option-only round, set BuildOptions and call " +
 			"RoundEvaluate with no traits and no candidates; the host measures one build-options candidate against the champion. " +
 			"Then return your result; the planner decides which candidate becomes the champion with RoundDecision.",
@@ -234,6 +235,13 @@ func (e *evolver) hasExternalCrashFixChange() bool {
 }
 
 func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, error) {
+	// Preflight the edited live source before allocating a round. A compile or
+	// link error is an editor mistake to repair, not a detection result; the
+	// round stays unallocated so the editor can fix the source and retry.
+	if _, err := e.buildPayload(ctx); err != nil {
+		return toolFailure(fmt.Errorf("%w: preflight build failed before the round was allocated; fix the source and call %s again (this call did not consume the round): %v",
+			evolvecore.ErrBuildFailed, evolvecore.ToolRoundEvaluate, err)), nil
+	}
 	round, err := e.db.NextRound(ctx, e.roundLoopID())
 	if err != nil {
 		return toolFailure(err), nil
@@ -531,7 +539,21 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 				return toolFailure(err), nil
 			}
 			if !ok {
-				return tool.Errorf("no measured round is awaiting a decision"), nil
+				rounds, listErr := e.db.Rounds(ctx, e.roundLoopID())
+				if listErr != nil {
+					return toolFailure(listErr), nil
+				}
+				if len(rounds) == 0 {
+					return tool.Errorf("no measured round is awaiting a decision"), nil
+				}
+				champion, found, champErr := e.db.Champion(ctx, e.roundLoopID())
+				if champErr != nil {
+					return toolFailure(champErr), nil
+				}
+				if !found {
+					return tool.Errorf("no measured round is awaiting a decision"), nil
+				}
+				return roundDecisionResult(champion, false, "the last measured round was already decided; do not call RoundDecision again, plan the next round"), nil
 			}
 			result, err := e.db.LoadRound(ctx, e.roundLoopID(), round)
 			if err != nil {
@@ -555,13 +577,28 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 			if err := e.restoreLiveChampion(ctx); err != nil {
 				return tool.Errorf(fmt.Sprintf("decision applied, but restoring the live source failed: %v", err)), nil
 			}
-			data, err := json.Marshal(state)
-			if err != nil {
-				return toolFailure(err), nil
-			}
-			return tool.Text(string(data)), nil
+			return roundDecisionResult(state, true, "round decided; do not call RoundDecision again for this round; plan the next round"), nil
 		},
 	})
+}
+
+func roundDecisionResult(state any, applied bool, note string) tool.Result {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return toolFailure(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return toolFailure(err)
+	}
+	out["decision_applied"] = applied
+	out["already_decided"] = !applied
+	out["note"] = note
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return toolFailure(err)
+	}
+	return tool.Text(string(encoded))
 }
 
 // foreignRootFor names another writable source root that holds rel. A round
@@ -623,23 +660,60 @@ func (e *evolver) snapshotRoundState(payload model.SourceRoot, champion model.Ch
 		options:         opts,
 		producer:        e.activeProducer,
 		producerOptions: prodOpts,
+		foreign:         e.snapshotForeignRoots(payload),
 	}
-	if e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
-		return guard
+	return guard
+}
+
+// snapshotForeignRoots copies every writable root other than the payload
+// module before the editor can touch it. RoundEvaluate snapshots late, after
+// the editor session has already edited the tree, so the editor wrapper needs
+// its own pristine copy to discard unscored edits outside the module.
+func (e *evolver) snapshotForeignRoots(payload model.SourceRoot) []foreignRoot {
+	if e == nil || e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return nil
 	}
+	base := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "round-backup")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		e.logClass(logging.ClassWarning, "create round backup directory: %v", err)
+		return nil
+	}
+	var foreign []foreignRoot
 	for _, name := range e.roots.Names {
 		root := e.roots.Roots[name]
 		if !root.Writable || root.Name == payload.Name {
 			continue
 		}
-		dir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "round-backup", root.Name)
+		dir, err := os.MkdirTemp(base, pathutil.SanitizeName(root.Name)+"-*")
+		if err != nil {
+			e.logClass(logging.ClassWarning, "create snapshot %s before round: %v", name, err)
+			continue
+		}
 		if err := snapshotSourceFiles(root.Dir, dir); err != nil {
+			_ = os.RemoveAll(dir)
 			e.logClass(logging.ClassWarning, "snapshot %s source before round: %v", name, err)
 			continue
 		}
-		guard.foreign = append(guard.foreign, foreignRoot{name: name, dir: dir})
+		foreign = append(foreign, foreignRoot{name: name, dir: dir})
 	}
-	return guard
+	return foreign
+}
+
+func (e *evolver) restoreForeignRoots(foreign []foreignRoot) {
+	if e == nil || e.roots == nil {
+		return
+	}
+	for _, backup := range foreign {
+		root, err := e.roots.Pick(backup.name)
+		if err != nil {
+			continue
+		}
+		if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
+			e.logClass(logging.ClassWarning, "restore %s source after round: %v", backup.name, err)
+			continue
+		}
+		_ = os.RemoveAll(backup.dir)
+	}
 }
 
 // restoreRoundState puts the unscored state back after the round, so the next
@@ -649,18 +723,7 @@ func (e *evolver) restoreRoundState(guard roundStateGuard) {
 	if guard.producer != "" {
 		e.replaceProducerOptions(guard.producer, guard.producerOptions)
 	}
-	if e.roots == nil {
-		return
-	}
-	for _, backup := range guard.foreign {
-		root, err := e.roots.Pick(backup.name)
-		if err != nil {
-			continue
-		}
-		if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
-			e.logClass(logging.ClassWarning, "restore %s source after round: %v", backup.name, err)
-		}
-	}
+	e.restoreForeignRoots(guard.foreign)
 }
 
 type roundPlateauState = evolvecore.RoundPlateauState
@@ -676,9 +739,7 @@ func (e *evolver) roundPlateauState(ctx context.Context) roundPlateauState {
 		st.Champion = champion
 		st.HasChampion = true
 		st.StaticMLBlocked = champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3
-		if champion.Candidate > 0 {
-			st.ChampionThreshold = e.lastEvaluation(ctx, champion.Candidate).Threshold
-		}
+		st.ChampionThreshold = e.championEvaluationThreshold(ctx, champion)
 	}
 	rounds, err := e.db.Rounds(ctx, loopID)
 	if err != nil {
@@ -720,6 +781,44 @@ func (e *evolver) roundPlateauState(ctx context.Context) roundPlateauState {
 	return st
 }
 
+// recentRoundsBrief shows only the last few round outcomes, not a trait ledger.
+func (e *evolver) recentRoundsBrief(ctx context.Context) string {
+	if e == nil || e.db == nil || e.db.SQL() == nil {
+		return ""
+	}
+	rows, err := e.db.SQL().QueryContext(ctx, `
+		SELECT r.round, COALESCE(r.mechanism, ''), COALESCE(r.verdict, ''), COALESCE(MIN(ev.ml_score), 0)
+		FROM loop_rounds r
+		LEFT JOIN loop_candidates c ON c.loop_id = r.loop_id AND c.round = r.round
+		LEFT JOIN loop_evaluations ev ON ev.candidate_id = c.id
+		WHERE r.loop_id = ?
+		GROUP BY r.id
+		ORDER BY r.round DESC LIMIT 4`, e.roundLoopID())
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var round int
+		var mechanism, verdict string
+		var score float64
+		if rows.Scan(&round, &mechanism, &verdict, &score) != nil {
+			return ""
+		}
+		line := fmt.Sprintf("- round %d %s: %s", round, evolvecore.HeaderOrNone(mechanism), evolvecore.HeaderOrNone(verdict))
+		if score > 0 {
+			line += fmt.Sprintf(" (score %.3f)", score)
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	slices.Reverse(lines)
+	return "Recent rounds (oldest to newest):\n" + strings.Join(lines, "\n")
+}
+
 // plateauBrief summarizes prolonged stalls on the current champion so the
 // planner stops cycling incremental tweaks and pivots structurally.
 func (e *evolver) plateauBrief(ctx context.Context) string {
@@ -749,9 +848,9 @@ func (e *evolver) plateauBrief(ctx context.Context) string {
 		fmt.Fprintf(&b, "\n- Mechanisms tried since last promotion: %s.", strings.Join(parts, ", "))
 	}
 	if st.StaticMLBlocked {
-		b.WriteString("\n- Static ML prevention plateau: incremental PE header/section tweaks and runtime-only build-flags (inject, smw, process) rarely cross a large static classifier gap. Pivot to an untested structural container/packaging change (such as container format exe/dll, payload staging/layout, producer/linker structure, or import/resource profile), or return action=stop with the residual if available structural options are exhausted.")
+		b.WriteString("\n- No promotion: change the file shape or structural loading path from observed evidence; runtime-only build changes and cosmetic metadata edits cannot clear a pre-execution verdict. If no new evidence-backed structural lever remains, return action=stop with the residual.")
 	} else {
-		b.WriteString("\n- Pivot to a different mechanism or structural change rather than repeating minor variants; if all viable mechanisms have been tried, return action=stop with the residual.")
+		b.WriteString("\n- No promotion: change the mechanism or structural lever. If no evidence-backed lever remains, return action=stop with the residual.")
 	}
 	return b.String()
 }
@@ -836,6 +935,11 @@ func (e *evolver) championBrief(ctx context.Context) string {
 		carry += "; requires: " + strings.Join(champion.Requires, ", ")
 	}
 	score := fmt.Sprintf("score %.3f", champion.Score)
+	if champion.Measured {
+		if threshold := e.championEvaluationThreshold(ctx, champion); threshold > 0 {
+			score += fmt.Sprintf(" vs threshold %.3f (gap %+.3f)", threshold, champion.Score-threshold)
+		}
+	}
 	if !champion.Measured {
 		switch champion.Execution {
 		case executionVerified:
@@ -1161,6 +1265,28 @@ func (e *evolver) lastEvaluation(ctx context.Context, candidateID int64) model.C
 		return model.CandidateEvaluation{}
 	}
 	return evaluations[len(evaluations)-1]
+}
+
+// championEvaluationThreshold returns the classifier threshold that produced
+// the champion's score. A traitless baseline champion has Candidate 0, so it
+// resolves the baseline candidate row instead of leaving the threshold blank
+// (which let the model mistake the score_model version suffix for threshold).
+func (e *evolver) championEvaluationThreshold(ctx context.Context, champion model.ChampionState) float64 {
+	if e == nil || e.db == nil || !champion.Measured {
+		return 0
+	}
+	candidateID := champion.Candidate
+	if candidateID <= 0 && strings.TrimSpace(champion.CommitSHA) != "" && e.db.SQL() != nil {
+		_ = e.db.SQL().QueryRowContext(ctx, `
+			SELECT id FROM loop_candidates
+			WHERE loop_id = ? AND lower(name) = lower(?) AND lower(base_commit) = lower(?)
+			ORDER BY id DESC LIMIT 1`,
+			e.roundLoopID(), model.BaselineCandidateName, champion.CommitSHA).Scan(&candidateID)
+	}
+	if candidateID <= 0 {
+		return 0
+	}
+	return e.lastEvaluation(ctx, candidateID).Threshold
 }
 
 // renderRoundDetection states what stopped the baseline and what the final

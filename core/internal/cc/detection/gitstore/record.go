@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -23,8 +24,6 @@ const (
 	gitMaxOutput  = 64 << 10
 	gitMaxLogRows = 50
 )
-
-var gitCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // gitRecorder keeps a shadow repository for every writable source root. The
 // repositories live under the detection store, so the module's own checkout
@@ -160,14 +159,23 @@ func (g *gitRecorder) Log(ctx context.Context, root sourceRoot, limit int) (stri
 	if err != nil {
 		return "", fmt.Errorf("open git %s: %w", root.Name, err)
 	}
-	head, err := repo.Head()
-	if err != nil {
-		if errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return "no commits recorded", nil
+	// Trait commits check out detached HEADs, so HEAD can be a rejected or
+	// unmeasured trait. The live source is the champion branch; fall back to
+	// HEAD only before the loop has created its first champion.
+	start := plumbing.ZeroHash
+	if champion, refErr := repo.Reference(plumbing.NewBranchReferenceName(championBranch), true); refErr == nil {
+		start = champion.Hash()
+	} else {
+		head, headErr := repo.Head()
+		if headErr != nil {
+			if errors.Is(headErr, plumbing.ErrReferenceNotFound) {
+				return "no commits recorded", nil
+			}
+			return "", fmt.Errorf("head %s: %w", root.Name, headErr)
 		}
-		return "", fmt.Errorf("head %s: %w", root.Name, err)
+		start = head.Hash()
 	}
-	iter, err := repo.Log(&git.LogOptions{From: head.Hash()})
+	iter, err := repo.Log(&git.LogOptions{From: start})
 	if err != nil {
 		return "", fmt.Errorf("log %s: %w", root.Name, err)
 	}
@@ -189,12 +197,50 @@ func (g *gitRecorder) Log(ctx context.Context, root sourceRoot, limit int) (stri
 	return clip(b.String(), gitMaxOutput), nil
 }
 
-// Show returns one commit's message and changed-file stats.
-func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) (string, error) {
-	commit = strings.ToLower(strings.TrimSpace(commit))
-	if !gitCommitPattern.MatchString(commit) {
-		return "", fmt.Errorf("commit must be a full 40-character hex object name")
+// resolveCommitObject accepts a full object name or a unique 7-40 hex prefix.
+// LoopMemory stores full hashes, while its compact briefs show short prefixes.
+func resolveCommitObject(ctx context.Context, repo *git.Repository, value string) (*object.Commit, error) {
+	value = pathutil.NormalizeCommitSHA(value)
+	if value == "" {
+		return nil, fmt.Errorf("commit must be a 7 to 40 character hex object prefix")
 	}
+	if pathutil.IsFullCommitSHA(value) {
+		return repo.CommitObject(plumbing.NewHash(value))
+	}
+	iter, err := repo.CommitObjects()
+	if err != nil {
+		return nil, fmt.Errorf("commits: %w", err)
+	}
+	defer iter.Close()
+	var match plumbing.Hash
+	matches := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		commit, err := iter.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("iterate commits: %w", err)
+		}
+		if strings.HasPrefix(commit.Hash.String(), value) {
+			match = commit.Hash
+			matches++
+			if matches > 1 {
+				return nil, fmt.Errorf("commit prefix %s is ambiguous", value)
+			}
+		}
+	}
+	if matches == 0 {
+		return nil, fmt.Errorf("commit %s: %w", value, plumbing.ErrObjectNotFound)
+	}
+	return repo.CommitObject(match)
+}
+
+// Show returns one commit's message, changed-file stats, and unified diff.
+func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -202,12 +248,26 @@ func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) 
 	if err != nil {
 		return "", fmt.Errorf("open git %s: %w", root.Name, err)
 	}
-	objectCommit, err := repo.CommitObject(plumbing.NewHash(commit))
+	objectCommit, err := resolveCommitObject(ctx, repo, commit)
 	if err != nil {
 		return "", fmt.Errorf("commit %s: %w", commit, err)
 	}
 	var b strings.Builder
 	writeCommitSummary(&b, objectCommit)
+	if objectCommit.NumParents() > 0 {
+		parent, parentErr := objectCommit.Parent(0)
+		if parentErr != nil {
+			return "", fmt.Errorf("parent of %s: %w", objectCommit.Hash, parentErr)
+		}
+		patch, patchErr := parent.PatchContext(ctx, objectCommit)
+		if patchErr != nil {
+			return "", fmt.Errorf("diff %s: %w", objectCommit.Hash, patchErr)
+		}
+		if text := patch.String(); text != "" {
+			b.WriteByte('\n')
+			b.WriteString(text)
+		}
+	}
 	return clip(b.String(), gitMaxOutput), nil
 }
 

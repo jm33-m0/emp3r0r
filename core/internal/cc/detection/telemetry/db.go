@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_techniques (
 	score_model TEXT NOT NULL DEFAULT '',
 	module TEXT NOT NULL DEFAULT '',
 	files TEXT NOT NULL DEFAULT '',
+	commit_sha TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
 	samples INTEGER NOT NULL DEFAULT 0,
 	wins INTEGER NOT NULL DEFAULT 0,
@@ -290,6 +291,7 @@ CREATE TABLE IF NOT EXISTS loop_memory_combinations (
 	mechanism TEXT NOT NULL DEFAULT '',
 	module TEXT NOT NULL DEFAULT '',
 	traits TEXT NOT NULL DEFAULT '[]',
+	commits TEXT NOT NULL DEFAULT '{}',
 	score_model TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
 	samples INTEGER NOT NULL DEFAULT 0,
@@ -633,8 +635,10 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_memory_techniques", "last_execution", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_techniques", "last_ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_memory_techniques", "commit_sha", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_combinations", "neutral", "INTEGER NOT NULL DEFAULT 0"},
 		{"loop_memory_combinations", "score_model", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_memory_combinations", "commits", "TEXT NOT NULL DEFAULT '{}'"},
 		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
 		{"loop_memory_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_memory_combination_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
@@ -664,6 +668,10 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		return nil, fmt.Errorf("create telemetry views: %w", err)
 	}
 	if err := migrateTelemetrySchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := backfillMemoryCommits(db); err != nil {
 		db.Close()
 		return nil, err
 	}

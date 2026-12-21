@@ -271,7 +271,7 @@ func TestDebuggerPolicyNormalization(t *testing.T) {
 	}
 	base := EvolveConfig{Module: "loader_windows", ModuleDir: dir, Shellcode: shellcode, StoreRoot: t.TempDir(), Stages: []string{"dynamic"}}
 	for policy, want := range map[string]string{
-		"":          debuggerPolicyFinal,
+		"":          debuggerPolicyCandidate,
 		"final":     debuggerPolicyFinal,
 		"candidate": debuggerPolicyCandidate,
 		"off":       debuggerPolicyOff,

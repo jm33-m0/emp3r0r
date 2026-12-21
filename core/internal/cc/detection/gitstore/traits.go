@@ -18,6 +18,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -90,7 +91,7 @@ func commitRef(repo *git.Repository, ref string) (plumbing.Hash, error) {
 		}
 		return head.Hash(), nil
 	}
-	if gitCommitPattern.MatchString(strings.ToLower(ref)) {
+	if pathutil.IsFullCommitSHA(ref) {
 		hash := plumbing.NewHash(strings.ToLower(ref))
 		if _, err := repo.CommitObject(hash); err != nil {
 			return plumbing.ZeroHash, fmt.Errorf("commit %s: %w", ref, err)

@@ -349,13 +349,17 @@ func (t *TelemetryDB) executionEnablerTraitsFor(ctx context.Context, loopID stri
 		             WHEN 'unverified' THEN 1
 		             ELSE 0 END) AS exec_rank,
 		       MAX(CASE WHEN e.verified = 1
-		                  OR trim(coalesce(e.ml_model, '')) <> ''
-		                  OR e.ml_score > 0 THEN 1 ELSE 0 END) AS has_signal
+		                  OR ((trim(coalesce(e.ml_model, '')) <> '' OR e.ml_score > 0)
+		                      AND trim(coalesce(e.ml_model, '')) NOT LIKE 'findings/%') THEN 1 ELSE 0 END) AS has_signal
 		FROM loop_candidates c
 		JOIN loop_evaluations e ON e.candidate_id = c.id
 		WHERE c.loop_id = ? AND c.state = 'evaluated'
 		  AND json_type(c.trait_names) = 'array'
 		  AND json_array_length(c.trait_names) > 0
+		  AND NOT EXISTS (
+			SELECT 1 FROM loop_traits lt
+			WHERE lt.loop_id = c.loop_id AND lt.status = 'dropped'
+			  AND lt.name IN (SELECT value FROM json_each(c.trait_names)))
 		  AND NOT EXISTS (
 			SELECT 1 FROM loop_evaluations eh
 			WHERE eh.candidate_id = c.id AND eh.detection_high != 0)

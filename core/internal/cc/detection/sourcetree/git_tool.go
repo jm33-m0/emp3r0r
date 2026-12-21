@@ -16,16 +16,18 @@ import (
 func GitHistoryTool(rec *gitstore.Recorder, defaultRoot string) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolGitHistory,
-		Description: "Read the loop's source-versioning record. Without commit, return the most recent commit messages " +
-			"and changed files for a versioned root. With commit, return that commit's message and file stats. Use it " +
-			"to see what earlier cycles actually changed when the SQLite edit summary is not enough.",
+		Description: "Read the loop's source-versioning record. Without commit, return the most recent commits " +
+			"reachable from the retained champion branch (the live source; rejected trait branches are excluded), " +
+			"with messages and changed files. With commit, return that commit's message, file stats, and unified " +
+			"source diff; commit accepts a full hash or a unique 7+ hex prefix. Use LoopMemory commit_sha/commits " +
+			"values to inspect the exact source behind a winning or losing trait.",
 		Prompt: "Inspect the source commit history.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"root":   map[string]any{"type": "string", "description": "Versioned source root; defaults to the payload module."},
 				"limit":  map[string]any{"type": "integer", "description": "Commit rows, default 10, at most 50."},
-				"commit": map[string]any{"type": "string", "description": "Full 40-character hex commit object name to show."},
+				"commit": map[string]any{"type": "string", "description": "Full 40-character or unique 7+ hex commit prefix to show with its source diff."},
 			},
 		},
 		ReadOnly:   func(json.RawMessage) bool { return true },

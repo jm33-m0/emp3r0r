@@ -150,15 +150,21 @@ func (e *evolver) activateProducerShellcode(producer, inputName string, flags ma
 	}
 }
 
-func (e *evolver) revertTargetID(ctx context.Context, payloadKey string) (int64, error) {
-	id, err := telemetry.PayloadIDByKey(ctx, e.db.SQL(), payloadKey)
+// resolveRevertPayload accepts the same identifiers as InspectFeedback and
+// ComparePayloads: payload key, artifact SHA, git commit SHA, candidate ID, or
+// candidate name.
+func (e *evolver) resolveRevertPayload(ctx context.Context, ref string) (telemetry.Payload, error) {
+	if e == nil || e.db == nil {
+		return telemetry.Payload{}, fmt.Errorf("telemetry store is unavailable")
+	}
+	p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), ref)
 	if err != nil {
-		return 0, err
+		return telemetry.Payload{}, err
 	}
-	if id == 0 {
-		return 0, fmt.Errorf("payload %q is not recorded", payloadKey)
+	if p.ID == 0 {
+		return telemetry.Payload{}, fmt.Errorf("payload %q is not recorded", ref)
 	}
-	return id, nil
+	return p, nil
 }
 
 func (e *evolver) loadRevertEdits(ctx context.Context, payloadID int64) ([]revertEdit, error) {

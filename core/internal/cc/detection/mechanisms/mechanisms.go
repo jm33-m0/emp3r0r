@@ -159,10 +159,11 @@ var Specs = map[string]Spec{
 	},
 	"other": {
 		Name: "other", Layer: "other",
-		Summary: "A mechanism not covered by the catalog.",
+		Summary: "A mechanism outside the catalog: any concrete loading path, source redesign, or feature family justified by evidence.",
 		Constraints: []string{
 			"Name the concrete loading path and the component it changes.",
 			"State one falsifiable prediction and the telemetry that would show it.",
+			"Do not use other as a renamed variant of a catalog dead end; name the distinct structural lever and the evidence that motivates it.",
 		},
 		Signals:      []string{"state the expected telemetry"},
 		Verification: "state the exact observed result that would confirm the prediction",
@@ -265,6 +266,7 @@ func CatalogBriefForPipeline(platform string, hasProducer bool) string {
 		}
 		fmt.Fprintf(&b, "- %s (%s)\n", spec.Name, spec.Layer)
 	}
+	b.WriteString("- other (escape hatch): any concrete loading path or source redesign outside the catalog; name the mechanism, component, and falsifiable telemetry. Prefer it over repeating a measured dead end.\n")
 	return b.String()
 }
 

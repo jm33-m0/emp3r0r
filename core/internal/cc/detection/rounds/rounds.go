@@ -52,37 +52,106 @@ func isOptionPlan(plan evolvecore.PlannedCandidate) bool {
 // candidates; a round with more failures needs a fix, not more sessions.
 const maxDebugTargets = 4
 
-// OfflineDebugTargets selects the candidates the candidate debugger can
-// inspect: they built an artifact and the detonation did not produce a
-// verified check-in. Blocked and static candidates already carry a detection
-// result, and invalid ones never ran.
+func isDebugTargetExecution(execution string) bool {
+	switch execution {
+	case evolvecore.ExecutionOffline, evolvecore.ExecutionUnverified:
+		return true
+	default:
+		return false
+	}
+}
+
+// OfflineDebugTargets selects candidates the candidate debugger can inspect:
+// a replicate built an artifact and produced no verified check-in. A blocked
+// sibling replicate must not hide an offline replicate in the same candidate.
 func OfflineDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
 	targets := make([]evolvecore.DebugTarget, 0, maxDebugTargets)
 	for _, candidate := range result.Candidates {
 		if len(targets) >= maxDebugTargets {
 			break
 		}
-		switch candidate.Execution {
-		case evolvecore.ExecutionOffline, evolvecore.ExecutionUnverified:
-		default:
-			continue
-		}
-		if strings.TrimSpace(candidate.Artifact) == "" {
+		run, ok := promisingOfflineReplicate(candidate, result.Champion, result.Band)
+		if !ok {
 			continue
 		}
 		targets = append(targets, evolvecore.DebugTarget{
-			CandidateID: candidate.Candidate.ID,
-			Name:        candidate.Candidate.Name,
-			Traits:      append([]string(nil), candidate.Candidate.TraitNames...),
-			Execution:   candidate.Execution,
-			Verdict:     string(candidate.Verdict),
-			TracePK:     candidate.TracePK,
-			Artifact:    candidate.Artifact,
-			ArtifactSHA: candidate.ArtifactSHA,
-			PayloadKey:  candidate.PayloadKey,
+			CandidateID:        candidate.Candidate.ID,
+			Name:               candidate.Candidate.Name,
+			Traits:             append([]string(nil), candidate.Candidate.TraitNames...),
+			BaseCommit:         candidate.Candidate.BaseCommit,
+			CompositionCommits: append([]string(nil), candidate.Candidate.CompositionCommits...),
+			Execution:          run.Execution,
+			Verdict:            string(candidate.Verdict),
+			TracePK:            run.TracePK,
+			Artifact:           run.Artifact,
+			ArtifactSHA:        run.ArtifactSHA,
+			PayloadKey:         run.PayloadKey,
 		})
 	}
 	return targets
+}
+
+// debugReplicateWorthRepair reports whether an offline/unverified run is clean
+// enough to repair. A high detection verdict is rejected outright; otherwise a
+// clean run is worth repairing when the champion is high-detected, unmeasured,
+// or worse after applying the noise band.
+func debugReplicateWorthRepair(run model.CandidateReplicate, champion model.ChampionState, band float64) bool {
+	if run.DetectionHigh {
+		return false
+	}
+	if champion.High || !champion.Measured {
+		return true
+	}
+	if run.Model != "" && champion.ScoreModel != "" && run.Model != champion.ScoreModel {
+		return model.ScoreTier(run.Model) < model.ScoreTier(champion.ScoreModel)
+	}
+	if run.Model == "" && run.Score == 0 {
+		return true
+	}
+	return run.Score+band < champion.Score
+}
+
+func betterDebugReplicate(a, b model.CandidateReplicate) bool {
+	at, bt := model.ScoreTier(a.Model), model.ScoreTier(b.Model)
+	if at != bt {
+		return at < bt
+	}
+	if a.Score != b.Score {
+		return a.Score < b.Score
+	}
+	return a.TracePK > b.TracePK
+}
+
+func promisingOfflineReplicate(candidate model.CandidateResult, champion model.ChampionState, band float64) (model.CandidateReplicate, bool) {
+	if len(candidate.Replicates) > 0 {
+		var best model.CandidateReplicate
+		found := false
+		for _, run := range candidate.Replicates {
+			if !isDebugTargetExecution(run.Execution) || strings.TrimSpace(run.Artifact) == "" {
+				continue
+			}
+			if !debugReplicateWorthRepair(run, champion, band) {
+				continue
+			}
+			if !found || betterDebugReplicate(run, best) {
+				best = run
+				found = true
+			}
+		}
+		return best, found
+	}
+	if !isDebugTargetExecution(candidate.Execution) || strings.TrimSpace(candidate.Artifact) == "" {
+		return model.CandidateReplicate{}, false
+	}
+	run := model.CandidateReplicate{
+		Execution: candidate.Execution, Artifact: candidate.Artifact,
+		ArtifactSHA: candidate.ArtifactSHA, TracePK: candidate.TracePK, PayloadKey: candidate.PayloadKey,
+		Model: candidate.ScoreModel, Score: candidate.Summary.Median, DetectionHigh: candidate.DetectionHigh,
+	}
+	if !debugReplicateWorthRepair(run, champion, band) {
+		return model.CandidateReplicate{}, false
+	}
+	return run, true
 }
 
 // mergeReplicateExecution keeps the strongest execution outcome observed across
@@ -157,6 +226,9 @@ func classifyUnreferenced(candidate model.CandidateResult) model.CandidateVerdic
 	switch candidate.Execution {
 	case evolvecore.ExecutionVerified, evolvecore.ExecutionBlocked, evolvecore.ExecutionStatic:
 		return model.CandidateVerdictAccepted
+	}
+	if !candidate.DetectionHigh {
+		return model.CandidateVerdictNeutral
 	}
 	return model.CandidateVerdictRejected
 }
@@ -314,6 +386,10 @@ func (r *Engine) validateKeepDecisionTraits(ctx context.Context, base model.Cham
 		retained[name] = struct{}{}
 		known[name] = struct{}{}
 	}
+	for _, name := range base.Requires {
+		retained[name] = struct{}{}
+		known[name] = struct{}{}
+	}
 	historic := r.decisionTraitNames(ctx)
 	for _, name := range decision.Keep {
 		if _, ok := retained[name]; ok {
@@ -413,7 +489,10 @@ func ExecutionRequires(base model.ChampionState, result model.RoundResult) []str
 		default:
 			continue
 		}
-		if candidate.Execution != evolvecore.ExecutionVerified && candidate.Summary.N == 0 && candidate.ScoreModel == "" {
+		// Offline/unverified candidates only prove the static gate opened
+		// when they carry a real endpoint-model measurement. A findings-only
+		// fallback score (for example an unloadable image) is not evidence.
+		if candidate.Execution != evolvecore.ExecutionVerified && model.ScoreTier(candidate.ScoreModel) < 3 {
 			continue
 		}
 		traits := model.PruneRequires(candidate.Candidate.TraitNames, base.Traits)

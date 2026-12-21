@@ -39,7 +39,7 @@ const (
 	DebuggerPolicyCandidate = "candidate"
 	DebuggerPolicyFinal     = "final"
 	DebuggerPolicyOff       = "off"
-	DefaultDebuggerPolicy   = DebuggerPolicyFinal
+	DefaultDebuggerPolicy   = DebuggerPolicyCandidate
 )
 
 // EvolveConfig drives an autonomous detection -> feedback -> edit -> rebuild
@@ -321,15 +321,17 @@ type CandidateIdentity struct {
 
 // DebugTarget names one round candidate that never checked in.
 type DebugTarget struct {
-	CandidateID int64
-	Name        string
-	Traits      []string
-	Execution   string
-	Verdict     string
-	TracePK     int64
-	Artifact    string
-	ArtifactSHA string
-	PayloadKey  string
+	CandidateID        int64
+	Name               string
+	Traits             []string
+	BaseCommit         string
+	CompositionCommits []string
+	Execution          string
+	Verdict            string
+	TracePK            int64
+	Artifact           string
+	ArtifactSHA        string
+	PayloadKey         string
 }
 
 // DebugArtifactRef is the debug build artifact staged for one debugger run.
@@ -418,6 +420,7 @@ type MemoryTechnique struct {
 	AlreadyInLiveSource bool            `json:"already_in_live_source,omitempty"`
 	TestedOnChampion    string          `json:"tested_on_champion,omitempty"`
 	Files               string          `json:"files,omitempty"`
+	CommitSHA           string          `json:"commit_sha,omitempty"`
 	Note                string          `json:"note,omitempty"`
 	Samples             int             `json:"samples"`
 	Wins                int             `json:"wins"`
@@ -451,6 +454,7 @@ const (
 )
 
 const (
-	PlannerReadBudget = 12
-	EditorReadBudget  = 24
+	PlannerReadBudget     = 12
+	EditorReadBudget      = 24
+	DebugEditorReadBudget = 48
 )

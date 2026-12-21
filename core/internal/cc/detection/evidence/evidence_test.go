@@ -37,6 +37,25 @@ Dump successfully written
 	}
 }
 
+func TestValidateAcceptsParaphrasedCrashCommandWithVerifiedOutput(t *testing.T) {
+	recordedCmd := "$cmd=@\"\n.symfix\nsxe c000001d\ng\ng\n.exr -1\nkb\nq\n\"@\nSet-Content C:\\LitterBox\\emp-debug\\cmds_v2.txt -Value $cmd\n& 'C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe' -cf C:\\LitterBox\\emp-debug\\cmds_v2.txt rundll32.exe C:\\LitterBox\\emp-debug\\r4c0.dll,Run"
+	recordedOut := "Illegal instruction (0xc000001d)\nFAULTING_MODULE: r4c0.dll\nr4c0!Run+0x20\n00000277`08330022 07 ???"
+	exchanges := []Exchange{{Command: recordedCmd, Output: recordedOut}}
+	diag := Diagnosis{
+		DebuggerEvidence: &Evidence{
+			Kind:           KindCrash,
+			Tool:           "cdb",
+			Command:        "GuestSSH action=exec: cdb -cf cmds_v2.txt rundll32 r4c0.dll,Run -> cdb_v2.txt",
+			ExceptionCode:  "0xC000001D",
+			FaultingModule: "r4c0.dll",
+			Stack:          []string{"r4c0!Run+0x20", "00000277`08330022 07 ???"},
+		},
+	}
+	if err := Validate(diag, exchanges, false); err != nil {
+		t.Fatalf("Validate rejected paraphrased command whose output verified: %v", err)
+	}
+}
+
 func TestValidateRejectsFabricatedCrashFrameOrUnrunCommand(t *testing.T) {
 	exchanges := []Exchange{{
 		Command: "Get-Process rundll32",

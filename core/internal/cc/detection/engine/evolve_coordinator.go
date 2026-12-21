@@ -132,16 +132,18 @@ func (c *coordinator) CoordinatorStopFinal(reason string) map[string]any {
 }
 
 // debuggerPolicy returns the normalized scheduling policy. An unset or unknown
-// policy behaves like final, the historical default.
+// policy uses the package default: candidate diagnosis.
 func (c *coordinator) DebuggerPolicy() string {
 	e := c.e
 	switch strings.ToLower(strings.TrimSpace(e.cfg.DebuggerPolicy)) {
 	case debuggerPolicyOff:
 		return debuggerPolicyOff
+	case debuggerPolicyFinal:
+		return debuggerPolicyFinal
 	case debuggerPolicyCandidate:
 		return debuggerPolicyCandidate
 	}
-	return debuggerPolicyFinal
+	return debuggerPolicyCandidate
 }
 
 // producerSwapTarget names a configured producer the loop has not used. A

@@ -311,11 +311,17 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read champion for option round: %w", err)
 	}
-	if !ok || !champion.Measured {
-		return nil
-	}
 	buildOpts := e.buildOptionsSnapshot()
 	producerOpts := e.activeProducerOptions()
+	if !ok || !champion.Measured {
+		changed := !model.OptionsEqual(buildOpts, initialBuildOptions(e.cfg)) || len(producerOpts) > 0
+		if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() && changed {
+			if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	buildChanged := !model.OptionsEqual(champion.BuildOptions, buildOpts)
 	producerChanged := !model.OptionsEqual(champion.ProducerOptions, producerOpts)
 	if !buildChanged && !producerChanged && !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
@@ -326,6 +332,15 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 			return fmt.Errorf("build-options set (%s) was already measured on champion %s in round %d; choose an untested option set or a source change",
 				evolvecore.FormatBuildOptions(buildOpts), pathutil.ShortSHA(champion.CommitSHA), round)
 		}
+	}
+	if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
+		if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, ""); err != nil {
+			return err
+		}
+	}
+	if champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
+		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
+			evolvecore.FormatBuildOptions(buildOpts))
 	}
 	return nil
 }
@@ -359,6 +374,27 @@ func (e *evolver) duplicateOptionRoundOnChampion(ctx context.Context, commitSHA 
 		}
 	}
 	return 0, false
+}
+
+func (e *evolver) knownBadOptionSetError(ctx context.Context, buildOpts, producerOpts map[string]string, prefix string) error {
+	outcome, bad := e.memory().KnownBadOptionOutcome(ctx, buildOpts, producerOpts)
+	if !bad {
+		return nil
+	}
+	return fmt.Errorf("%sbuild-options set (%s) was already measured as %s (score %.3f, %s) in %s round %d; choose an untested option set or a source change",
+		prefix, evolvecore.FormatBuildOptions(buildOpts), evolvecore.HeaderOrNone(outcome.Verdict), outcome.Score,
+		evolvecore.HeaderOrNone(outcome.Execution), outcome.LoopID, outcome.Round)
+}
+
+// runtimeOnlyBuildOptionChange reports an option change that leaves the
+// pre-execution file shape untouched and only modifies runtime behavior
+// (process, sleep mask, debug, verification) or swaps equivalent remote
+// injection modes (apc/ct). A pre-execution file verdict is unaffected.
+func runtimeOnlyBuildOptionChange(champion, target map[string]string) bool {
+	if model.OptionsEqual(champion, target) {
+		return false
+	}
+	return model.SameFileShape(champion, target)
 }
 
 // hostOwnedBuildOption reports options the loop fills on every build. They are
@@ -440,7 +476,7 @@ func (e *evolver) buildOptionChoiceBrief() string {
 	}
 	names := make([]string, 0, len(declared))
 	for name, opt := range declared {
-		if opt == nil || opt.Internal || len(opt.Vals) == 0 {
+		if opt == nil || opt.Internal || len(opt.Vals) == 0 || e.hostOwnedBuildOption(e.cfg.Module, declared, name) {
 			continue
 		}
 		names = append(names, name)
@@ -475,8 +511,8 @@ func (e *evolver) buildOptionsTool() tool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
-			return e.runBuildOptionsTool(raw)
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			return e.runBuildOptionsTool(ctx, raw)
 		},
 	})
 }

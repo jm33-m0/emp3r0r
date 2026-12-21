@@ -2451,8 +2451,12 @@ func TestGitHistoryTool(t *testing.T) {
 		t.Fatalf("GitHistory output = %s", res.Flatten())
 	}
 	res, err = e.gitHistoryTool().Call(ctx, json.RawMessage(`{"commit":"`+head+`"}`), nil)
-	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "a.c") {
+	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "a.c") || !strings.Contains(res.Flatten(), "+int a(void){return 2;}") {
 		t.Fatalf("GitHistory show: %v %+v", err, res)
+	}
+	res, err = e.gitHistoryTool().Call(ctx, json.RawMessage(`{"commit":"`+head[:12]+`"}`), nil)
+	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "int a(void){return 2;}") {
+		t.Fatalf("GitHistory short commit: %v %+v", err, res)
 	}
 	res, err = e.gitHistoryTool().Call(ctx, json.RawMessage(`{"root":"nope"}`), nil)
 	if err != nil || !res.IsError {

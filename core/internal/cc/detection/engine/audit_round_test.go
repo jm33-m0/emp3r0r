@@ -34,16 +34,28 @@ func TestOfflineDebugTargetsSelectOnlyUnmeasuredRuns(t *testing.T) {
 		{Candidate: Candidate{ID: 4, Name: "static"}, Execution: executionStatic, Artifact: "/tmp/four"},
 		{Candidate: Candidate{ID: 5, Name: "verified"}, Execution: executionVerified, Artifact: "/tmp/five"},
 		{Candidate: Candidate{ID: 6, Name: "no-artifact"}, Execution: executionOffline},
+		{
+			Candidate: Candidate{ID: 7, Name: "mixed", TraitNames: []string{"a"}}, Execution: executionBlocked, Artifact: "/tmp/mixed",
+			Replicates: []CandidateReplicate{
+				{Execution: executionBlocked, Artifact: "/tmp/mixed", TracePK: 21, ArtifactSHA: "sha-blocked", PayloadKey: "pk-blocked"},
+				{Execution: executionOffline, Artifact: "/tmp/mixed.rep1", TracePK: 22, ArtifactSHA: "sha-offline", PayloadKey: "pk-offline"},
+			},
+		},
 	}}
 	targets := offlineDebugTargets(result)
-	if len(targets) != 2 {
-		t.Fatalf("targets = %+v, want the offline and unverified candidates", targets)
+	if len(targets) != 3 {
+		t.Fatalf("targets = %+v, want the offline, unverified, and mixed offline replicate", targets)
 	}
 	if targets[0].CandidateID != 1 || targets[1].CandidateID != 2 {
 		t.Fatalf("targets = %+v, want candidates 1 and 2", targets)
 	}
 	if len(targets[0].Traits) != 1 || targets[0].TracePK != 11 || targets[0].Artifact != "/tmp/one" {
 		t.Fatalf("offline target lost its identity: %+v", targets[0])
+	}
+	mixed := targets[2]
+	if mixed.CandidateID != 7 || mixed.Execution != executionOffline || mixed.TracePK != 22 ||
+		mixed.Artifact != "/tmp/mixed.rep1" || mixed.ArtifactSHA != "sha-offline" || mixed.PayloadKey != "pk-offline" {
+		t.Fatalf("mixed target = %+v, want the offline replicate behind the blocked sibling", mixed)
 	}
 }
 
@@ -1222,6 +1234,25 @@ func TestFilterKnownBadCandidatesScopingAndGeneratedSkip(t *testing.T) {
 	e.setRoundMechanism("")
 	if _, err := e.filterKnownBadCandidates(ctx, []plannedCandidate{{Name: "c+d", Traits: []string{"c", "d"}}}, false); err != nil {
 		t.Fatalf("stale loss overrode newer wins for c+d: %v", err)
+	}
+
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO loop_memory_techniques (mechanism, name, score_model, module, wins, losses, last_loop, last_iteration, updated_at)
+		VALUES ('round-trait', 'trait|bad-single', '', '', 0, 1, 'loop-old', 3, 50)`); err != nil {
+		t.Fatal(err)
+	}
+	kept, err = e.filterKnownBadCandidates(ctx, []plannedCandidate{
+		{Name: "bad-single", Traits: []string{"bad-single"}},
+		{Name: "bad-single+fresh", Traits: []string{"bad-single", "fresh"}},
+	}, true)
+	if err != nil {
+		t.Fatalf("generated filter rejected mixed stack: %v", err)
+	}
+	if len(kept) != 1 || kept[0].Name != "bad-single+fresh" {
+		t.Fatalf("kept = %+v, want only the new stack containing the trait", kept)
+	}
+	if _, err := e.filterKnownBadCandidates(ctx, []plannedCandidate{{Name: "bad-single", Traits: []string{"bad-single"}}}, false); err == nil {
+		t.Fatal("explicit known-bad single trait was accepted")
 	}
 }
 

@@ -105,6 +105,35 @@ func OptionsEqual(a, b map[string]string) bool {
 	return true
 }
 
+// FileShapeBuildOptions returns the effective build options that can alter
+// the artifact's pre-execution shape. Runtime-only knobs are dropped, and the
+// apc/ct remote-injection modes collapse to one shape because both build the
+// same staged remote-injection container; self is a distinct in-process
+// container.
+func FileShapeBuildOptions(opts map[string]string) map[string]string {
+	out := make(map[string]string, len(opts))
+	for key, value := range opts {
+		name := strings.ToLower(strings.TrimSpace(key))
+		switch name {
+		case "process", "process-args", "smw", "debug", "verify-ms":
+			continue
+		case "inject":
+			if v := strings.ToLower(strings.TrimSpace(value)); v == "apc" || v == "ct" {
+				out[name] = "remote"
+				continue
+			}
+		}
+		out[name] = value
+	}
+	return out
+}
+
+// SameFileShape reports whether two build-option sets have the same
+// pre-execution file-shape effect.
+func SameFileShape(a, b map[string]string) bool {
+	return OptionsEqual(FileShapeBuildOptions(a), FileShapeBuildOptions(b))
+}
+
 func BaselineComparable(champion ChampionState, baseline Candidate) bool {
 	champCommit := strings.TrimSpace(champion.CommitSHA)
 	baseCommit := strings.TrimSpace(baseline.BaseCommit)

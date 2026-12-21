@@ -398,9 +398,15 @@ func handleForgetAgent(wrt http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if err != nil {
-			logging.Errorf("Failed to remove agent %s from DB: %v", util.AgentRef(uuid), err)
-			http.Error(wrt, fmt.Sprintf("DB removal failed: %v", err), http.StatusInternalServerError)
-			return
+			if strings.Contains(strings.ToLower(err.Error()), "agent not found") {
+				// Rotation cleanup forgets payloads that were blocked before
+				// check-in; absence is the expected idempotent result.
+				logging.Debugf("forget_agent: %s is not registered", util.AgentRef(uuid))
+			} else {
+				logging.Errorf("Failed to remove agent %s from DB: %v", util.AgentRef(uuid), err)
+				http.Error(wrt, fmt.Sprintf("DB removal failed: %v", err), http.StatusInternalServerError)
+				return
+			}
 		}
 	} else {
 		http.Error(wrt, "Agent database not initialized", http.StatusInternalServerError)
