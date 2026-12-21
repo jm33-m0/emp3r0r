@@ -25,6 +25,7 @@ type MemoryCombination struct {
 	Module        string                     `json:"module,omitempty"`
 	Traits        []string                   `json:"traits"`
 	Commits       map[string]string          `json:"commits,omitempty"`
+	CommitLoops   map[string]string          `json:"commit_loops,omitempty"`
 	ScoreModel    string                     `json:"score_model,omitempty"`
 	StaleModel    bool                       `json:"stale_model,omitempty"`
 	Note          string                     `json:"note,omitempty"`
@@ -62,12 +63,13 @@ func CombinationOutcomeLabel(wins, losses, neutral int) string {
 
 // combinationOutcome is one combination's measured result in this loop.
 type combinationOutcome struct {
-	Traits  []string          `json:"traits"`
-	Commits map[string]string `json:"commits,omitempty"`
-	Verdict string            `json:"verdict,omitempty"`
-	Round   int               `json:"round"`
-	Score   float64           `json:"score,omitempty"`
-	Scans   int               `json:"scans,omitempty"`
+	Traits      []string          `json:"traits"`
+	Commits     map[string]string `json:"commits,omitempty"`
+	CommitLoops map[string]string `json:"commit_loops,omitempty"`
+	Verdict     string            `json:"verdict,omitempty"`
+	Round       int               `json:"round"`
+	Score       float64           `json:"score,omitempty"`
+	Scans       int               `json:"scans,omitempty"`
 }
 
 // canonicalTraitNames returns the sorted, de-duplicated trait names that
@@ -138,12 +140,14 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 	note = sanitizeMemoryText(note, 1000)
 	execution := evolvecore.HeaderOrNone(candidate.Execution)
 	traitsKey := telemetry.EncodeStored(traits)
-	commitsKey := encodeMemoryCommits(memoryTraitCommits(traits, stored, candidate))
+	commits, commitLoops := memoryCommitRefMaps(memoryTraitCommitRefs(traits, stored, candidate, loopID))
+	commitsKey := encodeMemoryCommits(commits)
+	commitLoopsKey := encodeMemoryCommitLoops(commitLoops)
 	if _, err := e.DB.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_combinations
-			(mechanism, module, traits, commits, score_model, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
+			(mechanism, module, traits, commits, commit_loops, score_model, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 			 last_loop, last_iteration, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, module, traits, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
@@ -158,6 +162,9 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 			commits = CASE
 				WHEN excluded.commits IS NOT NULL AND excluded.commits NOT IN ('', '{}', 'null') THEN excluded.commits
 				ELSE commits END,
+			commit_loops = CASE
+				WHEN excluded.commit_loops IS NOT NULL AND excluded.commit_loops NOT IN ('', '{}', 'null') THEN excluded.commit_loops
+				ELSE commit_loops END,
 			note = CASE
 				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
 				WHEN note = '' THEN excluded.note
@@ -171,7 +178,7 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		mechanism, module, traitsKey, commitsKey, scoreModel, note,
+		mechanism, module, traitsKey, commitsKey, commitLoopsKey, scoreModel, note,
 		win, loss, neutral, score, score, score,
 		loopID, round, execution, score, score, now); err != nil {
 		e.LogClass(logging.ClassWarning, "round memory: combination %s: %v", strings.Join(traits, "+"), err)
@@ -459,7 +466,7 @@ func combinationSearchQuery(rule, mechanism, query, scoreModel string, limit int
 	mechanism = strings.TrimSpace(mechanism)
 	query = strings.TrimSpace(query)
 	scoreModel = strings.TrimSpace(scoreModel)
-	columns := `c.id, c.mechanism, c.module, c.traits, c.commits, c.score_model, c.note,
+	columns := `c.id, c.mechanism, c.module, c.traits, c.commits, c.commit_loops, c.score_model, c.note,
 		c.samples, c.wins, c.losses, c.neutral, c.avg_score, c.best_score,
 		c.last_loop, c.last_iteration, c.last_execution,
 		c.last_ml_score, c.best_ml_score`
@@ -602,8 +609,8 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 	out := []MemoryCombination{}
 	for rows.Next() {
 		var item MemoryCombination
-		var traits, rawCommits string
-		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &rawCommits, &item.ScoreModel, &item.Note,
+		var traits, rawCommits, rawCommitLoops string
+		if err := rows.Scan(&item.ID, &item.Mechanism, &item.Module, &traits, &rawCommits, &rawCommitLoops, &item.ScoreModel, &item.Note,
 			&item.Samples, &item.Wins, &item.Losses, &item.Neutral, &item.AvgScore, &item.BestScore,
 			&item.LastLoop, &item.LastIteration, &item.LastExecution,
 			&item.LastMLScore, &item.BestMLScore, &item.Direction, &item.Count); err != nil {
@@ -621,6 +628,17 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 				}
 				item.Commits[name] = commit
 			}
+		}
+		for name, loopID := range telemetry.DecodeStored[map[string]string](rawCommitLoops) {
+			name = sanitizeMemoryText(name, 120)
+			loopID = sanitizeMemoryLoopID(loopID)
+			if name == "" || loopID == "" {
+				continue
+			}
+			if item.CommitLoops == nil {
+				item.CommitLoops = make(map[string]string)
+			}
+			item.CommitLoops[name] = loopID
 		}
 		item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 		item.Module = sanitizeMemoryText(item.Module, 200)
@@ -677,13 +695,15 @@ func (e *Store) CombinationOutcomes(ctx context.Context) []combinationOutcome {
 			if _, exists := byKey[key]; !exists {
 				order = append(order, key)
 			}
+			commits, commitLoops := memoryCommitRefMaps(memoryTraitCommitRefs(names, storedTraits, candidate, e.RoundLoopID()))
 			byKey[key] = combinationOutcome{
-				Traits:  names,
-				Commits: memoryTraitCommits(names, storedTraits, candidate),
-				Verdict: string(candidate.Verdict),
-				Round:   record.Round,
-				Score:   candidate.Summary.Median,
-				Scans:   candidate.Summary.N,
+				Traits:      names,
+				Commits:     commits,
+				CommitLoops: commitLoops,
+				Verdict:     string(candidate.Verdict),
+				Round:       record.Round,
+				Score:       candidate.Summary.Median,
+				Scans:       candidate.Summary.N,
 			}
 		}
 	}

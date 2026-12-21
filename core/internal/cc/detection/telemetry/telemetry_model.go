@@ -1299,8 +1299,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 			  AND lower('trait|' || lt.name) = lower(loop_memory_techniques.name)
 			  AND lt.commit_sha <> ''
 			LIMIT 1
-		)
-		WHERE commit_sha = '' AND last_loop <> ''
+		) WHERE commit_sha = '' AND last_loop <> ''
 		  AND EXISTS (
 			SELECT 1 FROM loop_traits lt
 			WHERE lt.loop_id = loop_memory_techniques.last_loop
@@ -1309,14 +1308,48 @@ func backfillMemoryCommits(db *sql.DB) error {
 		  )`); err != nil {
 		return fmt.Errorf("backfill technique commits: %w", err)
 	}
+	if _, err := db.Exec(`
+		UPDATE loop_memory_techniques
+		SET commit_loop = COALESCE(
+			(SELECT lt.loop_id FROM loop_traits lt
+			 WHERE lt.commit_sha = loop_memory_techniques.commit_sha
+			 ORDER BY lt.updated_at DESC LIMIT 1),
+			last_loop)
+		WHERE commit_loop = '' AND commit_sha <> ''`); err != nil {
+		return fmt.Errorf("backfill technique commit loops: %w", err)
+	}
+	commitLoopsBySHA := map[string]string{}
+	traitLoopRows, err := db.Query(`SELECT loop_id, commit_sha FROM loop_traits WHERE commit_sha <> ''`)
+	if err != nil {
+		return fmt.Errorf("load trait commit loops: %w", err)
+	}
+	for traitLoopRows.Next() {
+		var loopID, commit string
+		if err := traitLoopRows.Scan(&loopID, &commit); err != nil {
+			traitLoopRows.Close()
+			return fmt.Errorf("scan trait commit loop: %w", err)
+		}
+		if valid := pathutil.NormalizeCommitSHA(commit); valid != "" {
+			loopID = strings.TrimSpace(loopID)
+			if loopID != "" {
+				commitLoopsBySHA[valid] = loopID
+			}
+		}
+	}
+	if err := traitLoopRows.Err(); err != nil {
+		traitLoopRows.Close()
+		return fmt.Errorf("read trait commit loops: %w", err)
+	}
+	traitLoopRows.Close()
 	type comboRow struct {
-		id       int64
-		traits   string
-		commits  string
-		lastLoop string
+		id          int64
+		traits      string
+		commits     string
+		commitLoops string
+		lastLoop    string
 	}
 	rows, err := db.Query(`
-		SELECT id, traits, commits, last_loop FROM loop_memory_combinations
+		SELECT id, traits, commits, commit_loops, last_loop FROM loop_memory_combinations
 		WHERE last_loop <> ''`)
 	if err != nil {
 		return fmt.Errorf("query combination commits: %w", err)
@@ -1324,7 +1357,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 	var pending []comboRow
 	for rows.Next() {
 		var row comboRow
-		if err := rows.Scan(&row.id, &row.traits, &row.commits, &row.lastLoop); err != nil {
+		if err := rows.Scan(&row.id, &row.traits, &row.commits, &row.commitLoops, &row.lastLoop); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan combination commits: %w", err)
 		}
@@ -1366,7 +1399,9 @@ func backfillMemoryCommits(db *sql.DB) error {
 			byLoop[row.lastLoop] = commits
 		}
 		existing := DecodeStored[map[string]string](row.commits)
+		existingLoops := DecodeStored[map[string]string](row.commitLoops)
 		selected := make(map[string]string, len(traits))
+		selectedLoops := make(map[string]string, len(traits))
 		for _, trait := range traits {
 			trait = strings.TrimSpace(trait)
 			if trait == "" {
@@ -1376,18 +1411,34 @@ func backfillMemoryCommits(db *sql.DB) error {
 			if commit == "" {
 				commit = commits[trait]
 			}
-			if commit != "" {
-				selected[trait] = commit
+			if commit == "" {
+				continue
+			}
+			selected[trait] = commit
+			loopID := strings.TrimSpace(existingLoops[trait])
+			if loopID == "" {
+				loopID = commitLoopsBySHA[commit]
+			}
+			if loopID == "" {
+				loopID = row.lastLoop
+			}
+			if loopID != "" {
+				selectedLoops[trait] = loopID
 			}
 		}
 		encoded := "{}"
+		encodedLoops := "{}"
 		if len(selected) > 0 {
 			encoded = EncodeStored(selected)
 		}
-		if strings.TrimSpace(row.commits) == encoded {
+		if len(selectedLoops) > 0 {
+			encodedLoops = EncodeStored(selectedLoops)
+		}
+		if strings.TrimSpace(row.commits) == encoded && strings.TrimSpace(row.commitLoops) == encodedLoops {
 			continue
 		}
-		if _, err := db.Exec(`UPDATE loop_memory_combinations SET commits = ? WHERE id = ?`, encoded, row.id); err != nil {
+		if _, err := db.Exec(`UPDATE loop_memory_combinations SET commits = ?, commit_loops = ? WHERE id = ?`,
+			encoded, encodedLoops, row.id); err != nil {
 			return fmt.Errorf("backfill combination commits: %w", err)
 		}
 	}
@@ -1440,6 +1491,7 @@ func rebuildMemoryTechniquesForScoreModel(tx *sql.Tx) error {
 			module TEXT NOT NULL DEFAULT '',
 			files TEXT NOT NULL DEFAULT '',
 			commit_sha TEXT NOT NULL DEFAULT '',
+			commit_loop TEXT NOT NULL DEFAULT '',
 			note TEXT NOT NULL DEFAULT '',
 			samples INTEGER NOT NULL DEFAULT 0,
 			wins INTEGER NOT NULL DEFAULT 0,
@@ -1458,10 +1510,10 @@ func rebuildMemoryTechniquesForScoreModel(tx *sql.Tx) error {
 			UNIQUE(mechanism, name, score_model)
 		)`,
 		`INSERT INTO loop_memory_techniques_v4
-			(id, mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, neutral,
+			(id, mechanism, name, score_model, module, files, commit_sha, commit_loop, note, samples, wins, losses, neutral,
 			 avg_score, best_score, last_score, last_loop, last_iteration, last_trace,
 			 last_execution, last_ml_score, best_ml_score, updated_at)
-		SELECT id, mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, neutral,
+		SELECT id, mechanism, name, score_model, module, files, commit_sha, commit_loop, note, samples, wins, losses, neutral,
 		       avg_score, best_score, last_score, last_loop, last_iteration, last_trace,
 		       last_execution, last_ml_score, best_ml_score, updated_at
 		FROM loop_memory_techniques`,
@@ -1491,6 +1543,7 @@ func rebuildMemoryCombinationsForScoreModel(tx *sql.Tx) error {
 			module TEXT NOT NULL DEFAULT '',
 			traits TEXT NOT NULL DEFAULT '[]',
 			commits TEXT NOT NULL DEFAULT '{}',
+			commit_loops TEXT NOT NULL DEFAULT '{}',
 			score_model TEXT NOT NULL DEFAULT '',
 			note TEXT NOT NULL DEFAULT '',
 			samples INTEGER NOT NULL DEFAULT 0,
@@ -1509,10 +1562,10 @@ func rebuildMemoryCombinationsForScoreModel(tx *sql.Tx) error {
 			UNIQUE(mechanism, module, traits, score_model)
 		)`,
 		`INSERT INTO loop_memory_combinations_v4
-			(id, mechanism, module, traits, commits, score_model, note, samples, wins, losses, neutral,
+			(id, mechanism, module, traits, commits, commit_loops, score_model, note, samples, wins, losses, neutral,
 			 avg_score, best_score, last_score, last_loop, last_iteration,
 			 last_execution, last_ml_score, best_ml_score, updated_at)
-		SELECT id, mechanism, module, traits, commits, score_model, note, samples, wins, losses, neutral,
+		SELECT id, mechanism, module, traits, commits, commit_loops, score_model, note, samples, wins, losses, neutral,
 		       avg_score, best_score, last_score, last_loop, last_iteration,
 		       last_execution, last_ml_score, best_ml_score, updated_at
 		FROM loop_memory_combinations`,

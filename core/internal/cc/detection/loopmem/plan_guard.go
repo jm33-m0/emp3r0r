@@ -33,7 +33,7 @@ func (e *Store) roundTraitMemory(ctx context.Context) []evolvecore.MemoryTechniq
 	}
 	activeModel := e.ActiveScoreModel(ctx)
 	rows, err := e.DB.SQL().QueryContext(ctx, `
-		SELECT id, mechanism, name, score_model, module, files, commit_sha, note,
+		SELECT id, mechanism, name, score_model, module, files, commit_sha, commit_loop, note,
 		       samples, wins, losses, neutral, avg_score, best_score,
 		       last_loop, last_iteration, last_execution,
 		       last_ml_score, best_ml_score, '', 0

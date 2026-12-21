@@ -73,6 +73,10 @@ func (r *Recorder) Show(ctx context.Context, root model.SourceRoot, commit strin
 	return r.inner.Show(ctx, root, commit)
 }
 
+func (r *Recorder) ShowInLoop(ctx context.Context, root model.SourceRoot, loopID, commit string) (string, error) {
+	return r.inner.ShowInLoop(ctx, root, loopID, commit)
+}
+
 func (r *Recorder) CommitTrait(ctx context.Context, root model.SourceRoot, branch, dir, base, message string, declaredFiles []string) (string, error) {
 	return r.inner.CommitTrait(ctx, root, branch, dir, base, message, declaredFiles)
 }

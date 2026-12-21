@@ -283,22 +283,7 @@ func (g *gitRecorder) findHistoricalCommit(ctx context.Context, root sourceRoot,
 	return foundRepo, foundCommit, nil
 }
 
-// Show returns one commit's message, changed-file stats, and unified diff.
-func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	repo, err := git.PlainOpen(g.workTree(root))
-	if err != nil {
-		return "", fmt.Errorf("open git %s: %w", root.Name, err)
-	}
-	objectCommit, err := resolveCommitObject(ctx, repo, commit)
-	if errors.Is(err, plumbing.ErrObjectNotFound) {
-		repo, objectCommit, err = g.findHistoricalCommit(ctx, root, commit)
-	}
-	if err != nil {
-		return "", fmt.Errorf("commit %s: %w", commit, err)
-	}
+func (g *gitRecorder) showCommit(ctx context.Context, repo *git.Repository, objectCommit *object.Commit) (string, error) {
 	var b strings.Builder
 	writeCommitSummary(&b, objectCommit)
 	if objectCommit.NumParents() > 0 {
@@ -316,6 +301,47 @@ func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) 
 		}
 	}
 	return clip(b.String(), gitMaxOutput), nil
+}
+
+// ShowInLoop reads a commit from the named loop's shadow repository, so a
+// LoopMemory reference never accidentally resolves against the live loop tree.
+func (g *gitRecorder) ShowInLoop(ctx context.Context, root sourceRoot, loopID, commit string) (string, error) {
+	loopID = strings.TrimSpace(loopID)
+	if loopID == "" {
+		return g.Show(ctx, root, commit)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(filepath.Dir(g.baseDir), sanitizeName(loopID), root.Name)
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		return "", fmt.Errorf("commit %s belongs to loop %s, whose %s git tree is unavailable", commit, loopID, root.Name)
+	}
+	objectCommit, err := resolveCommitObject(ctx, repo, commit)
+	if err != nil {
+		return "", fmt.Errorf("loop %s: commit %s: %w", loopID, commit, err)
+	}
+	return g.showCommit(ctx, repo, objectCommit)
+}
+
+// Show returns one commit's message, changed-file stats, and unified diff.
+func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	repo, err := git.PlainOpen(g.workTree(root))
+	if err != nil {
+		return "", fmt.Errorf("open git %s: %w", root.Name, err)
+	}
+	objectCommit, err := resolveCommitObject(ctx, repo, commit)
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		repo, objectCommit, err = g.findHistoricalCommit(ctx, root, commit)
+	}
+	if err != nil {
+		return "", fmt.Errorf("commit %s: %w", commit, err)
+	}
+	return g.showCommit(ctx, repo, objectCommit)
 }
 
 func writeCommitSummary(b *strings.Builder, commit *object.Commit) {

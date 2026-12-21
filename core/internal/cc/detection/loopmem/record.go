@@ -29,6 +29,7 @@ type memoryRecordTechnique struct {
 	module     string
 	files      string
 	commit     string
+	commitLoop string
 	note       string
 	loopID     string
 	iteration  int
@@ -266,8 +267,8 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 	scoreModel := sanitizeMemoryText(item.scoreModel, 160)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques
-			(mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(mechanism, name, score_model, module, files, commit_sha, commit_loop, note, samples, wins, losses, avg_score, best_score, last_score, last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 			samples = samples + 1,
 			wins = wins + excluded.wins,
@@ -276,6 +277,7 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 			best_score = MAX(best_score, excluded.last_score),
 			last_score = excluded.last_score,
 			commit_sha = CASE WHEN excluded.commit_sha <> '' THEN excluded.commit_sha ELSE commit_sha END,
+			commit_loop = CASE WHEN excluded.commit_sha <> '' AND excluded.commit_loop <> '' THEN excluded.commit_loop ELSE commit_loop END,
 			note = CASE
 				WHEN note = '' THEN excluded.note
 				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
@@ -293,7 +295,7 @@ func (e *Store) MemoryRecordUpsertTechnique(ctx context.Context, tx *sql.Tx, ite
 				WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 				ELSE best_ml_score END,
 			updated_at = excluded.updated_at`,
-		item.mechanism, item.name, scoreModel, item.module, item.files, sanitizeMemoryCommit(item.commit), item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
+		item.mechanism, item.name, scoreModel, item.module, item.files, sanitizeMemoryCommit(item.commit), sanitizeMemoryLoopID(item.commitLoop), item.note, item.win, item.loss, item.score, item.score, item.score, item.loopID, item.iteration, item.traceID, item.execution, item.mlScore, item.mlScore, item.now); err != nil {
 		e.LogClass(logging.ClassWarning, "loop memory: upsert technique: %v", err)
 		return 0, false
 	}

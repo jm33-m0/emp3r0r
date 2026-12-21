@@ -421,6 +421,7 @@ type MemoryTechnique struct {
 	TestedOnChampion    string          `json:"tested_on_champion,omitempty"`
 	Files               string          `json:"files,omitempty"`
 	CommitSHA           string          `json:"commit_sha,omitempty"`
+	CommitLoop          string          `json:"commit_loop,omitempty"`
 	Note                string          `json:"note,omitempty"`
 	Samples             int             `json:"samples"`
 	Wins                int             `json:"wins"`

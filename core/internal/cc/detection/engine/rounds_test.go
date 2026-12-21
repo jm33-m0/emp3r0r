@@ -1660,8 +1660,8 @@ func TestTraitOutcomeBriefNamesKnownGoodAndKnownBad(t *testing.T) {
 		if found.LastMLScore != want.score {
 			t.Fatalf("%s memory score = %v, want %v", name, found.LastMLScore, want.score)
 		}
-		if found.CommitSHA == "" {
-			t.Fatalf("%s memory has no commit_sha: %+v", name, found)
+		if found.CommitSHA == "" || found.CommitLoop == "" {
+			t.Fatalf("%s memory has no commit provenance: %+v", name, found)
 		}
 	}
 }
@@ -2072,6 +2072,9 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 	}
 	if len(combo.Commits) != 2 || combo.Commits["alpha"] == "" || combo.Commits["beta"] == "" {
 		t.Fatalf("combination commits = %v, want both trait commits", combo.Commits)
+	}
+	if combo.CommitLoops["alpha"] == "" || combo.CommitLoops["beta"] == "" {
+		t.Fatalf("combination commit loops = %v, want both owning loops", combo.CommitLoops)
 	}
 	brief := e.traitOutcomeBrief()
 	if !strings.Contains(brief, "Known good combinations") ||

@@ -87,6 +87,17 @@ func TestGitRecorderShowsHistoricalLoopCommit(t *testing.T) {
 			t.Fatalf("historical show missing %q:\n%s", want, show)
 		}
 	}
+	explicit, err := newRecorder.ShowInLoop(ctx, newRoot, "loop-old", oldCommit)
+	if err != nil {
+		t.Fatalf("show in owning loop: %v", err)
+	}
+	if !strings.Contains(explicit, "old winning trait") || !strings.Contains(explicit, "int a(void){return 2;}") {
+		t.Fatalf("owning loop show missing expected diff:\n%s", explicit)
+	}
+	if _, err := newRecorder.ShowInLoop(ctx, newRoot, "loop-missing", oldCommit); err == nil ||
+		!strings.Contains(err.Error(), "loop-missing") || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("missing loop error = %v, want explicit owning-loop failure", err)
+	}
 }
 
 func TestGitRecorderRecordsSourceOnly(t *testing.T) {

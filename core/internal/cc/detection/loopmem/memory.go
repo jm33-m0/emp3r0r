@@ -100,6 +100,15 @@ func memoryShortCommit(commit string) string {
 	return pathutil.ShortCommitSHA(commit)
 }
 
+type memoryCommitRef struct {
+	Commit string
+	LoopID string
+}
+
+func sanitizeMemoryLoopID(loopID string) string {
+	return sanitizeMemoryText(strings.TrimSpace(loopID), 160)
+}
+
 func encodeMemoryCommits(commits map[string]string) string {
 	if len(commits) == 0 {
 		return "{}"
@@ -107,8 +116,16 @@ func encodeMemoryCommits(commits map[string]string) string {
 	return telemetry.EncodeStored(commits)
 }
 
-func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate model.CandidateResult) map[string]string {
-	commits := make(map[string]string, len(names))
+func encodeMemoryCommitLoops(loops map[string]string) string {
+	if len(loops) == 0 {
+		return "{}"
+	}
+	return telemetry.EncodeStored(loops)
+}
+
+func memoryTraitCommitRefs(names []string, stored map[string]model.Trait, candidate model.CandidateResult, currentLoopID string) map[string]memoryCommitRef {
+	refs := make(map[string]memoryCommitRef, len(names))
+	currentLoopID = sanitizeMemoryLoopID(currentLoopID)
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" {
@@ -116,7 +133,11 @@ func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate
 		}
 		if trait, ok := stored[name]; ok {
 			if commit := sanitizeMemoryCommit(trait.CommitSHA); commit != "" {
-				commits[name] = commit
+				loopID := sanitizeMemoryLoopID(trait.LoopID)
+				if loopID == "" {
+					loopID = currentLoopID
+				}
+				refs[name] = memoryCommitRef{Commit: commit, LoopID: loopID}
 			}
 		}
 	}
@@ -126,25 +147,68 @@ func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate
 			continue
 		}
 		if commit := sanitizeMemoryCommit(candidate.Candidate.CompositionCommits[i]); commit != "" {
-			commits[name] = commit
+			loopID := sanitizeMemoryLoopID(candidate.Candidate.LoopID)
+			if loopID == "" {
+				loopID = currentLoopID
+			}
+			refs[name] = memoryCommitRef{Commit: commit, LoopID: loopID}
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return refs
+}
+
+func memoryCommitRefMaps(refs map[string]memoryCommitRef) (map[string]string, map[string]string) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	commits := make(map[string]string, len(refs))
+	loops := make(map[string]string, len(refs))
+	for name, ref := range refs {
+		if ref.Commit == "" {
+			continue
+		}
+		commits[name] = ref.Commit
+		if ref.LoopID != "" {
+			loops[name] = ref.LoopID
 		}
 	}
 	if len(commits) == 0 {
-		return nil
+		return nil, nil
 	}
+	if len(loops) == 0 {
+		loops = nil
+	}
+	return commits, loops
+}
+
+func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate model.CandidateResult) map[string]string {
+	commits, _ := memoryCommitRefMaps(memoryTraitCommitRefs(names, stored, candidate, ""))
 	return commits
 }
 
 func memoryCommitsBrief(commits map[string]string) string {
+	return memoryCommitRefsBrief(commits, nil)
+}
+
+func memoryCommitRefsBrief(commits, loops map[string]string) string {
 	if len(commits) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(commits))
 	for _, key := range slices.Sorted(maps.Keys(commits)) {
 		label := sanitizeMemoryText(key, 120)
-		if short := memoryShortCommit(commits[key]); short != "" && label != "" {
-			parts = append(parts, fmt.Sprintf("%s=%s", label, short))
+		short := memoryShortCommit(commits[key])
+		if label == "" || short == "" {
+			continue
 		}
+		ref := label + "=" + short
+		if loopID := sanitizeMemoryLoopID(loops[key]); loopID != "" {
+			ref += "@" + loopID
+		}
+		parts = append(parts, ref)
 	}
 	if len(parts) == 0 {
 		return ""
@@ -292,24 +356,29 @@ func (e *Store) RecordTechniqueMemory(ctx context.Context, cycle model.Cycle, su
 	name := memoryTechniqueName(mechanism, target, direction, editSummary.files)
 	result := memoryRecordScore(previousCounts, currentCounts, previousSummary, summary, gate, blocked)
 	commit := memorySummaryCommit(e.Cfg.Module, summary)
+	commitLoop := ""
+	if commit != "" {
+		commitLoop = loopID
+	}
 	now := time.Now().UnixMilli()
 
 	techniqueID, ok := e.MemoryRecordUpsertTechnique(ctx, tx, memoryRecordTechnique{
-		mechanism: mechanism,
-		name:      name,
-		module:    editSummary.module,
-		files:     strings.Join(editSummary.files, ","),
-		commit:    commit,
-		note:      editSummary.note,
-		loopID:    loopID,
-		iteration: cycle.Iteration,
-		traceID:   cycle.TraceID,
-		execution: summary.Execution,
-		score:     result.score,
-		mlScore:   result.mlScore,
-		win:       result.win,
-		loss:      result.loss,
-		now:       now,
+		mechanism:  mechanism,
+		name:       name,
+		module:     editSummary.module,
+		files:      strings.Join(editSummary.files, ","),
+		commit:     commit,
+		commitLoop: commitLoop,
+		note:       editSummary.note,
+		loopID:     loopID,
+		iteration:  cycle.Iteration,
+		traceID:    cycle.TraceID,
+		execution:  summary.Execution,
+		score:      result.score,
+		mlScore:    result.mlScore,
+		win:        result.win,
+		loss:       result.loss,
+		now:        now,
 	})
 	if !ok {
 		return
@@ -568,8 +637,8 @@ func (e *Store) LoopMemoryTool() tool.CoreTool {
 			"Examples list only file and reason; old/new source bodies are omitted so this record can never " +
 			"be used as a source cache. A loss or worse endpoint score is a proven-bad variant; do not repeat " +
 			"it unchanged. A blocked score below the champion is progress evidence, not verified execution. " +
-			"Combinations are ranked by net wins first. Each technique carries commit_sha and each combination carries commits (trait -> git object); pass that commit to GitHistory to read the exact source diff. This is the loop's own tested memory, not the remote cache.",
-		Prompt: "The brief embeds the compact loop memory record. Call this only when a specific rule or trait is missing from the brief, then pass commit_sha/commits to GitHistory to inspect the exact source change; do not query repeatedly to reconstruct old source.",
+			"Combinations are ranked by net wins first. Each technique carries commit_sha plus commit_loop, and each combination carries commits plus commit_loops (trait -> owning loop); pass commit and loop_id to GitHistory to read the exact source diff from the owning loop's shadow git tree. This is the loop's own tested memory, not the remote cache.",
+		Prompt: "The brief embeds the compact loop memory record. Call this only when a specific rule or trait is missing from the brief, then pass commit_sha+commit_loop or commits+commit_loops to GitHistory with loop_id to inspect the exact source change; do not query repeatedly to reconstruct old source.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -617,7 +686,7 @@ func (e *Store) LoopMemoryTool() tool.CoreTool {
 				"rule": args.Rule, "mechanism": args.Mechanism, "query": args.Query,
 				"score_model": activeModel,
 				"techniques":  techniques, "combinations": combinations,
-				"note": "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution. commit_sha/commits point to git objects; query GitHistory with them to inspect source context.",
+				"note": "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution. commit_sha/commits point to git objects and commit_loop/commit_loops identify the owning loop git tree; query GitHistory with commit and loop_id to inspect source context.",
 			})
 			return tool.Text(string(data)), nil
 		},
@@ -675,15 +744,16 @@ func MemoryOutcome(technique evolvecore.MemoryTechnique) string {
 // technique is named before the model plans, instead of being rediscovered by
 // another detonation.
 type traitOutcome struct {
-	Name      string   `json:"name"`
-	Status    string   `json:"status"`
-	Round     int      `json:"round"`
-	Score     float64  `json:"score,omitempty"`
-	Scans     int      `json:"scans,omitempty"`
-	Verdict   string   `json:"verdict,omitempty"`
-	Files     []string `json:"files,omitempty"`
-	CommitSHA string   `json:"commit_sha,omitempty"`
-	Note      string   `json:"note,omitempty"`
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	Round      int      `json:"round"`
+	Score      float64  `json:"score,omitempty"`
+	Scans      int      `json:"scans,omitempty"`
+	Verdict    string   `json:"verdict,omitempty"`
+	Files      []string `json:"files,omitempty"`
+	CommitSHA  string   `json:"commit_sha,omitempty"`
+	CommitLoop string   `json:"commit_loop,omitempty"`
+	Note       string   `json:"note,omitempty"`
 }
 
 // traitOutcomes joins a loop's trait lifecycle with the candidate measurement
@@ -820,7 +890,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 		} else if champion.Measured && champion.Score > 0 {
 			baseScore = champion.Score
 		}
-		candidateCommits := memoryTraitCommits(candidate.Candidate.TraitNames, stored, candidate)
+		candidateRefs := memoryTraitCommitRefs(candidate.Candidate.TraitNames, stored, candidate, loopID)
 		for _, traitName := range candidate.Candidate.TraitNames {
 			if _, done := seen[traitName]; done {
 				continue
@@ -841,11 +911,12 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				}
 			}
 			name := model.ClipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
+			ref := candidateRefs[traitName]
 			if _, err := e.DB.SQL().ExecContext(ctx, `
 			INSERT INTO loop_memory_techniques
-				(mechanism, name, score_model, module, files, commit_sha, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
+				(mechanism, name, score_model, module, files, commit_sha, commit_loop, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 				 last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-			VALUES('round-trait', ?, ?, '', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+			VALUES('round-trait', ?, ?, '', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
 			ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 				samples = samples + 1,
 				wins = wins + excluded.wins,
@@ -854,6 +925,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
 				last_score = excluded.last_score,
 				commit_sha = CASE WHEN excluded.commit_sha <> '' THEN excluded.commit_sha ELSE commit_sha END,
+				commit_loop = CASE WHEN excluded.commit_sha <> '' AND excluded.commit_loop <> '' THEN excluded.commit_loop ELSE commit_loop END,
 				note = CASE
 					WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
 					ELSE note END,
@@ -868,7 +940,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 					WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 					ELSE best_ml_score END,
 				updated_at = excluded.updated_at`,
-				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), candidateCommits[traitName], note,
+				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), ref.Commit, ref.LoopID, note,
 				win, loss, neutral, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
 				loopID, result.Round, evolvecore.HeaderOrNone(candidate.Execution),
 				candidate.Summary.Median, candidate.Summary.Median, now); err != nil {

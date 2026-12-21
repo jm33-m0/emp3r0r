@@ -41,7 +41,9 @@ func TestOpenTelemetryDBBackfillsMemoryCommits(t *testing.T) {
 	}
 	for _, stmt := range []string{
 		`ALTER TABLE loop_memory_techniques DROP COLUMN commit_sha`,
+		`ALTER TABLE loop_memory_techniques DROP COLUMN commit_loop`,
 		`ALTER TABLE loop_memory_combinations DROP COLUMN commits`,
+		`ALTER TABLE loop_memory_combinations DROP COLUMN commit_loops`,
 	} {
 		if _, err := db.SQL().Exec(stmt); err != nil {
 			db.Close()
@@ -64,12 +66,23 @@ func TestOpenTelemetryDBBackfillsMemoryCommits(t *testing.T) {
 	if got != commit {
 		t.Fatalf("technique commit_sha = %q, want %q", got, commit)
 	}
-	var raw string
-	if err := db.SQL().QueryRow(`SELECT commits FROM loop_memory_combinations WHERE mechanism = 'round-combo'`).Scan(&raw); err != nil {
+	var commitLoop string
+	if err := db.SQL().QueryRow(`SELECT commit_loop FROM loop_memory_techniques WHERE name = 'trait|alpha'`).Scan(&commitLoop); err != nil {
+		t.Fatal(err)
+	}
+	if commitLoop != "loop-old" {
+		t.Fatalf("technique commit_loop = %q, want loop-old", commitLoop)
+	}
+	var raw, rawLoops string
+	if err := db.SQL().QueryRow(`SELECT commits, commit_loops FROM loop_memory_combinations WHERE mechanism = 'round-combo'`).Scan(&raw, &rawLoops); err != nil {
 		t.Fatal(err)
 	}
 	commits := DecodeStored[map[string]string](raw)
 	if commits["alpha"] != commit {
 		t.Fatalf("combination commits = %v, want alpha=%s", commits, commit)
+	}
+	commitLoops := DecodeStored[map[string]string](rawLoops)
+	if commitLoops["alpha"] != "loop-old" {
+		t.Fatalf("combination commit_loops = %v, want alpha=loop-old", commitLoops)
 	}
 }
