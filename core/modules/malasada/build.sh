@@ -72,7 +72,7 @@ echo "[+] Building malasada converter from $SRC_DIR"
 	cd "$SRC_DIR"
 	export GOTOOLCHAIN=local CGO_ENABLED=0
 	export GOCACHE="$BUILDDIR/go-cache"
-	if [[ -d "$SRC_DIR/vendor" ]]; then
+	if [[ -f "$SRC_DIR/vendor/modules.txt" ]]; then
 		export GOPROXY=off GOFLAGS=-mod=vendor GOPATH="$BUILDDIR/gopath"
 	else
 		export GOFLAGS=-mod=readonly
