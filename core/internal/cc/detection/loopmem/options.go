@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 )
@@ -130,6 +131,91 @@ func (e *Store) KnownBadOptionOutcome(ctx context.Context, buildOpts, producerOp
 	return OptionOutcome{}, false
 }
 
+// MemoryChampion is a prior loop's verified clean champion, including the
+// container build options that produced the clean result. Replaying only its
+// traits under a different container is a different experiment.
+type MemoryChampion struct {
+	LoopID          string            `json:"loop_id"`
+	CommitSHA       string            `json:"commit_sha"`
+	Candidate       int64             `json:"candidate,omitempty"`
+	Traits          []string          `json:"traits,omitempty"`
+	BuildOptions    map[string]string `json:"build_options,omitempty"`
+	ProducerOptions map[string]string `json:"producer_options,omitempty"`
+	Score           float64           `json:"score,omitempty"`
+	ScoreModel      string            `json:"score_model,omitempty"`
+	StaleModel      bool              `json:"stale_model,omitempty"`
+	Execution       string            `json:"execution,omitempty"`
+}
+
+// VerifiedChampions returns prior clean verified champions newest first. The
+// build options are part of the verified stack: a trait that cleaned an EXE
+// under inject=self must not be re-tested under the current DLL/APC defaults
+// without saying so.
+func (e *Store) VerifiedChampions(ctx context.Context) []MemoryChampion {
+	if e == nil || e.DB == nil || e.DB.SQL() == nil {
+		return nil
+	}
+	rows, err := e.DB.SQL().QueryContext(ctx, `
+		SELECT loop_id, commit_sha, candidate_id, traits, build_options, producer_options, score, score_model, execution
+		FROM loop_champion
+		WHERE loop_id <> ? AND execution = ? AND detection_high = 0
+		ORDER BY updated_at DESC
+		LIMIT 20`, e.RoundLoopID(), model.ExecutionVerified)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	seen := map[string]struct{}{}
+	var out []MemoryChampion
+	for rows.Next() {
+		var item MemoryChampion
+		var rawTraits, rawBuild, rawProducer string
+		if err := rows.Scan(&item.LoopID, &item.CommitSHA, &item.Candidate, &rawTraits, &rawBuild,
+			&rawProducer, &item.Score, &item.ScoreModel, &item.Execution); err != nil {
+			return out
+		}
+		item.LoopID = sanitizeMemoryLoopID(item.LoopID)
+		item.CommitSHA = sanitizeMemoryText(item.CommitSHA, 80)
+		if item.LoopID == "" || memoryShortCommit(item.CommitSHA) == "" {
+			continue
+		}
+		item.BuildOptions = sanitizeOptionMap(rawBuild)
+		item.ProducerOptions = sanitizeOptionMap(rawProducer)
+		dedupKey := item.CommitSHA + "\x00" +
+			evolvecore.FormatBuildOptions(item.BuildOptions) + "\x00" +
+			evolvecore.FormatBuildOptions(item.ProducerOptions)
+		if _, dup := seen[dedupKey]; dup {
+			continue
+		}
+		seen[dedupKey] = struct{}{}
+		for _, trait := range telemetry.DecodeStored[[]string](rawTraits) {
+			if name := sanitizeMemoryText(trait, 160); name != "" {
+				item.Traits = append(item.Traits, name)
+			}
+		}
+		item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
+		item.Execution = sanitizeMemoryText(item.Execution, 40)
+		out = append(out, item)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func (e *Store) verifiedChampionsForModel(ctx context.Context, activeModel string) []MemoryChampion {
+	winners := e.VerifiedChampions(ctx)
+	if activeModel == "" {
+		return winners
+	}
+	for i := range winners {
+		if winners[i].ScoreModel != "" && winners[i].ScoreModel != activeModel {
+			winners[i].StaleModel = true
+		}
+	}
+	return winners
+}
+
 // MemoryGuardBrief summarizes host-enforced memory without listing individual
 // trials, so the planner sees the constraint rather than a trait menu.
 func (e *Store) MemoryGuardBrief(ctx context.Context) string {
@@ -178,21 +264,53 @@ func (e *Store) MemoryGuardBrief(ctx context.Context) string {
 			rejected++
 		}
 	}
-	if traits == 0 && stacks == 0 && rejected == 0 {
+	winners := e.verifiedChampionsForModel(ctx, activeModel)
+	if traits == 0 && stacks == 0 && rejected == 0 && len(winners) == 0 {
 		return ""
 	}
-	modelLabel := activeModel
-	if modelLabel == "" {
-		modelLabel = "current model"
+	var sections []string
+	if traits != 0 || stacks != 0 || rejected != 0 {
+		modelLabel := activeModel
+		if modelLabel == "" {
+			modelLabel = "current model"
+		}
+		msg := fmt.Sprintf("Host memory (%s): %d dead-end trait(s), %d failed stack(s), %d rejected option set(s) are verified and rejected automatically; do not enumerate memory beyond this avoid list. A prior-loop win is a hypothesis to re-verify, not a guaranteed replay.", modelLabel, traits, stacks, rejected)
+		if badTraits := e.KnownBadTraitBrief(ctx, 12); badTraits != "" {
+			msg += " Known-bad traits (avoid): " + badTraits + "."
+		}
+		if len(rejectedEntries) > 0 {
+			msg += " Rejected option sets (avoid): " + strings.Join(rejectedEntries, "; ") + "."
+		}
+		sections = append(sections, msg)
 	}
-	msg := fmt.Sprintf("Host memory (%s): %d dead-end trait(s), %d failed stack(s), %d rejected option set(s) are verified and rejected automatically; do not enumerate memory beyond this avoid list. A prior-loop win is a hypothesis to re-verify, not a guaranteed replay.", modelLabel, traits, stacks, rejected)
-	if badTraits := e.KnownBadTraitBrief(ctx, 12); badTraits != "" {
-		msg += " Known-bad traits (avoid): " + badTraits + "."
+	if len(winners) > 0 {
+		lines := make([]string, 0, len(winners))
+		for _, winner := range winners {
+			traitList := "none"
+			if len(winner.Traits) > 0 {
+				traitList = strings.Join(winner.Traits, " + ")
+			}
+			buildOpts := evolvecore.FormatBuildOptions(winner.BuildOptions)
+			if buildOpts == "" {
+				buildOpts = "none"
+			}
+			line := fmt.Sprintf("- %s commit %s: traits %s; build_options %s",
+				winner.LoopID, memoryShortCommit(winner.CommitSHA), traitList, buildOpts)
+			if producerOpts := evolvecore.FormatBuildOptions(winner.ProducerOptions); len(winner.ProducerOptions) > 0 && producerOpts != "" {
+				line += "; producer_options " + producerOpts
+			}
+			if winner.ScoreModel != "" {
+				if winner.StaleModel {
+					line += " (score_model " + winner.ScoreModel + ", stale)"
+				} else {
+					line += " (score_model " + winner.ScoreModel + ")"
+				}
+			}
+			lines = append(lines, line)
+		}
+		sections = append(sections, "Verified prior winners (replay the full source commit with its recorded build/producer options; set plan build_options and producer_options to match this container instead of testing its traits under the current container):\n"+strings.Join(lines, "\n"))
 	}
-	if len(rejectedEntries) > 0 {
-		msg += " Rejected option sets (avoid): " + strings.Join(rejectedEntries, "; ") + "."
-	}
-	return msg
+	return strings.Join(sections, "\n")
 }
 
 func sanitizeOptionMap(raw string) map[string]string {

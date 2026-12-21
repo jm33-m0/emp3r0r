@@ -183,6 +183,92 @@ func TestKnownBadOptionAcrossLoops(t *testing.T) {
 	}
 }
 
+func TestVerifiedChampionsCarryRecordedBuildOptions(t *testing.T) {
+	ctx := context.Background()
+	db, err := telemetry.OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	const currentLoop, priorLoop, priorAltLoop, priorHighLoop = "loop-current", "loop-prior-clean", "loop-prior-alt", "loop-prior-high"
+	const sharedCommit = "7817e2dd1868ba5b5e16c0bf6eea70379b392601"
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: currentLoop, CommitSHA: "current-base", Measured: true, Score: 0.7,
+		ScoreModel: "endpointpe-v4-model@4.0.74000", Execution: "blocked",
+		BuildOptions: map[string]string{"format": "dll", "inject": "apc", "smw": "on"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: priorLoop, CommitSHA: sharedCommit,
+		Candidate: 10, Traits: []string{"raw-binary-overlay", "version-info-identity"},
+		ScoreModel: "endpointpe-v4-model@4.0.74000", Execution: "verified", High: false,
+		BuildOptions:    map[string]string{"format": "exe", "inject": "self", "smw": "on", "debug": "false"},
+		ProducerOptions: map[string]string{"packer": "none"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Same commit under a different container and older score model must not be
+	// deduplicated away, and should be marked stale against the current model.
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: priorAltLoop, CommitSHA: sharedCommit,
+		Candidate: 11, Traits: []string{"raw-binary-overlay"},
+		ScoreModel: "endpointpe-v4-model@3.9.0", Execution: "verified", High: false,
+		BuildOptions: map[string]string{"format": "dll", "inject": "self"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// High-detection prior champions must be excluded.
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: priorHighLoop, CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Candidate: 12, Execution: "verified", High: true,
+		BuildOptions: map[string]string{"format": "exe", "inject": "self"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{DB: db, Cfg: evolvecore.EvolveConfig{LoopID: currentLoop, Module: "loader_windows"}}
+	winners := s.verifiedChampionsForModel(ctx, "endpointpe-v4-model@4.0.74000")
+	if len(winners) != 2 {
+		t.Fatalf("verified winners = %+v, want 2 prior clean champions", winners)
+	}
+	var foundPrimary, foundAlt bool
+	for _, winner := range winners {
+		switch winner.LoopID {
+		case priorLoop:
+			foundPrimary = true
+			if winner.CommitSHA != sharedCommit || winner.StaleModel {
+				t.Fatalf("primary winner = %+v", winner)
+			}
+			if winner.BuildOptions["format"] != "exe" || winner.BuildOptions["inject"] != "self" || winner.BuildOptions["debug"] != "false" {
+				t.Fatalf("winner build options = %+v, want recorded exe/self container", winner.BuildOptions)
+			}
+			if winner.ProducerOptions["packer"] != "none" {
+				t.Fatalf("winner producer options = %+v, want recorded packer=none", winner.ProducerOptions)
+			}
+		case priorAltLoop:
+			foundAlt = true
+			if !winner.StaleModel {
+				t.Fatalf("alt winner = %+v, want StaleModel=true", winner)
+			}
+		default:
+			t.Fatalf("unexpected winner loop %q: %+v", winner.LoopID, winner)
+		}
+	}
+	if !foundPrimary || !foundAlt {
+		t.Fatalf("missing expected winners: primary=%v alt=%v (%+v)", foundPrimary, foundAlt, winners)
+	}
+	brief := s.MemoryGuardBrief(ctx)
+	for _, want := range []string{
+		"Verified prior winners", priorLoop, priorAltLoop, "7817e2dd1868",
+		"raw-binary-overlay + version-info-identity", "format=exe inject=self",
+		"producer_options packer=none", "score_model endpointpe-v4-model@3.9.0, stale",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("MemoryGuardBrief missing %q:\n%s", want, brief)
+		}
+	}
+}
+
 func optionTracePK(t *testing.T, db *telemetry.TelemetryDB, key, module string) int64 {
 	t.Helper()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, module) VALUES(?, ?)`, key, module)

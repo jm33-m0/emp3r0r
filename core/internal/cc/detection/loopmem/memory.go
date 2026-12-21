@@ -684,7 +684,7 @@ func (e *Store) LoopMemoryTool() tool.CoreTool {
 			"Examples list only file and reason; old/new source bodies are omitted so this record can never " +
 			"be used as a source cache. A loss or worse endpoint score is a proven-bad variant; do not repeat " +
 			"it unchanged. A blocked score below the champion is progress evidence, not verified execution. " +
-			"Combinations are ranked by net wins first. Each technique carries commit_sha plus commit_loop, and each combination carries commits plus commit_loops (trait -> owning loop); pass commit and loop_id to GitHistory to read the exact source diff from the owning loop's shadow git tree. This is the loop's own tested memory, not the remote cache.",
+			"Combinations are ranked by net wins first. Each technique carries commit_sha plus commit_loop, and each combination carries commits plus commit_loops (trait -> owning loop); pass commit and loop_id to GitHistory to read the exact source diff from the owning loop's shadow git tree. Verified prior winners include their recorded build_options and producer_options; replay a winner with those options rather than re-testing its traits under a different container. This is the loop's own tested memory, not the remote cache.",
 		Prompt: "The brief embeds the compact loop memory record. Call this only when a specific rule or trait is missing from the brief, then pass commit_sha+commit_loop or commits+commit_loops to GitHistory with loop_id to inspect the exact source change; do not query repeatedly to reconstruct old source.",
 		Schema: map[string]any{
 			"type": "object",
@@ -733,7 +733,8 @@ func (e *Store) LoopMemoryTool() tool.CoreTool {
 				"rule": args.Rule, "mechanism": args.Mechanism, "query": args.Query,
 				"score_model": activeModel,
 				"techniques":  techniques, "combinations": combinations,
-				"note": "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution. commit_sha/commits point to git objects and commit_loop/commit_loops identify the owning loop git tree; query GitHistory with commit and loop_id to inspect source context.",
+				"verified_winners": e.verifiedChampionsForModel(ctx, activeModel),
+				"note":             "local loop memory partitioned by score_model: ignore entries with already_in_champion, already_in_live_source, tested_on_champion, or stale_model=true. Blocked-only scores did not achieve execution. commit_sha/commits point to git objects and commit_loop/commit_loops identify the owning loop git tree; query GitHistory with commit and loop_id to inspect source context. verified_winners carry the build_options and producer_options that produced each clean verified result; include them in the plan when replaying that winner.",
 			})
 			return tool.Text(string(data)), nil
 		},
