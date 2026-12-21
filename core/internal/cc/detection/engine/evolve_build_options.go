@@ -163,7 +163,11 @@ func (e *evolver) payloadBuildFlags(shellcode string, iteration int) map[string]
 func (e *evolver) payloadBuildFlagsFor(shellcode string, iteration int, sourceID string) map[string]string {
 	flags := e.payloadBuildFlags(shellcode, iteration)
 	if _, ok := flags[buildOptionOutput]; ok && strings.TrimSpace(sourceID) != "" {
-		flags[buildOptionOutput] = e.detonationArtifactPathFor(iteration, flags["format"], sourceID)
+		format := strings.TrimSpace(flags["format"])
+		if format == "" {
+			format = e.cfg.Format
+		}
+		flags[buildOptionOutput] = e.detonationArtifactPathFor(iteration, format, sourceID)
 	}
 	return flags
 }

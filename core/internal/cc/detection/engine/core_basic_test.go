@@ -356,6 +356,23 @@ func TestRotateAgentAgentOnlyModuleWithoutProducer(t *testing.T) {
 	}
 }
 
+func TestPayloadBuildFlagsForAgentOnlyKeepsDLLExtension(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `[{"name":"agent_dll_test","build":"bash ./build.sh","is_local":true,"detection":true,"platform":"Windows","parameters":[{"name":"output","type":"string"}]}]`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{cfg: EvolveConfig{
+		LoopID: "loop-dll", Module: "agent_dll_test", ModuleDir: dir,
+		Platform: platformWindows, StoreRoot: filepath.Join(t.TempDir(), "detection"),
+		Format: "dll", AgentType: builder.PayloadTypeWindowsDLL,
+	}}
+	flags := e.payloadBuildFlagsFor("", 1, "candidate")
+	if got := flags[buildOptionOutput]; !strings.HasSuffix(got, ".dll") {
+		t.Fatalf("agent-only output path = %q, want .dll extension", got)
+	}
+}
+
 func TestPayloadDirAllowsAgentOnlyBuildBeacon(t *testing.T) {
 	base := t.TempDir()
 	moduleDir := filepath.Join(base, "module")
