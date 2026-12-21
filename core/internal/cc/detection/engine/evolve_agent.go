@@ -454,13 +454,22 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 		return err
 	}
 	producer := ""
-	if e.rotateAgentIsPico(agentType) {
+	switch {
+	case !e.moduleRequiresShellcode():
+		// Agent-only payload modules detonate the beacon artifact directly;
+		// there is no shellcode stage or producer to wrap it.
+		e.agentArtifact = artifactPath
+		e.shellcode = ""
+		e.shellcodeGenerated = false
+		e.activeProducer = ""
+		e.agentNeedsWrap.Store(false)
+	case e.rotateAgentIsPico(agentType):
 		shellcodePath, err := e.rotateAgentPicoShellcode(artifactPath, result)
 		if err != nil {
 			return err
 		}
 		e.rotateAgentActivatePico(artifactPath, shellcodePath)
-	} else {
+	default:
 		producer, err = e.rotateAgentBuildProducer(ctx, agentType, artifactPath, oldArtifact)
 		if err != nil {
 			return err

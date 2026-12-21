@@ -81,15 +81,21 @@ func (e *evolver) initBuildOptions(opts map[string]string) {
 // shellcode (or Linux agent-pic) input option. Agent-only payload modules do
 // not declare one and can be built without an active shellcode stage.
 func (e *evolver) moduleRequiresShellcode() bool {
-	declared, err := evolvecore.ModuleOptions(e.cfg.ModuleDir, e.cfg.Module)
+	return ModuleRequiresShellcode(e.cfg.Module, e.cfg.ModuleDir, e.platform())
+}
+
+// ModuleRequiresShellcode reports whether a payload module declares a
+// shellcode (or Linux agent-pic) input. Agent-only modules do not.
+func ModuleRequiresShellcode(module, dir, platform string) bool {
+	declared, err := evolvecore.ModuleOptions(dir, module)
 	if err != nil {
 		return true
 	}
-	if e.platform() == platformLinux {
-		opt, ok := declared["agent-pic"]
-		return ok && opt != nil
+	name := "shellcode"
+	if strings.EqualFold(strings.TrimSpace(platform), platformLinux) {
+		name = "agent-pic"
 	}
-	opt, ok := declared["shellcode"]
+	opt, ok := declared[name]
 	return ok && opt != nil
 }
 

@@ -126,6 +126,7 @@ var (
 	LoopReport               = report.LoopReport
 	ModelConfigured          = report.ModelConfigured
 	ModuleCovered            = engine.ModuleCovered
+	ModuleRequiresShellcode  = engine.ModuleRequiresShellcode
 	ModuleNameForDir         = evolvecore.ModuleNameForDir
 	NewLoop                  = engine.NewLoop
 	NewOperatorPromptQueue   = promptqueue.NewOperatorPromptQueue

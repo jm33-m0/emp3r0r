@@ -154,7 +154,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"module":               StringProp("Payload module: loader_windows (default) or stager_linux."),
 						"module_dir":           StringProp("Module source directory; defaults to the installed module path."),
 						"agent_src":            StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
-						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux."),
+						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux. Omit for an agent-only module that declares no shellcode or agent-pic option."),
 						"agent_uuid":           StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
 						"agent_type":           StringProp("Beacon artefact kind for rotation: windows_dll (default), windows_executable, windows_pico, or linux_so."),
 						"agent_runtime":        StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
@@ -184,7 +184,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"producers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed shellcode producer names. The Linux producer is discovered from the module manifests and rejects this field."},
 						"turns":                IntegerProp("Maximum Norma turns per session. Default 60."),
 						"approve_execution":    BooleanProp("Allow the loop to detonate the payload and edit module source."),
-					}, "shellcode", "approve_execution"),
+					}, "approve_execution"),
 				},
 			},
 			Destructive: true,
@@ -984,18 +984,6 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	if len(moduleDir) > maxDetectionArtifactPath {
 		return nil, fmt.Errorf("module_dir is too long")
 	}
-	shellcode := strings.TrimSpace(args.Shellcode)
-	if shellcode == "" {
-		return nil, fmt.Errorf("shellcode path is required")
-	}
-	if len(shellcode) > maxDetectionArtifactPath {
-		return nil, fmt.Errorf("shellcode path is too long")
-	}
-	resolvedShellcode, err := a.resolveMCPShellcodePath(shellcode)
-	if err != nil {
-		return nil, err
-	}
-	shellcode = resolvedShellcode
 	module := strings.ToLower(strings.TrimSpace(args.Module))
 	if module == "" && strings.TrimSpace(moduleDir) != "" {
 		module = detection.ModuleNameForDir(moduleDir)
@@ -1012,16 +1000,34 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, fmt.Errorf("module %q has no detection loop; detection modules: %s",
 			module, strings.Join(detection.DetectionModules(), ", "))
 	}
-	moduleDir, err = resolveMCPModuleDir(module, moduleDir)
+	moduleDir, err := resolveMCPModuleDir(module, moduleDir)
 	if err != nil {
 		return nil, err
 	}
 	platform := detection.PlatformForModule(module)
+	shellcode := strings.TrimSpace(args.Shellcode)
+	requiresShellcode := detection.ModuleRequiresShellcode(module, moduleDir, platform)
+	if shellcode == "" && requiresShellcode {
+		return nil, fmt.Errorf("shellcode path is required for module %s", module)
+	}
+	if shellcode != "" {
+		if len(shellcode) > maxDetectionArtifactPath {
+			return nil, fmt.Errorf("shellcode path is too long")
+		}
+		resolvedShellcode, err := a.resolveMCPShellcodePath(shellcode)
+		if err != nil {
+			return nil, err
+		}
+		shellcode = resolvedShellcode
+	}
 	agentSourceDir, err := resolveDetectionAgentSourceDir(args, moduleDir, platform)
 	if err != nil {
 		return nil, err
 	}
-	command := fmt.Sprintf("detection_loop %s %s", sanitize.SanitizeOneLine(module), sanitize.SanitizeOneLine(shellcode))
+	command := "detection_loop " + sanitize.SanitizeOneLine(module)
+	if shellcode != "" {
+		command += " " + sanitize.SanitizeOneLine(shellcode)
+	}
 	review := def.OpsecReview{
 		Noise:      "high",
 		Reversible: true,
@@ -1064,7 +1070,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		// A raw shellcode or PICO artifact is already the payload; do not add
 		// producer defaults that the loop would never run.
-		if len(producers) == 0 && strings.TrimSpace(args.Shellcode) == "" &&
+		if len(producers) == 0 && requiresShellcode && strings.TrimSpace(args.Shellcode) == "" &&
 			detection.BeaconKindFromType(args.AgentType) != builder.BeaconKindPICO {
 			producers = detection.DefaultProducerDirs(platform)
 		}

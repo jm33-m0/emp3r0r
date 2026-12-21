@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,6 +276,83 @@ func TestRotateAgentPICOWithoutProducer(t *testing.T) {
 	}
 	if _, err := os.Stat(oldArtifact); !os.IsNotExist(err) {
 		t.Fatalf("old PICO artifact still exists: %v", err)
+	}
+}
+
+func TestModuleRequiresShellcodeFromManifest(t *testing.T) {
+	writeManifest := func(t *testing.T, name, options string) string {
+		t.Helper()
+		dir := t.TempDir()
+		manifest := fmt.Sprintf(`[{"name":%q,"build":"bash ./build.sh","is_local":true,"detection":true,"parameters":%s}]`, name, options)
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	withShellcode := writeManifest(t, "loader_windows", `[{"name":"shellcode","type":"string"}]`)
+	if !ModuleRequiresShellcode("loader_windows", withShellcode, platformWindows) {
+		t.Fatal("loader module with shellcode option did not require shellcode")
+	}
+	agentOnly := writeManifest(t, "agent_dll_test", `[{"name":"output","type":"string"}]`)
+	if ModuleRequiresShellcode("agent_dll_test", agentOnly, platformWindows) {
+		t.Fatal("agent-only Windows module reported a shellcode requirement")
+	}
+	if ModuleRequiresShellcode("agent_dll_test", agentOnly, platformLinux) {
+		t.Fatal("agent-only Linux module reported an agent-pic requirement")
+	}
+	withPIC := writeManifest(t, "stager_linux", `[{"name":"agent-pic","type":"string"}]`)
+	if !ModuleRequiresShellcode("stager_linux", withPIC, platformLinux) {
+		t.Fatal("Linux stager module with agent-pic option did not require PIC")
+	}
+}
+
+func TestRotateAgentAgentOnlyModuleWithoutProducer(t *testing.T) {
+	base := t.TempDir()
+	moduleDir := filepath.Join(base, "module")
+	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `[{"name":"agent_dll_test","build":"bash ./build.sh","is_local":true,"detection":true,"platform":"Windows","parameters":[{"name":"output","type":"string"}]}]`
+	if err := os.WriteFile(filepath.Join(moduleDir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeRoot := filepath.Join(base, "detection")
+	oldArtifact := filepath.Join(base, "old.dll")
+	newDLL := filepath.Join(base, "new.dll")
+	writePayloadFile(t, oldArtifact)
+	writePayloadFile(t, newDLL)
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", Module: "agent_dll_test", ModuleDir: moduleDir,
+			Platform: platformWindows, StoreRoot: storeRoot,
+			AgentType: builder.PayloadTypeWindowsDLL, AgentKind: builder.BeaconKindDLL,
+			AgentRuntime: "go", AgentArch: "amd64",
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				if opts.Type != builder.PayloadTypeWindowsDLL || opts.Platform != platformWindows {
+					return nil, os.ErrInvalid
+				}
+				return &AgentBuildResult{
+					ArtifactPath: newDLL, ShellcodePath: newDLL,
+					Type: opts.Type, Kind: opts.Kind, Runtime: opts.Runtime,
+					Platform: opts.Platform, Arch: opts.Arch, AgentUUID: "new-uuid",
+				}, nil
+			},
+		},
+		logf:          func(logging.Class, string, ...any) {},
+		agentArtifact: oldArtifact,
+	}
+	if err := e.ensureFreshAgent(context.Background()); err != nil {
+		t.Fatalf("agent-only rotation failed without producer: %v", err)
+	}
+	if e.agentArtifact != newDLL || e.shellcode != "" {
+		t.Fatalf("rotation state = artifact %q shellcode %q, want pure %q", e.agentArtifact, e.shellcode, newDLL)
+	}
+	if e.expectedAgentUUID != "new-uuid" || e.activeProducer != "" || e.agentNeedsWrap.Load() {
+		t.Fatalf("rotation state = uuid %q producer %q needs-wrap %v",
+			e.expectedAgentUUID, e.activeProducer, e.agentNeedsWrap.Load())
+	}
+	if _, err := os.Stat(oldArtifact); !os.IsNotExist(err) {
+		t.Fatalf("old agent artifact still exists: %v", err)
 	}
 }
 

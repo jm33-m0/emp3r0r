@@ -291,6 +291,23 @@ func TestDetectionRunIngestsDynamicTelemetry(t *testing.T) {
 	}
 }
 
+func TestDetectionLoopRequiresShellcodeOnlyForShellcodeModules(t *testing.T) {
+	server, _ := fakeDetectionSandbox(t)
+	actions := detectionTestActions(t, server.URL)
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "config.json"), []byte(`[{"name":"loader_windows","build":"bash ./build.sh","is_local":true,"detection":true,"platform":"Windows","parameters":[{"name":"shellcode","type":"string"}]}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: modDir, Platform: "Windows", Detection: true, IsLocal: true}
+	def.Modules.Store(mod.Name, mod)
+	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+	args, _ := json.Marshal(map[string]any{"module": "loader_windows", "approve_execution": true})
+	_, err := actions.detectionLoop(context.Background(), args)
+	if err == nil || !strings.Contains(err.Error(), "shellcode path is required for module loader_windows") {
+		t.Fatalf("detection_loop without shellcode for loader = %v", err)
+	}
+}
+
 func TestDetectionLoopRequiresApproval(t *testing.T) {
 	server, _ := fakeDetectionSandbox(t)
 	actions := detectionTestActions(t, server.URL)
