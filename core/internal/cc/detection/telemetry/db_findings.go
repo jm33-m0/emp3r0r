@@ -119,7 +119,7 @@ func (t *TelemetryDB) persistedFindings(ctx context.Context, traceID int64) ([]F
 	if err != nil {
 		return nil, false, fmt.Errorf("read telemetry findings: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Finding
 	for rows.Next() {
 		var finding Finding
@@ -150,7 +150,7 @@ func (t *TelemetryDB) saveFindings(ctx context.Context, traceID int64, findings 
 	if err != nil {
 		return fmt.Errorf("begin telemetry findings: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM findings WHERE trace_pk = ?`, traceID); err != nil {
 		return fmt.Errorf("replace telemetry findings: %w", err)
 	}
@@ -160,7 +160,7 @@ func (t *TelemetryDB) saveFindings(ctx context.Context, traceID int64, findings 
 	if err != nil {
 		return fmt.Errorf("prepare telemetry findings: %w", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	now := time.Now().UTC().UnixMilli()
 	for _, finding := range findings {
 		signal := finding.Signal

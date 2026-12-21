@@ -361,7 +361,7 @@ func (e *evolver) duplicateOptionRoundOnChampion(ctx context.Context, commitSHA 
 	if err != nil {
 		return 0, false
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var round int
 		var rawBuild, rawProd string

@@ -173,7 +173,7 @@ func readSignatureRange(path string, start, end int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data := make([]byte, end-start)
 	if _, err := file.ReadAt(data, start); err != nil {
 		return nil, err
@@ -187,7 +187,7 @@ func uploadSignatureChunk(ctx context.Context, client *sandbox.Client, data []by
 		return model.Upload{}, err
 	}
 	path := file.Name()
-	defer os.Remove(path)
+	defer func() { _ = os.Remove(path) }()
 	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
 		return model.Upload{}, err

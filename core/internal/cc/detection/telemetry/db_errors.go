@@ -54,7 +54,7 @@ func (t *TelemetryDB) TableColumns(ctx context.Context, table string) []string {
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var columns []string
 	for rows.Next() {
 		var cid int
@@ -78,7 +78,7 @@ func (t *TelemetryDB) TableNames(ctx context.Context) []string {
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var names []string
 	for rows.Next() {
 		var name string

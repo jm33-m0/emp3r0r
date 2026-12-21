@@ -154,16 +154,6 @@ func promisingOfflineReplicate(candidate model.CandidateResult, champion model.C
 	return run, true
 }
 
-// mergeReplicateExecution keeps the strongest execution outcome observed across
-// replicates so a later transient fetch failure cannot downgrade a completed
-// EDR block or verified check-in into offline.
-func mergeReplicateExecution(current, next string) string {
-	if model.ExecutionRank(next) >= model.ExecutionRank(current) {
-		return next
-	}
-	return current
-}
-
 type CandidateIdentity = evolvecore.CandidateIdentity
 
 type (
@@ -695,8 +685,8 @@ func hashSourceDir(dir string) (string, error) {
 		if err != nil {
 			return err
 		}
-		defer body.Close()
-		fmt.Fprintf(hash, "%s\x00", rel)
+		defer func() { _ = body.Close() }()
+		_, _ = fmt.Fprintf(hash, "%s\x00", rel)
 		if _, err := io.Copy(hash, body); err != nil {
 			return err
 		}

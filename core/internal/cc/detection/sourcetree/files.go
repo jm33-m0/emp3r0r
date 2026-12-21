@@ -21,7 +21,7 @@ import (
 const (
 	MaxAnalystReadLines = 400
 	MaxAnalystHits      = 40
-	MaxSourceFileBytes  = 512 << 10
+	MaxSourceFileBytes  = pathutil.MaxSourceFileBytes
 )
 
 var (
@@ -83,8 +83,8 @@ func HashSourceDir(dir string) (string, error) {
 		if err != nil {
 			return err
 		}
-		defer body.Close()
-		fmt.Fprintf(hash, "%s\x00", rel)
+		defer func() { _ = body.Close() }()
+		_, _ = fmt.Fprintf(hash, "%s\x00", rel)
 		if _, err := io.Copy(hash, body); err != nil {
 			return err
 		}

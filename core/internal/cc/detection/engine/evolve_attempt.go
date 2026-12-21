@@ -35,7 +35,7 @@ func (e *evolver) loadAttemptState(ctx context.Context) error {
 	}
 	e.priorCycles = prior
 	e.globalUsed = len(prior)
-	for i := range *&e.priorCycles {
+	for i := range e.priorCycles {
 		e.priorCycles[i].Attempt = model.LogicalAttempt(e.baseLoopID, e.priorCycles[i].LoopID)
 		e.priorCycles[i].GlobalIteration = i + 1
 		var summary cycleSummary
@@ -65,7 +65,7 @@ func (e *evolver) loadAttemptState(ctx context.Context) error {
 		e.lastExecuting = e.priorLastGood
 	}
 	for i := len(prior) - 1; i >= 0; i-- {
-		if prior[i].Execution != executionVerified && !(prior[i].Execution == "" && prior[i].Executed) {
+		if prior[i].Execution != executionVerified && (prior[i].Execution != "" || !prior[i].Executed) {
 			continue
 		}
 		var summary cycleSummary
@@ -170,7 +170,7 @@ func (e *evolver) pendingEditLines(limit int) []string {
 		return nil
 	}
 	lines := make([]string, 0, min(limit, len(e.pendingEdits)))
-	for _, edit := range *&e.pendingEdits {
+	for _, edit := range e.pendingEdits {
 		path := edit.File
 		if edit.Module != "" {
 			path = edit.Module + "/" + edit.File
@@ -213,7 +213,7 @@ func (e *evolver) computeSourceTreeHash() string {
 			if err != nil {
 				return nil
 			}
-			fmt.Fprintf(h, "%s/%s\x00", name, rel)
+			_, _ = fmt.Fprintf(h, "%s/%s\x00", name, rel)
 			_, _ = h.Write(data)
 			_, _ = h.Write([]byte{0})
 			wrote = true

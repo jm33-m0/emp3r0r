@@ -120,27 +120,27 @@ func fakeEvolveSandbox(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/health":
-			fmt.Fprint(w, `{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`)
+			_, _ = fmt.Fprint(w, `{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`)
 		case r.URL.Path == "/api/edr/profiles":
-			fmt.Fprint(w, `{"profiles":[]}`)
+			_, _ = fmt.Fprint(w, `{"profiles":[]}`)
 		case r.URL.Path == "/upload":
-			fmt.Fprint(w, `{"file_info":{"md5":"0123456789abcdef0123456789abcdef","sha256":"abc","size":10,"original_name":"loader.exe"}}`)
+			_, _ = fmt.Fprint(w, `{"file_info":{"md5":"0123456789abcdef0123456789abcdef","sha256":"abc","size":10,"original_name":"loader.exe"}}`)
 		case strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
-			fmt.Fprint(w, `{"status":"success"}`)
+			_, _ = fmt.Fprint(w, `{"status":"success"}`)
 		case strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
 			n := calls.Add(1)
 			extra := ""
 			if n > 1 {
 				extra = `,{"type":"etw","event":"CreateNewFileInfo ","etw_provider_name":"Microsoft-Windows-Kernel-File","etw_pid":100,"filename":"\\Device\\HarddiskVolume3\\Users\\x\\Temp\\new.bin","trace_id":2}`
 			}
-			fmt.Fprintf(w, `{"rededr":{"findings":{"events":[
+			_, _ = fmt.Fprintf(w, `{"rededr":{"findings":{"events":[
 				{"type":"process_query","func":"peb","pid":100,"image_path":"C:\\Users\\x\\loader.exe"},
 				{"type":"etw","event":"ProcessStartStart ","etw_provider_name":"Microsoft-Windows-Kernel-Process","etw_pid":100,"processid":200,"imagename":"\\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe","trace_id":1},
 				{"type":"etw","event":"Behavior Monitoring BmDetection","etw_provider_name":"Microsoft-Antimalware-Engine","etw_pid":300,"pid":100,"name":"Behavior:Win32/Test.A","trace_id":1}%s]}}}`, extra)
 		case strings.HasPrefix(r.URL.Path, "/api/results/risk/"):
-			fmt.Fprint(w, `{"risk_score":10,"risk_level":"Low","risk_factors":[]}`)
+			_, _ = fmt.Fprint(w, `{"risk_score":10,"risk_level":"Low","risk_factors":[]}`)
 		case strings.HasPrefix(r.URL.Path, "/api/results/info/"):
-			fmt.Fprint(w, `{}`)
+			_, _ = fmt.Fprint(w, `{}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -385,32 +385,6 @@ func TestEvolveRecoversFromAgentSessionFailure(t *testing.T) {
 	}
 }
 
-type captureProvider struct {
-	answer   string
-	requests []string
-}
-
-func (p *captureProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	p.requests = append(p.requests, fmt.Sprintf("%v", req.Messages))
-	return func(yield func(llm.StreamEvent, error) bool) {
-		if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
-			return
-		}
-		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: p.answer}, nil) {
-			return
-		}
-		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil) {
-			return
-		}
-		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
-	}
-}
-
-func (p *captureProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(p.answer)}},
-		"end_turn", llm.Usage{}, nil
-}
-
 func TestEnsureFreshAgentRotatesAndCleansOldFiles(t *testing.T) {
 	workspace := t.TempDir()
 	storeRoot := filepath.Join(workspace, "detection")
@@ -576,15 +550,15 @@ func (p *deadlineResumeProvider) Stream(ctx context.Context, req llm.CompletionR
 	n := len(p.requests)
 	p.mu.Unlock()
 	return func(yield func(llm.StreamEvent, error) bool) {
-		switch {
-		case n == 1:
+		switch n {
+		case 1:
 			select {
 			case <-ctx.Done():
 				yield(llm.StreamEvent{}, ctx.Err())
 			case <-time.After(p.wait):
 				yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 			}
-		case n == 2:
+		case 2:
 			if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
 				return
 			}
@@ -1358,7 +1332,7 @@ func TestEditSourceHasNoPerCycleCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:test', 'test', 'loader_windows', 'payload_test')`); err != nil {
 		t.Fatal(err)
@@ -1443,7 +1417,7 @@ func TestEditsForPayloadIncludesModule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:edits', 'edits', 'loader_windows', 'payload_edits')`)
 	if err != nil {
@@ -1472,7 +1446,7 @@ func TestSaveCycleKeepsSummaryJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:summary', 'summary', 'loader_windows', 'payload_summary')`); err != nil {
 		t.Fatal(err)
@@ -1526,7 +1500,7 @@ func TestEditSourceRecordsEditBeforeTheFirstPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	roots, err := newSourceRoots("loader_windows",
 		sourceRoot{Name: "loader_windows", Dir: dir, Writable: true})
 	if err != nil {
@@ -1763,7 +1737,7 @@ func TestEditSourceCreatesNewFileAndRevertsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	roots, err := newSourceRoots("module", sourceRoot{Name: "module", Dir: dir, Writable: true})
 	if err != nil {
 		t.Fatal(err)
@@ -1828,7 +1802,7 @@ func TestEditSourceRejectsMemfdLoader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	roots, err := newSourceRoots("module", sourceRoot{Name: "module", Dir: dir, Writable: true})
 	if err != nil {
 		t.Fatal(err)
@@ -2490,7 +2464,7 @@ func TestReplayCommitAppliesRecordedTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		cfg: EvolveConfig{
 			Module: "loader_windows", ModuleDir: moduleDir, StoreRoot: storeRoot,

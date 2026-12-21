@@ -12,9 +12,10 @@ import (
 	"unicode/utf16"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 )
 
-const maxSignatureArtifact = 64 << 20
+const maxSignatureArtifact = pathutil.MaxArtifactBytes
 
 const (
 	peSectionExecute   = 0x20000000
@@ -149,13 +150,13 @@ func validatePE(path string, policy PEValidationPolicy) (PEValidation, error) {
 	if err != nil {
 		return v, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	opt, err := readPEOptional(f)
 	if err != nil {
 		v.add("pe/header", "critical", err.Error(), true)
 		return v, nil
 	}
-	peValidateTimestamp(f.FileHeader.TimeDateStamp, policy, &v)
+	peValidateTimestamp(f.TimeDateStamp, policy, &v)
 	if !peValidateHeaderFields(opt, len(data), &v) {
 		return v, nil
 	}
@@ -182,7 +183,7 @@ func peValidateLoad(path string) (*pe.File, []byte, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, nil, fmt.Errorf("read PE: %w", err)
 	}
 	return f, data, nil
@@ -499,11 +500,11 @@ func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
 		r.add("pe/resource", "critical", "resource directory header is outside the resource range", true)
 		return false
 	}
-	start := r.base + off
-	if start+16 > len(r.data) {
+	if uint64(r.base)+uint64(off)+16 > uint64(len(r.data)) {
 		r.add("pe/resource", "critical", "resource directory header is outside the file", true)
 		return false
 	}
+	start := r.base + off
 	if r.visited[uint32(off)] {
 		r.add("pe/resource", "critical", fmt.Sprintf("resource directory cycle at %#x", off), true)
 		return false
@@ -533,14 +534,14 @@ func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
 			}
 		}
 		if name&0x80000000 != 0 {
-			nameOff := int(name & 0x7fffffff)
-			if nameOff < 0 || uint64(nameOff)+2 > uint64(r.size) || r.base+nameOff+2 > len(r.data) {
+			nameOff := uint64(name & 0x7fffffff)
+			if nameOff+2 > uint64(r.size) || uint64(r.base)+nameOff+2 > uint64(len(r.data)) {
 				r.add("pe/resource", "critical", "resource name is outside the resource range", true)
 				return false
 			}
-			nameLen := int(binary.LittleEndian.Uint16(r.data[r.base+nameOff:]))
-			if uint64(nameOff)+2+uint64(nameLen)*2 > uint64(r.size) ||
-				r.base+nameOff+2+nameLen*2 > len(r.data) {
+			nameLen := uint64(binary.LittleEndian.Uint16(r.data[r.base+int(nameOff):]))
+			if nameOff+2+nameLen*2 > uint64(r.size) ||
+				uint64(r.base)+nameOff+2+nameLen*2 > uint64(len(r.data)) {
 				r.add("pe/resource", "critical", "resource name exceeds the resource range", true)
 				return false
 			}
@@ -560,7 +561,7 @@ func (r *peResourceValidator) parseDir(off, depth int, typeID uint32) bool {
 			r.add("pe/resource", "critical", "resource data entry appears before the language level", true)
 			return false
 		}
-		if uint64(dataOff)+16 > uint64(r.size) || r.base+dataOff+16 > len(r.data) {
+		if uint64(dataOff)+16 > uint64(r.size) || uint64(r.base)+uint64(dataOff)+16 > uint64(len(r.data)) {
 			r.add("pe/resource", "critical", "resource data entry is outside the resource range", true)
 			return false
 		}
@@ -803,7 +804,7 @@ func isHex8(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') && !(r >= 'A' && r <= 'F') {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 			return false
 		}
 	}

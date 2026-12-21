@@ -56,7 +56,7 @@ func TestElasticRulesSyncAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ro.Close()
+	defer func() { _ = ro.Close() }()
 	hits, err := ro.Search(context.Background(), "credential dumping", "", 5)
 	if err != nil {
 		t.Fatal(err)

@@ -206,7 +206,7 @@ func (t *TelemetryDB) Evaluations(ctx context.Context, candidateID int64) ([]Can
 	if err != nil {
 		return nil, fmt.Errorf("evaluations: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []CandidateEvaluation
 	for rows.Next() {
 		var item CandidateEvaluation
@@ -370,7 +370,7 @@ func (t *TelemetryDB) executionEnablerTraitsFor(ctx context.Context, loopID stri
 	if err != nil {
 		return nil, fmt.Errorf("execution enabler traits for %s: %w", loopID, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var best []string
 	bestRank := -1
 	for rows.Next() {
@@ -485,7 +485,7 @@ func (t *TelemetryDB) Rounds(ctx context.Context, loopID string) ([]RoundRecord,
 	if err != nil {
 		return nil, fmt.Errorf("rounds: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []RoundRecord
 	for rows.Next() {
 		var record RoundRecord
@@ -514,7 +514,7 @@ func (t *TelemetryDB) TraitsInLoop(ctx context.Context, loopID string) ([]Trait,
 	if err != nil {
 		return nil, fmt.Errorf("traits: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Trait
 	for rows.Next() {
 		var trait Trait

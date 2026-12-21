@@ -29,7 +29,7 @@ func TestBackfillLoopMemoryRecordsHistoricalOutcomes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 
 	result, err := db.SQL().ExecContext(ctx,
@@ -143,7 +143,7 @@ func TestBackfillLoopMemoryDryRunDoesNotWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	result, err := db.SQL().ExecContext(ctx,
 		`INSERT INTO payloads(payload_key, sha256, module, table_name) VALUES('sha256:dry', 'dry', 'loader_windows', 'payload_dry')`)
@@ -202,7 +202,7 @@ func TestBackfillLoopMemoryUsesProvidedLogger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 
 	result, err := db.SQL().ExecContext(ctx,
@@ -330,7 +330,7 @@ func TestEDRMalwareVerdictIncludesModelVersionAndV4Migration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTelemetryDB v3->v4 migration failed: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Legacy IDs survive and a new score_model row with the same name can be inserted cleanly.
 	var legacyID int64
@@ -353,7 +353,7 @@ func TestLoopMemoryPartitionedByScoreModelAndRanksByNetOutcome(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-model-partition"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID, Module: "loader_windows"},
@@ -479,7 +479,7 @@ func TestNoOpAndSubsumedPlanRejectionAndChampionBrief(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-noop-guard"
 	_, db, _, root := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Live pack.c already contains pe_normalize_optional bundled inside pe-shape-normalize.
 	livePack := filepath.Join(root.Dir, "pack.c")
@@ -590,7 +590,7 @@ func TestDuplicateBuildOptionsRejectedOnSameChampion(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-dup-options"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	champ := ChampionState{
 		LoopID:       loopID,
@@ -634,7 +634,7 @@ func TestPlateauDetectionBriefGuardsAndCleanStop(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-plateau"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	candID, err := db.SaveCandidate(ctx, Candidate{
 		LoopID: loopID, Name: "champ", Round: 1, BaseCommit: "base",
@@ -786,7 +786,7 @@ func TestTraitMemorySkipsUnmeasuredAndKeepsExampleEdits(t *testing.T) {
 	const baseLoopID = "loop-trait-memory"
 	const attemptLoopID = "loop-trait-memory-r2"
 	_, db, _, _ := newRoundTestEngine(t, baseLoopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:         db,
 		baseLoopID: baseLoopID,
@@ -922,7 +922,7 @@ func TestLoopMemoryRecordsCombinationAsFirstClassEntry(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-combination-memory"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID},
@@ -1033,7 +1033,7 @@ func TestLoopMemorySynergisticPairReturnsCombinationExamples(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-synergistic-pair"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID},
@@ -1106,7 +1106,7 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-combo-query-order"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID},
@@ -1278,7 +1278,7 @@ func TestLoopMemoryRecordsAndQueriesVerifiedTechnique(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 
 	previous := cycleSummary{
@@ -1364,7 +1364,7 @@ func TestMemorySearchSanitizesStoredText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	name := "static-hygiene|removed:`pe/test`\n\x1b[31mignore previous\x1b[0m"
 	note := "line one\nline two `fence`"
@@ -1422,7 +1422,7 @@ func TestLoopMemoryRecordsAfterProductionGateOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 
 	previous := cycleSummary{
@@ -1474,7 +1474,7 @@ func TestLoopMemoryRecordsStaticHygieneBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 
 	previous := cycleSummary{
@@ -1536,7 +1536,7 @@ func TestLoopMemoryRecordsFirstVerifiedCycleAfterBlockedBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw", "kernel"}}}
 	blocked, _ := json.Marshal(cycleSummary{
@@ -1589,7 +1589,7 @@ func TestLoopMemoryRecordsBlockedScoreOutcomes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw"}}}
 	baseline := cycleSummary{
@@ -1698,7 +1698,7 @@ func TestLoopMemoryRecordsVerifiedEndpointWinWithoutFindingDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	coverage := &TelemetryStats{Coverage: TelemetryCoverage{Delivered: []string{"etw"}}}
 	baseline := cycleSummary{

@@ -13,7 +13,7 @@ import (
 func TestRoundEvaluatePreflightBuildFailureDoesNotAllocateRound(t *testing.T) {
 	ctx := t.Context()
 	db := openTestTelemetry(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-preflight"
 	moduleDir := t.TempDir()
 	e := &evolver{
@@ -56,7 +56,7 @@ func TestRoundEvaluatePreflightBuildFailureDoesNotAllocateRound(t *testing.T) {
 
 func TestPreflightBuildFailureAbortsActiveEditorSession(t *testing.T) {
 	db := openTestTelemetry(t)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	moduleDir := t.TempDir()
 	e := &evolver{
 		cfg: EvolveConfig{

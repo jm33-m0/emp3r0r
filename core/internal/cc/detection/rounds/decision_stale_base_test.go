@@ -32,7 +32,7 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	oldHash, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {

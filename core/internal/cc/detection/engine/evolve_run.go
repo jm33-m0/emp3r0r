@@ -36,7 +36,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer loop.Telemetry.Close()
+	defer func() { _ = loop.Telemetry.Close() }()
 	e := newEvolverFromConfig(cfg, loop)
 	guest, closeGuest, err := openEvolveGuest(cfg)
 	if err != nil {

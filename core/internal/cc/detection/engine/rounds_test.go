@@ -34,7 +34,7 @@ func TestBaselineWithDriftedOptionsKeepsChampionReference(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-baseline-drift"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.9484,
@@ -94,7 +94,7 @@ func TestBaselineAdoptsFirstMeasurementWithNonEmptyOptions(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-baseline-first-opts"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{LoopID: loopID, CommitSHA: base}
 	if err := db.SetChampion(ctx, champion); err != nil {
@@ -126,7 +126,7 @@ func TestBaselineDecisionDropsRoundTrait(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-baseline-drop"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.70,
@@ -197,7 +197,7 @@ func TestExtractTraitsCommitsOneTraitPerDeclaredFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestExtractTraitsRejectsUndeclaredEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -325,7 +325,7 @@ func TestExtractTraitsNamesTheRootThatOwnsAnUnmeasurableFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -387,7 +387,7 @@ func TestKeepNamesCarriedTraits(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-keep-carry"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base,
@@ -416,7 +416,7 @@ func TestDropHistoricTraitIsANoOp(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-drop-historic"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	if _, err := db.SaveTrait(ctx, Trait{
 		LoopID: loopID, Name: "old-trait", Kind: TraitKindSourcePatch,
@@ -442,7 +442,7 @@ func TestDropRetainedCommitTraitIsRejected(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-drop-commit"
 	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{LoopID: loopID, CommitSHA: base, Traits: []string{"kept"}}
 	if err := db.SetChampion(ctx, champion); err != nil {
@@ -487,7 +487,7 @@ func TestPromoteCarriedTraitRemovesItFromCarryAndAllowsDroppingCarry(t *testing.
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	origCarry := []string{"alpha", "stale-carry"}
 	champion := ChampionState{
@@ -552,7 +552,7 @@ func TestBuildRoundCandidateSwapsAndRestoresLiveSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-build"
 	if err := db.SetChampion(ctx, ChampionState{LoopID: loopID, CommitSHA: "commit"}); err != nil {
 		t.Fatal(err)
@@ -644,7 +644,7 @@ func TestRoundSummaryExcludesRiskScoreScan(t *testing.T) {
 			}
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: 0.99812, Execution: executionBlocked}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 	result, err := engine.Run(ctx, ChampionState{
@@ -682,7 +682,7 @@ func TestRoundKeepsMeasuredScansWhenAReplicateFails(t *testing.T) {
 			}
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: 0.8, Execution: executionBlocked}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 	result, err := engine.Run(ctx, ChampionState{
@@ -715,7 +715,7 @@ func TestRoundUnscoredCandidateStaysNeutral(t *testing.T) {
 		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
 			return CandidateEvaluation{Execution: executionBlocked}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	result, err := engine.Run(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.9, Execution: executionBlocked,
@@ -773,7 +773,7 @@ func TestRoundsReportIncludesFindings(t *testing.T) {
 				Findings: []string{"medium pe/import getmodulehandlea", "medium pe/injection"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	if _, err := engine.Run(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.9, Execution: executionBlocked,
@@ -809,7 +809,7 @@ func TestRoundReplicateKeepsBlockedOverOfflineAndRoutesDebugger(t *testing.T) {
 				TracePK:   215, ArtifactSHA: "sha-offline", PayloadKey: "pk-offline",
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 
@@ -865,7 +865,7 @@ func TestRoundMixedReplicatesStayBlockedAndUnverified(t *testing.T) {
 				TracePK:  230, ArtifactSHA: "sha-blocked", PayloadKey: "pk-blocked",
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 
@@ -922,7 +922,7 @@ func TestRoundRemeasuresBaselineWhenProducerOptionsDrift(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.950, Execution: executionBlocked,
@@ -985,7 +985,7 @@ func TestDriftedWorseBaselineCannotPromoteRegressionOverChampion(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.797, Execution: executionBlocked,
@@ -1048,7 +1048,7 @@ func TestFailedDriftedBaselineKeepsRetainedChampionReference(t *testing.T) {
 						Execution: executionBlocked, DetectionHigh: true,
 					}, nil
 				})
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			base := roundTestTraitBase(t, db, loopID)
 			champion := ChampionState{
 				LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80,
@@ -1194,7 +1194,7 @@ func TestFailedDriftedBaselineWithZeroScoreRetainedChampion(t *testing.T) {
 					Execution: executionBlocked, DetectionHigh: true,
 				}, nil
 			})
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		base := roundTestTraitBase(t, db, loopID)
 		champion := ChampionState{
 			LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.0,
@@ -1231,7 +1231,7 @@ func TestFailedDriftedBaselineWithZeroScoreRetainedChampion(t *testing.T) {
 					Execution: executionBlocked, DetectionHigh: false,
 				}, nil
 			})
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		base := roundTestTraitBase(t, db, loopID)
 		champion := ChampionState{
 			LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.0,
@@ -1291,7 +1291,7 @@ func TestFailedDriftedBaselineUnscoredCandidates(t *testing.T) {
 				func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
 					return tc.eval, nil
 				})
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			engine.RequireUsableExecution = true
 			base := roundTestTraitBase(t, db, loopID)
 			champion := ChampionState{
@@ -1339,7 +1339,7 @@ func TestFailedDriftedBaselineBandUsesRetainedModel(t *testing.T) {
 				Execution: executionBlocked, DetectionHigh: true,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
 	champion := ChampionState{
@@ -1382,7 +1382,7 @@ func TestRoundMechanismPersistsAndEmptyErrorMarksInvalid(t *testing.T) {
 				Execution: executionVerified, Verified: true,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Mechanism = "pe-image"
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.80, ScoreModel: "endpointpe-v4-model"}
@@ -1439,7 +1439,7 @@ func TestEachDetonationBuildsUnderAFreshIdentity(t *testing.T) {
 			artifacts = append(artifacts, artifact)
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: 0.4, Execution: executionBlocked}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	engine.Prepare = func(context.Context) (CandidateIdentity, error) {
 		prepared++
@@ -1499,7 +1499,7 @@ func TestBuildOptionOnlyRoundMeasuresCandidateAgainstChampion(t *testing.T) {
 						Execution: executionBlocked,
 					}, nil
 				})
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			base := roundTestTraitBase(t, db, loopID)
 			champion := ChampionState{
 				LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.90,
@@ -1573,7 +1573,7 @@ func TestKeepDecisionPreservesRetainedChampion(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.804,
@@ -1637,7 +1637,7 @@ func TestTraitOutcomeBriefNamesKnownGoodAndKnownBad(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID), Measured: true, Score: 0.90,
 		Execution: executionBlocked,
@@ -1743,7 +1743,7 @@ func TestLoadedRoundKeepsAcceptanceBand(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID),
@@ -1788,7 +1788,7 @@ func TestKeepDecisionRefusesAcceptedImprovement(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID),
 		Measured: true, Score: 0.90, Execution: executionBlocked,
@@ -1841,7 +1841,7 @@ func TestTraitMemoryDoesNotCreditRetention(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID),
 		Measured: true, Score: 0.90, Execution: executionBlocked,
@@ -1910,7 +1910,7 @@ func TestDroppedImprovementStaysKnownGood(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "gamma", "g.c", "g1\n")
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "delta", "d.c", "d1\n")
@@ -1980,7 +1980,7 @@ func TestRoundDecisionKeepsAcceptanceBand(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID),
@@ -2027,7 +2027,7 @@ func TestMoveDecisionKeepsRetainedTraits(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: roundTestTraitBase(t, db, loopID),
 		Measured: true, Score: 0.90, Execution: executionBlocked,
@@ -2076,7 +2076,7 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 				Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
 	champion := ChampionState{
@@ -2153,7 +2153,7 @@ func TestRoundReportListsWinningEditsAndCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-round-report"
 	if err := db.SaveRound(ctx, RoundRecord{
 		LoopID: loopID, Round: 1, Verdict: "accepted", Decision: "promote trait-a", ChampionCandidate: 2,
@@ -2299,7 +2299,7 @@ func TestRenderRoundDetectionHighAvoidsBypassWording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-high-no-bypass"
 	if err := db.SaveRound(ctx, RoundRecord{
 		LoopID: loopID, Round: 1, Verdict: "accepted", Decision: "promote trait-a", ChampionCandidate: 2,
@@ -2397,7 +2397,7 @@ func TestRoundComposesNeutralSinglesIntoWinningPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -2525,7 +2525,7 @@ func TestRoundMarksConflictingCandidateInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -2580,7 +2580,7 @@ func TestRoundKeepsAChampionHighFromRejectingProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -2633,7 +2633,7 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-objective"
 	e := &evolver{cfg: EvolveConfig{LoopID: loopID, Stages: []string{"dynamic"}}, db: db}
 	if objective := e.roundObjective(); !strings.Contains(objective, "RoundEvaluate") {
@@ -2772,7 +2772,7 @@ func TestCoordinatorStopsTestPlanAfterCleanVerifiedChampion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-objective-met"
 	if err := db.SetChampion(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: "commit-clean", Execution: executionVerified,
@@ -2808,7 +2808,7 @@ func TestRoundMarksUnexecutedScoredCandidateInconclusive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -2859,7 +2859,7 @@ func TestOfflineVerdictKeepsBetterEDRResultForDebugger(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: 0.9, Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	engine.Detonate = func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
 		switch candidate.Name {
@@ -2939,7 +2939,7 @@ func TestRoundVerifiedCandidateLosesOnWorseScore(t *testing.T) {
 				Execution: executionVerified, Verified: true,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
 	result, err := engine.Run(ctx, ChampionState{
@@ -2981,7 +2981,7 @@ func TestRoundDoesNotAverageMixedScoreModels(t *testing.T) {
 				Execution: executionBlocked,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 	result, err := engine.Run(ctx, ChampionState{
@@ -3020,7 +3020,7 @@ func TestRoundSandboxFailureKeepsTraitCommitted(t *testing.T) {
 		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
 			return CandidateEvaluation{}, fmt.Errorf("%w: sandbox planned no runnable stage", ErrSandboxUnreachable)
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	_, err := engine.Run(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.84,
@@ -3052,7 +3052,7 @@ func TestRoundInvalidChampionAcceptsTheFirstBlockedCandidate(t *testing.T) {
 		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: 0.919, Execution: executionBlocked, DetectionHigh: true}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	result, err := engine.Run(ctx, ChampionState{LoopID: "loop-invalid-champion"}, []plannedCandidate{
 		{Name: "alpha", Traits: []string{"alpha"}},
 	})
@@ -3110,7 +3110,7 @@ func TestRoundAcceptsBlockedScoreProgress(t *testing.T) {
 			}
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked, DetectionHigh: true}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	result, err := engine.Run(ctx, ChampionState{LoopID: "loop-blocked-progress"}, []plannedCandidate{
 		{Name: "alpha", Traits: []string{"alpha"}},
 	})
@@ -3151,7 +3151,7 @@ func TestKeepDecisionPersistsBaselineAndDropsRoundTraits(t *testing.T) {
 			}
 			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: score, Execution: executionBlocked, DetectionHigh: true}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	result, err := engine.Run(ctx, ChampionState{LoopID: "loop-keep"}, []plannedCandidate{
 		{Name: "alpha", Traits: []string{"alpha"}},
 	})
@@ -3185,7 +3185,7 @@ func TestChampionRequiresBackfilledBeforeWorkerBriefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-requires-early"
 	candidateID, err := db.SaveCandidate(ctx, Candidate{
 		LoopID: loopID, Name: "runtime-only", Round: 1, BaseCommit: "base",
@@ -3299,7 +3299,7 @@ func TestKeepDecisionRetainsExecutionPrerequisite(t *testing.T) {
 				Execution: executionOffline,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	result, err := engine.Run(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.84,
@@ -3330,7 +3330,7 @@ func TestStaleUnmeasuredOfflineRequirementIsCleared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-stale-requires"
 	candidateID, err := db.SaveCandidate(ctx, Candidate{
 		LoopID: loopID, Name: "ovl4-framing-agreement", Round: 5, BaseCommit: "base",
@@ -3463,7 +3463,7 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 				}, nil
 			}
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "gamma", "g.c", "g1\n")
@@ -3504,7 +3504,7 @@ func TestRoundCrossModelTierTransition(t *testing.T) {
 				Execution: evolvecore.ExecutionVerified, Verified: true,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := model.ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true,
@@ -3579,7 +3579,7 @@ func TestRoundCleanCandidateAccepted(t *testing.T) {
 				}, nil
 			}
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "gamma", "g.c", "g1\n")
@@ -3660,7 +3660,7 @@ func TestRoundReplicateDegradedCoverageNotMasked(t *testing.T) {
 				}, nil
 			}
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	engine.Replicates = 2
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")

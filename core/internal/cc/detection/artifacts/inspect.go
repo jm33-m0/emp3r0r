@@ -25,7 +25,7 @@ func InspectArtifact(path string) (model.Artifact, error) {
 	if err != nil {
 		return model.Artifact{}, fmt.Errorf("open artifact: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	md5Hash := md5.New()
 	sha256Hash := sha256.New()
 	head := make([]byte, 4)

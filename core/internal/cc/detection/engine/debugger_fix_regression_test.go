@@ -33,7 +33,7 @@ func TestAdoptDebugFixCommitsOntoChampionMovesRefAndBlocksStaleRoundPromotion(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	baseHash, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
@@ -208,7 +208,7 @@ func TestAdoptDebugFixCommitsNonModuleWritableRootAndInvalidatesChampion(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SetChampion(ctx, ChampionState{
 		LoopID: loopID, CommitSHA: modBase.String(), Candidate: 99, Measured: true,
 		Score: 0.77, ScoreModel: "ml", Execution: executionVerified,
@@ -324,7 +324,7 @@ func TestCoordinatorDebugRollsBackAllWritableRootsOnFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 
 			e := &evolver{
 				cfg: EvolveConfig{
@@ -490,7 +490,7 @@ func TestAfterRoundClearsStaleLastDiagnosis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop-clear", Round: 14, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestRoundToolsInspectFeedbackComparePayloadsAndSignatureArtifact(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const (
 		loopID    = "loop-tools-round"

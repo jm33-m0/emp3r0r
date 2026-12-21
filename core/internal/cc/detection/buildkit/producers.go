@@ -139,7 +139,7 @@ func producerDirsForPlatform(platform string) map[string]string {
 		}
 		declared := strings.ToLower(strings.TrimSpace(mod.Platform))
 		if !strings.EqualFold(declared, platform) &&
-			!(platform == platformWindows && declared == "generic") {
+			(platform != platformWindows || declared != "generic") {
 			return
 		}
 		if !mod.Producer {

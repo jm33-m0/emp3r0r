@@ -826,7 +826,7 @@ func (e *evolver) recentRoundsBrief(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var lines []string
 	for rows.Next() {
 		var round int
@@ -912,7 +912,7 @@ func (e *evolver) isTechniqueInLiveSource(ctx context.Context, slug string) (str
 			refs = append(refs, r)
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	for _, r := range refs {
 		examples := e.memory().MemoryExamples(ctx, r.id)
 		if len(examples) == 0 {

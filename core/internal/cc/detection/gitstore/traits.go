@@ -516,7 +516,7 @@ func (g *gitRecorder) writeFileFromTree(repo *git.Repository, dir, name string, 
 	if err != nil {
 		return fmt.Errorf("read %s: %w", name, err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", name, err)
 	}
@@ -529,7 +529,7 @@ func (g *gitRecorder) writeFileFromTree(repo *git.Repository, dir, name string, 
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	if _, err := io.Copy(out, reader); err != nil {
-		out.Close()
+		_ = out.Close()
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	return out.Close()

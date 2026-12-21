@@ -35,8 +35,6 @@ const (
 	roleDebugEditor = evolvecore.RoleDebugEditor
 )
 
-func roleLabel(r evolveRole) string { return r.Label() }
-
 // plannerPlan is the coordinator's instruction. The planner never mutates
 // source or runs a cycle; it chooses the hypothesis and the next worker.
 type plannerPlan struct {

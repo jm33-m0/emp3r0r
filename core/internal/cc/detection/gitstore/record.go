@@ -162,7 +162,7 @@ func (g *gitRecorder) Log(ctx context.Context, root sourceRoot, limit int) (stri
 	// Trait commits check out detached HEADs, so HEAD can be a rejected or
 	// unmeasured trait. The live source is the champion branch; fall back to
 	// HEAD only before the loop has created its first champion.
-	start := plumbing.ZeroHash
+	var start plumbing.Hash
 	if champion, refErr := repo.Reference(plumbing.NewBranchReferenceName(championBranch), true); refErr == nil {
 		start = champion.Hash()
 	} else {
@@ -238,8 +238,6 @@ func resolveCommitObject(ctx context.Context, repo *git.Repository, value string
 	}
 	return repo.CommitObject(match)
 }
-
-const maxReplaySourceBytes = 2 << 20
 
 // commitFilesInLoop loads the source changes from a loop's baseline commit to
 // the requested commit so the editor can replay a verified winning stack
@@ -323,20 +321,20 @@ func (g *gitRecorder) commitFilesInLoop(ctx context.Context, root sourceRoot, lo
 		if err != nil {
 			return "", nil, fmt.Errorf("blob %s: %w", name, err)
 		}
-		if blob.Size > maxReplaySourceBytes {
-			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, maxReplaySourceBytes)
+		if blob.Size > pathutil.MaxSourceFileBytes {
+			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, pathutil.MaxSourceFileBytes)
 		}
 		reader, err := blob.Reader()
 		if err != nil {
 			return "", nil, fmt.Errorf("read %s: %w", name, err)
 		}
-		data, readErr := io.ReadAll(io.LimitReader(reader, maxReplaySourceBytes+1))
+		data, readErr := io.ReadAll(io.LimitReader(reader, pathutil.MaxSourceFileBytes+1))
 		_ = reader.Close()
 		if readErr != nil {
 			return "", nil, fmt.Errorf("read %s: %w", name, readErr)
 		}
-		if len(data) > maxReplaySourceBytes {
-			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, maxReplaySourceBytes)
+		if len(data) > pathutil.MaxSourceFileBytes {
+			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, pathutil.MaxSourceFileBytes)
 		}
 		out = append(out, CommitFile{File: rel, Content: string(data)})
 	}

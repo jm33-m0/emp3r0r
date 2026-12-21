@@ -131,7 +131,7 @@ func downloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 	if err != nil {
 		return nil, 0, fmt.Errorf("download protections artifacts: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("download protections artifacts: HTTP %d", resp.StatusCode)
 	}
@@ -142,7 +142,7 @@ func downloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 	if err != nil {
 		return nil, 0, fmt.Errorf("read protections archive: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 	decompressed := &io.LimitedReader{R: gz, N: maxElasticUncompressed + 1}
 	tr := tar.NewReader(decompressed)
 	rules := make(map[string]storedElasticRule)

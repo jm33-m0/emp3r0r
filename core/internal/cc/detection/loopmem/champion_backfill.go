@@ -29,16 +29,16 @@ func (e *Store) BackfillChampionCombinations(ctx context.Context) (int, error) {
 	for rows.Next() {
 		var loopID string
 		if err := rows.Scan(&loopID); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return 0, fmt.Errorf("scan champion loop: %w", err)
 		}
 		loopIDs = append(loopIDs, loopID)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return 0, fmt.Errorf("iterate champion loops: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	now := time.Now().UnixMilli()
 	created := 0
@@ -159,7 +159,7 @@ func (e *Store) backfillChampionCombination(ctx context.Context, loopID string, 
 				techniqueIDs = append(techniqueIDs, techniqueID)
 			}
 		}
-		techRows.Close()
+		_ = techRows.Close()
 		for _, techniqueID := range techniqueIDs {
 			_, _ = e.DB.SQL().ExecContext(ctx, `
 				INSERT OR IGNORE INTO loop_memory_combination_techniques(combination_id, technique_id)
@@ -198,7 +198,7 @@ func championMemoryTarget(ctx context.Context, e *Store, loopID string, champion
 	if err != nil {
 		return evolvecore.MemoryFinding{}
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {

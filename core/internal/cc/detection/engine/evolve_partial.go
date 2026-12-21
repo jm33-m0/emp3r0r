@@ -26,7 +26,7 @@ func (e *evolver) persistPartial() {
 		}
 	}
 	answer := map[string]any{}
-	for key, value := range *&e.lastAnswer {
+	for key, value := range e.lastAnswer {
 		answer[key] = value
 	}
 	if summary := report.AnswerString(answer, "summary"); summary == "" {

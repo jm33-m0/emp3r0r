@@ -76,7 +76,7 @@ func (e *evolver) materializeDebugTarget(ctx context.Context, target evolvecore.
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 	conflicts, err := e.git.ComposeCandidate(ctx, primary, base, traits, tmpDir)
 	if err != nil {
 		return fmt.Errorf("compose debug target candidate %d: %w", target.CandidateID, err)

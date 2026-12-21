@@ -58,7 +58,7 @@ func (t *TelemetryDB) Stats(ctx context.Context, traceID int64) (TelemetryStats,
 	if err != nil {
 		return TelemetryStats{}, fmt.Errorf("load trace finding stats: %w", err)
 	}
-	defer findingRows.Close()
+	defer func() { _ = findingRows.Close() }()
 	for findingRows.Next() {
 		var severity, rule string
 		var count int

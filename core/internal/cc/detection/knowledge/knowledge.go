@@ -268,7 +268,7 @@ func (k *KnowledgeDB) Stats(ctx context.Context) (KnowledgeStats, error) {
 	if err != nil {
 		return stats, fmt.Errorf("read knowledge coverage: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var item KnowledgeNotebook
 		if err := rows.Scan(&item.Notebook, &item.Documents, &item.Summaries, &item.Contents); err != nil {
@@ -302,7 +302,7 @@ func (k *KnowledgeDB) List(ctx context.Context, notebook string, limit int) ([]K
 	if err != nil {
 		return nil, fmt.Errorf("list knowledge documents: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []KnowledgeDocInfo
 	for rows.Next() {
 		var item KnowledgeDocInfo

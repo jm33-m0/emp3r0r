@@ -13,7 +13,7 @@ func TestBaselineChampionBriefShowsEvaluationThreshold(t *testing.T) {
 	ctx := context.Background()
 	const loopID = "loop-baseline-threshold"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const commitSHA = "00d0855788d9da0f922a2068d7cc681a752229cb"
 	baselineID, err := db.SaveCandidate(ctx, Candidate{
@@ -57,7 +57,7 @@ func TestPlannerAndEditorRejectKnownBadOptionSetAcrossLoops(t *testing.T) {
 		scoreModel = "endpointpe-v4-model@4.0.74000"
 	)
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const commitSHA = "00d0855788d9da0f922a2068d7cc681a752229cb"
 	champion := ChampionState{
@@ -206,7 +206,7 @@ func TestParsePlannerPlanAcceptsStructuredOptions(t *testing.T) {
 func TestPlannedOptionTargetsMergeChampionOptions(t *testing.T) {
 	ctx := context.Background()
 	_, db, _, _ := newRoundTestEngine(t, "loop-planned-options", roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	champion := ChampionState{
 		LoopID: "loop-planned-options", CommitSHA: "base", Measured: true, Score: 0.8,
 		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked,

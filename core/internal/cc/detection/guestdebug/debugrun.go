@@ -106,6 +106,9 @@ func UploadScript(remotePath, platform string) (string, error) {
 // -EncodedCommand so no intermediate quoting layer can alter it.
 func PowershellEncoded(script string) string {
 	encoded := utf16.Encode([]rune(script))
+	if len(encoded) > int(^uint(0)>>1)/2 {
+		return ""
+	}
 	data := make([]byte, len(encoded)*2)
 	for i, value := range encoded {
 		data[i*2] = byte(value)

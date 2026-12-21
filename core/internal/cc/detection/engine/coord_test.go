@@ -24,7 +24,7 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:prior', 'prior', 'loader_windows', 'payload_prior')`)
@@ -128,7 +128,7 @@ func TestWorkerToolPartition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e.db = db
 	e.roots = e.sourceRoots()
 	e.cfg.Verify = &stubVerifyOps{}
@@ -228,7 +228,7 @@ func TestEditorDecisionWindowForcesRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true})
 	if err != nil {
 		t.Fatal(err)
@@ -413,7 +413,7 @@ func TestRetainedStateBriefNamesTheKeptSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:kept', 'kept', 'loader_windows', 'payload_kept')`)
@@ -517,7 +517,7 @@ func TestPersistPartialReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		cfg:        EvolveConfig{LoopID: "loop", StoreRoot: store},
 		db:         db,
@@ -552,7 +552,7 @@ func TestStableTelemetryViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:view', 'view', 'loader_windows', 'payload_view_rows')`)
 	if err != nil {
@@ -620,7 +620,7 @@ func TestKnowledgeQueryUsesChampionFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	if err := db.SetChampion(ctx, ChampionState{
 		LoopID: "loop", CommitSHA: "abc",
@@ -1073,7 +1073,7 @@ func TestOperatorPromptInterruptsRunningModelTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,
@@ -1140,7 +1140,7 @@ func TestOperatorPromptWaitsForActiveTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir,
@@ -1202,7 +1202,7 @@ func TestEditorReadBudgetBlocksFurtherReading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		cfg: EvolveConfig{Module: "loader_windows", ModuleDir: moduleDir, StoreRoot: t.TempDir()},
 		db:  db, roots: mustRoots(t, moduleDir),
@@ -1266,7 +1266,7 @@ func TestTelemetryQueryErrorListsColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	_, queryErr := db.Query(context.Background(), "SELECT attrs FROM findings", 10)
 	if queryErr == nil {
 		t.Fatal("expected the unknown-column error")
@@ -1297,52 +1297,6 @@ func TestRestorePreservesLastExecutingShellcode(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("preserved shellcode was deleted: %v", err)
 	}
-}
-
-func runEditorScriptLoop(t *testing.T, editor []llm.Message) (*EvolveResult, string) {
-	t.Helper()
-	moduleDir := t.TempDir()
-	sourcePath := filepath.Join(moduleDir, "bootstrap.c")
-	if err := os.WriteFile(sourcePath, []byte("const char *process = \"OLD\";\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	build := func(_ string, _ map[string]string) (string, error) {
-		path := filepath.Join(t.TempDir(), "loader.exe")
-		if err := os.WriteFile(path, testPEImage(0), 0o600); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("[+] generated payload: %s (9 bytes)\n", path), nil
-	}
-	shellcode := filepath.Join(t.TempDir(), "agent.bin")
-	if err := os.WriteFile(shellcode, []byte(strings.Repeat("S", 40000)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	server, _ := fakeEvolveSandbox(t)
-	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
-		"planner": {
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"test","mechanism":"self-load","technique":"bootstrap-default","editor_brief":"change the default in bootstrap.c","reason":"test"}`),
-			}},
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-				llm.TextBlock(`{"action":"stop","final":{"summary":"done","residual":[]}}`),
-			}},
-		},
-		"editor": editor,
-	}}
-	result, err := RunEvolve(context.Background(), EvolveConfig{
-		Provider: provider, Model: "scripted",
-		Module: "loader_windows", ModuleDir: moduleDir,
-		Shellcode: shellcode, SandboxURL: server.URL, StoreRoot: t.TempDir(),
-		Stages: []string{"dynamic"}, Iterations: 2, Turns: 8, Build: build,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(sourcePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result, string(data)
 }
 
 func TestInfrastructureFailureClassification(t *testing.T) {

@@ -17,7 +17,7 @@ func TestKnownBadPlanMatchRejectsBridgeComponentsButNotNegatedMentions(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	now := time.Now().UnixMilli()
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques

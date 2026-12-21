@@ -184,15 +184,6 @@ func memoryCommitRefMaps(refs map[string]memoryCommitRef) (map[string]string, ma
 	return commits, loops
 }
 
-func memoryTraitCommits(names []string, stored map[string]model.Trait, candidate model.CandidateResult) map[string]string {
-	commits, _ := memoryCommitRefMaps(memoryTraitCommitRefs(names, stored, candidate, ""))
-	return commits
-}
-
-func memoryCommitsBrief(commits map[string]string) string {
-	return memoryCommitRefsBrief(commits, nil)
-}
-
 func memoryCommitRefsBrief(commits, loops map[string]string) string {
 	if len(commits) == 0 {
 		return ""
@@ -548,7 +539,7 @@ func (e *Store) TestedSingleTraitsOnChampion(ctx context.Context, champion model
 	if err != nil {
 		return out
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var rawTraits, rawBuild, rawProd, verdict string
 		var round int
@@ -667,7 +658,7 @@ func (e *Store) MemoryExamples(ctx context.Context, techniqueID int64) []evolvec
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []evolvecore.MemoryExample
 	for rows.Next() {
 		var item evolvecore.MemoryExample

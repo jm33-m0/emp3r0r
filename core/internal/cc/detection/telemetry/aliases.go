@@ -42,7 +42,6 @@ var (
 	stringField               = analysis.StringField
 	sanitizeFindingText       = analysis.SanitizeFindingText
 	sanitizePayloadChange     = analysis.SanitizePayloadChange
-	appendUnique              = analysis.AppendUnique
 )
 
 func decodeJSON(data []byte) (any, error) {
@@ -130,43 +129,35 @@ func firstInt(object map[string]any, keys ...string) int64 {
 }
 
 type (
-	StageKind                    = model.StageKind
-	Finding                      = model.Finding
-	TelemetryCoverage            = model.TelemetryCoverage
-	TelemetryStats               = model.TelemetryStats
-	TelemetryTrace               = model.TelemetryTrace
-	TelemetryRun                 = model.TelemetryRun
-	telemetryEvent               = model.TelemetryEvent
-	parsedTelemetry              = model.ParsedTelemetry
-	ImportOptions                = model.ImportOptions
-	QueryResult                  = model.QueryResult
-	PayloadChange                = model.PayloadChange
-	SandboxResults               = sandbox.SandboxResults
-	elasticBlock                 = analysis.ElasticBlock
-	elasticText                  = analysis.ElasticText
-	elasticInt                   = analysis.ElasticInt
-	elasticAlert                 = analysis.ElasticAlert
-	elasticAlertDetails          = analysis.ElasticAlertDetails
-	elasticAlertFile             = analysis.ElasticAlertFile
-	elasticAlertProcess          = analysis.ElasticAlertProcess
-	elasticAlertParent           = analysis.ElasticAlertParent
-	elasticAlertUser             = analysis.ElasticAlertUser
-	elasticMalwareClassification = analysis.ElasticMalwareClassification
-	Trait                        = model.Trait
-	Candidate                    = model.Candidate
-	CandidateEvaluation          = model.CandidateEvaluation
-	ChampionState                = model.ChampionState
-	CandidateVerdict             = model.CandidateVerdict
-	CandidateResult              = model.CandidateResult
-	RoundResult                  = model.RoundResult
-	RoundRecord                  = model.RoundRecord
-	WorkerRun                    = model.WorkerRun
-	Cycle                        = model.Cycle
-	EditRecord                   = model.EditRecord
-	FeedbackRecord               = model.FeedbackRecord
-	BuildRecord                  = model.BuildRecord
-	TraitConflict                = model.TraitConflict
-	ReplicateSummary             = model.ReplicateSummary
+	StageKind           = model.StageKind
+	Finding             = model.Finding
+	TelemetryCoverage   = model.TelemetryCoverage
+	TelemetryStats      = model.TelemetryStats
+	TelemetryTrace      = model.TelemetryTrace
+	TelemetryRun        = model.TelemetryRun
+	telemetryEvent      = model.TelemetryEvent
+	parsedTelemetry     = model.ParsedTelemetry
+	ImportOptions       = model.ImportOptions
+	QueryResult         = model.QueryResult
+	PayloadChange       = model.PayloadChange
+	SandboxResults      = sandbox.SandboxResults
+	elasticBlock        = analysis.ElasticBlock
+	elasticAlert        = analysis.ElasticAlert
+	Trait               = model.Trait
+	Candidate           = model.Candidate
+	CandidateEvaluation = model.CandidateEvaluation
+	ChampionState       = model.ChampionState
+	CandidateVerdict    = model.CandidateVerdict
+	CandidateResult     = model.CandidateResult
+	RoundResult         = model.RoundResult
+	RoundRecord         = model.RoundRecord
+	WorkerRun           = model.WorkerRun
+	Cycle               = model.Cycle
+	EditRecord          = model.EditRecord
+	FeedbackRecord      = model.FeedbackRecord
+	BuildRecord         = model.BuildRecord
+	TraitConflict       = model.TraitConflict
+	ReplicateSummary    = model.ReplicateSummary
 )
 
 const (
