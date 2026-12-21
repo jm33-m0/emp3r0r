@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
@@ -353,6 +354,47 @@ func TestRotateAgentAgentOnlyModuleWithoutProducer(t *testing.T) {
 	}
 	if _, err := os.Stat(oldArtifact); !os.IsNotExist(err) {
 		t.Fatalf("old agent artifact still exists: %v", err)
+	}
+}
+
+func TestRestoreLiveChampionUsesBaselineBeforeFirstRound(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	moduleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("baseline\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true}
+	rec, err := gitstore.NewRecorder(dir, "loop", []sourceRoot{root}, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	e := &evolver{
+		cfg: EvolveConfig{LoopID: "loop", Module: "loader_windows", ModuleDir: moduleDir, StoreRoot: dir},
+		db:  db, git: rec,
+		roots: &sourceRoots{Roots: map[string]sourceRoot{"loader_windows": root}, Names: []string{"loader_windows"}},
+		logf:  func(logging.Class, string, ...any) {},
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("broken-edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.restoreLiveChampion(ctx); err != nil {
+		t.Fatalf("restore before first round failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(moduleDir, "a.c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "baseline\n" {
+		t.Fatalf("restored source = %q, want baseline", got)
 	}
 }
 

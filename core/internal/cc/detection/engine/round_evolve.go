@@ -222,13 +222,6 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 // restoreLiveChampion makes the live module tree equal to the champion commit,
 // so the next round edits the retained source rather than a rejected candidate.
 func (e *evolver) restoreLiveChampion(ctx context.Context) error {
-	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
-	if err != nil {
-		return err
-	}
-	if !ok || strings.TrimSpace(champion.CommitSHA) == "" {
-		return fmt.Errorf("restore live champion: no champion commit is recorded")
-	}
 	if e.roots == nil {
 		return fmt.Errorf("restore live champion: no module source root is configured")
 	}
@@ -236,8 +229,20 @@ func (e *evolver) restoreLiveChampion(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	champion, ok, err := e.db.Champion(ctx, e.roundLoopID())
+	if err != nil {
+		return err
+	}
+	commit := strings.TrimSpace(champion.CommitSHA)
+	if !ok || commit == "" {
+		head, headErr := e.git.ResolveCommit(root, "HEAD")
+		if headErr != nil {
+			return fmt.Errorf("restore live champion: no champion commit is recorded and baseline HEAD is unavailable: %w", headErr)
+		}
+		commit = head.String()
+	}
 	dir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "champion-live", root.Name)
-	if err := e.git.MaterializeCommit(ctx, root, champion.CommitSHA, dir); err != nil {
+	if err := e.git.MaterializeCommit(ctx, root, commit, dir); err != nil {
 		return err
 	}
 	if err := replaceSourceFiles(dir, e.cfg.ModuleDir); err != nil {
