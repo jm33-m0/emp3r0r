@@ -18,6 +18,8 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
@@ -2422,6 +2424,110 @@ func TestParseProducerDirsResolvesAnyManifestProducer(t *testing.T) {
 	}
 	if got["custom_producer"] != dir {
 		t.Fatalf("custom producer dir = %q, want %q", got["custom_producer"], dir)
+	}
+}
+
+func TestFreshRoundObjectiveNamesBaselineAndReplay(t *testing.T) {
+	objective := (&evolver{}).roundObjective()
+	for _, want := range []string{"fresh loop", "untouched baseline", "ReplayCommit"} {
+		if !strings.Contains(objective, want) {
+			t.Fatalf("fresh round objective missing %q: %s", want, objective)
+		}
+	}
+}
+
+func TestReplayCommitAppliesRecordedTree(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := t.TempDir()
+	moduleDir := t.TempDir()
+	for name, body := range map[string]string{
+		"a.c":      "int a(void){return 0;}\n",
+		"old.c":    "int old(void){return 0;}\n",
+		"build.sh": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(moduleDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots := []model.SourceRoot{{Name: "loader_windows", Dir: moduleDir, Writable: true}}
+	prior, err := gitstore.NewRecorder(storeRoot, "loop-prior", roots, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prior.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("int a(void){return 1;}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "extra.c"), []byte("int extra(void){return 1;}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(moduleDir, "old.c")); err != nil {
+		t.Fatal(err)
+	}
+	priorCommit, err := prior.Commit(ctx, roots[0], "verified winning stack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("int a(void){return 0;}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(moduleDir, "extra.c")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "old.c"), []byte("int old(void){return 0;}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	current, err := gitstore.NewRecorder(storeRoot, "loop-current", roots, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := current.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := &evolver{
+		cfg: EvolveConfig{
+			Module: "loader_windows", ModuleDir: moduleDir, StoreRoot: storeRoot,
+			Iterations: 3,
+		},
+		git:  current,
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	e.roots = e.sourceRoots()
+	res, err := e.replayCommitTool().Call(ctx, json.RawMessage(`{"loop_id":"loop-prior","commit":"`+priorCommit[:12]+`"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("ReplayCommit: %v %+v", err, res)
+	}
+	got, err := os.ReadFile(filepath.Join(moduleDir, "a.c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "int a(void){return 1;}\n" {
+		t.Fatalf("a.c after replay = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(moduleDir, "extra.c")); err != nil {
+		t.Fatalf("extra.c missing after replay: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(moduleDir, "old.c")); !os.IsNotExist(err) {
+		t.Fatalf("old.c was not deleted after replay: %v", err)
+	}
+	var edits int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM loop_edits WHERE loop_id = ?`, e.cfg.LoopID).Scan(&edits); err != nil {
+		t.Fatal(err)
+	}
+	if edits != 3 {
+		t.Fatalf("recorded edits = %d, want 3", edits)
+	}
+	bad, err := e.replayCommitTool().Call(ctx, json.RawMessage(`{"loop_id":"loop-missing","commit":"`+priorCommit[:12]+`"}`), nil)
+	if err != nil || !bad.IsError {
+		t.Fatalf("ReplayCommit accepted a missing loop tree: %v %+v", err, bad)
 	}
 }
 

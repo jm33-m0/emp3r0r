@@ -557,7 +557,11 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 				if !found {
 					return tool.Errorf("no measured round is awaiting a decision"), nil
 				}
-				return roundDecisionResult(champion, false, "the last measured round was already decided; do not call RoundDecision again, plan the next round"), nil
+				note := "the last measured round was already decided; do not call RoundDecision again, plan the next round"
+				if e.roundObjectiveMet(ctx) {
+					note = "the retained champion is verified with no detection high and no reducible finding; return action=stop with the final JSON now; do not plan another round"
+				}
+				return e.roundDecisionResult(ctx, champion, false, note), nil
 			}
 			result, err := e.db.LoadRound(ctx, e.roundLoopID(), round)
 			if err != nil {
@@ -581,12 +585,16 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 			if err := e.restoreLiveChampion(ctx); err != nil {
 				return tool.Errorf(fmt.Sprintf("decision applied, but restoring the live source failed: %v", err)), nil
 			}
-			return roundDecisionResult(state, true, "round decided; do not call RoundDecision again for this round; plan the next round"), nil
+			note := "round decided; do not call RoundDecision again for this round; plan the next round"
+			if e.roundObjectiveMet(ctx) {
+				note = "round decided; the retained champion is verified with no detection high and no reducible finding; return action=stop with the final JSON now; do not plan another round"
+			}
+			return e.roundDecisionResult(ctx, state, true, note), nil
 		},
 	})
 }
 
-func roundDecisionResult(state any, applied bool, note string) tool.Result {
+func (e *evolver) roundDecisionResult(ctx context.Context, state any, applied bool, note string) tool.Result {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return toolFailure(err)
@@ -597,6 +605,8 @@ func roundDecisionResult(state any, applied bool, note string) tool.Result {
 	}
 	out["decision_applied"] = applied
 	out["already_decided"] = !applied
+	out["objective_met"] = e.roundObjectiveMet(ctx)
+	out["next_objective"] = e.roundObjective()
 	out["note"] = note
 	encoded, err := json.Marshal(out)
 	if err != nil {
