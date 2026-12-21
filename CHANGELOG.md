@@ -13,6 +13,24 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.16.3](https://github.com/jm33-m0/emp3r0r/compare/v5.16.2...v5.16.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* allow agent-only loops without shellcode ([30e250a](https://github.com/jm33-m0/emp3r0r/commit/30e250ac8da05d38bd8397b0bef7f0785cd643bc))
+* allow BuildBeacon for agent-only modules ([4b24307](https://github.com/jm33-m0/emp3r0r/commit/4b243076349f82e506c607c3ad8f82b40ec122af))
+* allow large Linux sandbox result responses ([58b7ed0](https://github.com/jm33-m0/emp3r0r/commit/58b7ed012a86e4d355e300c9bc208ab121dc397f))
+* **build:** `detection` build error ([02c1968](https://github.com/jm33-m0/emp3r0r/commit/02c1968d9e714e2352af7d6862845267821d7c35))
+* expose prior winner build options in loop memory ([b073d00](https://github.com/jm33-m0/emp3r0r/commit/b073d0032d12c66042aafa944fab0bc82f8676a1))
+* preserve agent-only artifact extension ([fb9791d](https://github.com/jm33-m0/emp3r0r/commit/fb9791d55011011178ee9ba4f726a85939f74b18))
+* preserve Run export in Windows Go agent DLLs ([4916be7](https://github.com/jm33-m0/emp3r0r/commit/4916be7a5919280ad94f990ca7770ba519dcd47a))
+* report out-of-range SourceRead line ranges ([c743a5a](https://github.com/jm33-m0/emp3r0r/commit/c743a5a00d2b887e6c81e9f64fd0544e4934befc))
+* require vendor/modules.txt before vendor mode ([d6c409d](https://github.com/jm33-m0/emp3r0r/commit/d6c409d134bb4cc8b70bb7a4d8d0681f085d457c))
+* restore baseline source before first round ([77e1e75](https://github.com/jm33-m0/emp3r0r/commit/77e1e75f68f46f870a1d7f91b6ebb5373e476ca1))
+* scope verified winner memory by module ([0874460](https://github.com/jm33-m0/emp3r0r/commit/087446082b28af4bef8785ac55c26e533afd8ebe))
+* support agent-only payload modules ([05eecec](https://github.com/jm33-m0/emp3r0r/commit/05eecec7ed1fcefbc877157f857753eb0848e85c))
+
 ## [5.16.2](https://github.com/jm33-m0/emp3r0r/compare/v5.16.1...v5.16.2) (2026-12-21)
 
 
