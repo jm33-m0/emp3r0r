@@ -87,16 +87,7 @@ func (e *evolver) moduleRequiresShellcode() bool {
 // ModuleRequiresShellcode reports whether a payload module declares a
 // shellcode (or Linux agent-pic) input. Agent-only modules do not.
 func ModuleRequiresShellcode(module, dir, platform string) bool {
-	declared, err := evolvecore.ModuleOptions(dir, module)
-	if err != nil {
-		return true
-	}
-	name := "shellcode"
-	if strings.EqualFold(strings.TrimSpace(platform), platformLinux) {
-		name = "agent-pic"
-	}
-	opt, ok := declared[name]
-	return ok && opt != nil
+	return evolvecore.ModuleRequiresShellcode(module, dir, platform)
 }
 
 // payloadBuildFlags layers the model-chosen options over the host-owned

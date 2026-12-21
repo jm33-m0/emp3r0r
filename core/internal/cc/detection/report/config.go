@@ -99,10 +99,12 @@ func normalizeEvolvePlatform(cfg *evolvecore.EvolveConfig, manifest *def.ModuleC
 
 func normalizeEvolveInputs(cfg *evolvecore.EvolveConfig, platform string) error {
 	cfg.Shellcode = strings.TrimSpace(cfg.Shellcode)
+	requiresShellcode := evolvecore.ModuleRequiresShellcode(cfg.Module, cfg.ModuleDir, platform)
 	if cfg.Shellcode == "" {
-		return fmt.Errorf("shellcode path is required")
-	}
-	if info, err := os.Stat(cfg.Shellcode); err != nil || !info.Mode().IsRegular() {
+		if requiresShellcode {
+			return fmt.Errorf("shellcode path is required")
+		}
+	} else if info, err := os.Stat(cfg.Shellcode); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("shellcode %q is not readable", cfg.Shellcode)
 	}
 	if cfg.StoreRoot == "" {

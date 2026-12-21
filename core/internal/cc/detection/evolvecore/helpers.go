@@ -72,6 +72,21 @@ func ReadModuleConfig(dir, module string) (*def.ModuleConfig, error) {
 	return nil, fmt.Errorf("module %q is not defined in %s", module, dir)
 }
 
+// ModuleRequiresShellcode reports whether a payload module declares a
+// shellcode (or Linux agent-pic) input. Agent-only modules do not.
+func ModuleRequiresShellcode(module, dir, platform string) bool {
+	declared, err := ModuleOptions(dir, module)
+	if err != nil {
+		return true
+	}
+	name := "shellcode"
+	if strings.EqualFold(strings.TrimSpace(platform), model.PlatformLinux) {
+		name = "agent-pic"
+	}
+	opt, ok := declared[name]
+	return ok && opt != nil
+}
+
 // ModuleNameForDir derives the module name from config.json inside dir.
 func ModuleNameForDir(dir string) string {
 	dir = strings.TrimSpace(dir)
