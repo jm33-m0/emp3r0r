@@ -20,7 +20,7 @@ const emptyResponseRetries = 2
 // defaultModelStreamIdleTimeout bounds a provider stream that opens but then
 // emits nothing. Without an idle bound a stalled connection can sit for the
 // entire worker decision window before the host notices.
-const defaultModelStreamIdleTimeout = 15 * time.Second
+const defaultModelStreamIdleTimeout = 60 * time.Second
 
 // resilientProvider re-issues a model request when the upstream completes
 // without producing any content event. It buffers the non-content preamble so
