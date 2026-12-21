@@ -15,7 +15,7 @@ func TestResolvePayloadLatestArtifactAndRoundFeedback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const (
 		loopID    = "loop-resolve"
@@ -148,7 +148,7 @@ func TestResolvePayloadBaselineChampionCommitPrefersBaselineCandidate(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const (
 		loopID    = "loop-baseline-resolve"

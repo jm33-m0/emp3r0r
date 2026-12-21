@@ -331,7 +331,7 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 		var traits, mech string
 		var wins, losses int64
 		if err := rows.Scan(&traits, &wins, &losses, &mech); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, fmt.Errorf("scan known-bad combination: %w", err)
 		}
 		names := canonicalTraitNames(telemetry.DecodeStored[[]string](traits))
@@ -342,10 +342,10 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 		bad[model.TraitSetKey(names)] = fmt.Sprintf("%s: %d loss(es)/%d win(s)", mech, losses, wins)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, fmt.Errorf("iterate known-bad combinations: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	traitRows, err := e.DB.SQL().QueryContext(ctx, `
 		SELECT name, wins, losses, last_loop, last_iteration, last_ml_score
@@ -361,7 +361,7 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 		var wins, losses, iteration int64
 		var score float64
 		if err := traitRows.Scan(&name, &wins, &losses, &lastLoop, &iteration, &score); err != nil {
-			traitRows.Close()
+			_ = traitRows.Close()
 			return nil, fmt.Errorf("scan known-bad trait: %w", err)
 		}
 		slug := MemoryTraitSlug(name)
@@ -373,10 +373,10 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 			slug, losses, wins, lastLoop, iteration, score)
 	}
 	if err := traitRows.Err(); err != nil {
-		traitRows.Close()
+		_ = traitRows.Close()
 		return nil, fmt.Errorf("iterate known-bad traits: %w", err)
 	}
-	traitRows.Close()
+	_ = traitRows.Close()
 	return bad, nil
 }
 
@@ -567,7 +567,7 @@ func (e *Store) CombinationExamples(ctx context.Context, combinationID int64) []
 				break
 			}
 		}
-		rows.Close()
+		_ = rows.Close()
 	}
 	if len(out) > 0 {
 		return out
@@ -578,7 +578,7 @@ func (e *Store) CombinationExamples(ctx context.Context, combinationID int64) []
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var techniqueIDs []int64
 	for rows.Next() {
 		var id int64
@@ -601,7 +601,7 @@ func (e *Store) CombinationExamples(ctx context.Context, combinationID int64) []
 }
 
 func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeModel string) ([]MemoryCombination, error) {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []MemoryCombination{}
 	for rows.Next() {
 		var item MemoryCombination

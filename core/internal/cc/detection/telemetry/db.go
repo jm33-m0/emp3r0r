@@ -577,12 +577,12 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		"PRAGMA busy_timeout=5000",
 	} {
 		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
+			_ = db.Close()
 			return nil, fmt.Errorf("configure telemetry database: %w", err)
 		}
 	}
 	if _, err := db.Exec(telemetrySchema); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("create telemetry schema: %w", err)
 	}
 	// Databases created before payload tracking get the columns in place; the
@@ -659,36 +659,36 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_evaluations", "coverage", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
-			db.Close()
+			_ = db.Close()
 			return nil, err
 		}
 	}
 	if _, err := db.Exec(telemetryIndexesV2); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("create telemetry indexes: %w", err)
 	}
 	if _, err := db.Exec(telemetryViews); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("create telemetry views: %w", err)
 	}
 	if err := migrateTelemetrySchema(db); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 	if err := backfillMemoryCommits(db); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 	ro, err := sql.Open("sqlite", dsn+"?mode=ro")
 	if err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("open telemetry query connection: %w", err)
 	}
 	ro.SetMaxOpenConns(1)
 	ro.SetMaxIdleConns(1)
 	if _, err := ro.Exec("PRAGMA query_only=ON"); err != nil {
-		db.Close()
-		ro.Close()
+		_ = db.Close()
+		_ = ro.Close()
 		return nil, fmt.Errorf("set telemetry query connection read-only: %w", err)
 	}
 	return &TelemetryDB{path: path, db: db, ro: ro}, nil
@@ -772,7 +772,7 @@ func (t *TelemetryDB) importParsed(ctx context.Context, parsed parsedTelemetry, 
 	if err != nil {
 		return TelemetryTrace{}, fmt.Errorf("begin telemetry import: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	payload, err := ensurePayload(ctx, tx, opts, parsed, externalID)
 	if err != nil {
 		return TelemetryTrace{}, err
@@ -813,7 +813,7 @@ func (t *TelemetryDB) importParsed(ctx context.Context, parsed parsedTelemetry, 
 	if err != nil {
 		return TelemetryTrace{}, fmt.Errorf("prepare telemetry event insert: %w", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 	for _, event := range parsed.Events {
 		var ts any
 		if !event.TS.IsZero() {
@@ -1138,7 +1138,7 @@ func FetchTelemetry(ctx context.Context, rawURL string, allowedOrigins ...string
 	if err != nil {
 		return nil, fmt.Errorf("fetch telemetry: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("fetch telemetry: HTTP %d", resp.StatusCode)
 	}
@@ -1173,7 +1173,7 @@ func (t *TelemetryDB) Query(ctx context.Context, statement string, limit int) (Q
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("telemetry query: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	columns, err := rows.Columns()
 	if err != nil {
 		return QueryResult{}, fmt.Errorf("telemetry columns: %w", err)
@@ -1358,7 +1358,7 @@ func (t *TelemetryDB) rows(ctx context.Context, query string, args ...any) ([]te
 	if err != nil {
 		return nil, fmt.Errorf("telemetry findings: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("telemetry findings columns: %w", err)

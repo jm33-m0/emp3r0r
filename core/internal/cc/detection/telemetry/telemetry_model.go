@@ -1326,7 +1326,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 	for traitLoopRows.Next() {
 		var loopID, commit string
 		if err := traitLoopRows.Scan(&loopID, &commit); err != nil {
-			traitLoopRows.Close()
+			_ = traitLoopRows.Close()
 			return fmt.Errorf("scan trait commit loop: %w", err)
 		}
 		if valid := pathutil.NormalizeCommitSHA(commit); valid != "" {
@@ -1337,10 +1337,10 @@ func backfillMemoryCommits(db *sql.DB) error {
 		}
 	}
 	if err := traitLoopRows.Err(); err != nil {
-		traitLoopRows.Close()
+		_ = traitLoopRows.Close()
 		return fmt.Errorf("read trait commit loops: %w", err)
 	}
-	traitLoopRows.Close()
+	_ = traitLoopRows.Close()
 	type comboRow struct {
 		id          int64
 		traits      string
@@ -1358,16 +1358,16 @@ func backfillMemoryCommits(db *sql.DB) error {
 	for rows.Next() {
 		var row comboRow
 		if err := rows.Scan(&row.id, &row.traits, &row.commits, &row.commitLoops, &row.lastLoop); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return fmt.Errorf("scan combination commits: %w", err)
 		}
 		pending = append(pending, row)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return fmt.Errorf("read combination commits: %w", err)
 	}
-	rows.Close()
+	_ = rows.Close()
 	byLoop := map[string]map[string]string{}
 	for _, row := range pending {
 		traits := DecodeStored[[]string](row.traits)
@@ -1384,7 +1384,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 			for traitRows.Next() {
 				var name, commit string
 				if err := traitRows.Scan(&name, &commit); err != nil {
-					traitRows.Close()
+					_ = traitRows.Close()
 					return fmt.Errorf("scan loop trait commit: %w", err)
 				}
 				if valid := pathutil.NormalizeCommitSHA(commit); valid != "" {
@@ -1392,10 +1392,10 @@ func backfillMemoryCommits(db *sql.DB) error {
 				}
 			}
 			if err := traitRows.Err(); err != nil {
-				traitRows.Close()
+				_ = traitRows.Close()
 				return fmt.Errorf("read loop trait commits: %w", err)
 			}
-			traitRows.Close()
+			_ = traitRows.Close()
 			byLoop[row.lastLoop] = commits
 		}
 		existing := DecodeStored[map[string]string](row.commits)
@@ -1457,7 +1457,7 @@ func migrateTelemetryMemoryScoreModelOnly(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("begin v4 telemetry migration: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if err := rebuildMemoryTechniquesForScoreModel(tx); err != nil {
 		return err
@@ -1594,7 +1594,7 @@ func migrateTelemetryPlatformOnly(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("begin telemetry migration: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := backfillTelemetryPlatform(tx); err != nil {
 		return err
 	}
@@ -1609,7 +1609,7 @@ func migrateTelemetryFull(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("begin telemetry migration: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	traces, err := readTelemetryMigrationTraces(tx)
 	if err != nil {
 		return err
@@ -1645,16 +1645,16 @@ func readTelemetryMigrationTraces(tx *sql.Tx) ([]telemetryMigrationTrace, error)
 		var id int64
 		var source, meta string
 		if err := rows.Scan(&id, &source, &meta); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, fmt.Errorf("scan trace for migration: %w", err)
 		}
 		traces = append(traces, telemetryMigrationTrace{id: strconv.FormatInt(id, 10), source: source, meta: meta})
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	return traces, nil
 }
 
@@ -1711,7 +1711,7 @@ func loadTelemetryStoredEvents(tx *sql.Tx, traceID, source string) ([]telemetryS
 	for rows.Next() {
 		var row telemetryStoredEvent
 		if err := rows.Scan(&row.id, &row.attrs); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, nil, fmt.Errorf("scan trace %s event: %w", traceID, err)
 		}
 		row.derived = deriveTelemetryFromStored(source, row.attrs)
@@ -1719,10 +1719,10 @@ func loadTelemetryStoredEvents(tx *sql.Tx, traceID, source string) ([]telemetryS
 		events = append(events, row.derived...)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	return stored, events, nil
 }
 
@@ -1772,7 +1772,7 @@ func writeMigratedEvents(tx *sql.Tx, traceID string, payloadID int64, source str
 	if err != nil {
 		return err
 	}
-	defer update.Close()
+	defer func() { _ = update.Close() }()
 	insert, err := tx.Prepare(`INSERT INTO events(payload_id, trace_pk, source, event_key, ts_ns,
 		type, event, provider, event_id, pid, tid, actor_pid, target_pid, target_tid, parent_pid,
 		operation, process, target_image, path, image, address, size, protection, access, status,
@@ -1782,7 +1782,7 @@ func writeMigratedEvents(tx *sql.Tx, traceID string, payloadID int64, source str
 	if err != nil {
 		return err
 	}
-	defer insert.Close()
+	defer func() { _ = insert.Close() }()
 	for _, row := range stored {
 		if len(row.derived) == 0 {
 			if _, err := tx.Exec(`UPDATE events SET signal = 'noise', payload_role = 'unknown' WHERE id = ?`, row.id); err != nil {

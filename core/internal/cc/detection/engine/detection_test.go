@@ -196,26 +196,26 @@ func TestRunPlanSkipsExecutionWithoutApproval(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/health":
-			fmt.Fprint(w, `{"scanners": {"rows": [
+			_, _ = fmt.Fprint(w, `{"scanners": {"rows": [
 			  {"group":"static","name":"yara","status":"ok","enabled":true,"exists":true},
 			  {"group":"dynamic","name":"pe_sieve","status":"ok","enabled":true,"exists":true}]},
 			  "edr_agents": {"agents":[]}, "issues": []}`)
 		case r.URL.Path == "/api/edr/profiles":
-			fmt.Fprint(w, `{"profiles": []}`)
+			_, _ = fmt.Fprint(w, `{"profiles": []}`)
 		case r.URL.Path == "/upload":
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
 				t.Errorf("multipart: %v", err)
 			}
-			fmt.Fprint(w, `{"file_info": {"md5": "d41d8cd98f00b204e9800998ecf8427e", "sha256": "abc", "size": 10, "original_name": "loader.exe"}}`)
+			_, _ = fmt.Fprint(w, `{"file_info": {"md5": "d41d8cd98f00b204e9800998ecf8427e", "sha256": "abc", "size": 10, "original_name": "loader.exe"}}`)
 		case strings.HasPrefix(r.URL.Path, "/analyze/static/"):
-			fmt.Fprint(w, `{"status": "success", "results": {"yara": {"matches": [], "status": "completed"}}}`)
+			_, _ = fmt.Fprint(w, `{"status": "success", "results": {"yara": {"matches": [], "status": "completed"}}}`)
 		case strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
 			dynamicCalls.Add(1)
-			fmt.Fprint(w, `{"status": "success"}`)
+			_, _ = fmt.Fprint(w, `{"status": "success"}`)
 		case strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
-			fmt.Fprint(w, `{"status": "completed", "scanners": {}}`)
+			_, _ = fmt.Fprint(w, `{"status": "completed", "scanners": {}}`)
 		case strings.HasPrefix(r.URL.Path, "/api/results/risk/"):
-			fmt.Fprint(w, `{"risk_score": 0, "risk_level": "Low"}`)
+			_, _ = fmt.Fprint(w, `{"risk_score": 0, "risk_level": "Low"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -272,11 +272,11 @@ func TestRunExecutedFalseWhenEDRStageFails(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/health":
-			w.Write([]byte(`{"scanners":{"rows":[]},"edr_agents":{"agents":[{"profile":"elastic","ok":true}]}}`))
+			_, _ = w.Write([]byte(`{"scanners":{"rows":[]},"edr_agents":{"agents":[{"profile":"elastic","ok":true}]}}`))
 		case r.URL.Path == "/api/edr/profiles":
-			w.Write([]byte(`{"profiles":[{"name":"elastic","kind":"edr"}]}`))
+			_, _ = w.Write([]byte(`{"profiles":[{"name":"elastic","kind":"edr"}]}`))
 		case r.URL.Path == "/upload":
-			w.Write([]byte(`{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`))
+			_, _ = w.Write([]byte(`{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`))
 		case strings.HasPrefix(r.URL.Path, "/analyze/edr/"):
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		default:
@@ -445,9 +445,9 @@ func TestAnalyzePassesDLLArgsToLitterBox(t *testing.T) {
 			mu.Lock()
 			gotArgs = append([]string(nil), req.Args...)
 			mu.Unlock()
-			fmt.Fprint(w, `{"status":"success"}`)
+			_, _ = fmt.Fprint(w, `{"status":"success"}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
-			fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
+			_, _ = fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -488,9 +488,9 @@ func TestAnalyzeEDRPassesDLLArgsToWhiskers(t *testing.T) {
 			mu.Lock()
 			gotArgs = append([]string(nil), req.Args...)
 			mu.Unlock()
-			fmt.Fprint(w, `{"status":"polling_alerts"}`)
+			_, _ = fmt.Fprint(w, `{"status":"polling_alerts"}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/edr/elastic/"):
-			fmt.Fprint(w, `{"status":"completed","alerts":[]}`)
+			_, _ = fmt.Fprint(w, `{"status":"completed","alerts":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -522,7 +522,7 @@ func TestRunPlanDLLPassesRunArgsToSandbox(t *testing.T) {
 		switch {
 		case r.URL.Path == "/upload":
 			_, _ = io.Copy(io.Discard, r.Body)
-			fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
+			_, _ = fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/edr/elastic/"):
 			var req struct {
 				Args []string `json:"args"`
@@ -534,9 +534,9 @@ func TestRunPlanDLLPassesRunArgsToSandbox(t *testing.T) {
 			mu.Lock()
 			gotArgs = append([]string(nil), req.Args...)
 			mu.Unlock()
-			fmt.Fprint(w, `{"status":"polling_alerts"}`)
+			_, _ = fmt.Fprint(w, `{"status":"polling_alerts"}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/edr/elastic/"):
-			fmt.Fprint(w, `{"status":"completed","alerts":[]}`)
+			_, _ = fmt.Fprint(w, `{"status":"completed","alerts":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1429,7 +1429,7 @@ PRAGMA user_version = 1;
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	var version int
 	if err := db.SQL().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
@@ -1465,7 +1465,7 @@ func TestFetchTelemetryStaysOnSandboxOrigin(t *testing.T) {
 	var foreignHits atomic.Int32
 	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		foreignHits.Add(1)
-		fmt.Fprint(w, `[{"type":"meta","trace_id":1}]`)
+		_, _ = fmt.Fprint(w, `[{"type":"meta","trace_id":1}]`)
 	}))
 	defer foreign.Close()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1473,7 +1473,7 @@ func TestFetchTelemetryStaysOnSandboxOrigin(t *testing.T) {
 			http.Redirect(w, r, foreign.URL, http.StatusFound)
 			return
 		}
-		fmt.Fprint(w, `[{"type":"meta","trace_id":1}]`)
+		_, _ = fmt.Fprint(w, `[{"type":"meta","trace_id":1}]`)
 	}))
 	defer origin.Close()
 
@@ -1550,17 +1550,17 @@ func TestFetchResultsFetchesEveryBlock(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/results/info/hash":
-			fmt.Fprint(w, `{"name":"sample.exe"}`)
+			_, _ = fmt.Fprint(w, `{"name":"sample.exe"}`)
 		case "/api/results/static/hash":
-			fmt.Fprint(w, `{"yara":{"matches":[]}}`)
+			_, _ = fmt.Fprint(w, `{"yara":{"matches":[]}}`)
 		case "/api/results/dynamic/hash":
-			fmt.Fprint(w, `{"rededr":{"findings":{"events":[]}}}`)
+			_, _ = fmt.Fprint(w, `{"rededr":{"findings":{"events":[]}}}`)
 		case "/api/results/holygrail/hash":
-			fmt.Fprint(w, `{"findings":{}}`)
+			_, _ = fmt.Fprint(w, `{"findings":{}}`)
 		case "/api/results/edr/hash":
-			fmt.Fprint(w, `{"profiles":["elastic"]}`)
+			_, _ = fmt.Fprint(w, `{"profiles":["elastic"]}`)
 		case "/api/results/edr/elastic/hash":
-			fmt.Fprint(w, `{"alerts":[]}`)
+			_, _ = fmt.Fprint(w, `{"alerts":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1591,9 +1591,9 @@ func TestFetchResultsCapsEDRProfiles(t *testing.T) {
 				profiles[i] = fmt.Sprintf("profile%d", i)
 			}
 			data, _ := json.Marshal(map[string]any{"profiles": profiles})
-			w.Write(data)
+			_, _ = w.Write(data)
 		case strings.HasPrefix(r.URL.Path, "/api/results/edr/"):
-			fmt.Fprint(w, `{"alerts":[]}`)
+			_, _ = fmt.Fprint(w, `{"alerts":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1624,18 +1624,18 @@ func TestFetchResultsRetriesTransientEDRReset(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/results/edr/hash":
-			fmt.Fprint(w, `{"profiles":["elastic"]}`)
+			_, _ = fmt.Fprint(w, `{"profiles":["elastic"]}`)
 		case "/api/results/edr/elastic/hash":
 			if edrAttempts.Add(1) == 1 {
 				if hj, ok := w.(http.Hijacker); ok {
 					conn, _, err := hj.Hijack()
 					if err == nil {
-						conn.Close()
+						_ = conn.Close()
 						return
 					}
 				}
 			}
-			fmt.Fprint(w, `{"status":"blocked_by_av","summary":{"blocked_by_av":true}}`)
+			_, _ = fmt.Fprint(w, `{"status":"blocked_by_av","summary":{"blocked_by_av":true}}`)
 		default:
 			http.NotFound(w, r)
 		}

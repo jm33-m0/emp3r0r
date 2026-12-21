@@ -14,7 +14,7 @@ func TestLoadRoundDoesNotResurrectStaleBaselineAfterCommitAdvance(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	loopID := "loop-stale-baseline"
 	oldCommit := "1111111111111111111111111111111111111111"

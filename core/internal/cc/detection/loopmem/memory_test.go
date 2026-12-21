@@ -18,7 +18,7 @@ func newMemoryTestStore(t *testing.T, loopID, module string) (*Store, *telemetry
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { _ = db.Close() })
 	return &Store{DB: db, Cfg: evolvecore.EvolveConfig{LoopID: loopID, Module: module}}, db
 }
 
@@ -211,7 +211,7 @@ func TestTraitMemoryLinksOnlyFinalEditPerFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var reasons []string
 	for rows.Next() {
 		var reason string

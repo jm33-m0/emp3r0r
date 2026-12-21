@@ -37,7 +37,7 @@ func (e *Store) MemorySearchTechniques(ctx context.Context, rule, mechanism, que
 		return nil, err
 	}
 	out, err := scanMemorySearchRows(rows)
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return nil, err
 	}

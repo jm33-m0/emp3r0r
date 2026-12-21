@@ -20,7 +20,7 @@ func (t *TelemetryDB) loadRoundCandidates(ctx context.Context, loopID string, ro
 	if err != nil {
 		return nil, fmt.Errorf("round candidates: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var loaded []Candidate
 	for rows.Next() {
 		var candidate Candidate

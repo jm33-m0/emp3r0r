@@ -296,7 +296,7 @@ func (db *DB) listElasticRules(ctx context.Context, kind string, limit int) ([]R
 	if err != nil {
 		return nil, fmt.Errorf("list elastic rules: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanElasticRuleRows(rows)
 }
 
@@ -311,7 +311,7 @@ func (db *DB) searchElasticRulesFTS(ctx context.Context, query, kind string, lim
 	if err != nil {
 		return nil, fmt.Errorf("search elastic rules: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanElasticRuleRows(rows)
 }
 
@@ -462,7 +462,7 @@ func SyncElasticRules(ctx context.Context, db *DB, opts SyncOptions) (SyncStats,
 	if err != nil {
 		return stats, err
 	}
-	defer os.Remove(zipPath)
+	defer func() { _ = os.Remove(zipPath) }()
 	rules, skipped, err := readElasticRulesPackage(zipPath)
 	if err != nil {
 		return stats, err
@@ -502,7 +502,7 @@ func fetchElasticPackageItems(ctx context.Context, client *http.Client, searchUR
 	if err != nil {
 		return nil, fmt.Errorf("query Elastic package registry: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("query Elastic package registry: HTTP %d", resp.StatusCode)
 	}
@@ -540,10 +540,10 @@ func resolveElasticRulesPackage(ctx context.Context, client *http.Client, regist
 	}
 	best := pickElasticPackageItem(items, want)
 	if best.Version == "" || best.Download == "" {
-		return "", "", fmt.Errorf("Elastic package registry returned no matching %s package", pkg)
+		return "", "", fmt.Errorf("elastic package registry returned no matching %s package", pkg)
 	}
 	if !strings.HasPrefix(best.Download, "/") {
-		return "", "", fmt.Errorf("Elastic package download path is not absolute: %q", best.Download)
+		return "", "", fmt.Errorf("elastic package download path is not absolute: %q", best.Download)
 	}
 	return best.Version, best.Download, nil
 }
@@ -586,7 +586,7 @@ func DownloadRulesPackage(ctx context.Context, client *http.Client, source strin
 	if err != nil {
 		return "", fmt.Errorf("download Elastic rules package: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download Elastic rules package: HTTP %d", resp.StatusCode)
 	}
@@ -595,7 +595,7 @@ func DownloadRulesPackage(ctx context.Context, client *http.Client, source strin
 
 func saveElasticRulesPackage(body io.Reader, contentLength int64) (string, error) {
 	if contentLength > maxElasticPackageSize {
-		return "", fmt.Errorf("Elastic rules package is too large: %d bytes (limit %d)", contentLength, maxElasticPackageSize)
+		return "", fmt.Errorf("elastic rules package is too large: %d bytes (limit %d)", contentLength, maxElasticPackageSize)
 	}
 	tmp, err := os.CreateTemp("", "elastic-rules-*.zip")
 	if err != nil {
@@ -611,7 +611,7 @@ func saveElasticRulesPackage(body io.Reader, contentLength int64) (string, error
 	if written > maxElasticPackageSize {
 		_ = tmp.Close()
 		_ = os.Remove(path)
-		return "", fmt.Errorf("Elastic rules package is too large: %d bytes (limit %d)", written, maxElasticPackageSize)
+		return "", fmt.Errorf("elastic rules package is too large: %d bytes (limit %d)", written, maxElasticPackageSize)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(path)
@@ -680,9 +680,9 @@ func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, er
 	if err != nil {
 		return nil, 0, fmt.Errorf("open Elastic rules package: %w", err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	if len(reader.File) > maxElasticArchiveEntries {
-		return nil, 0, fmt.Errorf("Elastic rules package has too many entries: %d (limit %d)", len(reader.File), maxElasticArchiveEntries)
+		return nil, 0, fmt.Errorf("elastic rules package has too many entries: %d (limit %d)", len(reader.File), maxElasticArchiveEntries)
 	}
 	rules := make(map[string]storedElasticRule)
 	skipped := 0
@@ -702,7 +702,7 @@ func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, er
 		}
 		total += int64(len(raw))
 		if total > maxElasticUncompressed {
-			return nil, skipped, fmt.Errorf("Elastic rules package expands beyond %d bytes", maxElasticUncompressed)
+			return nil, skipped, fmt.Errorf("elastic rules package expands beyond %d bytes", maxElasticUncompressed)
 		}
 		rule, ok := parseElasticRuleDocument(raw)
 		if !ok {
@@ -715,7 +715,7 @@ func readElasticRulesPackage(path string) (map[string]storedElasticRule, int, er
 		rules[rule.RuleID] = rule
 	}
 	if len(rules) == 0 {
-		return nil, skipped, fmt.Errorf("Elastic rules package contained no valid rules")
+		return nil, skipped, fmt.Errorf("elastic rules package contained no valid rules")
 	}
 	return rules, skipped, nil
 }
@@ -725,7 +725,7 @@ func readZipFile(file *zip.File) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	data, err := io.ReadAll(io.LimitReader(rc, maxElasticRuleFile+1))
 	if err != nil {
 		return nil, err

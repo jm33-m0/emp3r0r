@@ -113,7 +113,7 @@ func isHexPrefix(s string, minLen int) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -253,7 +253,7 @@ func (t *TelemetryDB) LatestArtifactForLoop(ctx context.Context, loopID string, 
 		if err != nil {
 			return ""
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var path string
 			if rows.Scan(&path) != nil {

@@ -723,16 +723,17 @@ func (c *telemetryFindingsCollector) collectRemoteThreads() error {
 	if err != nil {
 		return err
 	}
-	for _, row := range threads {
-		tid := row.int("target_tid")
-		if tid == 0 {
-			tid = row.int("tid")
-		}
-		c.add("medium", "telemetry/remote-thread", "CreateRemoteThread",
-			fmt.Sprintf("ETW observed thread creation in remote process %d (tid=%d) stack=%s",
-				row.int("pid"), tid, row.string("stack")))
-		break
+	if len(threads) == 0 {
+		return nil
 	}
+	row := threads[0]
+	tid := row.int("target_tid")
+	if tid == 0 {
+		tid = row.int("tid")
+	}
+	c.add("medium", "telemetry/remote-thread", "CreateRemoteThread",
+		fmt.Sprintf("ETW observed thread creation in remote process %d (tid=%d) stack=%s",
+			row.int("pid"), tid, row.string("stack")))
 	return nil
 }
 

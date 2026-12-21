@@ -45,7 +45,7 @@ func (e *Store) roundTraitMemory(ctx context.Context) []evolvecore.MemoryTechniq
 		return nil
 	}
 	items, err := scanMemorySearchRows(rows)
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return nil
 	}

@@ -10,12 +10,14 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 )
 
 const (
 	maxFeedbackFindings    = 100
 	maxSourceFiles         = 5000
-	maxSourceFileBytes     = 2 << 20
+	maxSourceFileBytes     = pathutil.MaxSourceFileBytes
 	maxSourceTotalBytes    = 16 << 20
 	maxSourceLocations     = 3
 	maxGenericNodes        = 20000

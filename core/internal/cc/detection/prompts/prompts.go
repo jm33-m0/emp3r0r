@@ -210,10 +210,6 @@ Stop honestly: a lower finding count is not success while verdicts remain or a n
 
 The reason and editor_brief must name the observed finding or source evidence and the structural lever; do not propose an edit because it is untested or merely looks legitimate.`
 
-func plannerRulesFor(dynamic, edr bool, mechanisms string) string {
-	return plannerRulesForPipeline(dynamic, edr, true, mechanisms)
-}
-
 func plannerRulesForPipeline(dynamic, edr, hasProducer bool, mechanisms string) string {
 	lines := []string{
 		"- Return one structural hypothesis: one mechanism, up to four source traits only as measurement metadata, one falsifiable prediction backed by observed evidence. The editor designs the edit; a trait is internal bookkeeping, not the search goal.",

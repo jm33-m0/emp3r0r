@@ -51,7 +51,7 @@ func BackfillLoopMemory(ctx context.Context, db *telemetry.TelemetryDB, loopIDs 
 		if err != nil {
 			return stats, fmt.Errorf("list loops: %w", err)
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
@@ -234,7 +234,7 @@ func backfilledIterations(ctx context.Context, db *telemetry.TelemetryDB, loopID
 	if err != nil {
 		return nil, fmt.Errorf("read existing memory evidence: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[int]bool{}
 	for rows.Next() {
 		var iteration int

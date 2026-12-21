@@ -18,9 +18,10 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/elastic"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 )
 
-const maxSignatureArtifact = 64 << 20
+const maxSignatureArtifact = pathutil.MaxArtifactBytes
 
 var (
 	yaraStringPattern = regexp.MustCompile(`(\$[A-Za-z0-9_]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|\{\s*([0-9A-Fa-f?\s]+)\s*\}|/((?:\\.|[^/\\])*)/)\s*([A-Za-z ]*)`)
@@ -402,6 +403,9 @@ func yaraHexByte(token string) (byte, byte, bool) {
 }
 
 func utf16LE(text []byte) []byte {
+	if len(text) > int(^uint(0)>>1)/2 {
+		return nil
+	}
 	out := make([]byte, 0, len(text)*2)
 	for _, char := range text {
 		out = append(out, char, 0)

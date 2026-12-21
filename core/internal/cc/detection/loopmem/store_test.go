@@ -39,7 +39,7 @@ func TestStoreMemorySearchEmptyDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	s := &Store{DB: db, Cfg: evolvecore.EvolveConfig{LoopID: "loop-search"}}
 	items, err := s.MemorySearchTechniques(ctx, "pe/entropy", "", "", "", 10)
@@ -79,7 +79,7 @@ func TestKnownBadOptionAcrossLoops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const (
 		loopID     = "loop-options-current"

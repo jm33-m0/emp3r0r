@@ -20,17 +20,12 @@ const (
 )
 
 var (
-	linuxPlannerSystemPrompt  = prompts.LinuxPlanner
 	linuxEditorSystemPrompt   = prompts.LinuxEditor
 	linuxDebuggerSystemPrompt = prompts.LinuxDebugger
 )
 
 func composePrompt(parts ...string) string {
 	return strings.Join(parts, "\n\n")
-}
-
-func executionStateFor(edr bool) string {
-	return prompts.ExecutionState(edr)
 }
 
 func plannerSystemPrompt(stages []string) string {

@@ -499,7 +499,7 @@ func (e *evolver) cycleSummaryForPayload(ctx context.Context, payloadKey string)
 }
 
 func scanRevertEdits(rows *sql.Rows) ([]revertEdit, error) {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var edits []revertEdit
 	for rows.Next() {
 		var item revertEdit

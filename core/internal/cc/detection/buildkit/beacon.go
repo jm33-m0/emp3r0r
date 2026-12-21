@@ -159,7 +159,7 @@ func resolveBeaconSourceDir(runtime, sourceDir, moduleDir string) (string, error
 			}
 			sourceDir = DefaultAgentSourceDir(moduleDir)
 			if !isDir(sourceDir) {
-				return "", fmt.Errorf("C beacon source %q is not readable", sourceDir)
+				return "", fmt.Errorf("c beacon source %q is not readable", sourceDir)
 			}
 		}
 	}

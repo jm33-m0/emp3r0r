@@ -751,7 +751,7 @@ func TestCrystalPackPICOEditRequiresContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	roots, err := newSourceRoots("loader_windows",
 		sourceRoot{Name: "crystal_pack", Dir: dir, Writable: true})
 	if err != nil {
@@ -1193,7 +1193,7 @@ func TestInspectFeedbackDoesNotStopTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
 		VALUES('sha256:feedback', 'feedback', 'loader_windows', 'payload_feedback')`)
 	if err != nil {

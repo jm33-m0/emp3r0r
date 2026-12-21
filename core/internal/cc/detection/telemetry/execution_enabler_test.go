@@ -14,7 +14,7 @@ func TestExecutionEnablerExcludesDroppedAndFindingsOnlyTraits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	const loopID = "loop-enabler-stale"
 	if _, err := db.SaveTrait(ctx, model.Trait{

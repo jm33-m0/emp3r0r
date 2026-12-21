@@ -5,7 +5,6 @@ package evidence
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +22,7 @@ const (
 )
 
 var (
-	citedRulePattern = regexp.MustCompile(`(?i)(?:behavior:|\brule(?:[\s_]+id)?\s*[:=]?\s*)([0-9a-f]{8})`)
-	kinds            = []string{
+	kinds = []string{
 		KindCrash, KindEDR, KindNoProcess, KindConnectivity, KindGuestInspection,
 	}
 	analysisTools = []string{"cdb", "windbg", "gdb", "lldb"}
@@ -338,10 +336,7 @@ func normalizeCommand(command string) string {
 }
 
 func normalizeExceptionCode(raw string) string {
-	value := strings.ToLower(strings.TrimSpace(raw))
-	if strings.HasPrefix(value, "0x") {
-		value = strings.TrimPrefix(value, "0x")
-	}
+	value := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "0x")
 	if strings.HasPrefix(value, "-") {
 		if parsed, err := strconv.ParseInt(value, 10, 32); err == nil && parsed < 0 {
 			return fmt.Sprintf("%08x", parsed+(int64(1)<<32))

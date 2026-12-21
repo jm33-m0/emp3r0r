@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+const (
+	// MaxSourceFileBytes bounds one editable source file across source-tree,
+	// replay, and analysis readers.
+	MaxSourceFileBytes = 512 << 10
+	// MaxArtifactBytes bounds one PE or signature-inspection artifact.
+	MaxArtifactBytes = 64 << 20
+)
+
 // ExpandHomePath expands a leading ~ or ~/ using the current user's home.
 func ExpandHomePath(path string) string {
 	path = strings.TrimSpace(path)
@@ -139,7 +147,7 @@ func WalkSourceFiles(dir string, visit func(rel, path string) error) error {
 			return nil
 		}
 		info, err := entry.Info()
-		if err != nil || info.Size() > 2<<20 {
+		if err != nil || info.Size() > MaxSourceFileBytes {
 			return nil
 		}
 		return visit(filepath.ToSlash(rel), path)

@@ -13,7 +13,7 @@ func TestQueryToolErrorListsActualColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	res, err := QueryTool(db).Call(context.Background(), json.RawMessage(`{"sql":"SELECT ml_score FROM loop_candidates"}`), nil)
 	if err != nil {
 		t.Fatal(err)

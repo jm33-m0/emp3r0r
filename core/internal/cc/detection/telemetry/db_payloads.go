@@ -64,7 +64,7 @@ func (t *TelemetryDB) ListPayloads(ctx context.Context, limit int) ([]Payload, e
 	if err != nil {
 		return nil, fmt.Errorf("list payloads: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Payload
 	for rows.Next() {
 		var p Payload
@@ -179,7 +179,7 @@ func (t *TelemetryDB) payloadEvents(ctx context.Context, table string) (map[stri
 	if err != nil {
 		return nil, fmt.Errorf("payload events: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[string]PayloadChange{}
 	for rows.Next() {
 		var change PayloadChange
@@ -299,7 +299,7 @@ func ensureColumn(db *sql.DB, table, column, typ string) error {
 	if err != nil {
 		return fmt.Errorf("inspect %s columns: %w", table, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var cid int
 		var name, ctype string

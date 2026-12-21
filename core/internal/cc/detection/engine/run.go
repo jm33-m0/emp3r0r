@@ -20,7 +20,7 @@ const dllRunEntry = "Run"
 
 const (
 	// maxStageResultBytes bounds one persisted sandbox result.
-	maxStageResultBytes = 2 << 20
+	maxStageResultBytes = evolvecore.MaxStageResultBytes
 	// defaultStageTimeout bounds one waited static or dynamic analysis.
 	defaultStageTimeout = 10 * time.Minute
 	// defaultEDRTimeout bounds EDR alert correlation. A detection-rule cycle
@@ -323,37 +323,9 @@ func stageSelected(stage model.Stage, opts evolvecore.RunOptions) bool {
 	return false
 }
 
-// rawLimits bounds one tightening pass over an oversized sandbox result.
-type rawLimits struct {
-	maxString int
-	maxArray  int
-	maxDepth  int
-}
-
 func telemetryTraceID(run *model.TelemetryRun) int64 {
 	if run == nil {
 		return 0
 	}
 	return run.TraceID
-}
-
-func telemetryPayloadKey(run *model.TelemetryRun) string {
-	if run == nil {
-		return ""
-	}
-	return run.PayloadKey
-}
-
-func telemetryPayloadTable(run *model.TelemetryRun) string {
-	if run == nil {
-		return ""
-	}
-	return run.PayloadTable
-}
-
-func telemetryEventCount(run *model.TelemetryRun) int {
-	if run == nil {
-		return 0
-	}
-	return run.Events
 }

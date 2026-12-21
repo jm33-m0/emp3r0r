@@ -21,11 +21,6 @@ const (
 	debuggerEvidenceGuestInspection = evidence.KindGuestInspection
 )
 
-const (
-	minDebuggerCommandMatch = evidence.MinCommandMatch
-	minDebuggerStackFrame   = evidence.MinStackFrame
-)
-
 type (
 	debuggerEvidence      = evidence.Evidence
 	debuggerGuestExchange = evidence.Exchange

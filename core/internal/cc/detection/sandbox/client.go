@@ -197,7 +197,7 @@ func (c *Client) doOnce(ctx context.Context, method, path, contentType string, b
 	if err != nil {
 		return nil, 0, fmt.Errorf("sandbox %s %s: %w", method, path, err), true
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSandboxResponse+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("read sandbox response: %w", err), true
@@ -294,7 +294,7 @@ func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
 	if err != nil {
 		return Upload{}, fmt.Errorf("open artifact: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return Upload{}, fmt.Errorf("stat artifact: %w", err)

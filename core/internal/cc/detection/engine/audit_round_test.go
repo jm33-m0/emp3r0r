@@ -64,7 +64,7 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
@@ -122,7 +122,7 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
@@ -173,7 +173,7 @@ func TestAfterRoundWithoutOfflineTargetsSkipsDebugger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestAfterRoundSkipsCandidateDebuggerForFinalPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	ctx := context.Background()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
@@ -312,7 +312,7 @@ func TestNarrativeRejectsUnobservedElasticRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{db: db}
 	ctx := t.Context()
 	if err := e.validateNarrativeRuleClaims(ctx, "Elastic behavior rule 8fcf2b81 explains the RW to RX transition"); err == nil || !strings.Contains(err.Error(), "8fcf2b81") {
@@ -472,7 +472,7 @@ func TestDebuggerFixesCrashWithEditorSubagentAndDebugRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
 	}
@@ -560,7 +560,7 @@ func TestAdoptDebugFixAdvancesChampionCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	head, err := rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
@@ -604,7 +604,7 @@ func TestDebuggerRejectsSourceFixClaimWithoutEditorAndDebugRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +771,7 @@ func TestExecutionRequiresVerifiedHighAndPromotionFixes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-enabler-filter"
 	enablerID, err := db.SaveCandidate(ctx, Candidate{
 		LoopID: loopID, Name: "gate-enabler", Round: 1, BaseCommit: "base",
@@ -843,7 +843,7 @@ func TestPromotionClearsRequiresAndAllowsVerifiedSupersede(t *testing.T) {
 				Model: "endpointpe-v4-model", Score: 0.40, Execution: executionVerified, Verified: true,
 			}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	commitTestTrait(t, ctx, rec, root, db, loopID, base, "fixB", "b.c", "b1\n")
 
@@ -972,7 +972,7 @@ func TestDebuggerJSONGuestOutputDirectRunRetryAndFinalVerification(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-final-debug"
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO payloads (id, payload_key, sha256, module, label, artifact_path, table_name)
@@ -1033,7 +1033,7 @@ func TestRuleObservedScopedToLoopAndUnderscorePattern(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO payloads (id, payload_key, sha256, module, label, artifact_path, table_name)
 		VALUES (1, 'sha256:aaa', 'aaa', 'loader_windows', 'test', '', 'payload_1');
@@ -1193,7 +1193,7 @@ func TestFilterKnownBadCandidatesScopingAndGeneratedSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Loss on another module (stager_linux) and loss on pe-shape vs 2 wins on loader.
 	if _, err := db.SQL().ExecContext(ctx, `
@@ -1263,7 +1263,7 @@ func TestApplyOptionDecisionUnscoredAndRestoreOptions(t *testing.T) {
 		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
 			return CandidateEvaluation{Execution: executionVerified, Verified: true}, nil
 		})
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	base := roundTestTraitBase(t, db, loopID)
 	champion := ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.85,
@@ -1321,7 +1321,7 @@ func TestCycleHistoryViewNullFindingsSummaryObjectAndVerdicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO payloads (id, payload_key, sha256, module, label, artifact_path, table_name)
 		VALUES (1, 'sha256:abc', 'abc', 'loader_windows', 'test', '', 'payload_1');
@@ -1468,7 +1468,7 @@ func TestRecordTraitOutcomesKeepsNeutralSinglesOnPairConflictLoss(t *testing.T) 
 	ctx := t.Context()
 	const loopID = "loop-pair-conflict-loss"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID},
@@ -1534,7 +1534,7 @@ func TestExecutionEnablerPrefersSmallestSetAndRejectsAnyDetectionHigh(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	const loopID = "loop-enabler-smallest"
 
 	// Older single-trait enabler.
@@ -1643,7 +1643,7 @@ func TestCombinationSearchRanksScoredAheadOfUnscored(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-combo-null-order"
 	_, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild, nil)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	e := &evolver{
 		db:   db,
 		cfg:  EvolveConfig{LoopID: loopID},
@@ -1961,7 +1961,7 @@ func TestSandboxRetriesBoundedInterruptibleAndRotateUUID(t *testing.T) {
 					Execution: executionVerified, Verified: true,
 				}, nil
 			})
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		engine.Replicates = 1
 		engine.Prepare = func(context.Context) (CandidateIdentity, error) {
 			prepareCount++
@@ -2033,12 +2033,12 @@ func TestObserveArtifactDoesNotPassDLLArgsForEXEWhenFormatOptionDiverges(t *test
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/health":
-			fmt.Fprint(w, `{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`)
+			_, _ = fmt.Fprint(w, `{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`)
 		case r.URL.Path == "/api/edr/profiles":
-			fmt.Fprint(w, `{"profiles":[]}`)
+			_, _ = fmt.Fprint(w, `{"profiles":[]}`)
 		case r.URL.Path == "/upload":
 			_, _ = io.Copy(io.Discard, r.Body)
-			fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
+			_, _ = fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
 			var req struct {
 				Args []string `json:"args"`
@@ -2047,9 +2047,9 @@ func TestObserveArtifactDoesNotPassDLLArgsForEXEWhenFormatOptionDiverges(t *test
 			mu.Lock()
 			gotArgs = append([]string(nil), req.Args...)
 			mu.Unlock()
-			fmt.Fprint(w, `{"status":"success"}`)
+			_, _ = fmt.Fprint(w, `{"status":"success"}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
-			fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
+			_, _ = fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
 		default:
 			http.NotFound(w, r)
 		}

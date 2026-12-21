@@ -58,7 +58,7 @@ func (e *Store) optionOutcomesFor(ctx context.Context, activeModel string) []Opt
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []OptionOutcome
 	for rows.Next() {
 		var item OptionOutcome

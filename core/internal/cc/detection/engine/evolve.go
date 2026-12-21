@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -47,17 +46,10 @@ const (
 	debuggerPolicyCandidate = evolvecore.DebuggerPolicyCandidate
 	debuggerPolicyFinal     = evolvecore.DebuggerPolicyFinal
 	debuggerPolicyOff       = evolvecore.DebuggerPolicyOff
-	// defaultDebuggerPolicy debugs offline/unverified candidates by default so
-	// clean EDR results that never checked in are repaired instead of dropped.
-	defaultDebuggerPolicy = debuggerPolicyCandidate
 	// minAgentShellcodeBytes rejects a tiny blob that no real Go agent could
 	// have produced. It catches a build that drops the payload to reduce
 	// detections.
 	minAgentShellcodeBytes = evolvecore.MinAgentShellcodeBytes
-	// The artifact embeds the active shellcode. Requiring it to be at least a
-	// quarter of the shellcode catches a build that removes the payload while
-	// allowing a producer that compresses the blob.
-	minArtifactShellcodeRatio = evolvecore.MinArtifactShellcodeRatio
 )
 
 // Execution states recorded for every cycle. A dynamic cycle is valid only
@@ -280,11 +272,6 @@ type evolver struct {
 	// coverage. Finding comparisons use it instead of an executing payload
 	// whose telemetry was incomplete.
 	lastComparable *model.Cycle
-	// regressionBaseline is the cycle the last verified regression was
-	// measured against. It can be an executing cycle that was held because its
-	// instrumentation set had not yet repeated, so the coordinator restores it
-	// instead of the older comparable baseline.
-	regressionBaseline *model.Cycle
 	// lastComparison is the cycle the last verified cycle was compared with.
 	// The current cycle is already appended to e.cycles when the gate runs, so
 	// the memory recorder must use this value instead of scanning for a
@@ -320,13 +307,10 @@ type evolver struct {
 	usage              detusage.Tracker
 	// toolGate closes the race between a deadline cancelling a session and a
 	// tool starting in that same session.
-	toolGate          sync.Mutex
-	knowledgeSeen     sync.Map
-	knowledgeSeenOnce sync.Once
-	started           time.Time
-	cyclesDone        atomic.Int64
-	toolCalls         atomic.Int64
-	sessions          atomic.Int64
+	toolGate  sync.Mutex
+	started   time.Time
+	toolCalls atomic.Int64
+	sessions  atomic.Int64
 	// agentSeenOnline is the loop-wide "any agent checked in" latch used for
 	// reporting and restart decisions.
 	agentSeenOnline atomic.Bool
@@ -583,12 +567,6 @@ func (e *evolver) producerNames() []string {
 	return slices.Sorted(maps.Keys(e.cfg.ProducerDirs))
 }
 
-// ErrBuildFailed marks a source edit that does not compile. The host restores
-// the last executing source and lets the editor retry the same plan; unlike a
-// model or sandbox failure, this is repairable without spending the editor
-// failure budget.
-func errBuildFailedMarker() {}
-
 // probeRetryDelay returns the backoff before the next transient sandbox probe
 // attempt, honoring e.cfg.RetryBase so tests can use a short delay.
 func (e *evolver) probeRetryDelay(attempt int) time.Duration {
@@ -715,9 +693,8 @@ func (e *evolver) edrSelected() bool {
 }
 
 type (
-	findingSourceCounts = evolvecore.FindingSourceCounts
-	hygieneFinding      = evolvecore.HygieneFinding
-	cycleSummary        = evolvecore.CycleSummary
+	hygieneFinding = evolvecore.HygieneFinding
+	cycleSummary   = evolvecore.CycleSummary
 )
 
 // hypothesis is the planner's testable claim for one cycle: the mechanism
@@ -778,8 +755,6 @@ func (e *evolver) retainedFindingBaseline() *model.Cycle {
 	}
 	return e.lastComparison
 }
-
-var dynamicRegionPattern = regexp.MustCompile(`(?i)Base:\s*(?:0x)?([0-9a-f]{4,16}).*?Size:\s*(?:0x)?([0-9a-f]{1,16})`)
 
 // hygieneSummary keeps the stable static findings and, after a clean
 // detection surface, the high/medium stringnalyzer rows. Low stringnalyzer
@@ -1089,8 +1064,6 @@ func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic boo
 	online := false
 	return executionOffline, &online, network
 }
-
-type executionGate = evolvecore.ExecutionGate
 
 const (
 	gateUnchanged          = evolvecore.GateUnchanged

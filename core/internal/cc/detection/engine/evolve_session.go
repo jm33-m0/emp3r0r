@@ -318,10 +318,7 @@ func (c *coordinator) InterruptOnOperatorPrompt(done <-chan struct{}, cancel con
 	prompts := make(chan string, 1)
 	go func() {
 		defer close(finished)
-		for {
-			if queue.Len() > 0 {
-				break
-			}
+		for queue.Len() == 0 {
 			select {
 			case <-queue.Wake():
 			case <-done:

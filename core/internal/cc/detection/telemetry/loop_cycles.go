@@ -21,7 +21,7 @@ const cycleColumns = `c.id, c.loop_id, c.iteration, c.payload_id, c.run_id, c.sc
 const cycleFrom = `FROM loop_cycles c LEFT JOIN payloads p ON p.id = c.payload_id`
 
 func scanCycleRows(rows *sql.Rows) ([]Cycle, error) {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Cycle
 	for rows.Next() {
 		var cycle Cycle
@@ -178,7 +178,7 @@ func editKind(kind string) string {
 const editColumns = `loop_id, iteration, COALESCE(payload_id, 0), module, file, old, new, created, reason, kind, reverted, created_at`
 
 func scanEdits(rows *sql.Rows) ([]EditRecord, error) {
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []EditRecord
 	for rows.Next() {
 		var record EditRecord
@@ -285,7 +285,7 @@ func (t *TelemetryDB) LoopWorkers(ctx context.Context, loopID string, limit int)
 	if err != nil {
 		return nil, fmt.Errorf("list worker runs: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []WorkerRun
 	for rows.Next() {
 		var run WorkerRun
