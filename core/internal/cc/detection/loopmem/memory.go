@@ -405,16 +405,54 @@ func (e *Store) RecordTechniqueMemory(ctx context.Context, cycle model.Cycle, su
 }
 
 // activeScoreModel returns the retained champion's score model (including any
-// version suffix), used to partition LoopMemory across detector releases.
+// version suffix), used to partition LoopMemory across detector releases. A
+// fresh loop has no champion yet, so fall back to the newest measured model;
+// otherwise an unfiltered query exposes different metric scales as if they
+// were comparable endpoint scores.
 func (e *Store) ActiveScoreModel(ctx context.Context) string {
 	if e == nil || e.DB == nil {
 		return ""
 	}
 	champion, ok, err := e.DB.Champion(ctx, e.RoundLoopID())
-	if err != nil || !ok {
-		return ""
+	if err == nil && ok && strings.TrimSpace(champion.ScoreModel) != "" {
+		return strings.TrimSpace(champion.ScoreModel)
 	}
-	return strings.TrimSpace(champion.ScoreModel)
+	var fallback string
+	if err := e.DB.SQL().QueryRowContext(ctx, `
+		SELECT ml_model FROM loop_evaluations
+		WHERE ml_model <> '' ORDER BY id DESC LIMIT 1`).Scan(&fallback); err == nil {
+		return strings.TrimSpace(fallback)
+	}
+	return ""
+}
+
+func memoryMLScore(scoreModel string, score float64) float64 {
+	scoreModel = strings.TrimSpace(scoreModel)
+	if scoreModel != "" && model.ScoreTier(scoreModel) < 3 {
+		return 0
+	}
+	return score
+}
+
+func memoryMeasurementNote(note, scoreModel, baseModel string, score, baseScore float64, verdict string, scans int) string {
+	if score <= 0 || scans <= 0 {
+		return strings.TrimSpace(note)
+	}
+	verdict = evolvecore.HeaderOrNone(verdict)
+	if scoreModel != "" && baseModel != "" && scoreModel != baseModel {
+		return strings.TrimSpace(fmt.Sprintf("%s %s score %.3f (base %s score %.3f; %s, %d scans; scores not comparable)",
+			note, scoreModel, score, baseModel, baseScore, verdict, scans))
+	}
+	if scoreModel != "" && model.ScoreTier(scoreModel) < 3 {
+		return strings.TrimSpace(fmt.Sprintf("%s %s score %.3f (%s, %d scans; no endpoint score)",
+			note, evolvecore.HeaderOrNone(scoreModel), score, verdict, scans))
+	}
+	if baseScore > 0 {
+		return strings.TrimSpace(fmt.Sprintf("%s measured %.3f vs base %.3f (%+.3f, %s, %d scans)",
+			note, score, baseScore, score-baseScore, verdict, scans))
+	}
+	return strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
+		note, score, verdict, scans))
 }
 
 func MemoryTraitSlug(name string) string {
@@ -448,11 +486,29 @@ func (e *Store) MemoryTechniqueAlreadyInLiveSource(technique evolvecore.MemoryTe
 	if e == nil || strings.TrimSpace(e.Cfg.ModuleDir) == "" || len(technique.Examples) == 0 {
 		return false
 	}
+	// A declared file that does not exist proves the trait is not live.
+	for _, file := range strings.Split(technique.Files, ",") {
+		file = strings.TrimSpace(file)
+		if file == "" {
+			continue
+		}
+		path := e.ResolveMemoryExamplePath(file)
+		if path == "" {
+			return false
+		}
+		if _, err := os.Stat(path); err != nil {
+			return false
+		}
+	}
+	const maxStoredExample = 4000 // MemoryExamples clip; truncated bodies cannot prove containment
 	checked := 0
 	for _, example := range technique.Examples {
 		snippet := strings.TrimSpace(strings.ReplaceAll(example.New, "\r\n", "\n"))
 		if len(snippet) < 12 {
 			continue
+		}
+		if len(snippet) >= maxStoredExample {
+			return false
 		}
 		path := e.ResolveMemoryExamplePath(example.File)
 		if path == "" {
@@ -540,7 +596,7 @@ func (e *Store) AnnotateMemoryTechniques(ctx context.Context, items []evolvecore
 		tested = e.TestedSingleTraitsOnChampion(ctx, champion)
 	}
 	for i := range items {
-		items[i].StaleModel = activeModel != "" && items[i].ScoreModel != activeModel
+		items[i].StaleModel = activeModel != "" && items[i].ScoreModel != "" && items[i].ScoreModel != activeModel
 		slug := MemoryTraitSlug(items[i].Name)
 		if hasChampion && slug != "" {
 			for _, carried := range champion.Traits {
@@ -826,14 +882,6 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 	if err != nil {
 		return
 	}
-	target := evolvecore.MemoryFinding{}
-	for _, finding := range champion.Findings {
-		parsed, ok := evolvecore.ParseMemoryFinding(finding)
-		if ok && parsed.Rule != "" {
-			target = parsed
-			break
-		}
-	}
 	loopID := e.RoundLoopID()
 	now := time.Now().UnixMilli()
 	seen := make(map[string]struct{})
@@ -881,6 +929,9 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 		}
 		scoreModel := strings.TrimSpace(candidate.ScoreModel)
 		if scoreModel == "" {
+			scoreModel = strings.TrimSpace(result.Champion.ScoreModel)
+		}
+		if scoreModel == "" {
 			scoreModel = strings.TrimSpace(champion.ScoreModel)
 		}
 		scoreModel = sanitizeMemoryText(scoreModel, 160)
@@ -890,6 +941,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 		} else if champion.Measured && champion.Score > 0 {
 			baseScore = champion.Score
 		}
+		target := memoryOutcomeTarget(champion, result.Champion, candidate)
 		candidateRefs := memoryTraitCommitRefs(candidate.Candidate.TraitNames, stored, candidate, loopID)
 		for _, traitName := range candidate.Candidate.TraitNames {
 			if _, done := seen[traitName]; done {
@@ -900,16 +952,9 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			seen[traitName] = struct{}{}
 			trait := stored[traitName]
 			note := sanitizeMemoryText(trait.Note, 1000)
-			if candidate.Summary.Median > 0 {
-				if baseScore > 0 {
-					note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f vs base %.3f (%+.3f, %s, %d scans)",
-						note, candidate.Summary.Median, baseScore, candidate.Summary.Median-baseScore,
-						evolvecore.HeaderOrNone(string(candidate.Verdict)), candidate.Summary.N))
-				} else {
-					note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
-						note, candidate.Summary.Median, evolvecore.HeaderOrNone(string(candidate.Verdict)), candidate.Summary.N))
-				}
-			}
+			note = memoryMeasurementNote(note, scoreModel, result.Champion.ScoreModel,
+				candidate.Summary.Median, baseScore, string(candidate.Verdict), candidate.Summary.N)
+			mlScore := memoryMLScore(scoreModel, candidate.Summary.Median)
 			name := model.ClipUTF8("trait|"+sanitizeMemoryText(traitName, 120), 180)
 			ref := candidateRefs[traitName]
 			if _, err := e.DB.SQL().ExecContext(ctx, `
@@ -943,7 +988,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), ref.Commit, ref.LoopID, note,
 				win, loss, neutral, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
 				loopID, result.Round, evolvecore.HeaderOrNone(candidate.Execution),
-				candidate.Summary.Median, candidate.Summary.Median, now); err != nil {
+				mlScore, mlScore, now); err != nil {
 				e.LogClass(logging.ClassWarning, "round memory: technique %s: %v", traitName, err)
 				continue
 			}
@@ -953,9 +998,42 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			}
 		}
 		if win > 0 || loss > 0 || neutral > 0 {
-			e.RecordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, scoreModel, baseScore, target, stored, candidate, win, loss, neutral, now)
+			stack := memoryCandidateStack(candidate, result.Champion, champion)
+			e.RecordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, scoreModel, result.Champion.ScoreModel, baseScore, target, stored, candidate, stack, win, loss, neutral, now)
 		}
 	}
+}
+
+// memoryOutcomeTarget picks the detection rule a measured candidate addressed.
+// A clean winner has no findings of its own, so fall back to the base champion
+// it improved on; otherwise the winning trait and combination would have no
+// rule link and disappear from rule-scoped LoopMemory queries.
+func memoryOutcomeTarget(champion, base model.ChampionState, candidate model.CandidateResult) evolvecore.MemoryFinding {
+	for _, findings := range [][]string{candidate.Findings, champion.Findings, base.Findings} {
+		for _, finding := range findings {
+			parsed, ok := evolvecore.ParseMemoryFinding(finding)
+			if ok && (parsed.Rule != "" || parsed.Indicator != "") {
+				return parsed
+			}
+		}
+	}
+	return evolvecore.MemoryFinding{}
+}
+
+// memoryCandidateStack returns the full trait stack a candidate measured:
+// the base champion's retained traits plus the candidate's declared traits,
+// or the promoted champion's exact stack when the candidate became champion.
+func memoryCandidateStack(candidate model.CandidateResult, base, champion model.ChampionState) []string {
+	if candidate.Candidate.ID != 0 && champion.Candidate == candidate.Candidate.ID {
+		return append([]string(nil), champion.Traits...)
+	}
+	stack := append([]string(nil), base.Traits...)
+	for _, name := range candidate.Candidate.TraitNames {
+		if !slices.Contains(stack, name) {
+			stack = append(stack, name)
+		}
+	}
+	return stack
 }
 
 // memoryCandidateMeasured reports whether a candidate produced detection
@@ -997,8 +1075,11 @@ func (e *Store) LinkRoundTraitEdits(ctx context.Context, mechanism, name, scoreM
 		if _, err := e.DB.SQL().ExecContext(ctx, `
 			INSERT OR IGNORE INTO loop_memory_edits(technique_id, edit_id)
 			SELECT ?, id FROM loop_edits
-			WHERE loop_id IN (?, ?) AND iteration = ? AND kind = ? AND reverted = 0
-			  AND (file = ? OR (COALESCE(module, '') <> '' AND module || '/' || file = ?))`,
+			WHERE id = (
+				SELECT MAX(e2.id) FROM loop_edits e2
+				WHERE e2.loop_id IN (?, ?) AND e2.iteration = ? AND e2.kind = ? AND e2.reverted = 0
+				  AND (e2.file = ? OR (COALESCE(e2.module, '') <> '' AND e2.module || '/' || e2.file = ?))
+			)`,
 			techniqueID, loopID, editLoopID, round, model.EditKindModel, file, file); err != nil {
 			e.LogClass(logging.ClassWarning, "round memory: link edit %s: %v", file, err)
 		}

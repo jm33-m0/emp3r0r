@@ -85,6 +85,30 @@ func ExecutionRank(execution string) int {
 	}
 }
 
+// ReplicateExecutionPreferred reports whether next is the conservative
+// candidate outcome over current. A blocked or failed replay outranks one
+// verified sibling, so one clean run cannot hide a detected or crashed replay.
+func ReplicateExecutionPreferred(next, current string) bool {
+	return replicateExecutionPriority(next) >= replicateExecutionPriority(current)
+}
+
+func replicateExecutionPriority(execution string) int {
+	switch execution {
+	case ExecutionBlocked:
+		return 5
+	case ExecutionOffline:
+		return 4
+	case ExecutionUnverified:
+		return 3
+	case ExecutionVerified:
+		return 2
+	case ExecutionStatic:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func CanonicalStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for key, value := range in {

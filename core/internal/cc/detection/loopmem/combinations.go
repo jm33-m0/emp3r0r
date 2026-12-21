@@ -95,11 +95,11 @@ func canonicalTraitNames(names []string) []string {
 // recordCombinationOutcome stores one measured multi-trait candidate as a
 // first-class combination, linked to its constituent techniques, rule, edits,
 // and evidence, so a pair win is not flattened into independent trait wins.
-func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel string, baseScore float64, target evolvecore.MemoryFinding, stored map[string]model.Trait, candidate model.CandidateResult, win, loss, neutral int, now int64) {
+func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel, baseModel string, baseScore float64, target evolvecore.MemoryFinding, stored map[string]model.Trait, candidate model.CandidateResult, stack []string, win, loss, neutral int, now int64) {
 	if e == nil || e.DB == nil || e.DB.SQL() == nil {
 		return
 	}
-	traits := canonicalTraitNames(candidate.Candidate.TraitNames)
+	traits := canonicalTraitNames(stack)
 	if len(traits) < 2 {
 		return
 	}
@@ -128,16 +128,9 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 		note += " | "
 	}
 	note += "combination " + strings.Join(traits, " + ")
-	if score > 0 {
-		if baseScore > 0 {
-			note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f vs base %.3f (%+.3f, %s, %d scans)",
-				note, score, baseScore, score-baseScore, evolvecore.HeaderOrNone(string(candidate.Verdict)), candidate.Summary.N))
-		} else {
-			note = strings.TrimSpace(fmt.Sprintf("%s measured %.3f (%s, %d scans)",
-				note, score, evolvecore.HeaderOrNone(string(candidate.Verdict)), candidate.Summary.N))
-		}
-	}
+	note = memoryMeasurementNote(note, scoreModel, baseModel, score, baseScore, string(candidate.Verdict), candidate.Summary.N)
 	note = sanitizeMemoryText(note, 1000)
+	mlScore := memoryMLScore(scoreModel, score)
 	execution := evolvecore.HeaderOrNone(candidate.Execution)
 	traitsKey := telemetry.EncodeStored(traits)
 	commits, commitLoops := memoryCommitRefMaps(memoryTraitCommitRefs(traits, stored, candidate, loopID))
@@ -180,7 +173,7 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 			updated_at = excluded.updated_at`,
 		mechanism, module, traitsKey, commitsKey, commitLoopsKey, scoreModel, note,
 		win, loss, neutral, score, score, score,
-		loopID, round, execution, score, score, now); err != nil {
+		loopID, round, execution, mlScore, mlScore, now); err != nil {
 		e.LogClass(logging.ClassWarning, "round memory: combination %s: %v", strings.Join(traits, "+"), err)
 		return
 	}
@@ -232,7 +225,7 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 		INSERT INTO loop_memory_combination_evidence
 			(combination_id, loop_id, iteration, trace_id, score, ml_score, score_model, execution, coverage, note, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		combinationID, loopID, round, candidate.TracePK, score, score, scoreModel, candidate.Execution,
+		combinationID, loopID, round, candidate.TracePK, score, mlScore, scoreModel, candidate.Execution,
 		delivered, sanitizeMemoryText(candidate.Candidate.Name, 300), now); err != nil {
 		e.LogClass(logging.ClassWarning, "round memory: combination evidence: %v", err)
 		return
@@ -294,10 +287,13 @@ func (e *Store) LinkCombinationEdits(ctx context.Context, combinationID int64, l
 			}
 			file = filepath.ToSlash(filepath.Clean(file))
 			if _, err := e.DB.SQL().ExecContext(ctx, `
-				INSERT OR IGNORE INTO loop_memory_combination_edits(combination_id, edit_id)
-				SELECT ?, id FROM loop_edits
-				WHERE loop_id IN (?, ?) AND iteration = ? AND kind = ? AND reverted = 0
-				  AND (file = ? OR (COALESCE(module, '') <> '' AND module || '/' || file = ?))`,
+			INSERT OR IGNORE INTO loop_memory_combination_edits(combination_id, edit_id)
+			SELECT ?, id FROM loop_edits
+			WHERE id = (
+				SELECT MAX(e2.id) FROM loop_edits e2
+				WHERE e2.loop_id IN (?, ?) AND e2.iteration = ? AND e2.kind = ? AND e2.reverted = 0
+				  AND (e2.file = ? OR (COALESCE(e2.module, '') <> '' AND e2.module || '/' || e2.file = ?))
+			)`,
 				combinationID, loopID, editLoopID, traitRound, model.EditKindModel, file, file); err != nil {
 				e.LogClass(logging.ClassWarning, "round memory: link combination edit %s: %v", file, err)
 			}
@@ -323,7 +319,7 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 		FROM loop_memory_combinations
 		WHERE (? = '' OR module = ?)
 		  AND (? = '' OR mechanism = ?)
-		  AND (? = '' OR score_model = ?)
+		  AND (? = '' OR score_model = ? OR score_model = '')
 		GROUP BY traits
 		HAVING SUM(losses) > SUM(wins)
 		ORDER BY MAX(updated_at) DESC LIMIT 500`,
@@ -355,7 +351,7 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 		SELECT name, wins, losses, last_loop, last_iteration, last_ml_score
 		FROM loop_memory_techniques
 		WHERE mechanism = 'round-trait' AND losses > wins
-		  AND (? = '' OR score_model = ?)
+		  AND (? = '' OR score_model = ? OR score_model = '')
 		ORDER BY updated_at DESC LIMIT 500`, scoreModel, scoreModel)
 	if err != nil {
 		return nil, fmt.Errorf("query known-bad traits: %w", err)
@@ -508,7 +504,7 @@ func combinationSearchQuery(rule, mechanism, query, scoreModel string, limit int
 		args = append(args, mechanism)
 	}
 	if scoreModel != "" {
-		b.WriteString(" AND c.score_model = ?")
+		b.WriteString(" AND (c.score_model = ? OR c.score_model = '')")
 		args = append(args, scoreModel)
 	}
 	if filtered {
@@ -643,7 +639,7 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 		item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 		item.Module = sanitizeMemoryText(item.Module, 200)
 		item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
-		item.StaleModel = activeModel != "" && item.ScoreModel != activeModel
+		item.StaleModel = activeModel != "" && item.ScoreModel != "" && item.ScoreModel != activeModel
 		item.Note = sanitizeMemoryText(item.Note, 4000)
 		item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 		item.Direction = sanitizeMemoryText(item.Direction, 20)

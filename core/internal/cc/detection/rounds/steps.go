@@ -347,7 +347,8 @@ type roundReplicateStats struct {
 	scored           int
 	noScore          int
 	findings         []string
-	verified         bool
+	evaluations      int
+	verifiedCount    int
 	newHigh          bool
 	execution        string
 	lastArtifact     string
@@ -387,7 +388,7 @@ func (s *roundReplicateStats) record(evaluation model.CandidateEvaluation, artif
 		s.noScore++
 	}
 	s.allCoverages = append(s.allCoverages, evaluation.Coverage)
-	if model.ExecutionRank(evaluation.Execution) >= model.ExecutionRank(s.execution) {
+	if model.ReplicateExecutionPreferred(evaluation.Execution, s.execution) {
 		s.execution = evaluation.Execution
 		s.lastArtifact = artifact
 		s.lastArtifactSHA = evaluation.ArtifactSHA
@@ -397,7 +398,10 @@ func (s *roundReplicateStats) record(evaluation model.CandidateEvaluation, artif
 	for _, finding := range evaluation.Findings {
 		s.findings = analysis.AppendUnique(s.findings, finding)
 	}
-	s.verified = s.verified || evaluation.Verified
+	s.evaluations++
+	if evaluation.Verified {
+		s.verifiedCount++
+	}
 	s.newHigh = s.newHigh || evaluation.DetectionHigh
 }
 
@@ -413,7 +417,7 @@ func (s *roundReplicateStats) candidateResult(candidate model.Candidate) model.C
 		ScoreModel:       scoreModel,
 		Execution:        s.execution,
 		Findings:         s.findings,
-		Verified:         s.verified,
+		Verified:         s.evaluations > 0 && s.verifiedCount == s.evaluations,
 		DetectionHigh:    s.newHigh,
 		NewDetectionHigh: s.newHigh,
 		Artifact:         s.lastArtifact,

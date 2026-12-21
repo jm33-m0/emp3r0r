@@ -845,6 +845,65 @@ func TestRoundReplicateKeepsBlockedOverOfflineAndRoutesDebugger(t *testing.T) {
 	}
 }
 
+func TestRoundMixedReplicatesStayBlockedAndUnverified(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-mixed-clean-blocked"
+	replicate := 0
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
+			replicate++
+			if replicate == 1 {
+				return CandidateEvaluation{
+					Execution: executionVerified, Verified: true, DetectionHigh: false,
+					TracePK: 229, ArtifactSHA: "sha-clean", PayloadKey: "pk-clean",
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.589,
+				Execution: executionBlocked, DetectionHigh: true,
+				Findings: []string{"high Malware Prevention Alert"},
+				TracePK:  230, ArtifactSHA: "sha-blocked", PayloadKey: "pk-blocked",
+			}, nil
+		})
+	defer db.Close()
+	engine.Replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+
+	result, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.776,
+		ScoreModel: "endpointpe-v4-model", Execution: executionBlocked, High: true,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := findTestCandidate(t, result, "alpha")
+	if candidate.Execution != executionBlocked {
+		t.Fatalf("execution = %q, want %q from the blocked replicate", candidate.Execution, executionBlocked)
+	}
+	if candidate.Verified {
+		t.Fatal("candidate with one blocked replicate must not be reported as verified")
+	}
+	if candidate.Summary.N != 1 || candidate.Summary.NoScore != 1 || candidate.Summary.Median != 0.589 {
+		t.Fatalf("summary = %+v, want the blocked endpoint score and one no-verdict replicate", candidate.Summary)
+	}
+	if candidate.TracePK != 230 || candidate.ArtifactSHA != "sha-blocked" || candidate.PayloadKey != "pk-blocked" {
+		t.Fatalf("evidence = (trace=%d sha=%q pk=%q), want the blocked replicate evidence",
+			candidate.TracePK, candidate.ArtifactSHA, candidate.PayloadKey)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := findTestCandidate(t, loaded, "alpha")
+	if stored.Execution != executionBlocked || stored.Verified {
+		t.Fatalf("loaded candidate = execution %q verified %v, want blocked and unverified",
+			stored.Execution, stored.Verified)
+	}
+	if stored.Summary.Median != 0.589 || stored.Summary.N != 1 || stored.Summary.NoScore != 1 {
+		t.Fatalf("loaded summary = %+v, want the same mixed-replicate summary", stored.Summary)
+	}
+}
+
 func TestRoundRemeasuresBaselineWhenProducerOptionsDrift(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-option-drift"
@@ -2898,6 +2957,15 @@ func TestRoundDoesNotAverageMixedScoreModels(t *testing.T) {
 	}
 	if candidate.Verdict != CandidateVerdictRejected {
 		t.Fatalf("verdict = %q, want rejected: the endpoint score 0.8143 is above champion 0.7832", candidate.Verdict)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := findTestCandidate(t, loaded, "alpha")
+	if stored.ScoreModel != "endpointpe-v4-model" || stored.Summary.N != 1 || stored.Summary.NoScore != 1 || stored.Summary.Median != 0.8143 {
+		t.Fatalf("loaded summary = model:%q %+v, want only the endpoint scan retained",
+			stored.ScoreModel, stored.Summary)
 	}
 }
 

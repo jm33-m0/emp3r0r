@@ -248,6 +248,11 @@ func (e *evolver) backfillLoopMemory(ctx context.Context) {
 		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",
 			stats.Recorded, stats.Cycles)
 	}
+	if repaired, err := e.memory().BackfillChampionCombinations(ctx); err != nil {
+		e.logClass(logging.ClassWarning, "loop memory: backfill champion combinations: %v", err)
+	} else if repaired > 0 {
+		e.log("loop memory: backfilled %d historical champion combinations", repaired)
+	}
 }
 
 func (e *evolver) logEvolveStart(cfg EvolveConfig, model string) {

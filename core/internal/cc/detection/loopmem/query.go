@@ -76,7 +76,7 @@ func memorySearchFilteredSQL(rule, mechanism, query, scoreModel string, limit in
 		args = append(args, mechanism)
 	}
 	if scoreModel = strings.TrimSpace(scoreModel); scoreModel != "" {
-		where = append(where, "t.score_model = ?")
+		where = append(where, "(t.score_model = ? OR t.score_model = '')")
 		args = append(args, scoreModel)
 	}
 	args = append(args, limit)
@@ -110,7 +110,7 @@ func memorySearchAllSQLQuery(mechanism, scoreModel string, limit int) (string, [
 		args = append(args, mechanism)
 	}
 	if scoreModel = strings.TrimSpace(scoreModel); scoreModel != "" {
-		where = append(where, "score_model = ?")
+		where = append(where, "(score_model = ? OR score_model = '')")
 		args = append(args, scoreModel)
 	}
 	args = append(args, limit)

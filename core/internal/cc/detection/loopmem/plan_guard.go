@@ -38,7 +38,7 @@ func (e *Store) roundTraitMemory(ctx context.Context) []evolvecore.MemoryTechniq
 		       last_loop, last_iteration, last_execution,
 		       last_ml_score, best_ml_score, '', 0
 		FROM loop_memory_techniques
-		WHERE mechanism = 'round-trait' AND (? = '' OR score_model = ?)
+		WHERE mechanism = 'round-trait' AND (? = '' OR score_model = ? OR score_model = '')
 		ORDER BY losses DESC, last_ml_score DESC, id DESC
 		LIMIT 400`, activeModel, activeModel)
 	if err != nil {

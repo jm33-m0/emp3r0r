@@ -44,23 +44,24 @@ func (t *TelemetryDB) loadRoundCandidates(ctx context.Context, loopID string, ro
 }
 
 func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation) CandidateResult {
-	scores := make([]float64, 0, len(evaluations))
+	scoresByModel := make(map[string][]float64, 2)
+	modelOrder := make([]string, 0, 2)
 	noScore := 0
 	var findings []string
-	verified, newHigh := false, false
+	verifiedCount := 0
+	newHigh := false
 	execution := ""
-	scoreModel := ""
 	var coverage *TelemetryCoverage
 	for _, evaluation := range evaluations {
 		if evaluation.Model != "" {
-			scores = append(scores, evaluation.Score)
-			if scoreModel == "" {
-				scoreModel = evaluation.Model
+			if _, seen := scoresByModel[evaluation.Model]; !seen {
+				modelOrder = append(modelOrder, evaluation.Model)
 			}
+			scoresByModel[evaluation.Model] = append(scoresByModel[evaluation.Model], evaluation.Score)
 		} else {
 			noScore++
 		}
-		if model.ExecutionRank(evaluation.Execution) >= model.ExecutionRank(execution) {
+		if model.ReplicateExecutionPreferred(evaluation.Execution, execution) {
 			execution = evaluation.Execution
 			if evaluation.Coverage != nil {
 				coverage = evaluation.Coverage
@@ -69,11 +70,15 @@ func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation)
 		for _, finding := range evaluation.Findings {
 			findings = analysis.AppendUnique(findings, finding)
 		}
-		verified = verified || evaluation.Verified
+		if evaluation.Verified {
+			verifiedCount++
+		}
 		newHigh = newHigh || evaluation.DetectionHigh
 	}
+	scoreModel, scores, mismatched := model.SelectScoreModel(scoresByModel, modelOrder)
 	summary := model.SummarizeReplicates(scores)
-	summary.NoScore = noScore
+	summary.NoScore = noScore + mismatched
+	verified := len(evaluations) > 0 && verifiedCount == len(evaluations)
 	return CandidateResult{
 		Candidate:        candidate,
 		Summary:          summary,
