@@ -356,6 +356,25 @@ func TestRotateAgentAgentOnlyModuleWithoutProducer(t *testing.T) {
 	}
 }
 
+func TestPayloadDirAllowsAgentOnlyBuildBeacon(t *testing.T) {
+	base := t.TempDir()
+	moduleDir := filepath.Join(base, "module")
+	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `[{"name":"agent_dll_test","build":"bash ./build.sh","is_local":true,"detection":true,"platform":"Windows","parameters":[{"name":"output","type":"string"}]}]`
+	if err := os.WriteFile(filepath.Join(moduleDir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{cfg: EvolveConfig{
+		Module: "agent_dll_test", ModuleDir: moduleDir, Platform: platformWindows,
+		StoreRoot: filepath.Join(base, "detection"),
+	}}
+	if got := e.payloadDir(); got != base {
+		t.Fatalf("agent-only payloadDir = %q, want artifact root %q", got, base)
+	}
+}
+
 func TestEnsureFreshAgentReusesOperatorShellcode(t *testing.T) {
 	raw := filepath.Join(t.TempDir(), "raw.bin")
 	writePayloadFile(t, raw)

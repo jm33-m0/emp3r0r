@@ -383,12 +383,18 @@ func (e *evolver) payloadDir() string {
 	if strings.TrimSpace(e.agentArtifact) != "" {
 		return filepath.Dir(e.agentArtifact)
 	}
-	if e.platform() == platformLinux {
+	if e.platform() == platformLinux || !e.moduleRequiresShellcode() {
 		if root := e.artifactRoot(); root != "" {
 			return root
 		}
 	}
-	return filepath.Dir(e.activeShellcode())
+	if shellcode := e.activeShellcode(); shellcode != "" {
+		return filepath.Dir(shellcode)
+	}
+	if root := e.artifactRoot(); root != "" {
+		return root
+	}
+	return filepath.Dir(e.cfg.ModuleDir)
 }
 
 func (e *evolver) log(format string, args ...any) {
