@@ -677,30 +677,45 @@ func (e *evolver) snapshotForeignRoots(payload model.SourceRoot) []foreignRoot {
 	if e == nil || e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
 		return nil
 	}
-	base := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "round-backup")
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		e.logClass(logging.ClassWarning, "create round backup directory: %v", err)
-		return nil
-	}
 	var foreign []foreignRoot
 	for _, name := range e.roots.Names {
 		root := e.roots.Roots[name]
 		if !root.Writable || root.Name == payload.Name {
 			continue
 		}
-		dir, err := os.MkdirTemp(base, pathutil.SanitizeName(root.Name)+"-*")
-		if err != nil {
-			e.logClass(logging.ClassWarning, "create snapshot %s before round: %v", name, err)
-			continue
+		if backup, ok := e.snapshotSourceDir(root.Name, root.Dir); ok {
+			foreign = append(foreign, backup)
 		}
-		if err := snapshotSourceFiles(root.Dir, dir); err != nil {
-			_ = os.RemoveAll(dir)
-			e.logClass(logging.ClassWarning, "snapshot %s source before round: %v", name, err)
-			continue
-		}
-		foreign = append(foreign, foreignRoot{name: name, dir: dir})
 	}
 	return foreign
+}
+
+func (e *evolver) snapshotSourceDir(name, dir string) (foreignRoot, bool) {
+	if e == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return foreignRoot{}, false
+	}
+	base := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "round-backup")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		e.logClass(logging.ClassWarning, "create round backup directory: %v", err)
+		return foreignRoot{}, false
+	}
+	backupDir, err := os.MkdirTemp(base, pathutil.SanitizeName(name)+"-*")
+	if err != nil {
+		e.logClass(logging.ClassWarning, "create snapshot %s before round: %v", name, err)
+		return foreignRoot{}, false
+	}
+	if err := snapshotSourceFiles(dir, backupDir); err != nil {
+		_ = os.RemoveAll(backupDir)
+		e.logClass(logging.ClassWarning, "snapshot %s source before round: %v", name, err)
+		return foreignRoot{}, false
+	}
+	return foreignRoot{name: name, dir: backupDir}, true
+}
+
+func discardForeignRoots(backups []foreignRoot) {
+	for _, backup := range backups {
+		_ = os.RemoveAll(backup.dir)
+	}
 }
 
 func (e *evolver) restoreForeignRoots(foreign []foreignRoot) {

@@ -24,8 +24,9 @@ func TestKnownBadPlanMatchRejectsBridgeComponentsButNotNegatedMentions(t *testin
 			(mechanism, name, score_model, note, samples, wins, losses, neutral, last_loop, last_iteration, last_execution, last_ml_score, best_ml_score, updated_at)
 		VALUES
 			('round-trait', 'trait|low-entropy-resource-dilution', 'model', 'replace resources with an RT_GROUP_ICON + RT_ICON pair', 1, 0, 1, 0, 'loop-a', 23, 'blocked', 0.830, 0.830, ?),
+			('round-trait', 'trait|legacy-authenticity-shape', 'model', 'emits IMAGE_DIRECTORY_ENTRY_EXCEPTION and IMAGE_LOAD_CONFIG_DIRECTORY', 1, 0, 1, 0, 'loop-a', 5, 'blocked', 0.698, 0.698, ?),
 			('round-trait', 'trait|vendor-dll-identity', 'model', 'writes VERSIONINFO and our own vendor identity', 1, 1, 0, 0, 'loop-a', 1, 'blocked', 0.672, 0.672, ?)`,
-		now, now); err != nil {
+		now, now, now); err != nil {
 		t.Fatal(err)
 	}
 	s := &Store{DB: db, Cfg: evolvecore.EvolveConfig{LoopID: "loop-plan", Module: "loader_windows"}}
@@ -54,6 +55,11 @@ func TestKnownBadPlanMatchRejectsBridgeComponentsButNotNegatedMentions(t *testin
 		"manifest-identity-coherence",
 		"the known-bad list includes rdata-wrapped-base64, low-entropy-resource-dilution, and payload-section-relocate; add a manifest"); found {
 		t.Fatal("known-bad list mention was treated as a positive plan component")
+	}
+	if _, found := s.KnownBadPlanMatch(ctx,
+		"finally-equivalent-shape",
+		"emits IMAGE_DIRECTORY_ENTRY_EXCEPTION and IMAGE_LOAD_CONFIG_DIRECTORY; do not touch payload blob location (dll-own-overlay 0.942, rdata-carrier 0.768, payload-section-relocate 0.919, rdata-entropy-removal 0.988)"); found {
+		t.Fatal("generic PE constants or a long negated regression list triggered a known-bad match")
 	}
 	if brief := s.KnownBadTraitBrief(ctx, 10); !strings.Contains(brief, "low-entropy-resource-dilution") || strings.Contains(brief, "vendor-dll-identity") {
 		t.Fatalf("KnownBadTraitBrief = %q", brief)

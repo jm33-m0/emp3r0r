@@ -522,6 +522,21 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 		}
 	}()
 	c.SyncChampionRequires(ctx)
+	var payloadBackup []foreignRoot
+	if e.roots != nil {
+		if root, ok := e.roots.Roots[e.cfg.Module]; ok && root.Writable {
+			if backup, snapped := e.snapshotSourceDir(root.Name, root.Dir); snapped {
+				payloadBackup = append(payloadBackup, backup)
+			}
+		}
+	}
+	defer func() {
+		if e.sessionCycles.Load() == 0 {
+			e.restoreForeignRoots(payloadBackup)
+			return
+		}
+		discardForeignRoots(payloadBackup)
+	}()
 	if len(plan.BuildOptions) > 0 || len(plan.ProducerOptions) > 0 {
 		buildOpts, producerOpts, _, _, err := e.plannedOptionTargets(ctx, plan)
 		if err != nil {

@@ -149,7 +149,7 @@ func knownBadComponents(note string, knownGood map[string]bool) []string {
 	out := make([]string, 0, len(matches))
 	for _, token := range matches {
 		lower := strings.ToLower(token)
-		if seen[lower] || knownGood[lower] {
+		if seen[lower] || knownGood[lower] || genericPlanComponent(lower) {
 			continue
 		}
 		parts := strings.Split(lower, "_")
@@ -167,6 +167,21 @@ func knownBadComponents(note string, knownGood map[string]bool) []string {
 		out = append(out, lower)
 	}
 	return out
+}
+
+// genericPlanComponent excludes PE/API constants that describe shared file
+// format vocabulary rather than the unique dead-end trait that used them.
+func genericPlanComponent(token string) bool {
+	upper := strings.ToUpper(token)
+	for _, prefix := range []string{
+		"IMAGE_", "VFT_", "FILE_", "PAGE_", "MEM_", "PROCESS_", "THREAD_",
+		"CREATE_", "SEC_", "ERROR_", "STATUS_", "WINDOWS_", "DLL_",
+	} {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func traitSlugInPlan(slug, planText string) bool {
@@ -223,10 +238,14 @@ func positivePlanMention(text, term string) bool {
 			return false
 		}
 		idx += start
-		before := normalized[max(0, idx-100):idx]
-		// Restrict the negation window to the current clause/sentence.
+		before := normalized[:idx]
+		// Restrict the negation window to the current clause/sentence; a
+		// negated list can be longer than a hundred bytes.
 		if cut := strings.LastIndexAny(before, ".!;"); cut >= 0 {
 			before = before[cut+1:]
+		}
+		if len(before) > 1200 {
+			before = before[len(before)-1200:]
 		}
 		if !planNegationText.MatchString(before) {
 			after := normalized[idx+len(needle):]

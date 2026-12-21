@@ -41,6 +41,54 @@ func newGitTestRecorder(t *testing.T) (*Recorder, sourceRoot, string) {
 	return recorder, root, moduleDir
 }
 
+func TestGitRecorderShowsHistoricalLoopCommit(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := t.TempDir()
+	moduleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("int a(void){return 0;}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots := []model.SourceRoot{{Name: "loader_windows", Dir: moduleDir, Writable: true}}
+	oldRecorder, err := NewRecorder(storeRoot, "loop-old", roots, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldRecorder.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot, err := oldRecorder.RootByName("loader_windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("int a(void){return 2;}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldCommit, err := oldRecorder.Commit(ctx, oldRoot, "old winning trait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRecorder, err := NewRecorder(storeRoot, "loop-new", roots, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newRecorder.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newRoot, err := newRecorder.RootByName("loader_windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	show, err := newRecorder.Show(ctx, newRoot, oldCommit[:12])
+	if err != nil {
+		t.Fatalf("show historical commit: %v", err)
+	}
+	for _, want := range []string{"old winning trait", "int a(void){return 2;}"} {
+		if !strings.Contains(show, want) {
+			t.Fatalf("historical show missing %q:\n%s", want, show)
+		}
+	}
+}
+
 func TestGitRecorderRecordsSourceOnly(t *testing.T) {
 	ctx := context.Background()
 	recorder, root, moduleDir := newGitTestRecorder(t)

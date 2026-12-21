@@ -239,6 +239,50 @@ func resolveCommitObject(ctx context.Context, repo *git.Repository, value string
 	return repo.CommitObject(match)
 }
 
+// findHistoricalCommit resolves a commit stored in another loop's shadow
+// repository. Loop memory keeps commit pointers across loops, while each
+// fresh loop has its own repository; historical commits remain in timestamps
+// loop directories under storeRoot/git.
+func (g *gitRecorder) findHistoricalCommit(ctx context.Context, root sourceRoot, value string) (*git.Repository, *object.Commit, error) {
+	patterns := filepath.Join(filepath.Dir(g.baseDir), "*", root.Name)
+	dirs, err := filepath.Glob(patterns)
+	if err != nil {
+		return nil, nil, fmt.Errorf("glob loop git repositories: %w", err)
+	}
+	current := g.workTree(root)
+	var (
+		foundRepo   *git.Repository
+		foundCommit *object.Commit
+	)
+	for _, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if filepath.Clean(dir) == filepath.Clean(current) {
+			continue
+		}
+		repo, err := git.PlainOpen(dir)
+		if err != nil {
+			continue
+		}
+		commit, err := resolveCommitObject(ctx, repo, value)
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if foundCommit != nil && foundCommit.Hash != commit.Hash {
+			return nil, nil, fmt.Errorf("commit prefix %s is ambiguous across loop histories", value)
+		}
+		foundRepo, foundCommit = repo, commit
+	}
+	if foundCommit == nil {
+		return nil, nil, fmt.Errorf("commit %s: %w", value, plumbing.ErrObjectNotFound)
+	}
+	return foundRepo, foundCommit, nil
+}
+
 // Show returns one commit's message, changed-file stats, and unified diff.
 func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -249,6 +293,9 @@ func (g *gitRecorder) Show(ctx context.Context, root sourceRoot, commit string) 
 		return "", fmt.Errorf("open git %s: %w", root.Name, err)
 	}
 	objectCommit, err := resolveCommitObject(ctx, repo, commit)
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		repo, objectCommit, err = g.findHistoricalCommit(ctx, root, commit)
+	}
 	if err != nil {
 		return "", fmt.Errorf("commit %s: %w", commit, err)
 	}
