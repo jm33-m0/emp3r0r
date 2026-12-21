@@ -11,3 +11,11 @@ import "C"
 func main() {
 	agent_main()
 }
+
+// Run is the standard exported entrypoint used by DLL hosts such as
+// rundll32 and in-memory loaders.
+//
+//export Run
+func Run() {
+	agent_main()
+}

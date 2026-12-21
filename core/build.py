@@ -2187,6 +2187,23 @@ def build_single_payload(args: argparse.Namespace) -> None:
     gobuild_cmd, build_opt, ldflags = resolve_gobuild(
         go_bin, mod_opt, args.payload_debug, ldflags
     )
+
+    # Garble's -tiny build strips cgo //export symbols (including Run) from
+    # Windows c-shared DLLs, so the loader's GetProcAddress("Run") fails with
+    # Win32 error 127. Windows c-shared objects are consumed via exported C
+    # entrypoints, so keep plain Go there while preserving the other release
+    # flags. Linux .so keeps the garble path.
+    if (
+        args.payload_kind == "shared"
+        and args.payload_os == "windows"
+        and not args.payload_debug
+    ):
+        gobuild_cmd = go_bin
+        build_opt = f"build {mod_opt}".strip()
+        log_info(
+            "Windows c-shared payload: garble disabled to preserve cgo //export symbols"
+        )
+
     if not args.payload_debug:
         ldflags += " -buildid="
 
