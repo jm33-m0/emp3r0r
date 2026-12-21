@@ -31,7 +31,9 @@ const (
 	// DefaultLinuxSandboxURL is the local PenguinBox SSH-tunnel endpoint.
 	DefaultLinuxSandboxURL = "http://127.0.0.1:1338"
 
-	maxSandboxResponse = 64 << 20
+	// Linux tracee/falco results routinely carry tens of thousands of events
+	// and exceed 64 MiB on a noisy container run.
+	maxSandboxResponse = 256 << 20
 	maxUploadBytes     = 100 << 20
 	maxErrorExcerpt    = 512
 )

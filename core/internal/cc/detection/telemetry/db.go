@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	// maxTelemetryBytes bounds one imported telemetry file.
-	maxTelemetryBytes = 64 << 20
+	// maxTelemetryBytes bounds one imported telemetry file. Linux sandbox
+	// results with tracee/falco event streams can exceed 64 MiB.
+	maxTelemetryBytes = 256 << 20
 	// maxTraceFindings bounds the deterministic findings from one trace.
 	maxTraceFindings = 32
 	// maxDefenderSummaryEvents bounds the Defender threat summaries lifted from
