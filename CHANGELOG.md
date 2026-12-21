@@ -13,6 +13,19 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.16.2](https://github.com/jm33-m0/emp3r0r/compare/v5.16.1...v5.16.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* add PICO loader support and refine detect_loop memory/debugger ([3cd6fd3](https://github.com/jm33-m0/emp3r0r/commit/3cd6fd3bf37b04d3d1e48fff85dc2321de6b0e25))
+* add ReplayCommit tool and stop on clean verification ([688b923](https://github.com/jm33-m0/emp3r0r/commit/688b923b8edc5a9c560c66919fddabfafcf9d777))
+* narrow plan bans and resolve historical commits ([dbb003f](https://github.com/jm33-m0/emp3r0r/commit/dbb003f5c3a55a535f02bc302501d80f78ba6736))
+* raise provider stream idle timeout to 60s ([5b999ba](https://github.com/jm33-m0/emp3r0r/commit/5b999bad767b2e353fc60dbcdb01ba7b94f7c463))
+* repair loop memory reuse and replicate aggregation ([bf2f0c2](https://github.com/jm33-m0/emp3r0r/commit/bf2f0c2335e38e76d1f85882d20e6a6f1c94d614))
+* revert and restart editor on build failure ([92da162](https://github.com/jm33-m0/emp3r0r/commit/92da162415fb7a92b4fa75e7e96f4bb0a48329d4))
+* track owning loop for memory commits ([e535f05](https://github.com/jm33-m0/emp3r0r/commit/e535f05d488edaddd30a4d83253b6c78acd7bb6d))
+
 ## [5.16.1](https://github.com/jm33-m0/emp3r0r/compare/v5.16.0...v5.16.1) (2026-12-19)
 
 
