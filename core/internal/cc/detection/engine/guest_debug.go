@@ -166,6 +166,7 @@ func (e *evolver) adoptDebugFix(ctx context.Context, cause string, targetTraits 
 			champion.Traits = analysis.AppendUnique(champion.Traits, trait)
 		}
 	}
+	champion.Module = e.cfg.Module
 	if err := e.db.SetChampion(ctx, champion); err != nil {
 		return fmt.Errorf("record debugger crash fix: %w", err)
 	}

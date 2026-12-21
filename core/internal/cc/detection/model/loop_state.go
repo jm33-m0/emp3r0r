@@ -87,6 +87,7 @@ type CandidateEvaluation struct {
 
 type ChampionState struct {
 	LoopID          string            `json:"loop_id"`
+	Module          string            `json:"module,omitempty"`
 	CommitSHA       string            `json:"commit_sha"`
 	Candidate       int64             `json:"candidate,omitempty"`
 	Traits          []string          `json:"traits,omitempty"`

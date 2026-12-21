@@ -659,7 +659,7 @@ func (r *Engine) EnsureChampion(ctx context.Context, base model.ChampionState) (
 	if err := r.Rec.MoveRef(r.Root, gitstore.ChampionBranch, head.String()); err != nil {
 		return base, err
 	}
-	state := model.ChampionState{LoopID: r.LoopID, CommitSHA: head.String()}
+	state := model.ChampionState{LoopID: r.LoopID, Module: r.Root.Name, CommitSHA: head.String()}
 	if err := r.Store.SetChampion(ctx, state); err != nil {
 		return base, err
 	}

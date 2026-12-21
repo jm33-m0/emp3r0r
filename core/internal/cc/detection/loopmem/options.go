@@ -136,6 +136,7 @@ func (e *Store) KnownBadOptionOutcome(ctx context.Context, buildOpts, producerOp
 // traits under a different container is a different experiment.
 type MemoryChampion struct {
 	LoopID          string            `json:"loop_id"`
+	Module          string            `json:"module,omitempty"`
 	CommitSHA       string            `json:"commit_sha"`
 	Candidate       int64             `json:"candidate,omitempty"`
 	Traits          []string          `json:"traits,omitempty"`
@@ -156,10 +157,13 @@ func (e *Store) VerifiedChampions(ctx context.Context) []MemoryChampion {
 		return nil
 	}
 	rows, err := e.DB.SQL().QueryContext(ctx, `
-		SELECT loop_id, commit_sha, candidate_id, traits, build_options, producer_options, score, score_model, execution
-		FROM loop_champion
-		WHERE loop_id <> ? AND execution = ? AND detection_high = 0
-		ORDER BY updated_at DESC
+		SELECT ch.loop_id, ch.commit_sha, ch.candidate_id, ch.traits, ch.build_options,
+		       ch.producer_options, ch.score, ch.score_model, ch.execution, ch.module,
+		       COALESCE((SELECT p.module FROM loop_evaluations e JOIN payloads p ON p.sha256 = e.artifact_sha256
+		                 WHERE e.candidate_id = ch.candidate_id LIMIT 1), '')
+		FROM loop_champion ch
+		WHERE ch.loop_id <> ? AND ch.execution = ? AND ch.detection_high = 0
+		ORDER BY ch.updated_at DESC
 		LIMIT 20`, e.RoundLoopID(), model.ExecutionVerified)
 	if err != nil {
 		return nil
@@ -169,13 +173,21 @@ func (e *Store) VerifiedChampions(ctx context.Context) []MemoryChampion {
 	var out []MemoryChampion
 	for rows.Next() {
 		var item MemoryChampion
-		var rawTraits, rawBuild, rawProducer string
+		var rawTraits, rawBuild, rawProducer, storedModule, derivedModule string
 		if err := rows.Scan(&item.LoopID, &item.CommitSHA, &item.Candidate, &rawTraits, &rawBuild,
-			&rawProducer, &item.Score, &item.ScoreModel, &item.Execution); err != nil {
+			&rawProducer, &item.Score, &item.ScoreModel, &item.Execution, &storedModule, &derivedModule); err != nil {
 			return out
 		}
 		item.LoopID = sanitizeMemoryLoopID(item.LoopID)
 		item.CommitSHA = sanitizeMemoryText(item.CommitSHA, 80)
+		item.Module = strings.ToLower(strings.TrimSpace(storedModule))
+		if item.Module == "" {
+			item.Module = strings.ToLower(strings.TrimSpace(derivedModule))
+		}
+		currentModule := strings.ToLower(strings.TrimSpace(e.Cfg.Module))
+		if currentModule != "" && !strings.EqualFold(item.Module, currentModule) {
+			continue
+		}
 		if item.LoopID == "" || memoryShortCommit(item.CommitSHA) == "" {
 			continue
 		}
@@ -294,8 +306,8 @@ func (e *Store) MemoryGuardBrief(ctx context.Context) string {
 			if buildOpts == "" {
 				buildOpts = "none"
 			}
-			line := fmt.Sprintf("- %s commit %s: traits %s; build_options %s",
-				winner.LoopID, memoryShortCommit(winner.CommitSHA), traitList, buildOpts)
+			line := fmt.Sprintf("- %s (%s) commit %s: traits %s; build_options %s",
+				winner.LoopID, winner.Module, memoryShortCommit(winner.CommitSHA), traitList, buildOpts)
 			if producerOpts := evolvecore.FormatBuildOptions(winner.ProducerOptions); len(winner.ProducerOptions) > 0 && producerOpts != "" {
 				line += "; producer_options " + producerOpts
 			}

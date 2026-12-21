@@ -708,6 +708,7 @@ func (r *Engine) applyPromotionDecision(ctx context.Context, base model.Champion
 	}
 	state := model.ChampionState{
 		LoopID:          r.LoopID,
+		Module:          r.Root.Name,
 		CommitSHA:       commit,
 		Candidate:       chosen.Candidate.ID,
 		Traits:          carried,

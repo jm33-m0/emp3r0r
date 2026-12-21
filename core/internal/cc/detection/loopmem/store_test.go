@@ -193,14 +193,14 @@ func TestVerifiedChampionsCarryRecordedBuildOptions(t *testing.T) {
 	const currentLoop, priorLoop, priorAltLoop, priorHighLoop = "loop-current", "loop-prior-clean", "loop-prior-alt", "loop-prior-high"
 	const sharedCommit = "7817e2dd1868ba5b5e16c0bf6eea70379b392601"
 	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: currentLoop, CommitSHA: "current-base", Measured: true, Score: 0.7,
+		LoopID: currentLoop, Module: "loader_windows", CommitSHA: "current-base", Measured: true, Score: 0.7,
 		ScoreModel: "endpointpe-v4-model@4.0.74000", Execution: "blocked",
 		BuildOptions: map[string]string{"format": "dll", "inject": "apc", "smw": "on"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: priorLoop, CommitSHA: sharedCommit,
+		LoopID: priorLoop, Module: "loader_windows", CommitSHA: sharedCommit,
 		Candidate: 10, Traits: []string{"raw-binary-overlay", "version-info-identity"},
 		ScoreModel: "endpointpe-v4-model@4.0.74000", Execution: "verified", High: false,
 		BuildOptions:    map[string]string{"format": "exe", "inject": "self", "smw": "on", "debug": "false"},
@@ -211,7 +211,7 @@ func TestVerifiedChampionsCarryRecordedBuildOptions(t *testing.T) {
 	// Same commit under a different container and older score model must not be
 	// deduplicated away, and should be marked stale against the current model.
 	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: priorAltLoop, CommitSHA: sharedCommit,
+		LoopID: priorAltLoop, Module: "loader_windows", CommitSHA: sharedCommit,
 		Candidate: 11, Traits: []string{"raw-binary-overlay"},
 		ScoreModel: "endpointpe-v4-model@3.9.0", Execution: "verified", High: false,
 		BuildOptions: map[string]string{"format": "dll", "inject": "self"},
@@ -220,7 +220,14 @@ func TestVerifiedChampionsCarryRecordedBuildOptions(t *testing.T) {
 	}
 	// High-detection prior champions must be excluded.
 	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: priorHighLoop, CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		LoopID: "loop-other-module", Module: "agent_dll_test", CommitSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Candidate: 30, Execution: "verified", High: false,
+		BuildOptions: map[string]string{"format": "exe"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetChampion(ctx, model.ChampionState{
+		LoopID: priorHighLoop, Module: "loader_windows", CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		Candidate: 12, Execution: "verified", High: true,
 		BuildOptions: map[string]string{"format": "exe", "inject": "self"},
 	}); err != nil {
@@ -256,6 +263,11 @@ func TestVerifiedChampionsCarryRecordedBuildOptions(t *testing.T) {
 	}
 	if !foundPrimary || !foundAlt {
 		t.Fatalf("missing expected winners: primary=%v alt=%v (%+v)", foundPrimary, foundAlt, winners)
+	}
+	for _, winner := range winners {
+		if winner.Module != "loader_windows" {
+			t.Fatalf("winner from another module leaked into loader_windows memory: %+v", winner)
+		}
 	}
 	brief := s.MemoryGuardBrief(ctx)
 	for _, want := range []string{

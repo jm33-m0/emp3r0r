@@ -216,6 +216,7 @@ func (e *evolver) backfillChampionRequires(ctx context.Context, champion model.C
 	if slices.Equal(requires, champion.Requires) {
 		return champion, nil
 	}
+	champion.Module = e.cfg.Module
 	champion.Requires = requires
 	if err := e.db.SetChampion(ctx, champion); err != nil {
 		return champion, fmt.Errorf("persist champion requirements: %w", err)

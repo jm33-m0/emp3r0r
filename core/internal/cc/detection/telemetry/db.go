@@ -649,6 +649,7 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},
+		{"loop_champion", "module", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "requires", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "score_model", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_champion", "build_options", "TEXT NOT NULL DEFAULT ''"},

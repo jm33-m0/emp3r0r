@@ -270,10 +270,10 @@ func (t *TelemetryDB) Champion(ctx context.Context, loopID string) (ChampionStat
 	var high, measured int
 	err := t.db.QueryRowContext(ctx, `
 		SELECT loop_id, commit_sha, candidate_id, traits, carry, requires, score, score_model, detection_high, findings, execution, measured,
-		       build_options, producer_options
+		       build_options, producer_options, module
 		FROM loop_champion WHERE loop_id = ?`, loopID).
 		Scan(&state.LoopID, &state.CommitSHA, &state.Candidate, &traits, &carry, &requires, &state.Score, &state.ScoreModel, &high,
-			&findings, &state.Execution, &measured, &buildOpts, &producerOpts)
+			&findings, &state.Execution, &measured, &buildOpts, &producerOpts, &state.Module)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, false, nil
 	}
@@ -301,9 +301,10 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 		return fmt.Errorf("champion needs a loop id and a commit")
 	}
 	_, err := t.db.ExecContext(ctx, `
-		INSERT INTO loop_champion (loop_id, commit_sha, candidate_id, traits, carry, requires, score, score_model, detection_high, findings, execution, measured, build_options, producer_options, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO loop_champion (loop_id, module, commit_sha, candidate_id, traits, carry, requires, score, score_model, detection_high, findings, execution, measured, build_options, producer_options, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(loop_id) DO UPDATE SET
+			module = excluded.module,
 			commit_sha = excluded.commit_sha,
 			candidate_id = excluded.candidate_id,
 			traits = excluded.traits,
@@ -318,7 +319,7 @@ func (t *TelemetryDB) SetChampion(ctx context.Context, state ChampionState) erro
 			build_options = excluded.build_options,
 			producer_options = excluded.producer_options,
 			updated_at = excluded.updated_at`,
-		state.LoopID, state.CommitSHA, state.Candidate, encodeStored(state.Traits),
+		state.LoopID, strings.ToLower(strings.TrimSpace(state.Module)), state.CommitSHA, state.Candidate, encodeStored(state.Traits),
 		encodeStored(state.Carry), encodeStored(state.Requires), state.Score, state.ScoreModel, model.BoolInt(state.High), encodeStored(state.Findings),
 		state.Execution, model.BoolInt(state.Measured), encodeStored(model.CanonicalStringMap(state.BuildOptions)),
 		encodeStored(model.CanonicalStringMap(state.ProducerOptions)), time.Now().UnixMilli())
