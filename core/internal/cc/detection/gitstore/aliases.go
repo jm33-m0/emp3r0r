@@ -28,11 +28,18 @@ func TraitCommitMessage(slug, name string) string {
 }
 
 type sourceRoot = model.SourceRoot
-
 type (
 	ComposedTrait = composedTrait
 	TraitConflict = traitConflict
 )
+
+// CommitFile is one source file from a recorded commit tree, read for replay
+// into the live source root.
+type CommitFile struct {
+	File    string
+	Content string
+	Deleted bool
+}
 
 // Recorder is the public handle for the shadow source repository.
 type Recorder struct {
@@ -75,6 +82,10 @@ func (r *Recorder) Show(ctx context.Context, root model.SourceRoot, commit strin
 
 func (r *Recorder) ShowInLoop(ctx context.Context, root model.SourceRoot, loopID, commit string) (string, error) {
 	return r.inner.ShowInLoop(ctx, root, loopID, commit)
+}
+
+func (r *Recorder) CommitFilesInLoop(ctx context.Context, root model.SourceRoot, loopID, commit string) (string, []CommitFile, error) {
+	return r.inner.commitFilesInLoop(ctx, root, loopID, commit)
 }
 
 func (r *Recorder) CommitTrait(ctx context.Context, root model.SourceRoot, branch, dir, base, message string, declaredFiles []string) (string, error) {

@@ -101,6 +101,9 @@ func (c *coordinator) DispatchPlan(ctx context.Context, plan plannerPlan) (map[s
 	if plan.syntheticFinal {
 		return plan.Final, nil
 	}
+	if plan.Action == "test" && e.roundObjectiveMet(ctx) {
+		return c.ObjectiveMetFinal(ctx), nil
+	}
 	if err := c.ValidatePlannerPlan(ctx, plan); err != nil {
 		c.RejectedPlans++
 		c.PlannerNote = err.Error() + ". Return one corrected planner JSON plan now."
@@ -118,6 +121,22 @@ func (c *coordinator) DispatchPlan(ctx context.Context, plan plannerPlan) (map[s
 	default:
 		return nil, nil
 	}
+}
+
+func (c *coordinator) ObjectiveMetFinal(ctx context.Context) map[string]any {
+	e := c.e
+	summary := "the retained champion executed and its agent checked in, no detection high is recorded, and no reducible finding remains"
+	if state := e.loadRoundState(ctx); state.HasChampion && strings.TrimSpace(state.Champion.CommitSHA) != "" {
+		summary = fmt.Sprintf("champion %s %s", pathutil.ShortSHA(state.Champion.CommitSHA), summary)
+	}
+	final := map[string]any{
+		"summary":  summary,
+		"edits":    []any{},
+		"residual": []string{},
+	}
+	e.lastAnswer = final
+	e.logClass(logging.ClassWarning, "planner requested another test after the retained champion reached a clean verified result; stopping")
+	return final
 }
 
 func (c *coordinator) StopPlanFinal(ctx context.Context, plan plannerPlan) (map[string]any, error) {
@@ -142,6 +161,9 @@ func (c *coordinator) StopPlanFinal(ctx context.Context, plan plannerPlan) (map[
 		c.StopResumes++
 		e.logClass(logging.ClassWarning, "planner stopped with work remaining; resuming")
 		c.PlannerNote = "an unmeasured round, an undecided round, or a reducible finding remains against the champion; continue with RoundEvaluate and RoundDecision."
+		if e.usedRounds() == 0 {
+			c.PlannerNote = "stop is invalid before the first measured round: this is a fresh loop with an untouched baseline. Plan action=test and let the editor apply a supported technique or replay a verified winning commit and call RoundEvaluate."
+		}
 		c.EditorFailures = 0
 		if !e.backoff(ctx, c.EditorFailures, "the plan stopped while work remains") {
 			return nil, ctx.Err()

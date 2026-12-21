@@ -2700,6 +2700,9 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	if e.roundNeedsMoreWork(ctx) {
 		t.Fatal("a verified champion with no detection and no finding still demands work")
 	}
+	if !e.roundObjectiveMet(ctx) {
+		t.Fatal("a clean verified champion did not report the objective met")
+	}
 	// The analyzer's sandbox-cleanup correlation is baseline, not payload
 	// behavior: it must not keep the loop alive.
 	champion.Findings = []string{"medium elastic/process-termination-followed-by-deletion Process Termination followed by Deletion"}
@@ -2712,6 +2715,9 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	if e.roundNeedsMoreWork(ctx) {
 		t.Fatal("a harness cleanup alert still demands work")
 	}
+	if !e.roundObjectiveMet(ctx) {
+		t.Fatal("a cleanup-only alert blocked the clean objective state")
+	}
 	champion.Findings = []string{"medium pe/imports missing"}
 	if err := db.SetChampion(ctx, champion); err != nil {
 		t.Fatal(err)
@@ -2721,6 +2727,9 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	}
 	if !e.roundNeedsMoreWork(ctx) {
 		t.Fatal("a real medium finding does not demand work")
+	}
+	if e.roundObjectiveMet(ctx) {
+		t.Fatal("a reducible finding reported the objective met")
 	}
 	champion.Execution = executionBlocked
 	champion.High = true
@@ -2754,6 +2763,41 @@ func TestRoundObjectiveUsesChampion(t *testing.T) {
 	}
 	if e.roundNeedsMoreWork(ctx) {
 		t.Fatal("a clean champion still demands work")
+	}
+}
+
+func TestCoordinatorStopsTestPlanAfterCleanVerifiedChampion(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const loopID = "loop-objective-met"
+	if err := db.SetChampion(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: "commit-clean", Execution: executionVerified,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg:  EvolveConfig{LoopID: loopID, Iterations: 10},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	c := &coordinator{e: e}
+	final, err := c.DispatchPlan(ctx, plannerPlan{
+		Action: "test", Mechanism: "pe-image", Technique: "debug-directory",
+		EditorBrief: "add a debug directory after the clean champion",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final == nil {
+		t.Fatal("a test plan after a clean verified champion was not stopped")
+	}
+	summary, _ := final["summary"].(string)
+	if !strings.Contains(summary, "clean verified result") && !strings.Contains(summary, "no detection high") {
+		t.Fatalf("objective-met final summary = %q", summary)
 	}
 }
 

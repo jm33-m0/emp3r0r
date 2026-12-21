@@ -22,6 +22,7 @@ const (
 	ToolKnowledgeStats  = "KnowledgeStats"
 	ToolLoopMemory      = "LoopMemory"
 	ToolPayloads        = "Payloads"
+	ToolReplayCommit    = "ReplayCommit"
 	ToolPipeline        = "Pipeline"
 	ToolRevertPayload   = "RevertToPayload"
 	ToolRoundDecision   = "RoundDecision"

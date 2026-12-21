@@ -239,6 +239,110 @@ func resolveCommitObject(ctx context.Context, repo *git.Repository, value string
 	return repo.CommitObject(match)
 }
 
+const maxReplaySourceBytes = 2 << 20
+
+// commitFilesInLoop loads the source changes from a loop's baseline commit to
+// the requested commit so the editor can replay a verified winning stack
+// without retyping every file or overwriting unrelated baseline files. It
+// returns the resolved full commit hash and sorted changes.
+func (g *gitRecorder) commitFilesInLoop(ctx context.Context, root sourceRoot, loopID, commit string) (string, []CommitFile, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	var repo *git.Repository
+	var err error
+	loopID = strings.TrimSpace(loopID)
+	if loopID == "" {
+		repo, err = git.PlainOpen(g.workTree(root))
+		if err != nil {
+			return "", nil, fmt.Errorf("open git %s: %w", root.Name, err)
+		}
+	} else {
+		dir := filepath.Join(filepath.Dir(g.baseDir), sanitizeName(loopID), root.Name)
+		repo, err = git.PlainOpen(dir)
+		if err != nil {
+			return "", nil, fmt.Errorf("commit %s belongs to loop %s, whose %s git tree is unavailable", commit, loopID, root.Name)
+		}
+	}
+	objectCommit, err := resolveCommitObject(ctx, repo, commit)
+	if err != nil {
+		if loopID == "" && errors.Is(err, plumbing.ErrObjectNotFound) {
+			repo, objectCommit, err = g.findHistoricalCommit(ctx, root, commit)
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("commit %s: %w", commit, err)
+		}
+	}
+	targetFiles, err := g.commitFiles(repo, objectCommit.Hash)
+	if err != nil {
+		return "", nil, err
+	}
+	rootCommit := objectCommit
+	for rootCommit.NumParents() > 0 {
+		parent, navErr := rootCommit.Parent(0)
+		if navErr != nil {
+			return "", nil, fmt.Errorf("parent of %s: %w", rootCommit.Hash, navErr)
+		}
+		rootCommit = parent
+	}
+	baseFiles, err := g.commitFiles(repo, rootCommit.Hash)
+	if err != nil {
+		return "", nil, err
+	}
+	names := make([]string, 0, len(targetFiles)+len(baseFiles))
+	seen := make(map[string]struct{}, len(targetFiles))
+	for name := range targetFiles {
+		names = append(names, name)
+		seen[name] = struct{}{}
+	}
+	for name := range baseFiles {
+		if _, ok := seen[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	out := make([]CommitFile, 0, len(names))
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		rel := sourceRelPath(name)
+		if rel == "" || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) || !pathutil.SourceTreeFile(rel) {
+			continue
+		}
+		file, inTarget := targetFiles[name]
+		base, inBase := baseFiles[name]
+		if inTarget && inBase && base.Hash == file.Hash && base.Mode == file.Mode {
+			continue
+		}
+		if !inTarget {
+			out = append(out, CommitFile{File: rel, Deleted: true})
+			continue
+		}
+		blob, err := repo.BlobObject(file.Hash)
+		if err != nil {
+			return "", nil, fmt.Errorf("blob %s: %w", name, err)
+		}
+		if blob.Size > maxReplaySourceBytes {
+			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, maxReplaySourceBytes)
+		}
+		reader, err := blob.Reader()
+		if err != nil {
+			return "", nil, fmt.Errorf("read %s: %w", name, err)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(reader, maxReplaySourceBytes+1))
+		_ = reader.Close()
+		if readErr != nil {
+			return "", nil, fmt.Errorf("read %s: %w", name, readErr)
+		}
+		if len(data) > maxReplaySourceBytes {
+			return "", nil, fmt.Errorf("%s exceeds the %d byte replay bound", rel, maxReplaySourceBytes)
+		}
+		out = append(out, CommitFile{File: rel, Content: string(data)})
+	}
+	return objectCommit.Hash.String(), out, nil
+}
+
 // findHistoricalCommit resolves a commit stored in another loop's shadow
 // repository. Loop memory keeps commit pointers across loops, while each
 // fresh loop has its own repository; historical commits remain in timestamps

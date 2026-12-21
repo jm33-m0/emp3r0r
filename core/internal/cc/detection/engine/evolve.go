@@ -1166,6 +1166,20 @@ func (e *evolver) loadRoundState(ctx context.Context) roundState {
 	return state
 }
 
+// roundObjectiveMet reports whether the retained champion is a clean verified
+// success: it ran and checked in, no detection high remains, no round decision
+// is owed, and no reducible finding remains.
+func (e *evolver) roundObjectiveMet(ctx context.Context) bool {
+	if e.db == nil {
+		return false
+	}
+	state := e.loadRoundState(ctx)
+	if !state.HasChampion || state.Undecided > 0 {
+		return false
+	}
+	return state.Champion.Execution == executionVerified && !state.Champion.High && len(state.Reducible) == 0
+}
+
 // roundNeedsMoreWork reports whether the retained champion still has work:
 // no measured champion, an undecided round, a detection high, or a row the
 // loop can still act on.
@@ -1212,7 +1226,7 @@ func reducibleFindingLines(findings []string) []string {
 // Actions name their actor: the editor calls RoundEvaluate, the planner
 // applies RoundDecision.
 func (e *evolver) roundObjective() string {
-	const firstRound = "Plan the first round: name one to four techniques as payload-module source patches, or one build-option-only change. A round composes every single trait and every pair it declares, so a second technique is how a stack is measured, and a known-good trait from an earlier loop is not in this loop's champion until a round promotes it. The editor applies the traits (or sets BuildOptions for an option-only round) and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait or option candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
+	const firstRound = "Plan the first round: name one to four techniques as payload-module source patches, or one build-option-only change. This is a fresh loop: its champion is unset, the live source is the untouched baseline, and prior-loop payloads and commits are historical evidence only; do not assume the live source already contains them. When loop memory names a verified winning commit that matches an observed finding, the editor can call ReplayCommit with that loop_id and commit to overlay its source tree instead of retyping the files. A round composes every single trait and every pair it declares, so a second technique is how a stack is measured, and a known-good trait from an earlier loop is not in this loop's champion until a round promotes it. The editor applies the traits (or sets BuildOptions for an option-only round) and calls RoundEvaluate; the round measures the retained source as its baseline candidate and the trait or option candidates under one build identity. No round is measured yet, so no decision is owed: do not call RoundDecision until RoundEvaluate returns a table."
 	if e.db == nil {
 		return firstRound
 	}

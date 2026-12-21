@@ -17,6 +17,7 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
 )
 
@@ -62,6 +63,9 @@ func (e *evolver) runSourceWrite(ctx context.Context, raw json.RawMessage) (tool
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return tool.Errorf("invalid arguments"), nil
 	}
+	if strings.TrimSpace(args.File) == "" {
+		return tool.Errorf("file is required"), nil
+	}
 	if e.usedRounds() >= e.cfg.Iterations {
 		return tool.Errorf("iteration limit reached; the write could not be built or tested"), nil
 	}
@@ -96,6 +100,149 @@ func (e *evolver) writableSourceRoot(module string) (model.SourceRoot, error) {
 func sourceEditResult(result editResult) tool.Result {
 	data, _ := json.Marshal(result)
 	return tool.Text(string(data))
+}
+
+// replayCommitTool overlays the source tree of a recorded commit onto the live
+// module. The editor uses it when loop memory points at a verified winning
+// stack, so replicating that stack costs one tool call instead of retyping
+// every file. Traits must still be declared with RoundEvaluate.
+func (e *evolver) replayCommitTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name: evolvecore.ToolReplayCommit,
+		Description: "Replace the live payload module source with the source tree of a commit recorded in a loop's git history. " +
+			"Use LoopMemory commit_sha/commit_loop (or commits/commit_loops) to pick a verified winning commit, and pass loop_id so the commit resolves in the owning loop tree. " +
+			"Every changed file is recorded as a source edit. This does not create traits: after replay, call RoundEvaluate and declare the trait or traits whose files you are measuring.",
+		Prompt: "Replay a recorded winning commit instead of retyping its source.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"module":  map[string]any{"type": "string", "description": "Writable source root; default: the payload module."},
+				"loop_id": map[string]any{"type": "string", "description": "Loop that owns the commit; use LoopMemory commit_loop/commit_loops values."},
+				"commit":  map[string]any{"type": "string", "description": "Full 40-character or unique 7+ hex commit prefix from loop memory."},
+				"reason":  map[string]any{"type": "string", "description": "Why this recorded stack is the next hypothesis."},
+			},
+			"required": []string{"commit"},
+		},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			return e.runReplayCommit(ctx, raw)
+		},
+	})
+}
+
+type replayFileSnapshot struct {
+	path    string
+	data    []byte
+	perm    os.FileMode
+	existed bool
+}
+
+func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	var args struct {
+		Module string `json:"module"`
+		LoopID string `json:"loop_id"`
+		Commit string `json:"commit"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	if e.usedRounds() >= e.cfg.Iterations {
+		return tool.Errorf("iteration limit reached; the commit could not be replayed"), nil
+	}
+	if e.git == nil {
+		return tool.Errorf("git versioning is disabled for this loop"), nil
+	}
+	if pathutil.NormalizeCommitSHA(args.Commit) == "" {
+		return tool.Errorf("commit must be a 7 to 40 character hex object prefix"), nil
+	}
+	root, err := e.writableSourceRoot(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	resolved, files, err := e.git.CommitFilesInLoop(ctx, root, args.LoopID, args.Commit)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if len(files) == 0 {
+		return tool.Errorf(fmt.Sprintf("commit %s has no source files to replay", resolved)), nil
+	}
+	reason := strings.TrimSpace(args.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("replay commit %s from loop %s", pathutil.ShortCommitSHA(resolved), strings.TrimSpace(args.LoopID))
+	}
+	var (
+		changed  []string
+		skipped  int
+		snapshot []replayFileSnapshot
+	)
+	rollback := func() {
+		for i := len(snapshot) - 1; i >= 0; i-- {
+			item := snapshot[i]
+			if item.existed {
+				if restoreErr := sourcetree.WriteFileAtomic(item.path, item.data, item.perm); restoreErr != nil {
+					e.logClass(logging.ClassWarning, "replay rollback %s: %v", item.path, restoreErr)
+				}
+				continue
+			}
+			if removeErr := os.Remove(item.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				e.logClass(logging.ClassWarning, "replay rollback %s: %v", item.path, removeErr)
+			}
+		}
+	}
+	for _, item := range files {
+		if err := ctx.Err(); err != nil {
+			rollback()
+			return tool.Errorf(fmt.Sprintf("%v", err)), nil
+		}
+		file := sourcetree.SourceRelativeFile(root, item.File)
+		snap := replayFileSnapshot{path: filepath.Join(root.Dir, filepath.FromSlash(file))}
+		if existingPath, err := sourcetree.AnalystPath(root.Dir, file); err == nil {
+			data, perm, readErr := readBoundedRegularSource(existingPath, file)
+			if readErr != nil {
+				rollback()
+				return tool.Errorf(fmt.Sprintf("%v", readErr)), nil
+			}
+			snap.path, snap.data, snap.perm, snap.existed = existingPath, data, perm, true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			rollback()
+			return tool.Errorf(fmt.Sprintf("%v", err)), nil
+		}
+		if item.Deleted {
+			if !snap.existed {
+				skipped++
+				continue
+			}
+			if _, err := e.applySourceDelete(ctx, root, file, reason); err != nil {
+				rollback()
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			snapshot = append(snapshot, snap)
+			changed = append(changed, file)
+			continue
+		}
+		if snap.existed && string(snap.data) == item.Content {
+			skipped++
+			continue
+		}
+		if _, err := e.applySourceWrite(ctx, root, file, item.Content, reason); err != nil {
+			rollback()
+			return tool.Errorf(fmt.Sprintf("%v", err)), nil
+		}
+		snapshot = append(snapshot, snap)
+		changed = append(changed, file)
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"module":  root.Name,
+		"loop_id": strings.TrimSpace(args.LoopID),
+		"commit":  resolved,
+		"files":   changed,
+		"skipped": skipped,
+		"message": "commit tree applied to live source; call " + evolvecore.ToolRoundEvaluate + " and declare the trait or traits for the changed files",
+	})
+	return tool.Text(string(payload)), nil
 }
 
 func (e *evolver) applySourceWrite(ctx context.Context, root model.SourceRoot, file, content, reason string) (editResult, error) {
