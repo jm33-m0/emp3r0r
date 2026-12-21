@@ -363,11 +363,14 @@ func ModuleReadTool(trees *SourceRoots, onRead func(module, rel string)) tool.Co
 				start = 1
 			}
 			end := args.EndLine
+			if end > 0 && end < start {
+				return tool.Errorf("end_line is before start_line"), nil
+			}
+			if start > len(lines) {
+				return tool.Errorf("start_line %d is beyond end of file (%d lines)", start, len(lines)), nil
+			}
 			if end <= 0 || end > len(lines) {
 				end = len(lines)
-			}
-			if end < start {
-				return tool.Errorf("end_line is before start_line"), nil
 			}
 			if end-start+1 > MaxAnalystReadLines {
 				end = start + MaxAnalystReadLines - 1

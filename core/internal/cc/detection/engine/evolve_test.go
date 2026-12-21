@@ -1696,6 +1696,51 @@ func TestSourceReadListsDirectory(t *testing.T) {
 	}
 }
 
+func TestSourceReadLineRangePastEOF(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.c"), []byte("one\ntwo\nthree"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := newSourceRoots("module", sourceRoot{Name: "module", Dir: dir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "range past EOF",
+			args: map[string]any{"path": "a.c", "start_line": 10, "end_line": 20},
+			want: "beyond end of file (3 lines)",
+		},
+		{
+			name: "open-ended start past EOF",
+			args: map[string]any{"path": "a.c", "start_line": 4},
+			want: "beyond end of file (3 lines)",
+		},
+		{
+			name: "end before start",
+			args: map[string]any{"path": "a.c", "start_line": 3, "end_line": 1},
+			want: "end_line is before start_line",
+		},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := moduleReadTool(roots, nil).Call(context.Background(), raw, nil)
+		if err != nil || !result.IsError {
+			t.Fatalf("%s: read = %v %+v", tc.name, err, result)
+		}
+		if out := result.Flatten(); !strings.Contains(out, tc.want) {
+			t.Fatalf("%s: read error = %q, want %q", tc.name, out, tc.want)
+		}
+	}
+}
+
 func TestSourceSearchScopesDirectory(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "include"), 0o700); err != nil {
