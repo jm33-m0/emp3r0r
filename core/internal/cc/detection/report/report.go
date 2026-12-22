@@ -50,6 +50,7 @@ func RenderLoopSummary(answer map[string]any, cycles []model.Cycle, edits []mode
 		renderLoopSummaryArtifactChanges(&b, answer, cycles, finalIndex)
 	}
 	fmt.Fprintf(&b, "**Outcome (model-reported):** %s\n\n", ClipProse(summary, 700))
+	RenderRuntimeValidation(&b, answer)
 	if len(cycles) > 0 {
 		renderNarrativeCaveats(&b, answer, cycles, finalIndex)
 		first, last := cycles[0], cycles[finalIndex]
@@ -95,6 +96,7 @@ func RenderLoopReport(answer map[string]any, cycles []model.Cycle, edits []model
 		summary = "The agent did not return a final summary."
 	}
 	fmt.Fprintf(&b, "## Outcome (model-reported)\n\n%s\n\n", summary)
+	RenderRuntimeValidation(&b, answer)
 	renderNarrativeCaveats(&b, answer, cycles, finalIndex)
 
 	before, after, verdictLabel := writeLoopReportVerdictTable(&b, cycles, finalIndex)

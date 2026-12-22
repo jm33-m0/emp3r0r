@@ -283,6 +283,15 @@ type evolver struct {
 	retainedBaseline *model.Cycle
 	// executionCheckTimeout overrides PayloadVerifyTimeout in tests.
 	executionCheckTimeout time.Duration
+	// runtimeResults holds immutable *model.RuntimeVerification snapshots keyed
+	// by the payload's agent UUID. The watcher publishes them while the beacon
+	// is still alive; final verification reads the same gate result.
+	runtimeResults sync.Map
+	// runtimeReconnectWait and runtimeVerifyBudget override the runtime
+	// validation timing in tests. A negative reconnect wait disables the idle
+	// wait, and a zero budget uses defaultRuntimeVerifyBudget.
+	runtimeReconnectWait time.Duration
+	runtimeVerifyBudget  time.Duration
 
 	baseLoopID        string
 	attempt           int
@@ -977,31 +986,50 @@ func finalPayloadVerified(output string, err error, payloadSeen bool) bool {
 	return payloadSeen
 }
 
+// agentWatch is the handle for one payload's C2 watcher. The watcher latches
+// the first successful check-in, runs the runtime validation probes while the
+// beacon is alive, and publishes the gate result keyed by agent UUID.
+type agentWatch struct {
+	seen *atomic.Bool
+	stop func()
+	done <-chan struct{}
+}
+
 // watchAgentOnline polls the C2 while one payload runs and latches the first
-// successful check-in. The returned flag stays set after the beacon dies.
-func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *atomic.Bool {
+// successful check-in. The returned flag stays set after the beacon dies. Once
+// the agent is online the watcher runs the runtime validation suite before it
+// exits; stop ends polling but does not cancel an active probe.
+func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *agentWatch {
 	seen := &atomic.Bool{}
 	uuid = strings.TrimSpace(uuid)
 	if e.cfg.Verify == nil || uuid == "" {
-		return seen
+		return &agentWatch{seen: seen}
 	}
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(stopCh) }) }
 	go func() {
+		defer close(done)
 		for {
 			status, err := e.cfg.Verify.AgentStatus(ctx, uuid)
 			if err == nil && status != nil && status.Online {
 				seen.Store(true)
 				e.agentSeenOnline.Store(true)
 				e.payloadSeenOnline.Store(true)
+				e.runRuntimeVerification(ctx, status)
 				return
 			}
 			select {
+			case <-stopCh:
+				return
 			case <-ctx.Done():
 				return
 			case <-time.After(time.Second):
 			}
 		}
 	}()
-	return seen
+	return &agentWatch{seen: seen, stop: stop, done: done}
 }
 
 // checkExecution verifies that a dynamic payload reached the agent runtime. It

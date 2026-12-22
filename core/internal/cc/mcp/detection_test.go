@@ -325,8 +325,9 @@ func TestMCPVerifyRejectsAgentOutsideLoop(t *testing.T) {
 	if _, err := verify.AgentStatus(context.Background(), uuid); err == nil {
 		t.Fatal("AgentStatus accepted an agent outside the loop")
 	}
-	if _, err := verify.RunVerifyModule(context.Background(), uuid, "whoami"); err == nil {
-		t.Fatal("RunVerifyModule accepted an agent outside the loop")
+	command := detection.VerifyCommand{Kind: detection.VerifyKindModule, Name: "whoami"}
+	if _, err := verify.RunVerifyCommand(context.Background(), uuid, command); err == nil {
+		t.Fatal("RunVerifyCommand accepted an agent outside the loop")
 	}
 	if err := verify.ForgetAgent(context.Background(), uuid); err == nil {
 		t.Fatal("ForgetAgent accepted an agent outside the loop")

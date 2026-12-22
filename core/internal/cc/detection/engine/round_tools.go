@@ -1083,6 +1083,7 @@ func (e *evolver) roundsReportBody(ctx context.Context, answer map[string]any, e
 	}
 	var b strings.Builder
 	writeRoundReportOutcome(&b, answer, roundReportLoopID(answer, e.roundLoopID()))
+	report.RenderRuntimeValidation(&b, answer)
 
 	champion, hasChampion, err := e.db.Champion(ctx, e.roundLoopID())
 	writeRoundReportChampion(&b, champion, err == nil && hasChampion && champion.CommitSHA != "")
@@ -1178,6 +1179,7 @@ func (e *evolver) roundsSummaryBody(ctx context.Context, answer map[string]any) 
 	if label == "none recorded" || strings.Contains(label, "incomplete") {
 		fmt.Fprintf(&b, "\n> Finding counts are not a clean result: scanner coverage is %s.\n", label)
 	}
+	report.RenderRuntimeValidation(&b, answer)
 	if coverage != nil && e.platform() == platformWindows && !coverageHasMemoryScanner(coverage) {
 		fmt.Fprintf(&b, "\n> No memory scanner (%s) covered the final payload; a zero injected-memory finding count is not evidence of a clean process.\n",
 			strings.Join(memoryScannerLabels(), ", "))

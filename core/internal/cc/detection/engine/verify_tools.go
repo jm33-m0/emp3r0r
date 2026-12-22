@@ -20,6 +20,10 @@ const (
 	DefaultVerifyModule = "whoami"
 	// PayloadVerifyTimeout bounds one agent online/module verification check.
 	PayloadVerifyTimeout = 15 * time.Second
+	// RuntimeProbeTimeout bounds one runtime validation command or module probe.
+	// The first BOF module build on a fresh C2 can take most of a minute before
+	// the agent receives and executes the command.
+	RuntimeProbeTimeout = 90 * time.Second
 )
 
 var verifyModules = map[string]struct{}{DefaultVerifyModule: {}}
@@ -31,9 +35,10 @@ func IsAllowedVerifyModule(module string) bool {
 }
 
 type (
-	VerifyAgentStatus  = evolvecore.VerifyAgentStatus
-	VerifyModuleResult = evolvecore.VerifyModuleResult
-	VerifyOps          = evolvecore.VerifyOps
+	VerifyAgentStatus = evolvecore.VerifyAgentStatus
+	VerifyCommand     = evolvecore.VerifyCommand
+	VerifyResult      = evolvecore.VerifyResult
+	VerifyOps         = evolvecore.VerifyOps
 )
 
 // agentStatusTool reports whether the payload under test is online. It never
@@ -119,13 +124,13 @@ func (e *evolver) runModuleTool() tool.CoreTool {
 				e.audit("run_module_denied", "", "no expected agent UUID")
 				return tool.Errorf("no expected agent UUID; call BuildBeacon and BuildShellcode first"), nil
 			}
-			res, err := e.cfg.Verify.RunVerifyModule(ctx, e.expectedAgentUUID, module)
+			res, err := e.cfg.Verify.RunVerifyCommand(ctx, e.expectedAgentUUID, VerifyCommand{Kind: evolvecore.VerifyKindModule, Name: module})
 			if err != nil {
 				e.audit("run_module_denied", e.expectedAgentUUID, fmt.Sprintf("module=%s error=%v", module, err))
 				return tool.Errorf(fmt.Sprintf("run %s: %v", module, err)), nil
 			}
 			if res == nil {
-				res = &VerifyModuleResult{Module: module}
+				res = &VerifyResult{Kind: evolvecore.VerifyKindModule, Name: module}
 			}
 			e.audit("run_module", e.expectedAgentUUID, fmt.Sprintf("module=%s job=%s message=%s", module, res.JobID, res.Message))
 			data, _ := json.Marshal(res)
@@ -200,6 +205,7 @@ func AgentSummary(agent *def.Emp3r0rAgent) map[string]any {
 	return map[string]any{
 		"tag": agent.Tag, "uuid": agent.UUID, "name": agent.Name,
 		"hostname": agent.Hostname, "user": agent.User, "os": agent.OS,
-		"goos": agent.GOOS, "arch": agent.GOArch, "last_seen": agent.LastSeen,
+		"goos": agent.GOOS, "arch": agent.GOArch, "impl": agent.AgentImpl,
+		"last_seen": agent.LastSeen,
 	}
 }

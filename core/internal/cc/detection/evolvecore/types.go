@@ -115,19 +115,33 @@ type VerifyAgentStatus struct {
 	Agent         map[string]any `json:"agent,omitempty"`
 }
 
-// VerifyModuleResult captures one scoped verification BOF run.
-type VerifyModuleResult struct {
-	Agent   map[string]any `json:"agent,omitempty"`
-	Module  string         `json:"module"`
-	JobID   string         `json:"job_id,omitempty"`
-	Output  string         `json:"output"`
-	Message string         `json:"message,omitempty"`
+const (
+	VerifyKindBuiltin = model.RuntimeCheckBuiltin
+	VerifyKindModule  = model.RuntimeCheckModule
+)
+
+// VerifyCommand is one scoped built-in command or module probe.
+type VerifyCommand struct {
+	Kind  string            `json:"kind"`
+	Name  string            `json:"name"`
+	Flags map[string]string `json:"flags,omitempty"`
+}
+
+// VerifyResult captures one scoped verification command run.
+type VerifyResult struct {
+	Agent   map[string]any    `json:"agent,omitempty"`
+	Kind    string            `json:"kind"`
+	Name    string            `json:"name"`
+	Flags   map[string]string `json:"flags,omitempty"`
+	JobID   string            `json:"job_id,omitempty"`
+	Output  string            `json:"output"`
+	Message string            `json:"message,omitempty"`
 }
 
 // VerifyOps performs scoped C2 verification actions for the loop's test agent.
 type VerifyOps interface {
 	AgentStatus(ctx context.Context, agentUUID string) (*VerifyAgentStatus, error)
-	RunVerifyModule(ctx context.Context, agentUUID, module string) (*VerifyModuleResult, error)
+	RunVerifyCommand(ctx context.Context, agentUUID string, command VerifyCommand) (*VerifyResult, error)
 	ForgetAgent(ctx context.Context, agentUUID string) error
 }
 

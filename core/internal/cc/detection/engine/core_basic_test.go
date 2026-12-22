@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/tool"
+	"github.com/fxamacker/cbor/v2"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
 // --- agent_dirty_test.go ---
@@ -710,10 +713,12 @@ func TestGuestSSHToolRequiresConfig(t *testing.T) {
 
 // --- verify_tools_test.go ---
 type stubVerifyOps struct {
-	offline     bool
-	statusCalls []string
-	moduleCalls []string
-	forgetCalls []string
+	offline      bool
+	failName     string
+	statusCalls  []string
+	builtinCalls []string
+	moduleCalls  []string
+	forgetCalls  []string
 }
 
 func (s *stubVerifyOps) AgentStatus(_ context.Context, agentUUID string) (*VerifyAgentStatus, error) {
@@ -721,17 +726,52 @@ func (s *stubVerifyOps) AgentStatus(_ context.Context, agentUUID string) (*Verif
 	return &VerifyAgentStatus{
 		ExpectedAgent: agentUUID,
 		Online:        !s.offline,
-		Agent:         map[string]any{"uuid": agentUUID, "tag": "agent-tag"},
+		Agent:         map[string]any{"uuid": agentUUID, "tag": "agent-tag", "goos": "windows"},
 	}, nil
 }
 
-func (s *stubVerifyOps) RunVerifyModule(_ context.Context, agentUUID, module string) (*VerifyModuleResult, error) {
-	s.moduleCalls = append(s.moduleCalls, agentUUID+":"+module)
-	return &VerifyModuleResult{
-		Module: module,
-		JobID:  "job-1",
-		Output: "NT AUTHORITY\\SYSTEM",
-	}, nil
+func (s *stubVerifyOps) RunVerifyCommand(_ context.Context, agentUUID string, command VerifyCommand) (*VerifyResult, error) {
+	if command.Name == s.failName {
+		return &VerifyResult{Kind: command.Kind, Name: command.Name, JobID: "job-1"}, fmt.Errorf("%s failed", command.Name)
+	}
+	result := &VerifyResult{
+		Kind: command.Kind, Name: command.Name, Flags: command.Flags,
+		JobID: "job-1", Output: "ok",
+	}
+	if command.Kind == model.RuntimeCheckModule {
+		s.moduleCalls = append(s.moduleCalls, agentUUID+":"+command.Name)
+		switch command.Name {
+		case "reg_query":
+			result.Output = "ProductName REG_SZ Windows 11 Pro"
+		case "sha256":
+			result.Output = strings.Repeat("a", 64)
+		default:
+			result.Output = "ok"
+		}
+		return result, nil
+	}
+	s.builtinCalls = append(s.builtinCalls, command.Name)
+	switch command.Name {
+	case "pwd":
+		result.Output = `current working directory: C:\LitterBox`
+	case "ls":
+		raw, err := cbor.Marshal([]util.Dentry{{Name: "hosts", Ftype: "file"}})
+		if err != nil {
+			return nil, err
+		}
+		result.Output = string(raw)
+	case "mkdir":
+		result.Output = `Mkdir C:\Windows\Temp\rt`
+	case "cp":
+		result.Output = `C:\Windows\win.ini has been copied to C:\Windows\Temp\rt\probe.txt`
+	case "cat":
+		result.Output = "[fonts]"
+	case "ps":
+		result.Output = "System Idle Process 0"
+	case "rm":
+		result.Output = `Deleted C:\Windows\Temp\rt`
+	}
+	return result, nil
 }
 
 func (s *stubVerifyOps) ForgetAgent(_ context.Context, agentUUID string) error {

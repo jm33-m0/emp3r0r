@@ -341,7 +341,8 @@ func (e *evolver) completeAnswer(ctx context.Context, cfg EvolveConfig, coord *c
 }
 
 func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any) {
-	if cfg.FinalVerify == nil {
+	runtimeGate := cfg.Verify != nil && e.dynamicEnabled()
+	if cfg.FinalVerify == nil && !runtimeGate {
 		return
 	}
 	if e.expectedAgentUUID == "" {
@@ -349,17 +350,28 @@ func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, 
 		answer["payload_verification_error"] = "no expected agent UUID"
 		return
 	}
-	output, verifyErr := cfg.FinalVerify(ctx, e.expectedAgentUUID)
+	verified, output, verifyErr, runtime := e.evaluateFinalPayload(ctx, cfg)
+	if runtime != nil {
+		answer["runtime_verification"] = runtime
+		answer["runtime_verified"] = runtime.Verified
+	} else if runtimeGate {
+		answer["runtime_verified"] = false
+	}
 	payloadSeen := e.payloadSeenOnline.Load()
-	verified := finalPayloadVerified(output, verifyErr, payloadSeen)
-	if verified && (verifyErr != nil || strings.TrimSpace(output) == "") {
+	if verified && !runtimeGate && (verifyErr != nil || strings.TrimSpace(output) == "") {
 		answer["payload_verification_note"] = "this payload checked in; BOF output is not required because the sandbox terminates the beacon after the capture window"
 	}
 	if !verified && e.guest != nil && !payloadSeen && coord.DebuggerPolicy() == debuggerPolicyFinal {
 		// A fresh agent restart cannot fix a guest-side execution fault. Let
 		// the debugger inspect the sandbox first, then retry the final check
 		// once when it reports a fix.
-		verified, output, verifyErr = e.retryFinalVerification(ctx, cfg, coord, answer, verified, output, verifyErr)
+		verified, output, verifyErr, runtime = e.retryFinalVerification(ctx, cfg, coord, answer, verified, output, verifyErr)
+		if runtime != nil {
+			answer["runtime_verification"] = runtime
+			answer["runtime_verified"] = runtime.Verified
+		} else if runtimeGate {
+			answer["runtime_verified"] = false
+		}
 	}
 	answer["payload_verified"] = verified
 	if verified {
@@ -370,23 +382,61 @@ func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, 
 		answer["payload_verification_error"] = verifyErr.Error()
 	}
 	e.logClass(logging.ClassCycle, "final payload verification for %s: verified=%v", e.expectedAgentUUID, verified)
+	if runtime != nil {
+		e.logClass(logging.ClassCycle, "runtime validation gate for %s: %s",
+			e.expectedAgentUUID, runtimeVerificationSummary(runtime))
+	}
 }
 
-func (e *evolver) retryFinalVerification(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any, verified bool, output string, verifyErr error) (bool, string, error) {
+func (e *evolver) retryFinalVerification(ctx context.Context, cfg EvolveConfig, coord *coordinator, answer map[string]any, verified bool, output string, verifyErr error) (bool, string, error, *model.RuntimeVerification) {
 	diag, diagErr := coord.Debug(ctx, debugRequest{Trigger: "final payload verification"})
 	if diagErr != nil {
 		e.logClass(logging.ClassWarning, "final debugger: %v", diagErr)
 	}
 	if diag == nil {
-		return verified, output, verifyErr
+		return verified, output, verifyErr, nil
 	}
 	answer["final_diagnosis"] = diag
 	if !diag.AgentOnlineAfter {
-		return verified, output, verifyErr
+		return verified, output, verifyErr, nil
+	}
+	// A debugger relaunch can bring the payload back under the same UUID; drop
+	// a cached failed probe result so the retry tests the live agent again.
+	if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
+		e.runtimeResults.Delete(uuid)
+	}
+	return e.evaluateFinalPayload(ctx, cfg)
+}
+
+// evaluateFinalPayload runs the runtime validation gate when verification is
+// configured for a dynamic loop, and falls back to the live C2 check-in
+// predicate otherwise.
+func (e *evolver) evaluateFinalPayload(ctx context.Context, cfg EvolveConfig) (verified bool, output string, verifyErr error, runtime *model.RuntimeVerification) {
+	if cfg.Verify != nil && e.dynamicEnabled() {
+		runtime = e.finalRuntimeVerification(ctx)
+		if runtime != nil {
+			output = runtimeVerificationSummary(runtime)
+			if runtime.Verified {
+				return true, output, nil, runtime
+			}
+			return false, output, fmt.Errorf("runtime validation failed: %s", runtime.Message), runtime
+		}
+		if cfg.FinalVerify != nil {
+			onlineOutput, onlineErr := cfg.FinalVerify(ctx, e.expectedAgentUUID)
+			if payloadSeen := e.payloadSeenOnline.Load(); finalPayloadVerified(onlineOutput, onlineErr, payloadSeen) {
+				return false, onlineOutput, fmt.Errorf("payload %s checked in but runtime validation did not run", e.expectedAgentUUID), nil
+			} else if onlineErr != nil {
+				return false, onlineOutput, onlineErr, nil
+			}
+		}
+		return false, "", fmt.Errorf("runtime validation did not run for payload %s", e.expectedAgentUUID), nil
+	}
+	if cfg.FinalVerify == nil {
+		return false, "", nil, nil
 	}
 	output, verifyErr = cfg.FinalVerify(ctx, e.expectedAgentUUID)
-	verified = verifyErr == nil && strings.TrimSpace(output) != ""
-	return verified, output, verifyErr
+	verified = finalPayloadVerified(output, verifyErr, e.payloadSeenOnline.Load())
+	return verified, output, verifyErr, nil
 }
 
 func (e *evolver) publishEvolveOutputs(ctx context.Context, cfg EvolveConfig, answer map[string]any, encoded []byte) (string, error) {

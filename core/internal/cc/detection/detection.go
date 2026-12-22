@@ -87,13 +87,17 @@ type (
 	TokenUsage              = usage.Usage
 	Upload                  = model.Upload
 	VerifyAgentStatus       = evolvecore.VerifyAgentStatus
-	VerifyModuleResult      = evolvecore.VerifyModuleResult
+	VerifyCommand           = evolvecore.VerifyCommand
 	VerifyOps               = evolvecore.VerifyOps
+	VerifyResult            = evolvecore.VerifyResult
 )
 
 const (
 	DefaultVerifyModule  = engine.DefaultVerifyModule
 	PayloadVerifyTimeout = engine.PayloadVerifyTimeout
+	RuntimeProbeTimeout  = engine.RuntimeProbeTimeout
+	VerifyKindBuiltin    = evolvecore.VerifyKindBuiltin
+	VerifyKindModule     = evolvecore.VerifyKindModule
 	StageDynamic         = model.StageDynamic
 	StageEDR             = model.StageEDR
 	StageStatic          = model.StageStatic

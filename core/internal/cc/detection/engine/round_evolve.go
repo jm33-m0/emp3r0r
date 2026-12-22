@@ -196,12 +196,17 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 	if err != nil {
 		return model.CandidateEvaluation{}, err
 	}
+	verified := observation.Execution == executionVerified
+	if verified && e.cfg.Verify != nil {
+		verified = observation.Runtime != nil && observation.Runtime.Verified
+	}
 	evaluation := model.CandidateEvaluation{
 		Artifact:  artifactPath,
 		TracePK:   observation.TraceID,
 		Execution: observation.Execution,
 		Blocked:   observation.Execution == executionBlocked,
-		Verified:  observation.Execution == executionVerified,
+		Verified:  verified,
+		Runtime:   observation.Runtime,
 	}
 	if run := observation.Run.Telemetry; run != nil {
 		evaluation.PayloadKey = run.PayloadKey

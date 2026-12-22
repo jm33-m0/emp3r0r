@@ -3,12 +3,11 @@ package operator
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/runtimeprobe"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
 )
@@ -42,8 +41,7 @@ func (liveDetectC2Backend) AgentStatus(_ context.Context, uuid string) (*detecti
 	}, nil
 }
 
-func (liveDetectC2Backend) RunVerifyModule(ctx context.Context, uuid, module string) (*detection.VerifyModuleResult, error) {
-	deadline := time.Now().Add(detection.PayloadVerifyTimeout)
+func (liveDetectC2Backend) RunVerifyCommand(ctx context.Context, uuid string, command detection.VerifyCommand) (*detection.VerifyResult, error) {
 	agent, err := liveAgentByUUID(uuid)
 	if err != nil {
 		return nil, err
@@ -51,21 +49,19 @@ func (liveDetectC2Backend) RunVerifyModule(ctx context.Context, uuid, module str
 	if agent == nil {
 		return nil, fmt.Errorf("agent %s is not online; payload is not running", uuid)
 	}
-	output, jobID, err := runVerifyModuleOnC2(ctx, agent, module, deadline)
-	res := &detection.VerifyModuleResult{
-		Agent:  detection.AgentSummary(agent),
-		Module: module,
-		JobID:  jobID,
-		Output: output,
+	output, jobID, runErr := runtimeprobe.Run(ctx, agent, command.Kind, command.Name, command.Flags, detection.RuntimeProbeTimeout)
+	res := &detection.VerifyResult{
+		Agent: detection.AgentSummary(agent), Kind: command.Kind, Name: command.Name,
+		Flags: command.Flags, JobID: jobID, Output: output,
 	}
-	if err != nil {
-		res.Message = err.Error()
-		return res, err
+	if runErr != nil {
+		res.Message = runErr.Error()
+		return res, runErr
 	}
 	return res, nil
 }
 
-func (liveDetectC2Backend) FinalVerify(ctx context.Context, uuid, module string) (string, error) {
+func (liveDetectC2Backend) FinalVerify(ctx context.Context, uuid, _ string) (string, error) {
 	deadline := time.Now().Add(detection.PayloadVerifyTimeout)
 	agents, err := waitForAgentOnC2(ctx, uuid, deadline)
 	if err != nil {
@@ -105,33 +101,6 @@ func waitForAgentOnC2(ctx context.Context, want string, deadline time.Time) ([]*
 		select {
 		case <-ctx.Done():
 			return agents, ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-}
-
-func runVerifyModuleOnC2(ctx context.Context, agent *def.Emp3r0rAgent, module string, deadline time.Time) (string, string, error) {
-	if agent == nil {
-		return "", "", fmt.Errorf("no agent")
-	}
-	jobID, err := modules.DispatchModule(agent, module, nil)
-	if err != nil {
-		return "", "", err
-	}
-	for {
-		resp, err := client.GetJobOutput(jobID, 0, 16<<10, true)
-		if err == nil && resp != nil && strings.TrimSpace(resp.Output) != "" {
-			return resp.Output, jobID, nil
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return "", jobID, fmt.Errorf("wait for %s output: %w", module, err)
-			}
-			return "", jobID, fmt.Errorf("%s produced no output before the deadline", module)
-		}
-		select {
-		case <-ctx.Done():
-			return "", jobID, ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}

@@ -13,7 +13,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/runtimeprobe"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/operator"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
@@ -1235,7 +1235,7 @@ func (v mcpVerifyOps) AgentStatus(_ context.Context, uuid string) (*detection.Ve
 	}, nil
 }
 
-func (v mcpVerifyOps) RunVerifyModule(ctx context.Context, uuid, module string) (*detection.VerifyModuleResult, error) {
+func (v mcpVerifyOps) RunVerifyCommand(ctx context.Context, uuid string, command detection.VerifyCommand) (*detection.VerifyResult, error) {
 	if !v.permits(uuid) {
 		return nil, fmt.Errorf("agent %s is outside this loop", uuid)
 	}
@@ -1246,9 +1246,10 @@ func (v mcpVerifyOps) RunVerifyModule(ctx context.Context, uuid, module string) 
 	if agent == nil {
 		return nil, fmt.Errorf("agent %s is not online; payload is not running", uuid)
 	}
-	output, jobID, runErr := mcpRunVerifyModule(ctx, agent, module)
-	result := &detection.VerifyModuleResult{
-		Agent: detection.AgentSummary(agent), Module: module, JobID: jobID, Output: output,
+	output, jobID, runErr := runtimeprobe.Run(ctx, agent, command.Kind, command.Name, command.Flags, detection.RuntimeProbeTimeout)
+	result := &detection.VerifyResult{
+		Agent: detection.AgentSummary(agent), Kind: command.Kind, Name: command.Name,
+		Flags: command.Flags, JobID: jobID, Output: output,
 	}
 	if runErr != nil {
 		result.Message = runErr.Error()
@@ -1273,35 +1274,7 @@ func mcpAgentByUUID(uuid string) (*def.Emp3r0rAgent, error) {
 	return detection.FindAgentByUUID(agents, uuid), nil
 }
 
-func mcpRunVerifyModule(ctx context.Context, agent *def.Emp3r0rAgent, module string) (string, string, error) {
-	if agent == nil {
-		return "", "", fmt.Errorf("no agent")
-	}
-	jobID, err := modules.DispatchModule(agent, module, nil)
-	if err != nil {
-		return "", "", err
-	}
-	deadline := time.Now().Add(detection.PayloadVerifyTimeout)
-	for {
-		resp, err := client.GetJobOutput(jobID, 0, 16<<10, true)
-		if err == nil && resp != nil && strings.TrimSpace(resp.Output) != "" {
-			return resp.Output, jobID, nil
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return "", jobID, fmt.Errorf("wait for %s output: %w", module, err)
-			}
-			return "", jobID, fmt.Errorf("%s produced no output before the deadline", module)
-		}
-		select {
-		case <-ctx.Done():
-			return "", jobID, ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-}
-
-func mcpFinalVerify(ctx context.Context, uuid, module string) (string, error) {
+func mcpFinalVerify(ctx context.Context, uuid, _ string) (string, error) {
 	deadline := time.Now().Add(detection.PayloadVerifyTimeout)
 	for {
 		agent, err := mcpAgentByUUID(uuid)

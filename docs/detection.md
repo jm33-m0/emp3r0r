@@ -141,17 +141,7 @@ The loop then runs:
    payload did not execute; by default the debugger runs once at the final stop
    (`--debugger-policy final`), and `--debugger-policy candidate` also debugs
    the first candidates of a round that never checked in;
-4. after the model loop finishes, verify the last generated agent UUID exactly
-   once. The host polls once per second and treats a live C2 check-in as proof
-   that the payload reached the agent runtime. It does not require a verification
-   BOF: LitterBox terminates the beacon at the capture boundary, so a BOF may
-   never run. If the payload never comes online, the loop restarts with a fresh
-   agent and shellcode, up to three attempts. If the agent checked in at any
-   point, a missing BOF result does not restart the loop and discard the
-   completed cycles. A restart keeps the same logical loop and the total `--iterations` budget; the
-   new attempt's prompt carries the prior attempts' last eight cycles, final
-   answer and residuals, pending source edits, last executing payload, and
-   source-tree hash;
+4. after the model loop finishes, verify the last generated agent UUID exactly once. The host polls the C2, treats a live check-in as proof that the payload reached the agent runtime, then runs the runtime validation suite against that payload: built-in filesystem and process commands, file I/O, modules, and a reconnect check after the beacon idle window. Every probe must return a valid result for the payload to count as verified; runtime verification is also latched during each dynamic detonation and gates candidate verification. Binary job responses such as `ls` and `ps` are read from the operator's raw job-result cache because the persisted server copy is sanitized for display. If the payload never comes online, the loop restarts with a fresh agent and shellcode, up to three attempts. If the agent checked in at any point, a failed or missing runtime result does not restart the loop and discard completed cycles; the payload is reported unverified and the gate fails. A restart keeps the same logical loop and total `--iterations` budget; the new attempt's prompt carries the prior attempts' last eight cycles, final answer and residuals, pending source edits, last executing payload, and source-tree hash;
 5. for every dynamic detonation, use a fresh agent UUID and payload. The C2
    pins the first key for each UUID (TOFU), so reusing a UUID is rejected as
    key rotation. This is also why the `dynamic` and `edr` stages are exclusive:
@@ -164,11 +154,7 @@ The loop then runs:
    Producer build options, including Crystal Palace `link_options`, persist for the active producer and are reused when the host rotates the agent.
    `CleanupAgent` is the explicit cleanup tool. Loop logs, reports, the
    telemetry database, and the knowledge cache are kept;
-6. scope every C2 tool to the loop's own agent. `AgentStatus` checks only the
-   expected UUID, `CleanupAgent` forgets only that UUID, and `RunModule` runs
-   only the `whoami` verification BOF with no options as a diagnostic, not as a
-   health signal. Denials and dispatches
-   are written to the operator audit log;
+6. scope every C2 tool to the loop's own agent. `AgentStatus` checks only the expected UUID, `CleanupAgent` forgets only that UUID, and the model-facing `RunModule` tool runs only the `whoami` verification BOF with no options as a diagnostic, not as a health signal. The host's fixed runtime validation probes run only against that UUID through scoped verify operations. Denials and dispatches are written to the operator audit log;
 7. after every dynamic cycle, check the cycle's generated agent with
    `AgentStatus` and record `execution=verified|offline|blocked|unverified`, the online
    flag, and the trace's network-event count in `loop_cycles` and the cycle
@@ -394,7 +380,7 @@ separate tmux window tailing it; `emp3r0r.log` is untouched. When verification
 is enabled, agent checks and rebuilds use the console's existing C2 connection
 (`detect_loop` must therefore run from a connected operator console for live
 verification). `AgentStatus`, `RunModule`, and `CleanupAgent` are only
-registered when verification is configured. MCP `detection_loop` accepts an `agent_uuid` only when `generate` or
+registered when verification is configured. Runtime validation runs after a check-in and gates both candidate `verified` state and final `payload_verified`; the final answer carries `runtime_verification`, and the Markdown report includes a Runtime validation section with every probe result. MCP `detection_loop` accepts an `agent_uuid` only when `generate` or
 `generate_c` returned it in the same MCP session; it runs the same checks.
 Without it the loop records `execution=unverified`. `GuestSSH` is registered when the CLI supplies `--guest-ssh` or the matching `labs.json` entry supplies `guest_ssh` and `guest_ssh_key`. MCP `detection_loop` does not accept guest SSH overrides; set `guest_ssh` and `guest_ssh_key` in the matching Windows or Linux entry of `labs.json`.
 The sandbox is probed once, and a detection failure is not retried by the host: its error, build tail, stage errors, and trace identity are given to the model, which can inspect the source and telemetry and call `RoundEvaluate` after a fix. A build failure is different: it is rejected in the round table with its build log, the live source is restored from the champion, and the editor can declare the next trait; a failed build does not consume the round budget. Model-session failures, empty turns, and provider errors back off and continue the same session; after a bounded number of restarts the step is reported as an infrastructure failure, not as a failed hypothesis. A trace without a payload PEB is recorded and kept for the model with the `telemetry/attribution` finding instead of being detonated again. A planner or editor session that completes no cycle within its decision window is continued with a forced answer, not restarted; the loop continues. A sandbox outage fails the cycle before any model session: a baseline outage returns immediately, and a mid-loop outage retries the same plan with bounded backoff. One model session is bounded by `--session-timeout` (default 2h), and a session with no tool call by `--tool-idle-timeout` (default 30m). An in-flight tool suspends the idle check. `--timeout 0` (the default) means no loop-wide deadline. A final answer that is not the requested JSON object is stored as the summary with `parse_error` instead of ending the run. The loop writes the full Markdown report to `<workspace>/detection/reports/<loop>.md` and a compact executive summary to `<loop>-summary.md`, emits the full report through the tmux log pane when the loop finishes, and stores the report in `loop_results.report`. If the loop is stopped or fails before the final answer, it writes a partial report and summary from the cycles completed so far. The operator console prints the rendered executive summary, not the raw report.

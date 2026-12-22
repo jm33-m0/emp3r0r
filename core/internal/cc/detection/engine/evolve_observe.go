@@ -27,6 +27,7 @@ type artifactObservation struct {
 	EDRDetected     bool
 	DetectionReason string
 	TraceID         int64
+	Runtime         *model.RuntimeVerification
 }
 
 // planProbeAttempts bounds the transient sandbox-probe retries before a
@@ -90,8 +91,7 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 	// Watch the C2 while the payload runs. A sandbox beacon can check in and
 	// die before the post-run AgentStatus poll; seeing it once is proof that
 	// the payload executed and must not be downgraded to offline afterwards.
-	watchCtx, stopWatch := context.WithCancel(ctx)
-	seenOnline := e.watchAgentOnline(watchCtx, e.expectedAgentUUID)
+	watch := e.watchAgentOnline(ctx, e.expectedAgentUUID)
 	// The run budget must outlast the EDR stage (EDRTimeout+30s) plus the
 	// static and dynamic stages; otherwise a slow analyzer fetch is cut by
 	// the outer context before the stage can report its own result.
@@ -101,7 +101,15 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 		Timeout: 10 * time.Minute, ParentKey: parentKey,
 	})
 	cancel()
-	stopWatch()
+	if watch != nil {
+		if watch.stop != nil {
+			watch.stop()
+		}
+		if watch.done != nil {
+			<-watch.done
+		}
+	}
+	seenOnline := watch.seen
 	observation.Run = run
 	if runErr != nil {
 		if sandbox.IsSandboxInfrastructureError(runErr) {
@@ -153,6 +161,14 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 	observation.Execution = execution
 	observation.Online = online
 	observation.NetworkEvents = networkEvents
+	if (dynamic || edr) && e.cfg.Verify != nil {
+		observation.Runtime = e.latchedRuntimeVerification(e.expectedAgentUUID)
+		if observation.Runtime == nil && observation.Execution == executionVerified {
+			// The post-run poll can observe a check-in that landed after the
+			// watcher's last tick. Probe the live agent before rejecting it.
+			observation.Runtime = e.finalRuntimeVerification(ctx)
+		}
+	}
 	if err := e.linkEdits(ctx, iteration, run.Telemetry.PayloadID); err != nil {
 		e.logClass(logging.ClassError, "link edits: %v", err)
 	}
