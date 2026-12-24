@@ -61,6 +61,7 @@ type AgentConfig struct {
 	PollWindow           *int
 	OfflineGrace         *int
 	Jitter               *int
+	KillDate             *int64
 	OperatorIdleTimeout  *int
 	// BuildTags is an explicit Go agent build-tag set. Nil derives the tags
 	// from the selected transport and features; a non-nil empty slice builds
@@ -209,6 +210,14 @@ func MakeConfig(opts AgentConfig) error {
 	}
 	if live.RuntimeConfig.Jitter == 0 {
 		live.RuntimeConfig.Jitter = 20
+	}
+
+	// An explicit kill date persists in the config; an absent one gets the
+	// per-build default in EncryptAgentConfig so each build starts a fresh
+	// lifetime instead of inheriting a stale deadline.
+	if opts.KillDate != nil {
+		live.RuntimeConfig.KillDate = *opts.KillDate
+		live.RuntimeConfig.KillDateSet = true
 	}
 
 	if opts.OperatorIdleTimeout != nil {

@@ -42,6 +42,32 @@ func TestNewGoBuildSpecDefaults(t *testing.T) {
 	if spec.Config.CCAddress == nil || *spec.Config.CCAddress != "c2.example.com" {
 		t.Fatalf("cc = %v", spec.Config.CCAddress)
 	}
+	if spec.Config.KillDate != nil {
+		t.Fatalf("kill date = %v, want per-build default (nil)", *spec.Config.KillDate)
+	}
+}
+
+func TestBuildSpecsParseKillDate(t *testing.T) {
+	goSpec, err := newGoBuildSpec(goGenerateArgs{CC: new("c2.example.com"), KillDate: new("none")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goSpec.Config.KillDate == nil || *goSpec.Config.KillDate != 0 {
+		t.Fatalf("go kill date = %v, want disabled", goSpec.Config.KillDate)
+	}
+	cSpec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), KillDate: new("1893456000")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cSpec.Config.KillDate == nil || *cSpec.Config.KillDate != 1893456000 {
+		t.Fatalf("c kill date = %v, want 1893456000", cSpec.Config.KillDate)
+	}
+	if _, err := newGoBuildSpec(goGenerateArgs{CC: new("c2.example.com"), KillDate: new("not-a-date")}); err == nil {
+		t.Fatal("invalid kill date accepted for Go build")
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), KillDate: new("not-a-date")}); err == nil {
+		t.Fatal("invalid kill date accepted for C build")
+	}
 }
 
 func TestNewGoBuildSpecRejectsBadInput(t *testing.T) {

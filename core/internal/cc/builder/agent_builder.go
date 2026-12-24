@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
@@ -126,6 +127,9 @@ func GenerateFilePaths(cfg AgentBuildConfig, runtimeConfig *def.Config) (stubFil
 // EncryptAgentConfig generates UUID, signs it, marshals config to CBOR, and encrypts
 func EncryptAgentConfig(cfg AgentBuildConfig) ([]byte, string, error) {
 	configStruct := *live.RuntimeConfig
+	if configStruct.KillDate == 0 && !configStruct.KillDateSet {
+		configStruct.KillDate = DefaultKillDate(time.Now())
+	}
 
 	// use provided UUID and signature
 	configStruct.AgentUUID = cfg.AgentUUID

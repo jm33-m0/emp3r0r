@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
@@ -131,6 +132,10 @@ func TestEncryptAgentConfig(t *testing.T) {
 	}
 	if config.AgentUUID != agentUUID {
 		t.Errorf("AgentUUID mismatch. Got %s, expected %s", config.AgentUUID, agentUUID)
+	}
+	now := time.Now()
+	if config.KillDate < now.Add(59*24*time.Hour).Unix() || config.KillDate > now.Add(61*24*time.Hour).Unix() {
+		t.Errorf("KillDate = %d, want the 60-day default", config.KillDate)
 	}
 }
 

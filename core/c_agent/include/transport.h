@@ -109,6 +109,7 @@ enum {
   C2_KEY_CFG_CC_HTTP_PORT = 77,
   C2_KEY_CFG_MALLEABLE_C2 = 78,
   C2_KEY_CFG_TRANSPORT_OPTIONS = 83,
+  C2_KEY_CFG_KILL_DATE = 84,
 };
 
 /* Bound the custom transport option map; the Go builder writes string pairs. */
@@ -138,6 +139,7 @@ typedef struct {
   int32_t offline_grace;
   int32_t jitter;
   int is_run_by_stager;
+  int64_t kill_date; /* Unix seconds; 0 disables the deadline */
 
   /* Per-build PSK seed. Patched at build time with -ldflags -X; it MUST match
    * the C2's MagicString or no frame decrypts. */

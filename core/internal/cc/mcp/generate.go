@@ -65,6 +65,7 @@ func (a *Actions) generateTools() map[string]Tool {
 						"cc_http_port":          StringProp("HTTP polling port baked into the agent."),
 						"interval":              IntegerProp("Beacon interval in seconds."),
 						"jitter":                IntegerProp("Beacon jitter percentage, 0-100."),
+						"kill_date":             StringProp("Self-destruct date (RFC3339, YYYY-MM-DD, Unix seconds, or 'none'). Default 60 days from build."),
 						"operator_idle_timeout": IntegerProp("C2 operator idle timeout in seconds. Default 1800; 0 disables it."),
 						"p2p":                   BooleanProp("Enable P2P mesh networking."),
 						"p2p_transport":         StringProp("P2P mesh transport: kcp/mtls, or smb for Windows payloads."),
@@ -122,6 +123,7 @@ func (a *Actions) generateTools() map[string]Tool {
 						"jitter":        IntegerProp("Beacon jitter percentage, 0-100. Default 50."),
 						"poll_window":   IntegerProp("Seconds to wait for commands after hello before masked sleep. Default 5."),
 						"offline_grace": IntegerProp("Seconds a sleeping agent stays listed before removal. Default 0."),
+						"kill_date":     StringProp("Self-destruct date (RFC3339, YYYY-MM-DD, Unix seconds, or 'none'). Default 60 days from build."),
 					}),
 				},
 			},
@@ -146,6 +148,7 @@ type goGenerateArgs struct {
 	CCHTTPPort           *string           `json:"cc_http_port"`
 	Interval             *int              `json:"interval"`
 	Jitter               *int              `json:"jitter"`
+	KillDate             *string           `json:"kill_date"`
 	OperatorIdleTimeout  *int              `json:"operator_idle_timeout"`
 	P2P                  bool              `json:"p2p"`
 	P2PTransport         *string           `json:"p2p_transport"`
@@ -217,6 +220,14 @@ func newGoBuildSpecWithCC(args goGenerateArgs, defaultCC string) (*goBuildSpec, 
 	if err != nil {
 		return nil, err
 	}
+	var killDate *int64
+	if args.KillDate != nil {
+		value, err := builder.ParseKillDate(*args.KillDate)
+		if err != nil {
+			return nil, err
+		}
+		killDate = &value
+	}
 	opts := builder.AgentConfig{
 		CCAddress:            &cc,
 		C2TransportProxy:     trimStringPtr(args.Proxy),
@@ -233,6 +244,7 @@ func newGoBuildSpecWithCC(args goGenerateArgs, defaultCC string) (*goBuildSpec, 
 		CCHTTPPort:           trimStringPtr(args.CCHTTPPort),
 		PollInterval:         args.Interval,
 		Jitter:               args.Jitter,
+		KillDate:             killDate,
 		OperatorIdleTimeout:  &idleTimeout,
 		IsP2PEnabled:         args.P2P,
 		IsDirectC2:           args.DirectC2,
@@ -357,6 +369,7 @@ type cGenerateArgs struct {
 	Jitter           *int              `json:"jitter"`
 	PollWindow       *int              `json:"poll_window"`
 	OfflineGrace     *int              `json:"offline_grace"`
+	KillDate         *string           `json:"kill_date"`
 }
 
 type cBuildSpec struct {
@@ -445,6 +458,14 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 	if err := builder.ValidateCAgentPollTiming(interval, jitter); err != nil {
 		return nil, fmt.Errorf("invalid beacon timing: %w", err)
 	}
+	var killDate *int64
+	if args.KillDate != nil {
+		value, err := builder.ParseKillDate(*args.KillDate)
+		if err != nil {
+			return nil, err
+		}
+		killDate = &value
+	}
 	spec := ""
 	if args.Spec != nil {
 		spec = strings.TrimSpace(*args.Spec)
@@ -488,6 +509,7 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 		PollWindow:           &pollWindow,
 		OfflineGrace:         &offlineGrace,
 		Jitter:               &jitter,
+		KillDate:             killDate,
 		IsStager:             builder.CAgentStagerMode(providers.Format),
 	}
 	if err := builder.ValidateCAgentProviders(providers); err != nil {

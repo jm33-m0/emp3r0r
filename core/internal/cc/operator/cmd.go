@@ -866,7 +866,8 @@ Examples:
 	// Group 3: Beaconing (Polling/Beaconing Mode Only)
 	genAgentCmd.Flags().IntP("interval", "i", 60, "C2 beacon interval in seconds")
 	genAgentCmd.Flags().IntP("jitter", "j", 20, "C2 beacon jitter percentage (0-100)")
-	addFlagToGroup(genAgentCmd, "Beaconing Options (HTTP Mode)", "interval", "jitter")
+	genAgentCmd.Flags().String("kill-date", "", "Self-destruct date (RFC3339, YYYY-MM-DD, Unix seconds, or 'none'); default 60 days from build")
+	addFlagToGroup(genAgentCmd, "Beaconing Options (HTTP Mode)", "interval", "jitter", "kill-date")
 
 	// Group 4: Mesh / P2P
 	genAgentCmd.Flags().BoolP("p2p", "", false, "Enable P2P mesh networking")
@@ -911,6 +912,7 @@ Examples:
 		"proxy":           carapace.ActionValues("socks5://127.0.0.1:9050", "socks5://"),
 		"c2-channel-mode": carapace.ActionValues(transport.AllC2ChannelModes()...),
 		"p2p-transport":   carapace.ActionValues(transport.AllTransportNames()...),
+		"kill-date":       carapace.ActionValues("none"),
 	})
 	return genAgentCmd
 }

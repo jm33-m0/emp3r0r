@@ -130,6 +130,16 @@ func TestInitConfigFile(t *testing.T) {
 	}
 }
 
+func TestReadJSONConfigPreservesExplicitZeroKillDate(t *testing.T) {
+	cfg := &def.Config{}
+	if err := readJSONConfig([]byte(`{"cc_address":"127.0.0.1","kill_date":0}`), cfg); err != nil {
+		t.Fatalf("readJSONConfig: %v", err)
+	}
+	if cfg.KillDate != 0 || !cfg.KillDateSet {
+		t.Fatalf("kill date = %d set=%v, want explicit disabled", cfg.KillDate, cfg.KillDateSet)
+	}
+}
+
 func TestSaveConfigJSON(t *testing.T) {
 	// Setup temp file for config
 	tmpFile, err := os.CreateTemp("", "emp3r0r.json")
@@ -153,6 +163,7 @@ func TestSaveConfigJSON(t *testing.T) {
 		PaddingMin:           512,
 		PaddingMax:           4096,
 		Jitter:               10,
+		KillDate:             1893456000,
 		C2ChannelMode:        def.C2ChannelModeH2Conn,
 	})
 
@@ -188,6 +199,9 @@ func TestSaveConfigJSON(t *testing.T) {
 	}
 	if loadedConfig.C2ChannelMode != def.C2ChannelModeH2Conn {
 		t.Errorf("Loaded config mismatch. Expected C2ChannelMode %s, got %s", def.C2ChannelModeH2Conn, loadedConfig.C2ChannelMode)
+	}
+	if loadedConfig.KillDate != 1893456000 {
+		t.Errorf("Loaded config mismatch. Expected KillDate 1893456000, got %d", loadedConfig.KillDate)
 	}
 }
 

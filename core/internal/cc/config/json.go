@@ -78,6 +78,7 @@ type jsonConfig struct {
 	C2ChannelMode          string                  `json:"c2_channel_mode"`
 	TransportOptions       map[string]string       `json:"transport_options"`
 	QUICStandardKey        bool                    `json:"quic_standard_key"`
+	KillDate               *int64                  `json:"kill_date,omitempty"`
 	CCHTTPPort             string                  `json:"cc_http_port"`
 	BridgeSocket           string                  `json:"bridge_socket"`
 	MalleableC2            jsonMalleableHTTPConfig `json:"malleable_c2"`
@@ -177,6 +178,13 @@ func readJSONConfig(jsonData []byte, cfg *def.Config) error {
 	// to turn obfuscation back off after it was once enabled.
 	if _, ok := present["quic_standard_key"]; ok {
 		cfg.QUICStandardKey = jCfg.QUICStandardKey
+	}
+	if jCfg.KillDate != nil {
+		if *jCfg.KillDate < 0 {
+			return fmt.Errorf("kill_date must not be negative")
+		}
+		cfg.KillDate = *jCfg.KillDate
+		cfg.KillDateSet = true
 	}
 
 	applyIfSet(&cfg.C2Routes.Checkin, jCfg.C2Routes.Checkin)

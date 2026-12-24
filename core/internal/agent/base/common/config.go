@@ -3,6 +3,7 @@ package common
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
@@ -102,6 +103,27 @@ func SetPollTiming(interval, jitter int) {
 	RuntimeConfig.PollInterval = interval
 	RuntimeConfig.Jitter = jitter
 	transport.SetPollTiming(interval, jitter)
+}
+
+// KillDateExpired reports whether the configured self-destruct deadline has
+// passed at the supplied time. A zero deadline never expires.
+func KillDateExpired(now time.Time) bool {
+	return RuntimeConfig != nil && RuntimeConfig.KillDate > 0 &&
+		now.Unix() >= RuntimeConfig.KillDate
+}
+
+// StartKillDateTimer invokes onExpire at the kill date and returns the timer
+// for cleanup. It returns nil when no kill date is configured or the deadline
+// is already in the past (the caller performs that check before starting).
+func StartKillDateTimer(now time.Time, onExpire func()) *time.Timer {
+	if RuntimeConfig == nil || RuntimeConfig.KillDate <= 0 {
+		return nil
+	}
+	remaining := time.Unix(RuntimeConfig.KillDate, 0).Sub(now)
+	if remaining <= 0 {
+		return nil
+	}
+	return time.AfterFunc(remaining, onExpire)
 }
 
 // OfflineGraceSeconds returns the removal deadline this agent reports to the

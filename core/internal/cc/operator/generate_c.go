@@ -89,12 +89,13 @@ Examples:
 	cmd.Flags().Int("jitter", 50, "Beacon jitter percentage (0-100); sleeps in [interval*(1-jitter%), interval]")
 	cmd.Flags().Int("poll-window", 5, "Seconds to wait for commands after hello before entering masked sleep")
 	cmd.Flags().Int("offline-grace", 0, "Seconds a sleeping agent stays listed before removal (0 derives from interval and poll window)")
+	cmd.Flags().String("kill-date", "", "Self-destruct date (RFC3339, YYYY-MM-DD, Unix seconds, or 'none'); default 60 days from build")
 
 	addFlagToGroup(cmd, "Target Options", "type", "arch", "format")
 	addFlagToGroup(cmd, "Build Options", "crypto", "gzip", "bof", "spec")
 	addFlagToGroup(cmd, "Linux Options", "glibc-version", "rvvm")
 	addFlagToGroup(cmd, "C2 Options", "cc", "cc-http-port", "doh", "transport", "transport-option")
-	addFlagToGroup(cmd, "Beaconing Options", "interval", "jitter", "poll-window", "offline-grace")
+	addFlagToGroup(cmd, "Beaconing Options", "interval", "jitter", "poll-window", "offline-grace", "kill-date")
 	markFlagPlatform(cmd, "linux", "rvvm")
 	markFlagTargetTypes(cmd, []string{"linux_glibc"}, "glibc-version")
 	groupedFlagHelp(cmd, []string{
@@ -123,6 +124,7 @@ Examples:
 		"jitter":        carapace.ActionValues("0", "20", "50"),
 		"poll-window":   carapace.ActionValues("1", "5", "10", "30"),
 		"offline-grace": carapace.ActionValues("0", "120", "300", "600"),
+		"kill-date":     carapace.ActionValues("none"),
 	})
 	return cmd
 }
@@ -194,6 +196,11 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		logging.Errorf("Invalid beacon timing: %v", err)
 		return
 	}
+	killDate, err := parseKillDateFlag(cmd)
+	if err != nil {
+		logging.Errorf("%v", err)
+		return
+	}
 	requestedShellcode := format == "shellcode"
 	providers := builder.CAgentProviders{
 		Platform:  platform,
@@ -223,6 +230,7 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		PollWindow:           &pollWindow,
 		OfflineGrace:         &offlineGrace,
 		Jitter:               &jitter,
+		KillDate:             killDate,
 		// shellcode is the artifact stager_linux embeds for a local payload.
 		// Mark it so the agent binds the stager mask and identity FDs.
 		IsStager: requestedShellcode,

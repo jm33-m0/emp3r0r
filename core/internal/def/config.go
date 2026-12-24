@@ -182,6 +182,12 @@ type Config struct {
 	// payload to any observer that knows the standard salt.
 	QUICStandardKey bool `cbor:"82,keyasint"`
 
+	// KillDate is the Unix time after which the agent exits, regardless of C2
+	// connectivity. Zero disables it. KillDateSet distinguishes an explicit
+	// "never" (0) from an absent value that receives the per-build default.
+	KillDate    int64 `cbor:"84,keyasint"`
+	KillDateSet bool  `cbor:"-"`
+
 	// BridgeSocket is the local IPC socket where custom transport bridges
 	// connect agent streams. Server-only; never embedded in an agent config.
 	BridgeSocket string `cbor:"-"`

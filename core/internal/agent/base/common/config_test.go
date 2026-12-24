@@ -3,12 +3,47 @@ package common
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
 	"github.com/jm33-m0/emp3r0r/core/lib/crypto"
 )
+
+func TestKillDateExpiredAndTimer(t *testing.T) {
+	old := RuntimeConfig
+	t.Cleanup(func() { RuntimeConfig = old })
+
+	now := time.Unix(1700000000, 0)
+	RuntimeConfig = &def.Config{KillDate: 0}
+	if KillDateExpired(now) {
+		t.Fatal("zero kill date must never expire")
+	}
+	if timer := StartKillDateTimer(now, func() {}); timer != nil {
+		timer.Stop()
+		t.Fatal("zero kill date must not start a timer")
+	}
+
+	RuntimeConfig = &def.Config{KillDate: now.Unix()}
+	if !KillDateExpired(now) {
+		t.Fatal("kill date must expire at the configured second")
+	}
+	if timer := StartKillDateTimer(now, func() {}); timer != nil {
+		timer.Stop()
+		t.Fatal("past kill date must not start a timer")
+	}
+
+	RuntimeConfig = &def.Config{KillDate: now.Add(time.Minute).Unix()}
+	if KillDateExpired(now) {
+		t.Fatal("future kill date expired early")
+	}
+	timer := StartKillDateTimer(now, func() {})
+	if timer == nil {
+		t.Fatal("future kill date did not start a timer")
+	}
+	timer.Stop()
+}
 
 func TestInitConfig_Comprehensive(t *testing.T) {
 	// Reset global state

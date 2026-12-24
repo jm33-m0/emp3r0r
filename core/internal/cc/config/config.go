@@ -22,6 +22,11 @@ func SaveConfigJSON() (err error) {
 	cfg := live.GetRuntimeConfig()
 
 	// Use shadow struct for JSON serialization to keep strings out of shared def package
+	var killDate *int64
+	if cfg.KillDateSet || cfg.KillDate != 0 {
+		value := cfg.KillDate
+		killDate = &value
+	}
 	jCfg := jsonConfig{
 		CCAddress:              cfg.CCAddress,
 		CCHost:                 cfg.CCHost,
@@ -68,6 +73,7 @@ func SaveConfigJSON() (err error) {
 		C2ChannelMode:          cfg.C2ChannelMode,
 		TransportOptions:       cfg.TransportOptions,
 		QUICStandardKey:        cfg.QUICStandardKey,
+		KillDate:               killDate,
 		CCHTTPPort:             cfg.CCHTTPPort,
 		BridgeSocket:           cfg.BridgeSocket,
 		C2Routes: jsonC2Routing{

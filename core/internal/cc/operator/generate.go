@@ -54,6 +54,11 @@ func CmdGenerateAgent(cmd *cobra.Command, args []string) {
 	isStager, _ := cmd.Flags().GetBool("stager")
 	operatorIdleTimeout, _ := cmd.Flags().GetInt("operator-idle-timeout")
 	allowCustomTransport, _ := cmd.Flags().GetBool("allow-custom-transport")
+	killDate, err := parseKillDateFlag(cmd)
+	if err != nil {
+		logging.Errorf("%v", err)
+		return
+	}
 	transportOptions, err := parseTransportOptions(cmd)
 	if err != nil {
 		logging.Errorf("Invalid transport option: %v", err)
@@ -76,6 +81,7 @@ func CmdGenerateAgent(cmd *cobra.Command, args []string) {
 		CCHTTPPort:           getStringOptPtr(cmd, "cc-http-port"),
 		PollInterval:         getIntOptPtr(cmd, "interval"),
 		Jitter:               getIntOptPtr(cmd, "jitter"),
+		KillDate:             killDate,
 		OperatorIdleTimeout:  &operatorIdleTimeout,
 		IsP2PEnabled:         p2p,
 		IsDirectC2:           directC2,
@@ -166,6 +172,18 @@ func getIntOptPtr(cmd *cobra.Command, name string) *int {
 		return &val
 	}
 	return nil
+}
+
+func parseKillDateFlag(cmd *cobra.Command) (*int64, error) {
+	if !cmd.Flags().Changed("kill-date") {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString("kill-date")
+	value, err := builder.ParseKillDate(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 func getStringSliceOptPtr(cmd *cobra.Command, name string) *[]string {

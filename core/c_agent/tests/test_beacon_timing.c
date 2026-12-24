@@ -50,5 +50,16 @@ int main(void) {
     CHECK(s >= 60 && s <= 120);
   }
 
+  /* Kill date expiry and sleep capping. */
+  CHECK(!c2_bt_kill_date_reached(0, 1000));
+  CHECK(!c2_bt_kill_date_reached(1001, 1000));
+  CHECK(c2_bt_kill_date_reached(1000, 1000));
+  CHECK(c2_bt_kill_date_reached(999, 1000));
+  CHECK_EQ_LONG(c2_bt_kill_date_cap(60, 0, 1000), 60);
+  CHECK_EQ_LONG(c2_bt_kill_date_cap(60, 1000, 1000), 0);
+  CHECK_EQ_LONG(c2_bt_kill_date_cap(60, 999, 1000), 0);
+  CHECK_EQ_LONG(c2_bt_kill_date_cap(60, 1030, 1000), 30);
+  CHECK_EQ_LONG(c2_bt_kill_date_cap(60, 2000, 1000), 60);
+
   TEST_DONE();
 }

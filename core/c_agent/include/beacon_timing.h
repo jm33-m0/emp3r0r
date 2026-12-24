@@ -52,6 +52,22 @@ static inline unsigned c2_bt_initial(unsigned interval, int32_t jitter,
   return span == 0 ? 0 : r % (span + 1);
 }
 
+/* A positive kill date expires at or after its Unix second. */
+static inline int c2_bt_kill_date_reached(int64_t kill_date, int64_t now) {
+  return kill_date > 0 && now >= kill_date;
+}
+
+/* Cap a sleep so the agent wakes at the kill date and can exit on time. */
+static inline unsigned c2_bt_kill_date_cap(unsigned secs, int64_t kill_date,
+                                           int64_t now) {
+  if (kill_date <= 0 || now >= kill_date)
+    return kill_date <= 0 ? secs : 0;
+  uint64_t remaining = (uint64_t)(kill_date - now);
+  if (remaining < secs)
+    return (unsigned)remaining;
+  return secs;
+}
+
 /* Consecutive failures double the wait, capped at the maximum interval. */
 static inline unsigned c2_bt_backoff(unsigned interval, unsigned failures,
                                      int32_t jitter, uint32_t r) {

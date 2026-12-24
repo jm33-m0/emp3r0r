@@ -15,6 +15,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/agent/handler"
 	"github.com/jm33-m0/emp3r0r/core/internal/agent/mesh"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
+	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/syscall"
@@ -105,6 +106,19 @@ func agent_main() {
 	logging.Infof("Applying runtime config...")
 	if err = common.InitConfig(); err != nil {
 		logging.Fatalf("ApplyRuntimeConfig: %v", err)
+	}
+	enforceKillDate := func() {
+		if common.KillDateExpired(time.Now()) {
+			logging.Infof("Kill date reached, exiting")
+			live.Exit(0)
+		}
+	}
+	enforceKillDate()
+	if timer := common.StartKillDateTimer(time.Now(), func() {
+		logging.Infof("Kill date reached, exiting")
+		live.Exit(0)
+	}); timer != nil {
+		defer timer.Stop()
 	}
 	util.SetFileCryptoKey([]byte(common.RuntimeConfig.Password))
 	customTransport := !def.IsBuiltinC2ChannelMode(common.RuntimeConfig.C2ChannelMode)
@@ -206,6 +220,7 @@ func agent_main() {
 
 	isCheckedIn := false
 connect:
+	enforceKillDate()
 	// Preflight check: Silent Nodes have no direct C2 path, so they must not
 	// touch the C2 status URL and skip this entirely.
 	isSilentNode := common.RuntimeConfig.IsP2PEnabled && !common.RuntimeConfig.IsDirectC2Enabled

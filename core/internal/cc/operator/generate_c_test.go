@@ -26,7 +26,7 @@ func TestGenerateCmdDoesNotOfferCAgent(t *testing.T) {
 
 func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	cmd := gen_c_cmd()
-	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "transport-option", "crypto", "format", "gzip", "transport", "spec", "glibc-version", "bof", "rvvm", "interval", "jitter", "poll-window", "offline-grace"} {
+	for _, name := range []string{"type", "arch", "cc", "cc-http-port", "doh", "transport-option", "crypto", "format", "gzip", "transport", "spec", "glibc-version", "bof", "rvvm", "interval", "jitter", "poll-window", "offline-grace", "kill-date"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("generate_c: missing flag --%s", name)
 		}

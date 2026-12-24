@@ -2,11 +2,66 @@ package builder
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 )
+
+// DefaultKillDateDays is the agent lifetime when the operator does not set an
+// explicit kill date.
+const DefaultKillDateDays = 60
+
+// DefaultKillDate returns the Unix seconds of the per-build default kill date.
+func DefaultKillDate(now time.Time) int64 {
+	return now.Add(time.Duration(DefaultKillDateDays) * 24 * time.Hour).Unix()
+}
+
+// ParseKillDate parses an operator-facing kill date. "none", "never" and "0"
+// disable the deadline; a decimal value is Unix seconds; the remaining forms
+// are RFC3339 or local calendar dates.
+func ParseKillDate(value string) (int64, error) {
+	text := strings.TrimSpace(value)
+	if text == "" {
+		return 0, fmt.Errorf("empty kill date")
+	}
+	switch strings.ToLower(text) {
+	case "none", "never", "0":
+		return 0, nil
+	}
+	if unix, err := strconv.ParseInt(text, 10, 64); err == nil {
+		if unix < 0 {
+			return 0, fmt.Errorf("kill date must not be negative")
+		}
+		return unix, nil
+	}
+	layouts := []struct {
+		layout string
+		local  bool
+	}{
+		{time.RFC3339, false},
+		{"2006-01-02 15:04:05", true},
+		{"2006-01-02 15:04", true},
+		{"2006-01-02", true},
+	}
+	for _, candidate := range layouts {
+		var (
+			parsed time.Time
+			err    error
+		)
+		if candidate.local {
+			parsed, err = time.ParseInLocation(candidate.layout, text, time.Local)
+		} else {
+			parsed, err = time.Parse(candidate.layout, text)
+		}
+		if err == nil {
+			return parsed.Unix(), nil
+		}
+	}
+	return 0, fmt.Errorf("invalid kill date %q (use RFC3339, YYYY-MM-DD, Unix seconds, or 'none')", value)
+}
 
 // CAgentTargets are the operator-facing target types. A type encodes the OS,
 // the libc ABI and, on Windows, the toolchain ABI, so the CLI does not need a

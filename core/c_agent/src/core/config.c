@@ -182,6 +182,7 @@ c2_status c2_agent_config_decode(CborValue *r, c2_agent_config *cfg) {
       C2_CASE_INT32(C2_KEY_CFG_POLL_INTERVAL, cfg, poll_interval);
       C2_CASE_INT32(C2_KEY_CFG_POLL_WINDOW, cfg, poll_window);
       C2_CASE_INT32(C2_KEY_CFG_OFFLINE_GRACE, cfg, offline_grace);
+      C2_CASE_INT(C2_KEY_CFG_KILL_DATE, cfg, kill_date);
       C2_CASE_TEXT(C2_KEY_CFG_C2_CHANNEL_MODE, cfg, c2_channel_mode);
     case C2_KEY_CFG_IS_RUN_BY_STAGER: {
       int v = 0;
