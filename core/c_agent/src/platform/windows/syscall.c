@@ -87,6 +87,8 @@ enum {
   C2_NT_CREATE_THREAD,
   C2_NT_OPEN_TOKEN,
   C2_NT_QUERY_TOKEN,
+  C2_NT_DEVICE_IO_CONTROL,
+  C2_NT_CANCEL_IO_EX,
   C2_NT_COUNT,
 };
 
@@ -111,6 +113,8 @@ static const uint32_t g_hashes[C2_NT_COUNT] = {
     C2_HASH_NTCREATETHREADEX,
     C2_HASH_NTOPENPROCESSTOKEN,
     C2_HASH_NTQUERYINFORMATIONTOKEN,
+    C2_HASH_NTDEVICEIOCONTROLFILE,
+    C2_HASH_NTCANCELIOFILEEX,
 };
 
 static uint32_t g_ssn[C2_NT_COUNT];
@@ -665,15 +669,16 @@ static int nt_path(const char *path, c2_unicode_string *name, WCHAR *wide,
   return 0;
 }
 
-static int nt_create(const char *path, uint32_t access, uint32_t share,
-                     uint32_t disposition, uint32_t options, uint32_t attrs,
-                     HANDLE *out) {
-  c2_unicode_string nt;
-  WCHAR wide[1024];
-  if (nt_path(path, &nt, wide, sizeof(wide) / sizeof(wide[0])) != 0)
+static int nt_create_unicode(const c2_unicode_string *path, uint32_t access,
+                             uint32_t share, uint32_t disposition,
+                             uint32_t options, uint32_t attrs, const void *ea,
+                             uint32_t ea_len, HANDLE *out) {
+  if (path == NULL || out == NULL || !g_have[C2_NT_CREATE] ||
+      g_stub[C2_NT_CREATE] == NULL)
     return -1;
-  c2_object_attributes oa = {(ULONG)sizeof(oa),       NULL, &nt,
-                             C2_OBJ_CASE_INSENSITIVE, NULL, NULL};
+  c2_object_attributes oa = {
+      (ULONG)sizeof(oa),       NULL, (c2_unicode_string *)path,
+      C2_OBJ_CASE_INSENSITIVE, NULL, NULL};
   c2_io_status ios;
   HANDLE handle = NULL;
   uint64_t args[11] = {
@@ -686,15 +691,73 @@ static int nt_create(const char *path, uint32_t access, uint32_t share,
       share,
       disposition,
       options,
-      0,
-      0,
+      (uint64_t)(uintptr_t)ea,
+      ea_len,
   };
   uint32_t st = invoke(C2_NT_CREATE, args, 11);
-  g_rtl_free(&nt);
-  if (st != 0)
+  if (st != 0 || handle == NULL)
     return -1;
   *out = handle;
   return 0;
+}
+
+static int nt_create(const char *path, uint32_t access, uint32_t share,
+                     uint32_t disposition, uint32_t options, uint32_t attrs,
+                     HANDLE *out) {
+  c2_unicode_string nt;
+  WCHAR wide[1024];
+  if (nt_path(path, &nt, wide, sizeof(wide) / sizeof(wide[0])) != 0)
+    return -1;
+  int rc = nt_create_unicode(&nt, access, share, disposition, options, attrs,
+                             NULL, 0, out);
+  g_rtl_free(&nt);
+  return rc;
+}
+
+int c2_win_nt_create_file_device(const WCHAR *path, uint32_t path_chars,
+                                 uint32_t access, uint32_t share,
+                                 uint32_t disposition, uint32_t options,
+                                 const void *ea, uint32_t ea_len, HANDLE *out) {
+  if (path == NULL || path_chars == 0 || path_chars > 0x7ffeu || out == NULL)
+    return -1;
+  c2_unicode_string nt;
+  nt.Length = (USHORT)(path_chars * sizeof(WCHAR));
+  nt.MaximumLength = (USHORT)((path_chars + 1) * sizeof(WCHAR));
+  nt.Buffer = (PWSTR)path;
+  return nt_create_unicode(&nt, access, share, disposition, options, 0, ea,
+                           ea_len, out);
+}
+
+uint32_t c2_win_nt_device_io_control(HANDLE file, HANDLE event, void *iosb,
+                                     uint32_t code, void *in, uint32_t in_len,
+                                     void *out, uint32_t out_len) {
+  if (!g_have[C2_NT_DEVICE_IO_CONTROL] ||
+      g_stub[C2_NT_DEVICE_IO_CONTROL] == NULL)
+    return 0xc0000001u;
+  uint64_t args[10] = {
+      (uint64_t)(uintptr_t)file,
+      (uint64_t)(uintptr_t)event,
+      0,
+      0,
+      (uint64_t)(uintptr_t)iosb,
+      code,
+      (uint64_t)(uintptr_t)in,
+      in_len,
+      (uint64_t)(uintptr_t)out,
+      out_len,
+  };
+  return invoke(C2_NT_DEVICE_IO_CONTROL, args, 10);
+}
+
+uint32_t c2_win_nt_cancel_io_ex(HANDLE file, void *iosb, void *cancel_iosb) {
+  if (!g_have[C2_NT_CANCEL_IO_EX] || g_stub[C2_NT_CANCEL_IO_EX] == NULL)
+    return 0xc0000001u;
+  uint64_t args[3] = {
+      (uint64_t)(uintptr_t)file,
+      (uint64_t)(uintptr_t)iosb,
+      (uint64_t)(uintptr_t)cancel_iosb,
+  };
+  return invoke(C2_NT_CANCEL_IO_EX, args, 3);
 }
 
 HANDLE c2_win_create_file_a(LPCSTR name, DWORD access, DWORD share,

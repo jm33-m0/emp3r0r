@@ -10,6 +10,7 @@
 #define C2_KERNEL32_APIS(X)                                                    \
   X(CloseHandle, close_handle, C2_HASH_CLOSEHANDLE)                            \
   X(CreateDirectoryA, create_directory_a, C2_HASH_CREATEDIRECTORYA)            \
+  X(CreateEventA, create_event_a, C2_HASH_CREATEEVENTA)                        \
   X(CreateFileA, create_file_a, C2_HASH_CREATEFILEA)                           \
   X(CreateThread, create_thread, C2_HASH_CREATETHREAD)                         \
   X(DeleteFileA, delete_file_a, C2_HASH_DELETEFILEA)                           \
@@ -43,6 +44,7 @@
   X(MultiByteToWideChar, multi_byte_to_wide_char, C2_HASH_MULTIBYTETOWIDECHAR) \
   X(WideCharToMultiByte, wide_char_to_multi_byte, C2_HASH_WIDECHARTOMULTIBYTE) \
   X(ReadFile, read_file, C2_HASH_READFILE)                                     \
+  X(ResetEvent, reset_event, C2_HASH_RESETEVENT)                               \
   X(SetCurrentDirectoryA, set_current_directory_a,                             \
     C2_HASH_SETCURRENTDIRECTORYA)                                              \
   X(SetFilePointerEx, set_file_pointer_ex, C2_HASH_SETFILEPOINTEREX)           \

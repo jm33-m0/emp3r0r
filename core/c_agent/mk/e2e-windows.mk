@@ -47,6 +47,7 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
                                 src/platform/windows/bcrypt_shim.c \
                                 src/platform/windows/syscall.c \
                                 src/platform/windows/token.c \
+                                src/platform/windows/afd.c \
                                 src/platform/windows/syscall_amd64.S \
                                 src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
                                 $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) | $(BUILD)
@@ -59,10 +60,10 @@ $(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
 	  src/platform/windows/api.c src/platform/windows/crt.c src/platform/windows/crt_format.c \
 	  src/platform/windows/bcrypt_shim.c \
 	  src/platform/windows/syscall.c src/platform/windows/token.c \
-	  src/platform/windows/syscall_amd64.S \
+	  src/platform/windows/afd.c src/platform/windows/syscall_amd64.S \
 	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
 	  $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) $(E2E_STACKSPOOF_CFLAGS) \
-	  -o $@
+	  -lws2_32 -o $@
 
 e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
 	@test -f ../modules/coffloader/COFFLoader.x64.dll || \

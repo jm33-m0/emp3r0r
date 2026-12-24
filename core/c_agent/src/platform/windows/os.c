@@ -116,9 +116,11 @@ static int adapter_ipv4(IP_ADAPTER_ADDRESSES *addrs, char *out, size_t cap) {
         continue;
       const struct sockaddr_in *sin =
           (const struct sockaddr_in *)ua->Address.lpSockaddr;
-      if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+      const uint8_t *b = (const uint8_t *)&sin->sin_addr.s_addr;
+      if (b[0] == 127)
         continue;
-      if (inet_ntop(AF_INET, &sin->sin_addr, out, (size_t)cap) != NULL)
+      int n = snprintf(out, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+      if (n > 0 && (size_t)n < cap)
         return 0;
     }
   }
@@ -128,7 +130,7 @@ static int adapter_ipv4(IP_ADAPTER_ADDRESSES *addrs, char *out, size_t cap) {
 int c2_platform_primary_ip(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  if (c2_win_api_ensure(C2_WIN_API_IPHLPAPI | C2_WIN_API_WS2_32) != 0)
+  if (c2_win_api_ensure(C2_WIN_API_IPHLPAPI) != 0)
     return -1;
   ULONG size = 0;
   DWORD flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |

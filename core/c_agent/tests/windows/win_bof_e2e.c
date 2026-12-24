@@ -10,7 +10,8 @@
 #include "bof.h"
 #include "platform.h"
 
-#include "../src/platform/windows/api.h"
+#include "../../src/platform/windows/afd.h"
+#include "../../src/platform/windows/api.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,75 @@
 
 static int g_checks;
 static int g_failed;
+
+static void check(int ok, const char *what);
+
+typedef struct {
+  SOCKET listener;
+  SOCKET client;
+  char buf[64];
+  int received;
+  int echoed;
+} afd_listener_ctx;
+
+static DWORD WINAPI afd_echo_thread(LPVOID arg) {
+  afd_listener_ctx *ctx = (afd_listener_ctx *)arg;
+  ctx->client = accept(ctx->listener, NULL, NULL);
+  if (ctx->client == INVALID_SOCKET)
+    return 0;
+  ctx->received = recv(ctx->client, ctx->buf, sizeof(ctx->buf), 0);
+  if (ctx->received > 0)
+    ctx->echoed = send(ctx->client, ctx->buf, ctx->received, 0);
+  return 0;
+}
+
+static void afd_roundtrip_check(void) {
+  afd_listener_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.listener = INVALID_SOCKET;
+  ctx.client = INVALID_SOCKET;
+  SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  check(listener != INVALID_SOCKET, "winsock listener socket");
+  if (listener == INVALID_SOCKET)
+    return;
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  check(bind(listener, (const struct sockaddr *)&addr, sizeof(addr)) == 0,
+        "winsock bind loopback");
+  check(listen(listener, 1) == 0, "winsock listen");
+
+  int addr_len = (int)sizeof(addr);
+  check(getsockname(listener, (struct sockaddr *)&addr, &addr_len) == 0,
+        "winsock getsockname");
+  unsigned port = (unsigned)ntohs(addr.sin_port);
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%u", port);
+  ctx.listener = listener;
+
+  HANDLE thread = CreateThread(NULL, 0, afd_echo_thread, &ctx, 0, NULL);
+  check(thread != NULL, "start winsock echo thread");
+  int slot = c2_win_afd_connect("127.0.0.1", port_str, 5000);
+  check(slot >= 0, "AFD connect to winsock listener");
+  if (slot >= 0) {
+    static const uint8_t ping[] = "ping";
+    check(c2_win_afd_send(slot, ping, sizeof(ping) - 1) == 4, "AFD send");
+    uint8_t pong[16];
+    int n = c2_win_afd_recv(slot, pong, sizeof(pong));
+    check(n == 4 && memcmp(pong, "ping", 4) == 0, "AFD recv echo");
+    c2_win_afd_close(slot);
+  }
+  if (thread != NULL) {
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+  }
+  if (ctx.client != INVALID_SOCKET)
+    closesocket(ctx.client);
+  closesocket(listener);
+}
 
 static DWORD WINAPI thread_probe(LPVOID arg) {
   *(volatile int *)arg = 1;
@@ -32,6 +102,15 @@ static int count_entry(void *ctx, const char *name, const c2_fs_stat *st) {
   return 0;
 }
 
+static void guest_report(const char *text) {
+  if (text == NULL)
+    return;
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD wrote = 0;
+  if (out != NULL && out != INVALID_HANDLE_VALUE)
+    (void)c2_wa.write_file(out, text, (DWORD)strlen(text), &wrote, NULL);
+}
+
 static void check(int ok, const char *what) {
   g_checks++;
   if (!ok) {
@@ -40,10 +119,8 @@ static void check(int ok, const char *what) {
      * resolved kernel32 WriteFile so a guest failure is visible over SSH. */
     char msg[256];
     int n = snprintf(msg, sizeof(msg), "FAIL: %s\n", what);
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD wrote = 0;
-    if (n > 0 && out != NULL && out != INVALID_HANDLE_VALUE)
-      (void)c2_wa.write_file(out, msg, (DWORD)n, &wrote, NULL);
+    if (n > 0)
+      guest_report(msg);
   }
 }
 
@@ -95,6 +172,8 @@ int main(int argc, char **argv) {
   if (c2_win_api_ensure(C2_WIN_API_ALL) != 0)
     return 1;
   check(c2_win_syscall_ready() == 1, "indirect syscall table");
+  afd_roundtrip_check();
+  guest_report(g_failed == 0 ? "AFD_ROUNDTRIP_OK\n" : "AFD_ROUNDTRIP_FAIL\n");
   {
     void *page = c2_win_alloc(NULL, 0x1000, PAGE_READWRITE);
     check(page != NULL, "indirect NtAllocateVirtualMemory");

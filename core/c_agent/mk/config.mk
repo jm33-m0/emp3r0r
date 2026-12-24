@@ -283,7 +283,7 @@ ifeq ($(PLATFORM),windows)
   PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
                   $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
                   $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c \
-                  $(PLATFORM_DIR)/token.c
+                  $(PLATFORM_DIR)/token.c $(PLATFORM_DIR)/afd.c
 endif
 ifeq ($(PLATFORM),windows)
 ifeq ($(ARCH),amd64)
@@ -291,7 +291,7 @@ ifeq ($(ARCH),amd64)
 endif
 endif
 
-# Windows provides raw WinSock HTTP and native WinHTTP (HTTP and TLS). libcurl,
+# Windows provides raw AFD HTTP and native WinHTTP (HTTP and TLS). libcurl,
 # libssl and Tor are POSIX-only.
 ifeq ($(PLATFORM),windows)
   ifneq ($(filter $(TRANSPORT),libcurl libssl tor),)

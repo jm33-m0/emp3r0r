@@ -2,10 +2,10 @@
  * transport_http_raw.c — self-contained HTTP-poll transport over TCP.
  *
  * This transport implements the HTTP/1.1 request/response exchange on top of
- * libc TCP sockets. It is
- * selected with TRANSPORT=http_raw and supplies hp_http_perform() to the shared
- * http_poll state machine. HTTPS is provided by the libcurl/libssl transports;
- * transport (or a CDN that terminates TLS in front of a plain HTTP listener).
+ * libc TCP sockets on POSIX and AFD sockets on Windows. It is selected with
+ * TRANSPORT=http_raw and supplies hp_http_perform() to the shared http_poll
+ * state machine. HTTPS is provided by the libcurl/libssl transports; a TLS
+ * frontend or CDN can also terminate TLS in front of a plain HTTP listener.
  */
 
 #define _GNU_SOURCE
@@ -18,14 +18,7 @@
 #include <string.h>
 
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
-
-#include <windows.h>
-
-#include "../platform/windows/api.h"
-
+#include "../platform/windows/afd.h"
 #else
 #include "platform/linux/doh.h"
 
@@ -175,69 +168,12 @@ int hp_http_parse_url(const char *url, char *host, size_t host_cap, char *port,
 }
 
 #ifdef _WIN32
-static int raw_wsa_init(void) {
-  return c2_win_api_ensure(C2_WIN_API_WS2_32);
-}
-
-static int raw_would_block(void) {
-  int err = WSAGetLastError();
-  return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEALREADY;
-}
-
-static int connect_with_timeout(int fd, const struct sockaddr *addr,
-                                socklen_t addrlen, int timeout_s) {
-  u_long nonblocking = 1;
-  if (ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &nonblocking) != 0)
-    return -1;
-
-  int rc = connect((SOCKET)(uintptr_t)fd, addr, (int)addrlen);
-  if (rc == SOCKET_ERROR && !raw_would_block())
-    return -1;
-  if (rc == SOCKET_ERROR) {
-    fd_set writefds;
-    FD_ZERO(&writefds);
-    FD_SET((SOCKET)(uintptr_t)fd, &writefds);
-    struct timeval tv;
-    int wait_s = timeout_s > 0 ? timeout_s : 30;
-    tv.tv_sec = wait_s;
-    tv.tv_usec = 0;
-    int selected = select(0, NULL, &writefds, NULL, &tv);
-    if (selected <= 0)
-      return -1;
-    int err = 0;
-    int elen = sizeof(err);
-    if (getsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_ERROR, (char *)&err,
-                   &elen) != 0 ||
-        err != 0)
-      return -1;
-  }
-  nonblocking = 0;
-  if (ioctlsocket((SOCKET)(uintptr_t)fd, FIONBIO, &nonblocking) != 0)
-    return -1;
-  return 0;
-}
-
-static void set_io_timeout(int fd, int timeout_s) {
-  if (timeout_s <= 0)
-    timeout_s = 30;
-  DWORD ms = (DWORD)timeout_s * 1000u;
-  setsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms,
-             sizeof(ms));
-  setsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms,
-             sizeof(ms));
-}
-
 static int raw_send_all(void *ctx, const uint8_t *buf, size_t len) {
-  SOCKET fd = (SOCKET)(uintptr_t)*(int *)ctx;
+  int slot = *(int *)ctx;
   size_t off = 0;
   while (off < len) {
-    int n = send(fd, (const char *)buf + off, (int)(len - off), 0);
-    if (n == SOCKET_ERROR) {
-      if (WSAGetLastError() == WSAEINTR)
-        continue;
-      return -1;
-    }
-    if (n == 0)
+    int n = c2_win_afd_send(slot, buf + off, len - off);
+    if (n <= 0)
       return -1;
     off += (size_t)n;
   }
@@ -245,13 +181,7 @@ static int raw_send_all(void *ctx, const uint8_t *buf, size_t len) {
 }
 
 static int raw_recv_some(void *ctx, uint8_t *buf, size_t cap) {
-  SOCKET fd = (SOCKET)(uintptr_t)*(int *)ctx;
-  for (;;) {
-    int n = recv(fd, (char *)buf, (int)cap, 0);
-    if (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR)
-      continue;
-    return n == SOCKET_ERROR ? -1 : n;
-  }
+  return c2_win_afd_recv(*(int *)ctx, buf, cap);
 }
 #else
 static int connect_with_timeout(int fd, const struct sockaddr *addr,
@@ -323,7 +253,7 @@ static int raw_recv_some(void *ctx, uint8_t *buf, size_t cap) {
 
 static void raw_close(int fd) {
 #ifdef _WIN32
-  closesocket((SOCKET)(uintptr_t)fd);
+  c2_win_afd_close(fd);
 #else
   close(fd);
 #endif
@@ -551,10 +481,13 @@ c2_status hp_http_exchange(const hp_http_request *req, const char *path,
 int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
                         const c2_str *doh_url) {
 #ifdef _WIN32
-  if (raw_wsa_init() != 0)
-    return -1;
   if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0)
-    return -1; /* DoH is a Linux resolver backend */
+    return -1;
+  if (timeout_s <= 0)
+    timeout_s = 30;
+  if (timeout_s > 0x7fffffff / 1000)
+    timeout_s = 0x7fffffff / 1000;
+  return c2_win_afd_connect(host, port, (uint32_t)timeout_s * 1000u);
 #else
   if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0) {
     c2_doh_addrs resolved;
@@ -577,6 +510,7 @@ int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
   }
 #endif
 
+#ifndef _WIN32
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
   hints.ai_socktype = SOCK_STREAM;
@@ -587,16 +521,9 @@ int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
 
   int fd = -1;
   for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-#ifdef _WIN32
-    SOCKET sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (sock == INVALID_SOCKET)
-      continue;
-    fd = (int)sock;
-#else
     fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0)
       continue;
-#endif
     set_io_timeout(fd, timeout_s);
     if (connect_with_timeout(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen,
                              timeout_s) == 0)
@@ -606,6 +533,7 @@ int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
   }
   freeaddrinfo(res);
   return fd;
+#endif
 }
 
 c2_status hp_http_raw_perform(const hp_http_request *req) {

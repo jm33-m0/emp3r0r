@@ -98,6 +98,19 @@ BOOL c2_win_flush_instruction_cache(HANDLE process, PVOID base, SIZE_T size);
 void c2_win_get_system_time_as_file_time(LPFILETIME time);
 DWORD c2_win_wait_for_single_object(HANDLE handle, DWORD milliseconds);
 
+/*
+ * Native device/file helpers used by the AFD socket backend. These bypass the
+ * Win32 wrappers and do not fall back to WinSock.
+ */
+int c2_win_nt_create_file_device(const WCHAR *path, uint32_t path_chars,
+                                 uint32_t access, uint32_t share,
+                                 uint32_t disposition, uint32_t options,
+                                 const void *ea, uint32_t ea_len, HANDLE *out);
+uint32_t c2_win_nt_device_io_control(HANDLE file, HANDLE event, void *iosb,
+                                     uint32_t code, void *in, uint32_t in_len,
+                                     void *out, uint32_t out_len);
+uint32_t c2_win_nt_cancel_io_ex(HANDLE file, void *iosb, void *cancel_iosb);
+
 #ifndef C2_WIN_API_NO_MACROS
 #define GetCommandLineA() c2_wa.get_command_line_a()
 #define GetCurrentProcess() c2_wa.get_current_process()
@@ -108,6 +121,7 @@ DWORD c2_win_wait_for_single_object(HANDLE handle, DWORD milliseconds);
 #define CloseHandle(...) c2_win_close_handle(__VA_ARGS__)
 #define CreateDirectoryA(...) c2_win_create_directory_a(__VA_ARGS__)
 #define CreateFileA(...) c2_win_create_file_a(__VA_ARGS__)
+#define CreateEventA(...) c2_wa.create_event_a(__VA_ARGS__)
 #define CreateThread(...) c2_win_create_thread(__VA_ARGS__)
 #define DeleteFileA(...) c2_win_delete_file_a(__VA_ARGS__)
 #define ExitProcess(...) c2_wa.exit_process(__VA_ARGS__)
@@ -131,6 +145,7 @@ DWORD c2_win_wait_for_single_object(HANDLE handle, DWORD milliseconds);
 #define MoveFileExA(...) c2_win_move_file_ex_a(__VA_ARGS__)
 #define MultiByteToWideChar(...) c2_wa.multi_byte_to_wide_char(__VA_ARGS__)
 #define ReadFile(...) c2_win_read_file(__VA_ARGS__)
+#define ResetEvent(...) c2_wa.reset_event(__VA_ARGS__)
 #define SetCurrentDirectoryA(...) c2_wa.set_current_directory_a(__VA_ARGS__)
 #define SetFilePointerEx(...) c2_win_set_file_pointer_ex(__VA_ARGS__)
 #define Sleep(...) c2_win_sleep_ms(__VA_ARGS__)
