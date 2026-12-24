@@ -25,6 +25,7 @@ var (
 	CAgentGzipProviders      = []string{"miniz", "none"}
 	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor", "winhttp"}
 	CAgentSpoofProviders     = []string{"smw", "none"}
+	CAgentSleepmaskProviders = []string{"sleepmask", "none"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
 	// (libc_dl with a runtime fallback to the public names), libc_dl
 	// (__libc_dlopen_mode, glibc < 2.34), or public (dlopen, glibc >= 2.34).
@@ -66,6 +67,7 @@ type CAgentProviders struct {
 	Bof       string // BOF=0|1 (1 keeps the COFF/BOF command surface)
 	Rvvm      string // RVVM=0|1 (1 keeps the RISC-V guest command surface)
 	Spoof     string // SPOOF=smw|none (Windows amd64 stack-spoofing provider)
+	Sleepmask string // SLEEPMASK=sleepmask|none (Windows amd64 sleep-mask provider)
 	Spec      string // PICO_SPEC= custom Crystal Palace payload spec (Windows PICO only)
 }
 
@@ -94,6 +96,7 @@ func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 		{group: "bof", varname: "BOF", value: p.Bof, allowed: []string{"0", "1"}},
 		{group: "rvvm", varname: "RVVM", value: p.Rvvm, allowed: []string{"0", "1"}},
 		{group: "spoof", varname: "SPOOF", value: p.Spoof, allowed: CAgentSpoofProviders},
+		{group: "sleepmask", varname: "SLEEPMASK", value: p.Sleepmask, allowed: CAgentSleepmaskProviders},
 	}
 }
 

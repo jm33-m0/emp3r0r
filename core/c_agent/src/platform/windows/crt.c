@@ -7,6 +7,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,7 +20,9 @@
 
 #include "api.h"
 #include "api_hash.h"
+#include "common.h"
 #include "crt_format.h"
+#include "heap.h"
 #include "ndll.h"
 
 #ifndef HEAP_ZERO_MEMORY
@@ -42,6 +45,68 @@ static rtl_realloc_fn g_rtl_realloc;
 static HANDLE g_process_heap;
 static atomic_flag g_heap_lock = ATOMIC_FLAG_INIT;
 static atomic_int g_heap_ready;
+
+/* Every allocation carries a fixed prefix that links the live blocks. The
+ * prefix stays unencrypted so the sleep mask can walk the list and decrypt
+ * each user area; user data begins at sizeof(c2_heap_hdr) bytes in. */
+#define C2_HEAP_HDR_MAGIC ((uintptr_t)0x48454150u)
+#define C2_HEAP_HDR_MASKED                                                     \
+  ((uintptr_t)1u << (sizeof(uintptr_t) * CHAR_BIT - 1u))
+
+typedef struct c2_heap_hdr {
+  uintptr_t magic;
+  size_t size;
+  struct c2_heap_hdr *next;
+  struct c2_heap_hdr *prev;
+} c2_heap_hdr;
+
+_Static_assert(sizeof(c2_heap_hdr) % 16u == 0,
+               "heap header must preserve allocator alignment");
+
+static c2_heap_hdr *g_heap_head;
+static atomic_flag g_heap_list_lock = ATOMIC_FLAG_INIT;
+
+static void heap_list_lock(void) {
+  while (atomic_flag_test_and_set_explicit(&g_heap_list_lock,
+                                           memory_order_acquire))
+    ;
+}
+
+static void heap_list_unlock(void) {
+  atomic_flag_clear_explicit(&g_heap_list_lock, memory_order_release);
+}
+
+static void heap_list_add(c2_heap_hdr *h) {
+  h->prev = NULL;
+  h->next = g_heap_head;
+  if (g_heap_head != NULL)
+    g_heap_head->prev = h;
+  g_heap_head = h;
+}
+
+static void heap_list_remove(c2_heap_hdr *h) {
+  if (h->prev != NULL)
+    h->prev->next = h->next;
+  else
+    g_heap_head = h->next;
+  if (h->next != NULL)
+    h->next->prev = h->prev;
+  h->prev = NULL;
+  h->next = NULL;
+}
+
+/* Caller holds the heap list lock. Walking the list avoids dereferencing an
+ * arbitrary pointer passed to free/realloc just to read a prefix header. */
+static c2_heap_hdr *heap_hdr_lookup_locked(const void *ptr) {
+  if (ptr == NULL)
+    return NULL;
+  for (c2_heap_hdr *h = g_heap_head; h != NULL; h = h->next) {
+    if ((const void *)((const uint8_t *)h + sizeof(*h)) != ptr)
+      continue;
+    return (h->magic & ~C2_HEAP_HDR_MASKED) == C2_HEAP_HDR_MAGIC ? h : NULL;
+  }
+  return NULL;
+}
 
 static void crt_heap_init(void) {
   if (atomic_load_explicit(&g_heap_ready, memory_order_acquire))
@@ -68,48 +133,130 @@ static void crt_heap_init(void) {
   atomic_flag_clear_explicit(&g_heap_lock, memory_order_release);
 }
 
-void *malloc(size_t size) {
+static void *heap_alloc(size_t size, ULONG flags) {
+  if (size == 0)
+    size = 1;
+  if (size > SIZE_MAX - sizeof(c2_heap_hdr))
+    return NULL;
   crt_heap_init();
   if (g_rtl_alloc == NULL || g_process_heap == NULL)
     return NULL;
-  if (size == 0)
-    size = 1;
-  return g_rtl_alloc(g_process_heap, 0, size);
+  size_t total = sizeof(c2_heap_hdr) + size;
+  c2_heap_hdr *h = (c2_heap_hdr *)g_rtl_alloc(g_process_heap, flags, total);
+  if (h == NULL)
+    return NULL;
+  h->magic = C2_HEAP_HDR_MAGIC;
+  h->size = size;
+  heap_list_lock();
+  heap_list_add(h);
+  heap_list_unlock();
+  return (uint8_t *)h + sizeof(c2_heap_hdr);
+}
+
+void *malloc(size_t size) {
+  return heap_alloc(size, 0);
 }
 
 void free(void *ptr) {
   if (ptr == NULL)
     return;
   crt_heap_init();
-  if (g_rtl_free != NULL && g_process_heap != NULL)
-    (void)g_rtl_free(g_process_heap, 0, ptr);
+  if (g_rtl_free == NULL || g_process_heap == NULL)
+    return;
+  heap_list_lock();
+  c2_heap_hdr *h = heap_hdr_lookup_locked(ptr);
+  if (h == NULL) {
+    heap_list_unlock();
+    return;
+  }
+  size_t size = h->size;
+  heap_list_remove(h);
+  h->magic = 0;
+  h->size = 0;
+  heap_list_unlock();
+  /* Remove the block from the mask list before zeroing so a concurrent mask
+   * can never encrypt a block that is being released. */
+  c2_secure_zero(ptr, size);
+  (void)g_rtl_free(g_process_heap, 0, h);
 }
 
 void *calloc(size_t count, size_t size) {
   if (count != 0 && size > SIZE_MAX / count)
     return NULL;
-  crt_heap_init();
-  if (g_rtl_alloc == NULL || g_process_heap == NULL)
-    return NULL;
   size_t total = count * size;
-  if (total == 0)
-    total = 1;
-  return g_rtl_alloc(g_process_heap, HEAP_ZERO_MEMORY, total);
+  return heap_alloc(total, HEAP_ZERO_MEMORY);
 }
 
 void *realloc(void *ptr, size_t size) {
-  crt_heap_init();
-  if (g_rtl_alloc == NULL || g_process_heap == NULL)
-    return NULL;
   if (ptr == NULL)
-    return g_rtl_alloc(g_process_heap, 0, size == 0 ? 1 : size);
+    return heap_alloc(size, 0);
   if (size == 0) {
-    (void)g_rtl_free(g_process_heap, 0, ptr);
+    free(ptr);
     return NULL;
   }
-  if (g_rtl_realloc == NULL)
+  if (size > SIZE_MAX - sizeof(c2_heap_hdr))
     return NULL;
-  return g_rtl_realloc(g_process_heap, 0, ptr, size);
+  crt_heap_init();
+  if (g_rtl_realloc == NULL || g_process_heap == NULL)
+    return NULL;
+  size_t total = sizeof(c2_heap_hdr) + size;
+  heap_list_lock();
+  c2_heap_hdr *h = heap_hdr_lookup_locked(ptr);
+  if (h == NULL) {
+    heap_list_unlock();
+    return NULL;
+  }
+  uintptr_t magic = h->magic;
+  heap_list_remove(h);
+  c2_heap_hdr *nh = (c2_heap_hdr *)g_rtl_realloc(g_process_heap, 0, h, total);
+  if (nh == NULL) {
+    heap_list_add(h);
+    heap_list_unlock();
+    return NULL;
+  }
+  nh->magic = magic;
+  nh->size = size;
+  heap_list_add(nh);
+  heap_list_unlock();
+  return (uint8_t *)nh + sizeof(c2_heap_hdr);
+}
+
+int c2_win_heap_encrypt_all(c2_heap_crypt_fn fn, void *ctx) {
+  if (fn == NULL)
+    return -1;
+  crt_heap_init();
+  int rc = 0;
+  heap_list_lock();
+  for (c2_heap_hdr *h = g_heap_head; h != NULL; h = h->next) {
+    if ((h->magic & C2_HEAP_HDR_MASKED) != 0)
+      continue;
+    void *user = (uint8_t *)h + sizeof(c2_heap_hdr);
+    if (fn(user, h->size, ctx) != 0) {
+      rc = -1;
+      break;
+    }
+    h->magic |= C2_HEAP_HDR_MASKED;
+  }
+  heap_list_unlock();
+  return rc;
+}
+
+int c2_win_heap_decrypt_all(c2_heap_crypt_fn fn, void *ctx) {
+  if (fn == NULL)
+    return -1;
+  int rc = 0;
+  heap_list_lock();
+  for (c2_heap_hdr *h = g_heap_head; h != NULL; h = h->next) {
+    if ((h->magic & C2_HEAP_HDR_MASKED) == 0)
+      continue;
+    void *user = (uint8_t *)h + sizeof(c2_heap_hdr);
+    if (fn(user, h->size, ctx) == 0)
+      h->magic &= ~C2_HEAP_HDR_MASKED;
+    else
+      rc = -1;
+  }
+  heap_list_unlock();
+  return rc;
 }
 
 /* ------------------------------------------------------------------------- */

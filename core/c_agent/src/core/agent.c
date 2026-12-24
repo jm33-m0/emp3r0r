@@ -168,11 +168,11 @@ static void obuf_printf(obuf *b, const char *fmt, ...) {
  * made writable and XORed. If no mask stub was installed, a supervising parent
  * can reclaim the process instead.
  *
- * The mask encrypts the agent image, its heap and every thread stack, so no
- * other thread may execute agent code while it is applied. A SOCKS5 relay
- * manager outlives the BOF that started it, so the mask waits until the last
- * manager is joined and no host call is in flight; until then the agent sleeps
- * like a plain process.
+ * The active mask encrypts the agent image and heap (the Linux stager also
+ * masks the live thread stacks), so no other thread may execute agent code
+ * while it is applied. A SOCKS5 relay manager outlives the BOF that started
+ * it, so the mask waits until the last manager is joined and no host call is
+ * in flight; until then the agent sleeps like a plain process.
  */
 static void agent_sleep(const c2_agent_config *cfg, unsigned secs) {
   if (c2_bof_work_quiesce() != 0) {

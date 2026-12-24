@@ -6,11 +6,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/paths"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/context"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
+	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
 // installTestZig places a harmless fake zig in the installed toolchain path so
@@ -177,6 +179,79 @@ func TestBuildModuleReturnsFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("build_module error %q does not include the build output", err)
+	}
+}
+
+// TestEnsureModuleDependencyHostedRebuildsStaleMakeAllSuite pins that a
+// precompiled dependency with newer sources is rebuilt before it is hosted;
+// serving a stale loader makes BOFs fail on the target.
+func TestEnsureModuleDependencyHostedRebuildsStaleMakeAllSuite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("module build runs via sh, not available on windows")
+	}
+	origWWWRoot := paths.WWWRoot
+	origWorkspace := live.EmpWorkSpace
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths.WWWRoot = t.TempDir()
+	live.EmpWorkSpace = t.TempDir()
+	installTestZig(t)
+	defer func() {
+		_ = os.Chdir(origWD)
+		paths.WWWRoot = origWWWRoot
+		live.EmpWorkSpace = origWorkspace
+	}()
+
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "loader.x64.dll")
+	if err := os.WriteFile(payload, []byte("stale-dll-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "loader.c")
+	if err := os.WriteFile(source, []byte("int loader(void) { return 0; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "make_all.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nset -e\nprintf 'fresh-dll-bytes' > loader.x64.dll\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for path, when := range map[string]time.Time{
+		payload: now.Add(-time.Hour),
+		source:  now,
+		script:  now.Add(-time.Hour),
+	} {
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	def.Modules.Store("stale_dep", &def.ModuleConfig{
+		Name: "stale_dep",
+		Path: dir,
+		AgentConfig: def.AgentModuleConfig{
+			Type:  "dll",
+			Files: []string{"loader.x64.dll"},
+		},
+	})
+	defer def.Modules.Delete("stale_dep")
+	stubRemoteDownloads(t)
+
+	ctx := &context.C2Context{Target: &def.Emp3r0rAgent{GOOS: "windows", GOArch: "amd64"}}
+	if _, err := ensureModuleDependencyHosted(ctx, "stale_dep"); err != nil {
+		t.Fatalf("ensureModuleDependencyHosted: %v", err)
+	}
+	compressed, err := os.ReadFile(filepath.Join(paths.WWWRoot, "stale_dep.amd64.gz"))
+	if err != nil {
+		t.Fatalf("hosted dependency missing: %v", err)
+	}
+	got, err := util.Decompress(compressed)
+	if err != nil {
+		t.Fatalf("decompress hosted dependency: %v", err)
+	}
+	if string(got) != "fresh-dll-bytes" {
+		t.Fatalf("hosted dependency = %q, want rebuilt payload", got)
 	}
 }
 

@@ -458,8 +458,8 @@ cp "$SCRIPT_DIR"/loader.c "$SCRIPT_DIR"/selfload.c "$SCRIPT_DIR"/stager.c "$SCRI
 cp "$C2_WIN"/api.c "$C2_WIN"/api.h "$C2_WIN"/api_hash.h \
 	"$C2_WIN"/api_registry.h "$C2_WIN"/ndll.c "$C2_WIN"/ndll.h \
 	"$C2_WIN"/pe_export.c "$C2_WIN"/pe_export.h "$C2_WIN"/crt.c \
-	"$C2_WIN"/crt_format.c "$C2_WIN"/crt_format.h "$C2_WIN"/syscall.c \
-	"$C2_WIN"/syscall_amd64.S "$BUILDDIR"/
+	"$C2_WIN"/heap.h "$C2_WIN"/crt_format.c "$C2_WIN"/crt_format.h \
+	"$C2_WIN"/syscall.c "$C2_WIN"/syscall_amd64.S "$BUILDDIR"/
 # rc4.c includes its header as "util/rc4.h" (the c_agent util/ layout), so
 # keep that path here too.
 mkdir -p "$BUILDDIR/util"

@@ -44,6 +44,7 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
       $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
       $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
+      $(BUILD)/fuzz_sleepmask_layout \
       $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds \
       $(BUILD)/fuzz_host_bridge $(BUILD)/fuzz_fs_bof $(BUILD)/fuzz_pico \
       $(BUILD)/fuzz_coff_unique
@@ -224,6 +225,13 @@ $(BUILD)/fuzz_pe_export: fuzz/fuzz_pe_export.c $(FUZZ_DRIVER) \
                          src/platform/windows/pe_export.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
 		src/platform/windows/pe_export.c -o $@
+$(BUILD)/fuzz_sleepmask_layout: fuzz/fuzz_sleepmask_layout.c $(FUZZ_DRIVER) \
+                                src/platform/windows/sleepmask_layout.c \
+                                src/platform/windows/sleepmask_layout.h \
+                                fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
+		src/platform/windows/sleepmask_layout.c -o $@
+
 
 # The image is untrusted, so the fuzz build records (rather than runs)
 # image-supplied constructors and IFUNC/IRELATIVE resolvers.

@@ -69,8 +69,8 @@ ifneq ($(strip $(CONFIG_SRC)),)
 endif
 AGENT_SRC = $(AGENT_COMMON_SRC) \
             $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
-            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) $(STACKSPOOF_SRC) src/core/agent.c \
-            $(AGENT_CONFIG_SRC)
+            $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) $(STACKSPOOF_SRC) $(SLEEPMASK_SRC) \
+            src/core/agent.c $(AGENT_CONFIG_SRC)
 
 # Release flags: shrink for size, one section per function/data so
 # --gc-sections can drop what the agent never calls, stripped symbols, no

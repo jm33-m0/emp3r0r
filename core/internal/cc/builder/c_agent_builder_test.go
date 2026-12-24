@@ -27,6 +27,8 @@ func TestCAgentBuildArgs(t *testing.T) {
 		Arch:      "arm64",
 		Bof:       "0",
 		Rvvm:      "0",
+		Spoof:     "none",
+		Sleepmask: "none",
 	})
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
@@ -42,6 +44,8 @@ func TestCAgentBuildArgs(t *testing.T) {
 		"LIBC=musl",
 		"BOF=0",
 		"RVVM=0",
+		"SPOOF=none",
+		"SLEEPMASK=none",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("build args missing %q: %v", want, args)
@@ -52,7 +56,7 @@ func TestCAgentBuildArgs(t *testing.T) {
 func TestCAgentBuildArgsOmitsEmptyProviders(t *testing.T) {
 	args := cAgentBuildArgs("/src", "/cfg", CAgentProviders{})
 	joined := strings.Join(args, " ")
-	for _, unwanted := range []string{"ARCH=", "CRYPTO=", "GZIP=", "TRANSPORT=", "DYNLOAD_MODE=", "GLIBC_VERSION=", "LIBC=", "BOF=", "RVVM=", "PICO_SPEC="} {
+	for _, unwanted := range []string{"ARCH=", "CRYPTO=", "GZIP=", "TRANSPORT=", "DYNLOAD_MODE=", "GLIBC_VERSION=", "LIBC=", "BOF=", "RVVM=", "SPOOF=", "SLEEPMASK=", "PICO_SPEC="} {
 		if strings.Contains(joined, unwanted) {
 			t.Errorf("empty provider should be omitted, got %q", joined)
 		}
@@ -135,6 +139,7 @@ func TestValidateCAgentProviders(t *testing.T) {
 		{Libc: "glibc", Arch: "riscv64"},
 		{Bof: "maybe"},
 		{Rvvm: "maybe"},
+		{Sleepmask: "bogus"},
 	} {
 		if err := ValidateCAgentProviders(bad); err == nil {
 			t.Errorf("expected error for %+v", bad)
@@ -408,6 +413,7 @@ func TestGenerateCAgentWindowsPicoWithSpec(t *testing.T) {
 		"        merge\n" +
 		"    run %transport\n" +
 		"    run %spoof\n" +
+		"    run %sleepmask\n" +
 		"    echo \"custom spec\"\n" +
 		"    export\n")
 	if err := os.WriteFile(specPath, spec, 0o600); err != nil {

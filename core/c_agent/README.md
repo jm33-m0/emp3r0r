@@ -62,6 +62,7 @@ transport providers, BOF dispatch, and module caching are identical.
 | Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
 | Transport | `TRANSPORT` | `http_raw` (default), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux; runtime libs via memmod), or `transport_<name>.c` |
 | Stack spoof | `SPOOF` | `smw` (default on Windows amd64; requires `nasm`), `none`, or `spoof_<name>.c` |
+| Sleep mask | `SLEEPMASK` | `sleepmask` (default on Windows amd64), `none`, or `sleepmask_<name>.c` |
 
 Crypto, gzip, and transport providers are one file each in the matching `src/`
 directory. A custom transport implements `c2_transport_create()` and
@@ -70,6 +71,8 @@ directory. A custom transport implements `c2_transport_create()` and
 SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
 
 Windows stack-spoofing providers are one file each in `src/platform/windows/spoof_<name>.c` and implement `c2_stackspoof_invoke()` from `include/stackspoof.h`. The syscall backend offers every indirect call to the provider first and falls back to the plain `syscall; ret` path when the provider declines it. SilentMoonwalk (`spoof_smw.c`) is the first provider; its desync frame supports up to eight arguments, so wider calls use the fallback. `SPOOF=none` disables stack spoofing; stack spoofing is x64-only.
+
+Windows sleep-mask providers implement `c2_win_sleepmask_available()` and `c2_win_sleepmask_sleep()` from `src/platform/windows/sleepmask.h`. They are linked separately from the agent core, like stack spoofing: hosted executables and DLLs add the selected provider to the link, while PICO builds load it through `pico/sleepmask.spec` as `run %sleepmask`. The default amd64 provider (`sleepmask.c`) uses a timer-queue `NtContinue` chain to encrypt the agent image and tracked CRT heap during idle sleep; `SLEEPMASK=none` links `sleepmask_none.c` and falls back to an unmasked idle sleep. Sleep masking is x64-only.
 
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
@@ -94,6 +97,9 @@ sleeps. The stager publishes a mask entry point in its shared state block; the
 agent calls it from its sleep cycle. The stub encrypts the agent's images,
 heap, and stack with a fresh key and restores them on wake. The agent closes
 the message tunnel before masking, so no network traffic happens while masked.
+On Windows the separate `SLEEPMASK` provider fills the same role: the agent
+waits for tracked workers to exit, then runs its in-process mask and restores
+the image and heap before returning.
 
 ### In-memory module runners
 
@@ -195,22 +201,22 @@ make -C core/c_agent coverage        # gcov coverage
 `ARCH` selects `amd64`, `386`, `arm`, `arm64`, or `riscv64`; `riscv64`
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
-`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw` (default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`.
+`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw` (default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`. On amd64 Windows the default `SLEEPMASK=sleepmask` provider encrypts the agent image regions and tracked CRT heap during idle sleep with a timer-queue NtContinue chain (SystemFunction032 RC4), restoring each region's original protection before it wakes; the provider is linked separately from the agent core, and `SLEEPMASK=none` disables it.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
 make -C core/c_agent agent BOF=0 RVVM=0
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
-make -C core/c_agent agent PLATFORM=windows ARCH=amd64 SPOOF=smw
-make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none
+make -C core/c_agent agent PLATFORM=windows ARCH=amd64 SPOOF=smw SLEEPMASK=sleepmask
+make -C core/c_agent dll PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none SLEEPMASK=none
 make -C core/c_agent pico-agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=smw
-make -C core/c_agent pico PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none
+make -C core/c_agent pico PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp SPOOF=none SLEEPMASK=sleepmask
 make -C core/c_agent pico PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp PICO_SPEC=/path/to/custom.spec
 make -C core/c_agent lib PLATFORM=windows BUILD=build-win
 ```
 
-`pico-agent` builds the reusable relinkable agent COFF at `build/pico/agent.pico.o` from the agent core, platform, gzip, crypto, tinycbor, and vendored mbedTLS crypto objects while leaving `c2_embedded_config*`, `c2_config_key*`, `c2_magic_string*`, `c2_build_version`, `c2_transport_create`, and `c2_stackspoof_invoke` undefined for link time. The transport package (`build/pico/transport.spec`, staged from `pico/transport.spec`) and stack-spoofing package (`build/pico/spoof.spec`, staged from `pico/spoof.spec` or `pico/spoof_smw.spec`) are independent Crystal Palace fragments loaded with `run %transport` and `run %spoof`; the encrypted config is a separate `build/pico/config.o` link input compiled from `CONFIG_SRC`. `pico` stages the editable default spec `pico/agent.spec` (or the `PICO_SPEC` file) as `build/pico/agent.spec` and links those pieces into `build/agent.pico.bin`. `generate_c ... --format pico --spec /path/to/custom.spec` stages the same custom spec and passes the package variables to Crystal Palace. Because Crystal Palace merges objects into one symbol namespace, `tools/coff_unique.c` prefixes each object's file-scope static symbols before linking; this also separates clang-generated static tables such as the SHA-256 and SHA-512 `K` arrays. It needs Java for Crystal Palace; `crystal_kit` runs the PICO in memory.
+`pico-agent` builds the reusable relinkable agent COFF at `build/pico/agent.pico.o` from the agent core, platform, gzip, crypto, tinycbor, and vendored mbedTLS crypto objects while leaving `c2_embedded_config*`, `c2_config_key*`, `c2_magic_string*`, `c2_build_version`, `c2_transport_create`, `c2_stackspoof_invoke`, and `c2_win_sleepmask_*` undefined for link time. The transport package (`build/pico/transport.spec`, staged from `pico/transport.spec`), stack-spoofing package (`build/pico/spoof.spec`, staged from `pico/spoof.spec` or `pico/spoof_smw.spec`), and sleep-mask package (`build/pico/sleepmask.spec`, staged from `pico/sleepmask.spec`) are independent Crystal Palace fragments loaded with `run %transport`, `run %spoof`, and `run %sleepmask`; the encrypted config is a separate `build/pico/config.o` link input compiled from `CONFIG_SRC`. `pico` stages the editable default spec `pico/agent.spec` (or the `PICO_SPEC` file) as `build/pico/agent.spec` and links those pieces into `build/agent.pico.bin`. `generate_c ... --format pico --spec /path/to/custom.spec` stages the same custom spec and passes the package variables to Crystal Palace. Because Crystal Palace merges objects into one symbol namespace, `tools/coff_unique.c` prefixes each object's file-scope static symbols before linking; this also separates clang-generated static tables such as the SHA-256 and SHA-512 `K` arrays. It needs Java for Crystal Palace; `crystal_kit` runs the PICO in memory.
 
 ### Config embedding
 

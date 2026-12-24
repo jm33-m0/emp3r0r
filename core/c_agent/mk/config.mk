@@ -147,6 +147,9 @@ WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
 STACKSPOOF_SRC =
 STACKSPOOF_ASM =
 STACKSPOOF_CFLAGS =
+# Pluggable in-process sleep mask. The provider is linked separately from the
+# agent core and the PICO core COFF, like the stack-spoofing provider.
+SLEEPMASK_SRC =
 ifeq ($(ARCH),amd64)
 SPOOF ?= smw
 ifeq ($(SPOOF),smw)
@@ -171,6 +174,27 @@ else
 SPOOF ?= none
 ifneq ($(SPOOF),none)
 $(error SPOOF=$(SPOOF) is supported only for PLATFORM=windows ARCH=amd64)
+endif
+endif
+
+ifeq ($(ARCH),amd64)
+SLEEPMASK ?= sleepmask
+ifeq ($(SLEEPMASK),sleepmask)
+SLEEPMASK_SRC = src/platform/windows/sleepmask.c \
+                src/platform/windows/sleepmask_layout.c
+else ifeq ($(SLEEPMASK),none)
+SLEEPMASK_SRC = src/platform/windows/sleepmask_none.c
+else ifneq ($(wildcard src/platform/windows/sleepmask_$(SLEEPMASK).c),)
+SLEEPMASK_SRC = src/platform/windows/sleepmask_$(SLEEPMASK).c
+else
+$(error unsupported SLEEPMASK=$(SLEEPMASK) for PLATFORM=windows ARCH=amd64; use sleepmask, none, or a src/platform/windows/sleepmask_$(SLEEPMASK).c provider)
+endif
+else
+SLEEPMASK ?= none
+ifeq ($(SLEEPMASK),none)
+SLEEPMASK_SRC = src/platform/windows/sleepmask_none.c
+else
+$(error SLEEPMASK=$(SLEEPMASK) is supported only for PLATFORM=windows ARCH=amd64)
 endif
 endif
 
@@ -351,7 +375,7 @@ CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/module_ca
 
 PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
                $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
-               $(EXTRA_SRC)
+               $(SLEEPMASK_SRC) $(EXTRA_SRC)
 
 BUILD = build
 
@@ -362,4 +386,4 @@ BUILD = build
 PE_IDENTITY_DIR ?= src/pe_identity
 PE_IDENTITY ?= $(BUILD)/pe_identity
 
-.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows

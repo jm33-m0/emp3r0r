@@ -12,7 +12,12 @@
 
 #include "../../src/platform/windows/afd.h"
 #include "../../src/platform/windows/api.h"
+#include "../../src/platform/windows/heap.h"
+#include "../../src/platform/windows/sleepmask.h"
+#include "../../src/platform/windows/thread.h"
+#include "stager_iface.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +98,190 @@ static void afd_roundtrip_check(void) {
 static DWORD WINAPI thread_probe(LPVOID arg) {
   *(volatile int *)arg = 1;
   return 0;
+}
+
+static void *thread_noop(void *arg) {
+  (void)arg;
+  return NULL;
+}
+
+typedef struct {
+  volatile int stop;
+} worker_wait_ctx;
+
+static void *thread_wait_stop(void *arg) {
+  worker_wait_ctx *ctx = (worker_wait_ctx *)arg;
+  while (!ctx->stop)
+    c2_platform_sleep_ms(1);
+  return NULL;
+}
+
+typedef struct {
+  unsigned char key;
+  volatile unsigned char *probe;
+  int seen;
+  int changed;
+} heap_probe_ctx;
+
+static int xor_block(void *ptr, size_t size, void *ctx) {
+  heap_probe_ctx *pc = (heap_probe_ctx *)ctx;
+  unsigned char *bytes = (unsigned char *)ptr;
+  for (size_t i = 0; i < size; i++)
+    bytes[i] ^= pc->key;
+  if (size >= 64 && bytes == (unsigned char *)pc->probe) {
+    pc->seen++;
+    pc->changed = bytes[0] != 0x11 || bytes[63] != 0x11;
+  }
+  return 0;
+}
+
+typedef struct {
+  unsigned char key;
+  int calls;
+  int fail_at;
+} partial_heap_ctx;
+
+static int partial_xor_block(void *ptr, size_t size, void *ctx) {
+  partial_heap_ctx *pc = (partial_heap_ctx *)ctx;
+  pc->calls++;
+  if (pc->calls == pc->fail_at)
+    return -1;
+  unsigned char *bytes = (unsigned char *)ptr;
+  for (size_t i = 0; i < size; i++)
+    bytes[i] ^= pc->key;
+  return 0;
+}
+
+static int fail_block(void *ptr, size_t size, void *ctx) {
+  (void)ptr;
+  (void)size;
+  (void)ctx;
+  return -1;
+}
+
+static void sleepmask_check(void) {
+  unsigned char block[64];
+  memset(block, 0xA5, sizeof(block));
+  unsigned char key = 0x3C;
+
+  unsigned char *probe = (unsigned char *)malloc(64);
+  check(probe != NULL, "allocate tracked heap block");
+  if (probe != NULL) {
+    check(((uintptr_t)probe & (sizeof(void *) - 1u)) == 0,
+          "tracked heap block aligned");
+    memset(probe, 0x11, 64);
+  }
+  check(c2_win_heap_encrypt_all(fail_block, NULL) != 0,
+        "heap encrypt reports callback failure");
+  check(c2_win_heap_decrypt_all(NULL, NULL) != 0,
+        "heap decrypt rejects missing callback");
+  heap_probe_ctx pc = {.key = key, .probe = probe};
+  check(c2_win_heap_encrypt_all(xor_block, &pc) == 0, "encrypt tracked heap");
+  check(pc.seen == 1 && pc.changed, "encrypt modifies tracked block");
+  pc.seen = 0;
+  pc.changed = 0;
+  check(c2_win_heap_decrypt_all(xor_block, &pc) == 0,
+        "heap decrypt restores tracked heap");
+  check(pc.seen == 1 && !pc.changed, "heap decrypt restores tracked block");
+  if (probe != NULL) {
+    volatile unsigned char *vp = probe;
+    int restored = vp[0] == 0x11 && vp[63] == 0x11;
+    char *grow = restored ? (char *)realloc(probe, 96) : NULL;
+    check(grow != NULL && grow[0] == 0x11, "realloc preserves tracked data");
+    if (grow != NULL) {
+      volatile unsigned char *vg = (volatile unsigned char *)grow;
+      memset(grow + 64, 0x22, 32);
+      check(vg[64] == 0x22, "realloc block is writable");
+      check(realloc(grow, SIZE_MAX) == NULL,
+            "failed realloc keeps tracked block");
+      check(vg[0] == 0x11 && vg[64] == 0x22, "failed realloc preserves data");
+      char *shrunk = (char *)realloc(grow, 32);
+      check(shrunk != NULL && shrunk[0] == 0x11 && shrunk[31] == 0x11,
+            "shrinking realloc preserves tracked data");
+      if (shrunk != NULL)
+        free(shrunk);
+    }
+  }
+
+  unsigned char *first = (unsigned char *)malloc(32);
+  unsigned char *second = (unsigned char *)malloc(48);
+  check(first != NULL && second != NULL, "allocate partial heap blocks");
+  if (first != NULL && second != NULL) {
+    memset(first, 0x33, 32);
+    memset(second, 0x44, 48);
+    partial_heap_ctx partial = {.key = 0x5A, .fail_at = 2};
+    check(c2_win_heap_encrypt_all(partial_xor_block, &partial) != 0,
+          "partial heap encrypt reports failure");
+    heap_probe_ctx restore = {.key = 0x5A, .probe = NULL};
+    check(c2_win_heap_decrypt_all(xor_block, &restore) == 0,
+          "partial heap decrypt restores marked blocks");
+    check(first[0] == 0x33 && first[31] == 0x33 && second[0] == 0x44 &&
+              second[47] == 0x44,
+          "partial heap failure leaves no encrypted block");
+  }
+  free(first);
+  free(second);
+  volatile size_t overflow_count = (size_t)-1;
+  volatile size_t overflow_size = 2;
+  check(calloc(overflow_count, overflow_size) == NULL,
+        "calloc rejects overflow");
+  int untouched = 1;
+  for (size_t i = 0; i < sizeof(block); i++)
+    if (block[i] != 0xA5)
+      untouched = 0;
+  check(untouched, "untracked stack data untouched");
+
+  unsigned char *zeroed = (unsigned char *)calloc(1, 64);
+  check(zeroed != NULL && zeroed[0] == 0 && zeroed[63] == 0,
+        "calloc heap block starts zeroed");
+  free(zeroed);
+
+  unsigned char *secret = (unsigned char *)malloc(4096);
+  check(secret != NULL, "allocate heap block for free zeroing");
+  if (secret != NULL) {
+    memset(secret, 0x5A, 4096);
+    volatile unsigned char *dangling = secret;
+    free(secret);
+    check(dangling[0] == 0 && dangling[2048] == 0 && dangling[4095] == 0,
+          "free zeroes heap block");
+  }
+
+  check(c2_win_threads_idle() == 1, "no workers before thread start");
+  check(c2_platform_thread_start(thread_noop, NULL) == 0,
+        "start tracked worker");
+  check(c2_win_threads_wait_idle(5000) == 1, "worker reaped");
+  check(c2_win_threads_idle() == 1, "worker idle after wait");
+
+  unsigned long long start = GetTickCount64();
+  check(c2_win_sleepmask_available() == 1, "windows sleep mask available");
+  check(c2_win_sleepmask_sleep(1) == 0, "masked sleep one second");
+  unsigned long long elapsed = GetTickCount64() - start;
+  check(elapsed >= 900 && elapsed < 10000, "masked sleep duration");
+
+  check(c2_stager_mask_available() == 1, "stager mask available");
+  worker_wait_ctx worker = {0};
+  check(c2_platform_thread_start(thread_wait_stop, &worker) == 0,
+        "start active worker before masked sleep");
+  check(c2_win_threads_idle() == 0, "active worker reported busy");
+  check(c2_win_threads_wait_idle(0) == 0, "zero wait does not report idle");
+  check(c2_stager_masked_sleep(1) == -1,
+        "stager refuses masked sleep with active worker");
+  worker.stop = 1;
+  check(c2_win_threads_wait_idle(5000) == 1, "active worker joins after stop");
+  check(c2_stager_masked_sleep(1) == 0, "stager masked sleep one second");
+
+  void *big = malloc(128);
+  check(big != NULL, "allocate heap before masked sleep");
+  if (big != NULL) {
+    memset(big, 0x5A, 128);
+    int sleep_ok = c2_win_sleepmask_sleep(1) == 0;
+    check(sleep_ok, "masked sleep with live heap");
+    volatile unsigned char *vb = (volatile unsigned char *)big;
+    int survived = sleep_ok && vb[0] == 0x5A && vb[127] == 0x5A;
+    check(survived, "heap survives masked sleep");
+    if (survived)
+      free(big);
+  }
 }
 
 static int count_entry(void *ctx, const char *name, const c2_fs_stat *st) {
@@ -387,6 +576,9 @@ int main(int argc, char **argv) {
         "module ticket reaches LSA");
   c2_win_token_context_end();
   check(c2_platform_monotonic_ms() != 0, "monotonic clock");
+
+  sleepmask_check();
+  guest_report(g_failed == 0 ? "SLEEPMASK_OK\n" : "SLEEPMASK_FAIL\n");
 
   free(loader);
   free(bof);

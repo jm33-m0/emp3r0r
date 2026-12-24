@@ -74,6 +74,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_fs_cmds $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
+      $(BUILD)/test_sleepmask_layout \
       $(BUILD)/test_win_bof $(BUILD)/test_coff_unique $(PICO_CONTAINER_TEST) \
       $(CIFS_URL_TEST) \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
@@ -93,6 +94,12 @@ $(BUILD)/test_pe_export: tests/test_pe_export.c tests/test.h \
                          src/platform/windows/pe_export.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
 		src/platform/windows/pe_export.c -o $@
+$(BUILD)/test_sleepmask_layout: tests/test_sleepmask_layout.c tests/test.h \
+                                src/platform/windows/sleepmask_layout.c \
+                                src/platform/windows/sleepmask_layout.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
+		src/platform/windows/sleepmask_layout.c -o $@
+
 
 $(BUILD)/test_win_bof: tests/test_win_bof.c tests/test.h \
                        src/platform/windows/bof.c | $(BUILD)

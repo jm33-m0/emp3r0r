@@ -13,8 +13,8 @@
  * key, sleeps and restores it. Callers must first join or stop every other
  * thread: nothing may execute agent code while the image is masked.
  *
- * Linux-only. The Windows backend reports "not installed" and the agent falls
- * back to a plain idle sleep.
+ * On Windows there is no stager block: the agent's in-process sleep mask
+ * provides the same entry points and runs the masked sleep itself.
  */
 
 #include <stddef.h>

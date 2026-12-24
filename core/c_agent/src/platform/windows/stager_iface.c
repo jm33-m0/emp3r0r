@@ -1,23 +1,29 @@
 /*
- * stager_iface.c — Windows has no same-process stager mask ABI.
+ * stager_iface.c — Windows in-process sleep mask binding.
  *
- * The Linux stager publishes a mask entry point through the GS base. A Windows
- * agent delivered by an injector has no equivalent contract, so the calls
- * report "not installed" and the agent uses its normal idle sleep.
+ * Windows has no same-process stager ABI. The agent's own timer-queue sleep
+ * mask fills the same role: it reports support and performs the masked sleep
+ * directly once the agent's worker threads are quiescent.
  */
 
 #include "stager_iface.h"
 #include "platform.h"
 
+#include "sleepmask.h"
+#include "thread.h"
+
 int c2_stager_mask_bind(void) {
-  return -1;
+  return c2_win_sleepmask_available() ? 0 : -1;
 }
 
 int c2_stager_mask_available(void) {
-  return 0;
+  return c2_win_sleepmask_available();
 }
 
 int c2_stager_masked_sleep(unsigned seconds) {
-  (void)seconds;
-  return -1;
+  /* A job worker that just decremented its active counter may still be
+   * returning through the image; wait briefly for it before masking. */
+  if (c2_win_threads_wait_idle(C2_WIN_WORKER_QUIESCE_MS) != 1)
+    return -1;
+  return c2_win_sleepmask_sleep(seconds) == 0 ? 0 : -1;
 }

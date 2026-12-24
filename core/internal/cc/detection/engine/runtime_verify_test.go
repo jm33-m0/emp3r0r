@@ -135,6 +135,8 @@ func TestRuntimeOutputValidationRejectsMalformedResults(t *testing.T) {
 		{name: "pwd marker", run: errOf(checkPwdOutput), in: "C:\\LitterBox"},
 		{name: "ls cbor", run: errOf(checkLSOutput), in: "not a listing"},
 		{name: "module error marker", run: errOf(checkTextOutput), in: "custom_module: failed"},
+		{name: "c agent loader error", run: errOf(checkTextOutput), in: "module: module loader rc=1: no error text"},
+		{name: "ls loader error", run: errOf(checkLSOutput), in: "module: module loader rc=1: no error text"},
 		{name: "sha256 digest", run: errOf(checkSHA256Output), in: "done"},
 		{name: "registry value", run: errOf(checkRegistryOutput), in: "ProductName REG_SZ Linux"},
 		{name: "rm marker", run: errOf(checkDeletedOutput), in: "removed"},

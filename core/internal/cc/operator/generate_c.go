@@ -32,9 +32,9 @@ linux_musl, or windows_gnu. The type chooses the OS, libc ABI and toolchain;
 builds a hosted exe, a DLL exporting Run, or a Crystal Palace PICO container
 (--format pico) that crystal_kit runs in memory. The DLL and PICO entries block
 for the life of the agent, so the loader must call one of them on its own thread.
-The PICO links a reusable relinkable agent COFF with the encrypted config,
-selected transport package, and stack-spoofing package through an editable
-Crystal Palace spec (--spec, default PICO spec pico/agent.spec).
+The PICO links a reusable relinkable agent COFF with the encrypted config and
+the selected transport, stack-spoofing, and sleep-mask packages through an
+editable Crystal Palace spec (--spec, default PICO spec pico/agent.spec).
 
 The default http_poll transport dials the plain HTTP listener on --cc-http-port
 when --cc is a bare hostname. With an explicit https:// URL it uses TLS through

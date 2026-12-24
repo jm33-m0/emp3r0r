@@ -375,6 +375,8 @@ func rejectRuntimeOutputError(output string) error {
 		"bad invocation", "out of memory", "read failed", "failed to fetch",
 		"is not installed", "no active target",
 		"token impersonation failed", "access is denied", "job failed",
+		"module loader rc=", "module failed", "loader unavailable",
+		"module: run failed",
 	} {
 		if strings.Contains(lower, marker) {
 			return fmt.Errorf("agent reported %q", marker)
@@ -407,6 +409,9 @@ func checkLSOutput(output string) (string, error) {
 		trimmed := []byte(strings.TrimRight(output, "\r\n"))
 		err = cbor.Unmarshal(trimmed, &entries)
 		if err != nil {
+			if markerErr := rejectRuntimeOutputError(output); markerErr != nil {
+				return "", markerErr
+			}
 			return "", fmt.Errorf("ls output is not a directory listing: %v", err)
 		}
 	}

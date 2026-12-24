@@ -45,6 +45,7 @@
   X(WideCharToMultiByte, wide_char_to_multi_byte, C2_HASH_WIDECHARTOMULTIBYTE) \
   X(ReadFile, read_file, C2_HASH_READFILE)                                     \
   X(ResetEvent, reset_event, C2_HASH_RESETEVENT)                               \
+  X(SetEvent, set_event, C2_HASH_SETEVENT)                                     \
   X(SetCurrentDirectoryA, set_current_directory_a,                             \
     C2_HASH_SETCURRENTDIRECTORYA)                                              \
   X(SetFilePointerEx, set_file_pointer_ex, C2_HASH_SETFILEPOINTEREX)           \

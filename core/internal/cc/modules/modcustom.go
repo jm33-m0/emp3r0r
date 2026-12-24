@@ -210,13 +210,7 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 		logging.Infof("Module output:\n%s", out)
 		logGeneratedPayloads(out)
 	} else if util.IsFileExist(filepath.Join(config.Path, "make_all.sh")) && (moduleFilesMissing(config) || moduleFilesStale(config)) {
-		if moduleFilesStale(config) {
-			logging.Infof("Rebuilding stale payloads for %s...", config.Name)
-			removeStalePayloads(config)
-		} else {
-			logging.Infof("Building missing payloads for %s...", config.Name)
-		}
-		out, err := build_make_all(config)
+		out, err := rebuildMakeAllSuite(config)
 		if err != nil {
 			logging.Errorf("Build module %s: %v", config.Name, err)
 			return ""
@@ -330,6 +324,19 @@ func removeStalePayloads(config *def.ModuleConfig) {
 			logging.Warningf("%s: remove stale payload %s: %v", config.Name, file, err)
 		}
 	}
+}
+
+// rebuildMakeAllSuite removes stale declared payloads and rebuilds a
+// make_all.sh suite. It is used both when a module runs and when a dependency
+// is hosted, so a stale loader cannot shadow newer source.
+func rebuildMakeAllSuite(config *def.ModuleConfig) ([]byte, error) {
+	if moduleFilesStale(config) {
+		logging.Infof("Rebuilding stale payloads for %s...", config.Name)
+		removeStalePayloads(config)
+	} else {
+		logging.Infof("Building missing payloads for %s...", config.Name)
+	}
+	return build_make_all(config)
 }
 
 // build_make_all builds a module suite on demand. Multi-BOF suites ship a
@@ -867,9 +874,8 @@ func ensureModuleDependencyHosted(ctx *c2context.C2Context, depName string) (hos
 			return hostedDependency{}, fmt.Errorf("building dependency %q: %w", depName, err)
 		}
 	} else if util.IsFileExist(filepath.Join(config.Path, "make_all.sh")) &&
-		!util.IsFileExist(filepath.Join(config.Path, payloadFile)) {
-		// A precompiled suite only builds when its payload is missing.
-		if _, err := build_make_all(config); err != nil {
+		(moduleFilesMissing(config) || moduleFilesStale(config)) {
+		if _, err := rebuildMakeAllSuite(config); err != nil {
 			return hostedDependency{}, fmt.Errorf("building dependency %q: %w", depName, err)
 		}
 	}

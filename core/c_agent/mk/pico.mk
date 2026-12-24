@@ -11,13 +11,15 @@ PICO_MBEDTLS_STAMP = $(PICO_MBEDTLS_DIR)/.built
 PICO_UNIQUE = $(BUILD)/coff_unique
 PICO_SPEC ?= pico/agent.spec
 # Mirror CrystalC2: the agent core is a reusable relinkable COFF, while
-# transport, stack spoofing, and the encrypted config are link-time inputs.
-# The selected transport and spoof packages are spec fragments loaded with
-# `run %transport` and `run %spoof`; the top-level spec is editable.
+# transport, stack spoofing, sleep masking, and the encrypted config are
+# link-time inputs. The selected packages are spec fragments loaded with
+# `run %transport`, `run %spoof`, and `run %sleepmask`; the top-level spec is
+# editable.
 PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
                  $(GZIP_SRC) $(CRYPTO_SRC) $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) \
                  src/core/agent.c
 PICO_TRANSPORT_SRC = $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)
+PICO_SLEEPMASK_SRC = $(SLEEPMASK_SRC)
 ifeq ($(SPOOF),none)
 PICO_SMW_SRC = src/platform/windows/spoof_none.c
 else
@@ -39,8 +41,9 @@ PICO_BASE_CFLAGS = -std=c11 -O1 -g0 -DNDEBUG \
                    -fno-ident -fno-common -fvisibility=hidden \
                    -funique-internal-linkage-names -fno-addrsig \
                    -Wno-inconsistent-dllimport
-# Keep agent-core flags independent of SPOOF so agent.pico.o can be reused
-# across spoofing providers; c2_stackspoof_invoke is always linked from %spoof.
+# Keep agent-core flags independent of SPOOF and SLEEPMASK so agent.pico.o can
+# be reused across providers; c2_stackspoof_invoke, c2_win_sleepmask_* and the
+# other provider entry points are linked from their package fragments.
 PICO_COMMON_CFLAGS = $(PICO_BASE_CFLAGS) \
                      -DC2_AGENT_ENABLE_BOF=$(BOF) -DC2_AGENT_ENABLE_RVVM=$(RVVM) \
                      -DC2_AGENT_STACKSPOOF=1
@@ -57,21 +60,27 @@ PICO_MBEDTLS_CC = $(CC) $(HOSTED_TARGET) \
 PICO_AGENT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(filter-out $(TRANSPORT_CFLAG),$(HOSTED_CFLAGS))|$(GZIP)|$(CRYPTO)' | cksum | cut -d' ' -f1)
 PICO_TRANSPORT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
 PICO_SPOOF_FLAGS_KEY := $(shell printf '%s' '$(PICO_SMW_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
+PICO_SLEEPMASK_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
 PICO_AGENT_REL = objects/agent-$(PICO_AGENT_FLAGS_KEY)
 PICO_TRANSPORT_REL = objects/transport-$(TRANSPORT)-$(PICO_TRANSPORT_FLAGS_KEY)
 PICO_SPOOF_REL = objects/spoof-$(SPOOF)-$(PICO_SPOOF_FLAGS_KEY)
+PICO_SLEEPMASK_REL = objects/sleepmask-$(SLEEPMASK)-$(PICO_SLEEPMASK_FLAGS_KEY)
 PICO_AGENT_OBJ_DIR = $(PICO_DIR)/$(PICO_AGENT_REL)
 PICO_TRANSPORT_OBJ_DIR = $(PICO_DIR)/$(PICO_TRANSPORT_REL)
 PICO_SPOOF_OBJ_DIR = $(PICO_DIR)/$(PICO_SPOOF_REL)
+PICO_SLEEPMASK_OBJ_DIR = $(PICO_DIR)/$(PICO_SLEEPMASK_REL)
 PICO_AGENT_STAMP = $(PICO_AGENT_OBJ_DIR)/.built
 PICO_TRANSPORT_STAMP = $(PICO_TRANSPORT_OBJ_DIR)/.built
 PICO_SPOOF_STAMP = $(PICO_SPOOF_OBJ_DIR)/.built
+PICO_SLEEPMASK_STAMP = $(PICO_SLEEPMASK_OBJ_DIR)/.built
 PICO_AGENT_KEYED_COFF = $(PICO_DIR)/agent-$(PICO_AGENT_FLAGS_KEY).pico.o
 PICO_AGENT_COFF = $(PICO_DIR)/agent.pico.o
 PICO_AGENT_SPEC = $(PICO_DIR)/agent-core.spec
 PICO_TRANSPORT_SPEC = $(PICO_DIR)/transport.spec
 PICO_SPOOF_SPEC = $(PICO_DIR)/spoof.spec
 PICO_SPOOF_SPEC_SRC = $(if $(filter smw,$(SPOOF)),pico/spoof_smw.spec,pico/spoof.spec)
+PICO_SLEEPMASK_SPEC = $(PICO_DIR)/sleepmask.spec
+PICO_SLEEPMASK_SPEC_SRC = pico/sleepmask.spec
 PICO_CONFIG_OBJ = $(PICO_DIR)/config.o
 PICO_STAGED_SPEC = $(PICO_DIR)/agent.spec
 PICO_MAKEFILES := Makefile mk/config.mk mk/pico.mk
@@ -96,7 +105,9 @@ ifeq ($(TRANSPORT),winhttp)
 PICO_TRANSPORT_OBJECTS += $(PICO_MBEDTLS_X509_OBJECTS)
 endif
 PICO_SPOOF_OBJECTS = $(sort $(addprefix $(PICO_SPOOF_REL)/,$(call pico_obj_name,$(PICO_SMW_SRC))))
+PICO_SLEEPMASK_OBJECTS = $(sort $(addprefix $(PICO_SLEEPMASK_REL)/,$(call pico_obj_name,$(PICO_SLEEPMASK_SRC))))
 PICO_TRANSPORT_ARGS = %transport_objects="$(call pico_list,$(PICO_TRANSPORT_OBJECTS))"
+PICO_SLEEPMASK_ARGS = %sleepmask_objects="$(call pico_list,$(PICO_SLEEPMASK_OBJECTS))"
 ifeq ($(SPOOF),smw)
 ifneq ($(words $(PICO_SPOOF_OBJECTS)),3)
 $(error SPOOF=smw expects 3 objects for pico/spoof_smw.spec, got $(words $(PICO_SPOOF_OBJECTS)): $(PICO_SPOOF_OBJECTS))
@@ -155,7 +166,7 @@ $(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/
 	@rm -rf "$(PICO_MBEDTLS_DIR)" && mkdir -p "$(PICO_MBEDTLS_DIR)/crypto" "$(PICO_MBEDTLS_DIR)/x509"
 	@cp -R "$(MBEDTLS_DIR)" "$(PICO_MBEDTLS_DIR)/src"
 	@cp include/mbedtls_agent_config.h "$(PICO_MBEDTLS_DIR)/src/include/mbedtls_agent_config.h"
-	@rm -f "$(PICO_MBEDTLS_DIR)/src/library/"*.o "$(PICO_MBEDTLS_DIR)/src/library/"*.a
+	@find "$(PICO_MBEDTLS_DIR)/src" -type f \( -name '*.o' -o -name '*.a' \) -delete
 	$(MAKE) -C "$(PICO_MBEDTLS_DIR)/src/library" CC="$(PICO_MBEDTLS_CC)" CFLAGS="$(PICO_BASE_CFLAGS)" \
 		libmbedcrypto.a libmbedx509.a
 	@set -e; \
@@ -174,6 +185,7 @@ $(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/
 pico-agent: $(PICO_AGENT_COFF)
 pico-transport: $(PICO_TRANSPORT_SPEC) $(PICO_TRANSPORT_STAMP) $(if $(filter winhttp,$(TRANSPORT)),$(PICO_MBEDTLS_STAMP))
 pico-spoof: $(PICO_SPOOF_SPEC) $(PICO_SPOOF_STAMP)
+pico-sleepmask: $(PICO_SLEEPMASK_SPEC) $(PICO_SLEEPMASK_STAMP)
 pico-config: $(PICO_CONFIG_OBJ)
 pico: $(BUILD)/agent.pico.bin
 
@@ -231,6 +243,13 @@ $(PICO_SPOOF_STAMP): $(PICO_SMW_SRC) $(if $(STACKSPOOF_ASM),$(STACKSPOOF_ASM)) $
 $(PICO_SPOOF_SPEC): $(PICO_SPOOF_SPEC_SRC) FORCE | $(PICO_DIR)
 	@cmp -s "$(PICO_SPOOF_SPEC_SRC)" "$@" || cp "$(PICO_SPOOF_SPEC_SRC)" "$@"
 
+$(PICO_SLEEPMASK_STAMP): $(PICO_SLEEPMASK_SRC) $(PICO_UNIQUE) $(PICO_MAKEFILES) | $(PICO_DIR)
+	$(call PICO_COMPILE_OBJECTS,$(PICO_SLEEPMASK_OBJ_DIR),$(PICO_SLEEPMASK_SRC),$(PICO_CFLAGS))
+	@touch "$@"
+
+$(PICO_SLEEPMASK_SPEC): $(PICO_SLEEPMASK_SPEC_SRC) FORCE | $(PICO_DIR)
+	@cmp -s "$(PICO_SLEEPMASK_SPEC_SRC)" "$@" || cp "$(PICO_SLEEPMASK_SPEC_SRC)" "$@"
+
 $(PICO_CONFIG_OBJ): FORCE $(PICO_UNIQUE) | $(PICO_DIR)
 	@cfg="$(strip $(CONFIG_SRC))"; \
 	[ -n "$$cfg" ] || cfg="pico/empty_config.c"; \
@@ -241,27 +260,28 @@ $(PICO_STAGED_SPEC): $(PICO_SPEC) FORCE | $(PICO_DIR)
 	@test -f "$(PICO_SPEC)" || { echo "PICO spec not found: $(PICO_SPEC)" >&2; exit 1; }
 	@cmp -s "$(PICO_SPEC)" "$@" || cp "$(PICO_SPEC)" "$@"
 
-$(BUILD)/agent.pico.bin: $(PICO_STAGED_SPEC) $(PICO_AGENT_COFF) $(PICO_CONFIG_OBJ) $(PICO_TRANSPORT_SPEC) $(PICO_SPOOF_SPEC) $(PICO_TRANSPORT_STAMP) $(PICO_SPOOF_STAMP) $(PICO_MBEDTLS_STAMP) $(PICO_UNIQUE) | $(BUILD)
+$(BUILD)/agent.pico.bin: $(PICO_STAGED_SPEC) $(PICO_AGENT_COFF) $(PICO_CONFIG_OBJ) $(PICO_TRANSPORT_SPEC) $(PICO_SPOOF_SPEC) $(PICO_SLEEPMASK_SPEC) $(PICO_TRANSPORT_STAMP) $(PICO_SPOOF_STAMP) $(PICO_SLEEPMASK_STAMP) $(PICO_MBEDTLS_STAMP) $(PICO_UNIQUE) | $(BUILD)
 	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
 	@test -n "$(call pico_list,$(PICO_TRANSPORT_OBJECTS))" || { echo "no PICO transport objects to link" >&2; exit 1; }
 	@if [ "$(TRANSPORT)" = "winhttp" ] && [ -z "$(call pico_list,$(PICO_MBEDTLS_X509_OBJECTS))" ]; then \
 	  echo "no PICO mbedTLS x509 objects found in $(PICO_MBEDTLS_DIR)/x509" >&2; exit 1; \
 	fi
 	@test -n "$(call pico_list,$(PICO_SPOOF_OBJECTS))" || { echo "no PICO spoof objects to link" >&2; exit 1; }
+	@test -n "$(call pico_list,$(PICO_SLEEPMASK_OBJECTS))" || { echo "no PICO sleep-mask objects to link" >&2; exit 1; }
 	@if [ "$(SPOOF)" = "smw" ] && [ ! -f "$(PICO_SPOOF_OBJ_DIR)/DesyncSpoofer.x64.bin" ]; then \
 	  echo "missing SilentMoonwalk blob: $(PICO_SPOOF_OBJ_DIR)/DesyncSpoofer.x64.bin" >&2; exit 1; \
 	fi
 	@$(PICO_FIND_JAVA); \
 	rm -f "$@"; \
 	"$$java_bin" -jar "$(CRYSTALPALACE_JAR)" build "$(PICO_STAGED_SPEC)" x64 "$@" \
-	  %transport="transport.spec" %spoof="spoof.spec" \
-	  $(PICO_TRANSPORT_ARGS) $(PICO_SPOOF_ARGS); status=$$?; \
+	  %transport="transport.spec" %spoof="spoof.spec" %sleepmask="sleepmask.spec" \
+	  $(PICO_TRANSPORT_ARGS) $(PICO_SPOOF_ARGS) $(PICO_SLEEPMASK_ARGS); status=$$?; \
 	if [ $$status -ne 0 ] || [ ! -f "$@" ]; then echo "Crystal Palace build failed for $@" >&2; exit 1; fi
 else
-pico pico-agent pico-transport pico-spoof pico-config:
+pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config:
 	$(error `pico` targets support only ARCH=amd64, got ARCH=$(ARCH))
 endif
 else
-pico pico-agent pico-transport pico-spoof pico-config:
+pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config:
 	$(error `pico` targets are Windows-only; use PLATFORM=windows)
 endif

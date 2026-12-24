@@ -33,37 +33,34 @@ $(WIN_BUILD)/win_bof.o: tests/windows/win_bof.c | $(BUILD)
 	  -fno-asynchronous-unwind-tables -fno-unwind-tables \
 	  -I../modules/coffloader $< -o $@
 
-$(WIN_BUILD)/win_bof_e2e.exe: tests/windows/win_bof_e2e.c \
-                                src/platform/windows/image.c \
-                                src/platform/windows/dynload.c \
-                                src/platform/windows/bof.c \
-                                src/platform/windows/os.c \
-                                src/platform/windows/relay.c \
-                                src/platform/windows/ndll.c \
-                                src/platform/windows/pe_export.c \
-                                src/platform/windows/api.c \
-                                src/platform/windows/crt.c \
-                                src/platform/windows/crt_format.c \
-                                src/platform/windows/bcrypt_shim.c \
-                                src/platform/windows/syscall.c \
-                                src/platform/windows/token.c \
-                                src/platform/windows/afd.c \
-                                src/platform/windows/syscall_amd64.S \
-                                src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
-                                $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) | $(BUILD)
+WIN_BOF_E2E_SRC = tests/windows/win_bof_e2e.c \
+                  src/platform/windows/image.c \
+                  src/platform/windows/dynload.c \
+                  src/platform/windows/bof.c \
+                  src/platform/windows/os.c \
+                  src/platform/windows/relay.c \
+                  src/platform/windows/ndll.c \
+                  src/platform/windows/pe_export.c \
+                  src/platform/windows/api.c \
+                  src/platform/windows/crt.c \
+                  src/platform/windows/crt_format.c \
+                  src/platform/windows/bcrypt_shim.c \
+                  src/platform/windows/syscall.c \
+                  src/platform/windows/token.c \
+                  src/platform/windows/afd.c \
+                  src/platform/windows/sleepmask.c \
+                  src/platform/windows/sleepmask_layout.c \
+                  src/platform/windows/stager_iface.c \
+                  src/platform/windows/thread.c \
+                  src/platform/windows/syscall_amd64.S \
+                  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c
+
+$(WIN_BUILD)/win_bof_e2e.exe: $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) \
+                                $(E2E_SPOOF_OBJ) | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
-	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include \
-	  tests/windows/win_bof_e2e.c src/platform/windows/image.c \
-	  src/platform/windows/dynload.c src/platform/windows/bof.c \
-	  src/platform/windows/os.c src/platform/windows/relay.c \
-	  src/platform/windows/ndll.c src/platform/windows/pe_export.c \
-	  src/platform/windows/api.c src/platform/windows/crt.c src/platform/windows/crt_format.c \
-	  src/platform/windows/bcrypt_shim.c \
-	  src/platform/windows/syscall.c src/platform/windows/token.c \
-	  src/platform/windows/afd.c src/platform/windows/syscall_amd64.S \
-	  src/core/bof_args.c src/core/common.c src/core/secureconn.c src/core/fs.c \
-	  $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) $(E2E_STACKSPOOF_CFLAGS) \
-	  -lws2_32 -o $@
+	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include -fno-builtin \
+	  $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) \
+	  $(E2E_STACKSPOOF_CFLAGS) -lws2_32 -o $@
 
 e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
 	@test -f ../modules/coffloader/COFFLoader.x64.dll || \
