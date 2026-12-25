@@ -675,25 +675,37 @@ static int smw_build_template(PSPOOFER config) {
 
 /* Process-wide cached template: the static discovery half of spoof_call. */
 static SPOOFER g_smw_template;
-static volatile LONG g_smw_ready = 0;
+/* 0 uninitialised, 1 building, 2 ready, 3 failed. */
+static volatile LONG g_smw_state;
 
-/* smw_ensure_init builds the template once. Safe for concurrent callers:
- * first calls race benignly and produce the same deterministic config; the
- * InterlockedCompareExchange winner's writes are visible to all readers on
- * x64 (TSO + full barrier). */
+/* smw_ensure_init builds the template once. Concurrent callers wait for the
+ * builder to publish the template before using it; a failed build is cached
+ * so callers fall back to the plain indirect syscall path. */
 int smw_ensure_init(void) {
-  SPOOFER tmp;
-
-  if (g_smw_ready) {
-    return 1;
+  for (;;) {
+    LONG state = InterlockedCompareExchange(&g_smw_state, 0, 0);
+    if (state == 2) {
+      return 1;
+    }
+    if (state == 3) {
+      return 0;
+    }
+    if (state == 1) {
+      while (InterlockedCompareExchange(&g_smw_state, 0, 0) == 1) {
+      }
+      continue;
+    }
+    if (InterlockedCompareExchange(&g_smw_state, 1, 0) == 0) {
+      SPOOFER tmp;
+      if (!smw_build_template(&tmp)) {
+        InterlockedExchange(&g_smw_state, 3);
+        return 0;
+      }
+      g_smw_template = tmp;
+      InterlockedExchange(&g_smw_state, 2);
+      return 1;
+    }
   }
-  if (!smw_build_template(&tmp)) {
-    return 0;
-  }
-  if (InterlockedCompareExchange(&g_smw_ready, 1, 0) == 0) {
-    g_smw_template = tmp;
-  }
-  return 1;
 }
 
 ULONG_PTR spoof_call(FUNCTION_CALL *call) {
