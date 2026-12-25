@@ -6,7 +6,7 @@ FROM quay.io/pypa/manylinux2014_x86_64
 
 # Pinned tool versions with their SHA-256 digests. Every remote artifact is
 # verified before extraction so a compromised mirror/CDN cannot inject code
-# into the builder image. Pins last verified 2026-11-01; update this date
+# into the builder image. Pins last verified 2026-12-25; update this date
 # whenever a version or digest changes.
 ARG ZIG_VERSION=0.16.0
 ARG ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
@@ -15,7 +15,8 @@ ARG GO_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
 ARG GARBLE_VERSION=v0.17.0
 ARG DONUT_VERSION=1.1
 ARG DONUT_SHA256=033132caee328c6d53cf6074719bfa326d88044484cc8bcbce0eaeeb73dd6494
-ARG CRYSTALPALACE_SHA256=4cae345def03afbf1ef483d5f155bf7f04e611d806d347f4268e236d0bcb2105
+ARG CRYSTALPALACE_VERSION=20261210
+ARG CRYSTALPALACE_SHA256=7453530b7594156f6e7331634f3aa90d19988e5024057040f2879163891c7786
 ARG PROXY_NS_VERSION=v2.4.5
 ARG PROXY_NS_SHA256=511b6a5bb97cf3ae06a3b30d69c3b00ac09c5a3e287c4efdd1a4a4f3042f14cd
 
@@ -102,10 +103,10 @@ RUN set -eux; \
     chmod +x /usr/local/bin/x86_64-w64-mingw32-clang
 
 # Windows payload tooling, cached in the image so build.py copies it instead of
-# downloading on every build/install run. The Crystal Palace URL is the moving
-# "latest" alias, so its digest is what actually pins the release; bump it here
-# when upstream cuts a new one (pin verified 2026-11-01). Digests are verified
-# before anything is extracted.
+# downloading on every build/install run. Crystal Palace is pinned to a dated
+# archive version and digest (verified 2026-12-25) so upstream moving
+# cpdist-latest.tgz does not break builds. Digests are verified before anything
+# is extracted.
 RUN fetch-artifact \
       "https://github.com/TheWover/donut/releases/download/v${DONUT_VERSION}/donut_v${DONUT_VERSION}.tar.gz" \
       donut.tar.gz \
@@ -114,7 +115,7 @@ RUN fetch-artifact \
   && tar -xzf /tmp/donut.tar.gz -C /opt/donut --strip-components=1 --no-same-owner \
   && rm -f /tmp/donut.tar.gz \
   && ln -sf /opt/donut/donut /usr/local/bin/donut \
-  && fetch-artifact "https://tradecraftgarden.org/download/cpdist-latest.tgz" cpdist.tgz \
+  && fetch-artifact "https://tradecraftgarden.org/download/cpdist${CRYSTALPALACE_VERSION}.tgz" cpdist.tgz \
   && echo "${CRYSTALPALACE_SHA256}  /tmp/cpdist.tgz" | sha256sum -c - \
   && mkdir -p /opt/crystalpalace \
   && tar -xzf /tmp/cpdist.tgz -C /opt/crystalpalace --strip-components=1 --no-same-owner \

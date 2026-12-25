@@ -69,11 +69,7 @@ bash make_all.sh
   objects.
 - `nasm` for the SilentMoonwalk stack-spoofing stub.
 - Java for the `crystal_pack` link step.
-- Crystal Palace: the `emp3r0r-builder` image downloads
-  `https://tradecraftgarden.org/download/cpdist-latest.tgz`, verifies its
-  pinned SHA-256 and caches it at `/opt/crystalpalace`; `core/build.py` copies
-  it into the gitignored `crystalpalace/` directory before the module build
-  runs.
+- Crystal Palace: the `emp3r0r-builder` image downloads the pinned `https://tradecraftgarden.org/download/cpdist<version>.tgz` archive, verifies its pinned SHA-256, and caches it at `/opt/crystalpalace`; `core/build.py` copies it into the gitignored `crystalpalace/` directory before the module build runs.
 
 ## Notes
 
