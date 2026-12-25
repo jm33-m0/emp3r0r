@@ -3,11 +3,12 @@
  *
  * Unlike the stager mask, this runs inside the agent image. The provider's
  * own code is placed in the page-aligned c2_mask_keep section, which is
- * excluded from the masked ranges and contains no libc calls; everything else
- * owned by the process (mapped ELF images, heap, anonymous mappings and the
- * live part of the calling stack) is rewritten to RW, XORed, slept and
- * restored. The caller's own frames above the stack margin are masked too,
- * but no call is made into them until after the restore.
+ * excluded from the masked ranges and contains no libc calls; mapped ELF
+ * images (including anonymous loaders), the process heap and the live part of
+ * the calling stack are rewritten to RW, XORed, slept and restored. Runtime
+ * anonymous mappings (TLS, rseq, shadow stack) stay untouched. The caller's
+ * own frames above the stack margin are masked too, but no call is made into
+ * them until after the restore.
  */
 
 #define _GNU_SOURCE
