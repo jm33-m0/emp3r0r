@@ -101,10 +101,11 @@ size_t c2_maps_parse(const char *text, size_t len, struct c2_map *maps,
     if (parse_hex(text, end, &pos, &start) && pos < end && text[pos] == '-') {
       pos++;
       if (parse_hex(text, end, &pos, &finish) && finish > start &&
-          pos + 4 <= end && text[pos] == ' ') {
-        char r = text[pos + 1], w = text[pos + 2], x = text[pos + 3];
+          pos + 5 <= end && text[pos] == ' ') {
+        char r = text[pos + 1], w = text[pos + 2], x = text[pos + 3],
+             s = text[pos + 4];
         if ((r == 'r' || r == '-') && (w == 'w' || w == '-') &&
-            (x == 'x' || x == '-')) {
+            (x == 'x' || x == '-') && (s == 'p' || s == 's')) {
           int prot = 0;
           if (r == 'r')
             prot |= PROT_READ;
@@ -116,6 +117,7 @@ size_t c2_maps_parse(const char *text, size_t len, struct c2_map *maps,
           maps[n].end = finish;
           maps[n].prot = prot;
           maps[n].special = C2_MAP_SPECIAL_NONE;
+          maps[n].shared = s == 's' ? 1 : 0;
           maps[n].anonymous =
               line_is_anonymous(text + off, end - off, &maps[n].special);
           n++;

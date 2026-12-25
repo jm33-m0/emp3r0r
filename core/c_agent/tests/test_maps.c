@@ -75,6 +75,19 @@ int main(void) {
     }
   }
 
+  /* Shared mappings are flagged so sleep masks never mprotect or XOR them. */
+  const char shared_text[] = "1000-2000 rw-p 00000000 00:00 0 /tmp/priv\n"
+                             "2000-3000 r--s 00000000 00:00 0 /tmp/shm\n"
+                             "3000-4000 rw-s 00000000 00:00 0\n"
+                             "4000-5000 rw-x 00000000 00:00 0\n";
+  n = c2_maps_parse(shared_text, sizeof(shared_text) - 1, maps, 8);
+  CHECK_EQ_LONG(n, 3);
+  if (n == 3) {
+    CHECK_EQ_LONG(maps[0].shared, 0);
+    CHECK_EQ_LONG(maps[1].shared, 1);
+    CHECK_EQ_LONG(maps[2].shared, 1);
+  }
+
   /* Truncations cannot walk past the supplied length. */
   for (size_t i = 0; i < sizeof(text) - 1; i++)
     (void)c2_maps_parse(text, i, maps, 8);

@@ -24,6 +24,7 @@ static inline void mask_push_range(uintptr_t start, uintptr_t end, int prot,
   ranges[*n].prot = prot;
   ranges[*n].anonymous = 1;
   ranges[*n].special = C2_MAP_SPECIAL_NONE;
+  ranges[*n].shared = 0;
   (*n)++;
 }
 

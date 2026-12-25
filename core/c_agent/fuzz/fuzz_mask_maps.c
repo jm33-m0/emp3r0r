@@ -26,6 +26,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (maps[i].special < C2_MAP_SPECIAL_NONE ||
         maps[i].special > C2_MAP_SPECIAL_KERNEL)
       c2_fuzz_fail("special map class out of range");
+    if (maps[i].shared != 0 && maps[i].shared != 1)
+      c2_fuzz_fail("shared flag is not boolean");
   }
 
   /* A smaller capacity must produce the same prefix, not a different parse. */
@@ -38,7 +40,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (small[i].start != maps[i].start || small[i].end != maps[i].end ||
         small[i].prot != maps[i].prot ||
         small[i].anonymous != maps[i].anonymous ||
-        small[i].special != maps[i].special)
+        small[i].special != maps[i].special ||
+        small[i].shared != maps[i].shared)
       c2_fuzz_fail("short parse differs from full parse");
   }
 

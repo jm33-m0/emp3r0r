@@ -26,6 +26,7 @@ struct c2_map {
   int prot;      /* PROT_READ / PROT_WRITE / PROT_EXEC bits */
   int anonymous; /* 1 for process-private memory (pathless, heap, stack) */
   int special;   /* C2_MAP_SPECIAL_* for named heap/stack mappings */
+  int shared;    /* 1 for MAP_SHARED ('s'), 0 for MAP_PRIVATE ('p') */
 };
 
 /* Parse at most `cap` mappings from `text`. Returns the number written. */

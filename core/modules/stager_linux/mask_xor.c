@@ -278,7 +278,7 @@ static size_t add_image_ranges(struct mask_scratch *sc,
         break;
       }
     }
-    if (!belongs ||
+    if (!belongs || maps[i].shared ||
         map_excluded(&maps[i], fs_base, gs_base, code_probe, code_end))
       continue;
     if (range_present(ranges, n, maps[i].start, maps[i].end))
@@ -338,9 +338,10 @@ static size_t find_ranges(struct mask_scratch *sc, uintptr_t keep_start,
       const struct c2_map *m = &maps[i];
       int overlaps_keep = m->start < keep_end && keep_start < m->end;
       int overlaps_scratch = m->start < scratch_end && scratch_start < m->end;
-      if (m->anonymous && (m->prot & PROT_READ) && (m->prot & PROT_WRITE) &&
-          !(m->prot & PROT_EXEC) && m->special != C2_MAP_SPECIAL_HEAP &&
-          !overlaps_keep && !overlaps_scratch &&
+      if (m->anonymous && !m->shared && (m->prot & PROT_READ) &&
+          (m->prot & PROT_WRITE) && !(m->prot & PROT_EXEC) &&
+          m->special != C2_MAP_SPECIAL_HEAP && !overlaps_keep &&
+          !overlaps_scratch &&
           !map_excluded(m, fs_base, gs_base, code_probe, code_end))
         stack_hint = i;
       break;
@@ -379,7 +380,7 @@ static size_t find_ranges(struct mask_scratch *sc, uintptr_t keep_start,
     nex = 4;
   }
   for (size_t i = 0; i < nmaps; i++) {
-    if (!maps[i].anonymous || !(maps[i].prot & PROT_READ))
+    if (!maps[i].anonymous || maps[i].shared || !(maps[i].prot & PROT_READ))
       continue;
     if (maps[i].special != C2_MAP_SPECIAL_HEAP &&
         maps[i].special != C2_MAP_SPECIAL_STACK)
@@ -419,7 +420,7 @@ static size_t find_ranges(struct mask_scratch *sc, uintptr_t keep_start,
   for (size_t i = 0; memfd >= 0 && i < nmaps; i++) {
     if (i == stack_hint)
       continue;
-    if (!maps[i].anonymous || !(maps[i].prot & PROT_READ) ||
+    if (!maps[i].anonymous || maps[i].shared || !(maps[i].prot & PROT_READ) ||
         maps[i].end - maps[i].start < 64)
       continue;
     uint8_t magic[4];
