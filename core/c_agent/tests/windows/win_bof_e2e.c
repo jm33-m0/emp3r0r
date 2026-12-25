@@ -99,6 +99,7 @@ static void afd_roundtrip_check(void) {
 typedef struct {
   SOCKET listener;
   SOCKET client;
+  HANDLE stop_event;
   volatile int accepted;
 } afd_hold_ctx;
 
@@ -108,19 +109,28 @@ static DWORD WINAPI afd_hold_thread(LPVOID arg) {
   if (ctx->client == INVALID_SOCKET)
     return 0;
   ctx->accepted = 1;
-  /* Hold the connection open without sending: the client's receive must time
-   * out instead of blocking in the kernel. */
-  Sleep(10000);
+  /* Hold the connection open without sending until signaled so the client's
+   * receive times out and this thread exits before subsequent sleep-mask runs. */
+  if (ctx->stop_event != NULL)
+    WaitForSingleObject(ctx->stop_event, 10000);
   return 0;
 }
 
 static void afd_timeout_check(void) {
   afd_hold_ctx ctx;
   memset(&ctx, 0, sizeof(ctx));
+  ctx.listener = INVALID_SOCKET;
+  ctx.client = INVALID_SOCKET;
+  ctx.stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+  check(ctx.stop_event != NULL, "create hold stop event");
+  if (ctx.stop_event == NULL)
+    return;
   ctx.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   check(ctx.listener != INVALID_SOCKET, "winsock hold listener socket");
-  if (ctx.listener == INVALID_SOCKET)
+  if (ctx.listener == INVALID_SOCKET) {
+    CloseHandle(ctx.stop_event);
     return;
+  }
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
@@ -150,13 +160,20 @@ static void afd_timeout_check(void) {
           "AFD receive honors socket timeout");
     c2_win_afd_close(slot);
   }
+  if (c2_wa.set_event != NULL)
+    (void)c2_wa.set_event(ctx.stop_event);
+  if (ctx.listener != INVALID_SOCKET) {
+    closesocket(ctx.listener);
+    ctx.listener = INVALID_SOCKET;
+  }
   if (thread != NULL) {
-    WaitForSingleObject(thread, 1500);
+    check(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0,
+          "hold thread exits");
     CloseHandle(thread);
   }
+  CloseHandle(ctx.stop_event);
   if (ctx.client != INVALID_SOCKET)
     closesocket(ctx.client);
-  closesocket(ctx.listener);
 }
 
 static DWORD WINAPI thread_probe(LPVOID arg) {
