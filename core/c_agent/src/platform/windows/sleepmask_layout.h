@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define C2_SM_MAX_ALLOCS 2u
+#define C2_SM_MAX_ALLOCS 3u
 #define C2_SM_MAX_REGIONS 64u
 #define C2_SM_MAX_OPS (C2_SM_MAX_REGIONS + C2_SM_MAX_ALLOCS * 3u + 2u)
 #define C2_SM_MAX_IMAGE_BYTES (64u << 20)
@@ -34,6 +34,7 @@ typedef struct {
 } c2_sm_region;
 
 typedef struct {
+  uintptr_t alloc_base;
   uintptr_t base;
   size_t size;
 } c2_sm_alloc;
@@ -50,6 +51,7 @@ typedef struct {
 typedef struct {
   c2_sm_layout *layout;
   uintptr_t alloc_base;
+  uintptr_t start;
   uintptr_t cursor;
   size_t total;
   size_t start_region_count;
@@ -77,6 +79,16 @@ void c2_sm_layout_init(c2_sm_layout *layout, c2_sm_region *regions,
  */
 int c2_sm_collect_start(c2_sm_layout *layout, uintptr_t alloc_base,
                         c2_sm_collector *collector);
+
+/*
+ * Begin collecting one allocation starting at `start`, a region inside the
+ * allocation. Used for the thread stack, whose allocation base is the reserved
+ * low end while only the committed regions from the current stack page upward
+ * are masked. `alloc_base` remains the allocation identity for duplicate
+ * detection and the end-of-allocation check.
+ */
+int c2_sm_collect_start_at(c2_sm_layout *layout, uintptr_t alloc_base,
+                           uintptr_t start, c2_sm_collector *collector);
 
 /*
  * Feed one VirtualQuery result. `allocation_ended` marks the first free or

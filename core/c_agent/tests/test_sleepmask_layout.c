@@ -70,6 +70,7 @@ static void test_collect_success_and_duplicate(void) {
   CHECK(c2_sm_collect_finish(&c) == 0);
   CHECK_EQ_LONG(layout.region_count, 2);
   CHECK_EQ_LONG(layout.alloc_count, 1);
+  CHECK_EQ_LONG(layout.allocs[0].alloc_base, 0x1000);
   CHECK_EQ_LONG(layout.allocs[0].base, 0x1000);
   CHECK_EQ_LONG(layout.allocs[0].size, 0x3000);
   CHECK_EQ_LONG(layout.regions[0].base, 0x1000);
@@ -82,6 +83,24 @@ static void test_collect_success_and_duplicate(void) {
   CHECK(c2_sm_collect_start(&layout, 0x1000, &c) == 1);
   CHECK_EQ_LONG(layout.region_count, saved_regions);
   CHECK_EQ_LONG(layout.alloc_count, saved_allocs);
+
+  /* A stack allocation starts at its first committed region while the
+   * allocation identity stays the reserved base. */
+  CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0x9000, &c) == 0);
+  c2_sm_view s1 = view(0x9000, 0x1000, 1, 1, 0);
+  c2_sm_view s2 = view(0xa000, 0x2000, 1, 1, 0);
+  c2_sm_view send = view(0xc000, 0x1000, 0, 0, 1);
+  CHECK(c2_sm_collect_region(&c, &s1) == 0);
+  CHECK(c2_sm_collect_region(&c, &s2) == 0);
+  CHECK(c2_sm_collect_region(&c, &send) == 1);
+  CHECK(c2_sm_collect_finish(&c) == 0);
+  CHECK_EQ_LONG(layout.alloc_count, 2);
+  CHECK_EQ_LONG(layout.allocs[1].alloc_base, 0x8000);
+  CHECK_EQ_LONG(layout.allocs[1].base, 0x9000);
+  CHECK_EQ_LONG(layout.allocs[1].size, 0x3000);
+  CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0x9000, &c) == 1);
+  CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0, &c) == -1);
+  CHECK(c2_sm_collect_start_at(&layout, 0, 0x9000, &c) == -1);
 }
 
 static void test_collect_rollback(void) {

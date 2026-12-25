@@ -21,16 +21,16 @@ void c2_sm_layout_init(c2_sm_layout *layout, c2_sm_region *regions,
   layout->alloc_count = 0;
 }
 
-int c2_sm_collect_start(c2_sm_layout *layout, uintptr_t alloc_base,
-                        c2_sm_collector *collector) {
-  if (layout == NULL || collector == NULL || alloc_base == 0)
+int c2_sm_collect_start_at(c2_sm_layout *layout, uintptr_t alloc_base,
+                           uintptr_t start, c2_sm_collector *collector) {
+  if (layout == NULL || collector == NULL || alloc_base == 0 || start == 0)
     return -1;
   if (layout->regions == NULL || layout->allocs == NULL ||
       layout->region_count > layout->max_regions ||
       layout->alloc_count > layout->max_allocs)
     return -1;
   for (size_t i = 0; i < layout->alloc_count; i++) {
-    if (layout->allocs[i].base == alloc_base)
+    if (layout->allocs[i].alloc_base == alloc_base)
       return 1;
   }
   if (layout->alloc_count >= layout->max_allocs)
@@ -38,11 +38,17 @@ int c2_sm_collect_start(c2_sm_layout *layout, uintptr_t alloc_base,
 
   collector->layout = layout;
   collector->alloc_base = alloc_base;
-  collector->cursor = alloc_base;
+  collector->start = start;
+  collector->cursor = start;
   collector->total = 0;
   collector->start_region_count = layout->region_count;
   collector->complete = 0;
   return 0;
+}
+
+int c2_sm_collect_start(c2_sm_layout *layout, uintptr_t alloc_base,
+                        c2_sm_collector *collector) {
+  return c2_sm_collect_start_at(layout, alloc_base, alloc_base, collector);
 }
 
 int c2_sm_collect_region(c2_sm_collector *collector, const c2_sm_view *view) {
@@ -87,7 +93,8 @@ int c2_sm_collect_finish(c2_sm_collector *collector) {
     layout->region_count = collector->start_region_count;
     return -1;
   }
-  layout->allocs[layout->alloc_count].base = collector->alloc_base;
+  layout->allocs[layout->alloc_count].alloc_base = collector->alloc_base;
+  layout->allocs[layout->alloc_count].base = collector->start;
   layout->allocs[layout->alloc_count].size = collector->total;
   layout->alloc_count++;
   return 0;

@@ -50,7 +50,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     size_t before_regions = layout.region_count;
     size_t before_allocs = layout.alloc_count;
     c2_sm_collector collector;
-    int start = c2_sm_collect_start(&layout, alloc_base, &collector);
+    uintptr_t start_at = alloc_base;
+    if (control & 2) {
+      start_at = take_uptr(data, size, &off);
+      if (start_at == 0)
+        start_at = 1;
+    }
+    int start =
+        (control & 2)
+            ? c2_sm_collect_start_at(&layout, alloc_base, start_at, &collector)
+            : c2_sm_collect_start(&layout, alloc_base, &collector);
     if (start < 0) {
       if (layout.region_count != before_regions ||
           layout.alloc_count != before_allocs)
@@ -64,7 +73,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       continue;
     }
 
-    uintptr_t cursor = alloc_base;
+    uintptr_t cursor = start_at;
     size_t total = 0;
     size_t added = 0;
     int completed = 0;
@@ -115,7 +124,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
           if (total == 0)
             c2_fuzz_fail("empty allocation was committed");
           c2_sm_alloc *last = &layout.allocs[layout.alloc_count - 1u];
-          if (last->base != alloc_base || last->size != total)
+          if (last->alloc_base != alloc_base || last->base != start_at ||
+              last->size != total)
             c2_fuzz_fail("committed allocation does not match regions");
         }
         completed = 1;
