@@ -189,6 +189,8 @@ static int read_ssn(void *ntdll, uint32_t hash, uint32_t *out, uint8_t **stub) {
   return parse_nt_stub(p, len, out, stub);
 }
 
+#if (defined(_M_X64) || defined(__x86_64__)) &&                                \
+    defined(C2_AGENT_STACKSPOOF) && C2_AGENT_STACKSPOOF
 /* Whether a module's image pages still come from its file. A module loaded
  * from memory has no file behind its pages, and a return address into it
  * resolves to no module on disk for the tools that classify stack frames. */
@@ -200,6 +202,7 @@ static int image_backed_from_disk(void *module) {
     return 0;
   return mbi.Type == MEM_IMAGE;
 }
+#endif
 
 /* Locate a byte pattern in an executable section of a loaded PE image. */
 static void *find_exec_pattern(void *module, const uint8_t *pattern,
@@ -332,8 +335,8 @@ static uint32_t invoke(int which, const uint64_t *args, uint32_t nargs) {
   if (which < 0 || which >= C2_NT_COUNT || !g_have[which] ||
       g_stub[which] == NULL)
     return 0xc0000001u; /* STATUS_UNSUCCESSFUL */
-  uint8_t *gadget = g_stub[which];
 #if defined(_M_X64) || defined(__x86_64__)
+  uint8_t *gadget = g_stub[which];
 #if defined(C2_AGENT_STACKSPOOF) && C2_AGENT_STACKSPOOF
   /* The desync frame exists to replace a return address into memory with no
    * file behind it. When this image came from disk, the real return address
