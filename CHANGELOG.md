@@ -13,6 +13,19 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.18.0](https://github.com/jm33-m0/emp3r0r/compare/v5.17.0...v5.18.0) (2026-12-25)
+
+
+### Features
+
+* **c_agent:** indirect timer-chain sleep mask and spoofed Windows thread starts ([8f7786d](https://github.com/jm33-m0/emp3r0r/commit/8f7786d0c9a7f9210c3523e3b842c5aa8c81e5ff))
+
+
+### Bug Fixes
+
+* **c_agent:** guard unused syscall helpers and stop AFD hold thread cleanly ([9716770](https://github.com/jm33-m0/emp3r0r/commit/971677024f1f3d1bea28c144f6becf3ab8a9db80))
+* **c_agent:** honor AFD receive timeout by opening sockets asynchronously ([720bea4](https://github.com/jm33-m0/emp3r0r/commit/720bea4d667aeacff54630657225f31a94f41cf1))
+
 ## [5.17.0](https://github.com/jm33-m0/emp3r0r/compare/v5.16.3...v5.17.0) (2026-12-25)
 
 
