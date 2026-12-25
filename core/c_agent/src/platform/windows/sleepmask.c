@@ -423,7 +423,9 @@ int c2_win_sleepmask_sleep(unsigned seconds) {
                       INFINITE, 0, WT_EXECUTEINTIMERTHREAD))
       goto cleanup;
   }
-  for (size_t i = 0; i < op_count; i++) {
+  /* Arm in reverse order so timer 0 (the first encryption step) is armed last,
+   * only after every decrypt and protection-restore timer is scheduled. */
+  for (size_t i = op_count; i-- > 0;) {
     if (!change_timer(queue, timers[i], c2_sm_due_ms(i), 0))
       goto cleanup;
   }

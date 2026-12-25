@@ -23,7 +23,8 @@ void c2_sm_layout_init(c2_sm_layout *layout, c2_sm_region *regions,
 
 int c2_sm_collect_start_at(c2_sm_layout *layout, uintptr_t alloc_base,
                            uintptr_t start, c2_sm_collector *collector) {
-  if (layout == NULL || collector == NULL || alloc_base == 0 || start == 0)
+  if (layout == NULL || collector == NULL || alloc_base == 0 || start == 0 ||
+      start < alloc_base)
     return -1;
   if (layout->regions == NULL || layout->allocs == NULL ||
       layout->region_count > layout->max_regions ||

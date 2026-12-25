@@ -89,8 +89,10 @@ int c2_win_threads_wait_idle(uint32_t timeout_ms) {
     if (now >= deadline)
       return 0;
     uint64_t left = deadline - now;
-    DWORD slice = left > 50u ? 50u : (DWORD)left;
-    (void)c2_wa.wait_for_single_object(live, slice);
+    uint32_t slice = left > 10u ? 10u : (uint32_t)left;
+    /* Sleep outside the lock instead of waiting on `live`, which a concurrent
+     * reap or thread start may close meanwhile. */
+    c2_platform_sleep_ms(slice);
   }
 }
 

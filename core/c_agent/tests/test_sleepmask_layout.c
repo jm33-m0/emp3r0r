@@ -99,6 +99,7 @@ static void test_collect_success_and_duplicate(void) {
   CHECK_EQ_LONG(layout.allocs[1].base, 0x9000);
   CHECK_EQ_LONG(layout.allocs[1].size, 0x3000);
   CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0x9000, &c) == 1);
+  CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0x7000, &c) == -1);
   CHECK(c2_sm_collect_start_at(&layout, 0x8000, 0, &c) == -1);
   CHECK(c2_sm_collect_start_at(&layout, 0, 0x9000, &c) == -1);
 }
