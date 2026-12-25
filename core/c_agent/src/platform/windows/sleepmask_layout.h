@@ -12,8 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define C2_SM_MAX_ALLOCS 3u
-#define C2_SM_MAX_REGIONS 64u
+#define C2_SM_MAX_ALLOCS 12u
+#define C2_SM_MAX_REGIONS 128u
 #define C2_SM_MAX_OPS (C2_SM_MAX_REGIONS + C2_SM_MAX_ALLOCS * 3u + 2u)
 #define C2_SM_MAX_IMAGE_BYTES (64u << 20)
 #define C2_SM_KEY_BYTES 16u

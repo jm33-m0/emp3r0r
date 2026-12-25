@@ -13,6 +13,7 @@
 #include "../../src/platform/windows/afd.h"
 #include "../../src/platform/windows/api.h"
 #include "../../src/platform/windows/heap.h"
+#include "../../src/platform/windows/image.h"
 #include "../../src/platform/windows/sleepmask.h"
 #include "../../src/platform/windows/thread.h"
 #include "stager_iface.h"
@@ -98,6 +99,63 @@ static void afd_roundtrip_check(void) {
 static DWORD WINAPI thread_probe(LPVOID arg) {
   *(volatile int *)arg = 1;
   return 0;
+}
+
+typedef LONG(NTAPI *nt_query_info_thread_fn)(HANDLE, ULONG, PVOID, ULONG,
+                                             PULONG);
+
+typedef struct {
+  volatile int started;
+  volatile int stop;
+  uintptr_t arg_seen;
+} spoof_thread_ctx;
+
+static DWORD WINAPI spoof_thread_main(LPVOID arg) {
+  spoof_thread_ctx *ctx = (spoof_thread_ctx *)arg;
+  ctx->arg_seen = (uintptr_t)arg;
+  ctx->started = 1;
+  while (!ctx->stop)
+    c2_platform_sleep_ms(1);
+  return 0;
+}
+
+static void thread_start_spoof_check(void) {
+  HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+  nt_query_info_thread_fn query = ntdll != NULL
+                                      ? (nt_query_info_thread_fn)GetProcAddress(
+                                            ntdll, "NtQueryInformationThread")
+                                      : NULL;
+  check(ntdll != NULL && query != NULL, "resolve NtQueryInformationThread");
+
+  spoof_thread_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  HANDLE thread = CreateThread(NULL, 0, spoof_thread_main, &ctx, 0, NULL);
+  check(thread != NULL, "start spoofed worker thread");
+  if (thread == NULL) {
+    return;
+  }
+  for (int i = 0; i < 500 && !ctx.started; i++)
+    c2_platform_sleep_ms(1);
+  check(ctx.started == 1 && ctx.arg_seen == (uintptr_t)&ctx,
+        "spoofed thread executes its start routine");
+  if (query != NULL) {
+    ULONG_PTR start_addr = 0;
+    ULONG returned = 0;
+    LONG st = query(thread, 9 /* ThreadQuerySetWin32StartAddress */,
+                    &start_addr, (ULONG)sizeof(start_addr), &returned);
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    int in_ntdll = st == 0 && returned == (ULONG)sizeof(start_addr) &&
+                   c2_wa.virtual_query((void *)start_addr, &mbi,
+                                       (SIZE_T)sizeof(mbi)) != 0 &&
+                   mbi.AllocationBase == (void *)ntdll;
+    check(in_ntdll && start_addr != (ULONG_PTR)(uintptr_t)spoof_thread_main,
+          "thread start address is inside ntdll");
+  }
+  ctx.stop = 1;
+  check(WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0,
+        "spoofed worker thread exits");
+  CloseHandle(thread);
 }
 
 static void *thread_noop(void *arg) {
@@ -259,6 +317,15 @@ static void sleepmask_check(void) {
   check(c2_win_sleepmask_sleep(1) == 0, "masked sleep one second");
   unsigned long long elapsed = GetTickCount64() - start;
   check(elapsed >= 900 && elapsed < 10000, "masked sleep duration");
+  MEMORY_BASIC_INFORMATION code_mbi;
+  memset(&code_mbi, 0, sizeof(code_mbi));
+  int code_query =
+      c2_wa.virtual_query((void *)(uintptr_t)&sleepmask_check, &code_mbi,
+                          (SIZE_T)sizeof(code_mbi)) != 0;
+  check(code_query && (code_mbi.Protect &
+                       (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0,
+        "image is executable after masked sleep");
 
   check(c2_stager_mask_available() == 1, "stager mask available");
   worker_wait_ctx worker = {0};
@@ -363,6 +430,28 @@ int main(int argc, char **argv) {
   if (c2_win_api_ensure(C2_WIN_API_ALL) != 0)
     return 1;
   check(c2_win_syscall_ready() == 1, "indirect syscall table");
+  {
+    uint32_t ssn = 0;
+    void *rip = NULL;
+    check(c2_win_syscall_lookup(C2_HASH_NTPROTECTVIRTUALMEMORY, &ssn, &rip) ==
+                  0 &&
+              ssn != 0 && rip != NULL,
+          "indirect timer NtProtectVirtualMemory stub");
+    ssn = 0;
+    rip = NULL;
+    check(c2_win_syscall_lookup(C2_HASH_NTWAITFORSINGLEOBJECT, &ssn, &rip) ==
+                  0 &&
+              ssn != 0 && rip != NULL,
+          "indirect timer NtWaitForSingleObject stub");
+    ssn = 0;
+    rip = NULL;
+    check(c2_win_syscall_lookup(C2_HASH_NTSETEVENT, &ssn, &rip) == 0 &&
+              ssn != 0 && rip != NULL,
+          "indirect timer NtSetEvent stub");
+    check(c2_win_syscall_restore_gadget() != NULL,
+          "timer chain pop rsp restore gadget");
+  }
+  thread_start_spoof_check();
   afd_roundtrip_check();
   guest_report(g_failed == 0 ? "AFD_ROUNDTRIP_OK\n" : "AFD_ROUNDTRIP_FAIL\n");
   {
@@ -403,12 +492,20 @@ int main(int argc, char **argv) {
   c2_module *mod = c2_module_map(loader, loader_len, err, sizeof(err));
   check(mod != NULL, "map COFFLoader DLL");
   if (mod != NULL) {
-    check(c2_module_sym(mod, "LoadAndRun") != NULL, "resolve LoadAndRun");
+    uintptr_t mod_bases[4];
+    size_t mod_count = 0;
+    check(c2_win_module_bases(mod_bases, 4, &mod_count) == 0 && mod_count == 1,
+          "mapped module tracked for masking");
+    check(c2_win_sleepmask_sleep(1) == 0, "masked sleep with mapped module");
+    check(c2_module_sym(mod, "LoadAndRun") != NULL,
+          "mapped module survives masked sleep");
     check(c2_module_sym(mod, "no_such_export") == NULL,
           "reject missing export");
     c2_module_hide(mod);
     check(c2_module_sym(mod, "LoadAndRun") == NULL, "hide drops export names");
     c2_module_free(mod);
+    check(c2_win_module_bases(mod_bases, 4, &mod_count) == 0 && mod_count == 0,
+          "freed module removed from mask tracking");
   }
 
   /* Parser rejects truncated and corrupted images before any code runs. */

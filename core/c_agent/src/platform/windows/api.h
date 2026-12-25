@@ -59,6 +59,11 @@ int c2_win_api_ensure(unsigned groups);
  */
 int c2_win_syscall_init(void);
 int c2_win_syscall_ready(void);
+/* Resolve one native export by name hash to its service number and the
+ * syscall instruction inside its clean stub. */
+int c2_win_syscall_lookup(uint32_t hash, uint32_t *ssn, void **rip);
+/* Executable `pop rsp; ret` gadget for timer-chain syscall frames. */
+void *c2_win_syscall_restore_gadget(void);
 void *c2_win_alloc(void *preferred, size_t size, uint32_t protect);
 int c2_win_protect(void *base, size_t size, uint32_t protect, DWORD *old);
 int c2_win_free(void *base);
