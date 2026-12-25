@@ -13,26 +13,23 @@ $(PE_IDENTITY): $(PE_IDENTITY_DIR)/pe_identity.c $(PE_IDENTITY_DIR)/pe_identity.
 MBEDTLS_USER_CFLAGS = -DMBEDTLS_USER_CONFIG_FILE='\"mbedtls_agent_config.h\"' \
                       -I$(CURDIR)/include
 MBEDTLS_CC = $(CC) $(HOSTED_TARGET) $(MBEDTLS_USER_CFLAGS) \
+             $(if $(filter linux,$(PLATFORM)),-fPIC) \
              -ffunction-sections -fdata-sections
 
-$(MBEDTLS_CRYPTO_LIB): | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(MAKE) -C $(MBEDTLS_DIR)/library clean
-	$(MAKE) -C $(MBEDTLS_DIR)/library \
-		CC="$(MBEDTLS_CC)" libmbedcrypto.a
-	cp $(MBEDTLS_DIR)/library/libmbedcrypto.a $@
+$(MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) | $(BUILD)
+	@rm -rf "$(MBEDTLS_LIBDIR)/src" && mkdir -p "$(MBEDTLS_LIBDIR)"
+	@cp -R "$(MBEDTLS_DIR)" "$(MBEDTLS_LIBDIR)/src"
+	@find "$(MBEDTLS_LIBDIR)/src" -type f \( -name '*.o' -o -name '*.a' \) -delete
+	$(MAKE) -C "$(MBEDTLS_LIBDIR)/src/library" CC="$(MBEDTLS_CC)" \
+		libmbedcrypto.a libmbedx509.a libmbedtls.a
+	cp "$(MBEDTLS_LIBDIR)/src/library/libmbedcrypto.a" "$(MBEDTLS_CRYPTO_LIB)"
+	cp "$(MBEDTLS_LIBDIR)/src/library/libmbedx509.a" "$(MBEDTLS_X509_LIB)"
+	cp "$(MBEDTLS_LIBDIR)/src/library/libmbedtls.a" "$(MBEDTLS_SSL_LIB)"
+	@rm -rf "$(MBEDTLS_LIBDIR)/src"
+	@touch "$@"
 
-$(MBEDTLS_X509_LIB): $(MBEDTLS_CRYPTO_LIB)
-	@mkdir -p $(dir $@)
-	$(MAKE) -C $(MBEDTLS_DIR)/library \
-		CC="$(MBEDTLS_CC)" libmbedx509.a
-	cp $(MBEDTLS_DIR)/library/libmbedx509.a $@
-
-$(MBEDTLS_SSL_LIB): $(MBEDTLS_X509_LIB)
-	@mkdir -p $(dir $@)
-	$(MAKE) -C $(MBEDTLS_DIR)/library \
-		CC="$(MBEDTLS_CC)" libmbedtls.a
-	cp $(MBEDTLS_DIR)/library/libmbedtls.a $@
+$(MBEDTLS_CRYPTO_LIB) $(MBEDTLS_X509_LIB) $(MBEDTLS_SSL_LIB): $(MBEDTLS_STAMP)
+	@test -f "$@"
 
 vendor-mbedtls: $(MBEDTLS_CRYPTO_LIB)
 vendor-mbedtls-x509: $(MBEDTLS_X509_LIB)

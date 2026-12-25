@@ -109,10 +109,6 @@ ifeq ($(ARCH),riscv64)
 endif
 
 HOSTED_CFLAGS = $(HOSTED_TARGET) $(DYNLOAD_MODE_CFLAG)
-ifeq ($(ARCH),386)
-  # The 6-argument direct syscall wrapper uses %ebp for the kernel ABI.
-  HOSTED_CFLAGS += -fomit-frame-pointer
-endif
 PLATFORM_LIBS =
 PLATFORM_LDFLAGS =
 # Pluggable in-process sleep mask for Linux. The provider keeps its executing
@@ -268,7 +264,8 @@ HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
 # vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
 MBEDTLS_DIR ?= vendor/mbedtls
 MBEDTLS_INC = -I$(MBEDTLS_DIR)/include
-MBEDTLS_LIBDIR = $(BUILD)/mbedtls/$(PLATFORM)-$(ARCH)
+MBEDTLS_LIBDIR = $(BUILD)/mbedtls/$(PLATFORM)-$(ARCH)-$(LIBC)$(if $(GLIBC_VERSION),-$(GLIBC_VERSION))
+MBEDTLS_STAMP = $(MBEDTLS_LIBDIR)/.built
 MBEDTLS_CRYPTO_LIB = $(MBEDTLS_LIBDIR)/libmbedcrypto.a
 MBEDTLS_X509_LIB = $(MBEDTLS_LIBDIR)/libmbedx509.a
 MBEDTLS_SSL_LIB = $(MBEDTLS_LIBDIR)/libmbedtls.a
@@ -329,6 +326,13 @@ endif
 ifneq ($(TLS_HTTP_SRC),)
   TRANSPORT_SUPPORT_SRC += $(TLS_HTTP_SRC)
   HOSTED_CFLAGS += $(TLS_HTTP_CFLAG)
+  # transport_mbedtls.c calls hp_http_* from transport_http_raw.c; ensure a
+  # custom Linux transport still links it as a helper when DoH is enabled.
+  ifeq ($(filter src/transport/transport_http_raw.c,$(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)),)
+    TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
+    TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
+    HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
+  endif
 endif
 
 # OS backends. Every platform provides the same files; Linux additionally
