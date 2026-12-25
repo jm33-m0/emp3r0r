@@ -59,6 +59,20 @@ static void test_os_release(void) {
   CHECK(c2_linux_os_release_pretty("NAME=x\n", 7, out, sizeof(out)) != 0);
   CHECK(c2_linux_os_release_pretty("PRETTY_NAME=\"unterminated\n", 27, out,
                                    sizeof(out)) == 0);
+  /* Single-quote value must not underflow vlen and over-read. */
+  const char single_quote[] = "PRETTY_NAME=\"";
+  CHECK(c2_linux_os_release_pretty(single_quote, sizeof(single_quote) - 1, out,
+                                   sizeof(out)) == 0);
+  CHECK(strcmp(out, "\"") == 0);
+  /* Empty quoted string and CRLF-terminated quoted value. */
+  const char empty_quote[] = "PRETTY_NAME=\"\"\n";
+  CHECK(c2_linux_os_release_pretty(empty_quote, sizeof(empty_quote) - 1, out,
+                                   sizeof(out)) == 0);
+  CHECK(strcmp(out, "") == 0);
+  const char crlf[] = "PRETTY_NAME=\"Test CRLF\"\r\n";
+  CHECK(c2_linux_os_release_pretty(crlf, sizeof(crlf) - 1, out, sizeof(out)) ==
+        0);
+  CHECK(strcmp(out, "Test CRLF") == 0);
   CHECK(c2_linux_os_release_pretty(text, strlen(text), out, 4) == 0);
   CHECK(strlen(out) <= 3);
 }
@@ -120,6 +134,34 @@ static void test_netlink(void) {
   CHECK(c2_linux_netlink_parse_addrs(buf, off, addrs, 4) == 1);
   CHECK(addrs[0].ifindex == 3);
   CHECK(memcmp(addrs[0].addr, addr, 4) == 0);
+
+  /* A trailing IFA_ADDRESS (peer on point-to-point links) must not overwrite
+   * IFA_LOCAL, and an unaligned input buffer must parse without UB. */
+  {
+    uint8_t raw[256];
+    memset(raw, 0, sizeof(raw));
+    uint8_t *u = raw + 1;
+    size_t uoff = 0;
+    size_t unh = put_hdr(u, uoff, RTM_NEWADDR, 0);
+    memcpy(u + uoff + unh, &ifa, sizeof(ifa));
+    uoff += NLMSG_ALIGN(unh + sizeof(ifa));
+    struct rtattr a_local = {.rta_len = (uint16_t)RTA_LENGTH(4),
+                             .rta_type = IFA_LOCAL};
+    uint8_t local_ip[4] = {10, 0, 0, 2};
+    memcpy(u + uoff, &a_local, sizeof(a_local));
+    memcpy(u + uoff + sizeof(a_local), local_ip, 4);
+    uoff += RTA_ALIGN(a_local.rta_len);
+    struct rtattr a_peer = {.rta_len = (uint16_t)RTA_LENGTH(4),
+                            .rta_type = IFA_ADDRESS};
+    uint8_t peer_ip[4] = {10, 0, 0, 1};
+    memcpy(u + uoff, &a_peer, sizeof(a_peer));
+    memcpy(u + uoff + sizeof(a_peer), peer_ip, 4);
+    uoff += RTA_ALIGN(a_peer.rta_len);
+    uint32_t total = (uint32_t)uoff;
+    memcpy(u, &total, sizeof(total));
+    CHECK(c2_linux_netlink_parse_addrs(u, uoff, addrs, 4) == 1);
+    CHECK(memcmp(addrs[0].addr, local_ip, 4) == 0);
+  }
 
   /* Truncated attribute length must not read past the message. */
   ((struct nlmsghdr *)buf)->nlmsg_len = (uint32_t)(off - 2);

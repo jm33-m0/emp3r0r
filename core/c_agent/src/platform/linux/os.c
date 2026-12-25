@@ -73,7 +73,8 @@ size_t c2_platform_bof_dependency(char *out, size_t cap) {
   return c2_obf_decode(name, sizeof(name), out, cap);
 }
 
-/* Read up to cap-1 bytes of a host file with direct syscalls. */
+/* Read up to cap-1 bytes of a host file with direct syscalls. Succeeds with
+ * a bounded prefix if the file exceeds cap-1 bytes. */
 static int read_file_bounded(const char *path, char *out, size_t cap,
                              size_t *out_len) {
   if (path == NULL || out == NULL || cap == 0)
@@ -82,39 +83,71 @@ static int read_file_bounded(const char *path, char *out, size_t cap,
   if (fd < 0)
     return -1;
   size_t off = 0;
-  int ok = 0;
+  int err = 0;
   while (off + 1 < cap) {
     long n = c2_linux_read((int)fd, out + off, cap - 1 - off);
     if (n == -EINTR)
       continue;
-    if (n < 0)
-      break;
-    if (n == 0) {
-      ok = 1;
+    if (n < 0) {
+      err = 1;
       break;
     }
+    if (n == 0)
+      break;
     off += (size_t)n;
   }
   (void)c2_linux_close((int)fd);
   out[off] = '\0';
   if (out_len != NULL)
     *out_len = off;
-  return ok ? 0 : -1;
+  return err ? -1 : 0;
 }
 
 int c2_platform_username(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  const size_t buf_cap = 64u * 1024u;
-  char *buf = (char *)malloc(buf_cap);
-  if (buf == NULL)
+  uint32_t uid = (uint32_t)c2_linux_getuid();
+  long fd = c2_linux_openat(AT_FDCWD, "/etc/passwd", O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) {
+    out[0] = '\0';
     return -1;
-  size_t len = 0;
-  int rc = read_file_bounded("/etc/passwd", buf, buf_cap, &len);
-  if (rc == 0)
-    rc = c2_linux_passwd_lookup_uid(buf, len, (uint32_t)c2_linux_getuid(), out,
-                                    cap);
-  free(buf);
+  }
+  /* Stream /etc/passwd line-by-line so arbitrarily large account tables still
+   * resolve without loading the whole file into memory. */
+  char chunk[4096];
+  char line[1024];
+  size_t line_len = 0;
+  int drop_line = 0;
+  int rc = -1;
+  for (;;) {
+    long n = c2_linux_read((int)fd, chunk, sizeof(chunk));
+    if (n == -EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    for (size_t i = 0; i < (size_t)n; i++) {
+      char c = chunk[i];
+      if (c == '\n') {
+        if (!drop_line && line_len > 0 &&
+            c2_linux_passwd_lookup_uid(line, line_len, uid, out, cap) == 0) {
+          rc = 0;
+          break;
+        }
+        line_len = 0;
+        drop_line = 0;
+      } else if (!drop_line) {
+        if (line_len < sizeof(line))
+          line[line_len++] = c;
+        else
+          drop_line = 1;
+      }
+    }
+    if (rc == 0)
+      break;
+  }
+  if (rc != 0 && !drop_line && line_len > 0)
+    rc = c2_linux_passwd_lookup_uid(line, line_len, uid, out, cap);
+  (void)c2_linux_close((int)fd);
   if (rc != 0) {
     out[0] = '\0';
     return -1;
@@ -196,8 +229,9 @@ static int nl_send(int fd, uint16_t type, uint16_t flags, uint32_t seq,
 }
 
 /*
- * Read one netlink dump into `buf` until NLMSG_DONE or NLMSG_ERROR. Returns
- * the byte count written, or -1 on a socket error.
+ * Read one netlink dump into `buf` until NLMSG_DONE or NLMSG_ERROR for `seq`.
+ * Always drains the multipart response so a subsequent dump on the same socket
+ * never reads stale frames, even when the reply exceeds `cap`.
  */
 static ssize_t nl_dump(int fd, uint16_t type, uint32_t seq, uint8_t *buf,
                        size_t cap) {
@@ -216,36 +250,42 @@ static ssize_t nl_dump(int fd, uint16_t type, uint32_t seq, uint8_t *buf,
   if (nl_send(fd, type, NLM_F_REQUEST | NLM_F_DUMP, seq, payload,
               payload_len) != 0)
     return -1;
+  uint8_t pkt[8192];
   size_t off = 0;
   for (;;) {
-    long n = c2_linux_recvfrom(fd, buf + off, cap - off, 0, NULL, NULL);
+    long n = c2_linux_recvfrom(fd, pkt, sizeof(pkt), 0, NULL, NULL);
     if (n == -EINTR)
       continue;
     if (n <= 0)
       return off > 0 ? (ssize_t)off : -1;
-    if (off + (size_t)n > cap)
-      return -1;
-    size_t scan = off;
-    off += (size_t)n;
+    size_t scan = 0;
     int done = 0;
-    while (scan + sizeof(struct nlmsghdr) <= off) {
-      const struct nlmsghdr *nh = (const struct nlmsghdr *)(buf + scan);
-      if (nh->nlmsg_len < sizeof(*nh) || nh->nlmsg_len > off - scan)
+    while (scan + sizeof(struct nlmsghdr) <= (size_t)n) {
+      struct nlmsghdr nh;
+      memcpy(&nh, pkt + scan, sizeof(nh));
+      if (nh.nlmsg_len < sizeof(nh) || nh.nlmsg_len > (size_t)n - scan)
         break;
-      if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
-        done = 1;
+      size_t aligned =
+          (nh.nlmsg_len + NLMSG_ALIGNTO - 1) & ~(size_t)(NLMSG_ALIGNTO - 1);
+      if (aligned == 0)
         break;
+      size_t step = aligned <= (size_t)n - scan ? aligned : nh.nlmsg_len;
+      if (nh.nlmsg_seq == seq) {
+        if (nh.nlmsg_type == NLMSG_DONE || nh.nlmsg_type == NLMSG_ERROR) {
+          done = 1;
+          break;
+        }
+        if (aligned <= cap - off) {
+          memcpy(buf + off, pkt + scan, nh.nlmsg_len);
+          if (aligned > nh.nlmsg_len)
+            memset(buf + off + nh.nlmsg_len, 0, aligned - nh.nlmsg_len);
+          off += aligned;
+        }
       }
-      size_t step =
-          (nh->nlmsg_len + NLMSG_ALIGNTO - 1) & ~(size_t)(NLMSG_ALIGNTO - 1);
-      if (step == 0)
-        break;
       scan += step;
     }
     if (done)
       return (ssize_t)off;
-    if (off == cap)
-      return -1;
   }
 }
 
@@ -431,9 +471,9 @@ static c2_status stat_path_direct(const char *path, int flags,
     statx_to_fs(&sx, out);
     return C2_OK;
   }
-  if (rc != -ENOSYS)
+  if (rc != -ENOSYS && rc != -EPERM)
     return C2_ERR_IO;
-  /* Pre-statx kernels: keep the accurate metadata path as a fallback. */
+  /* Pre-statx kernels or seccomp filters that block statx with EPERM. */
   struct stat sb;
   if (stat(path, &sb) != 0)
     return C2_ERR_IO;

@@ -87,16 +87,19 @@ int c2_linux_os_release_pretty(const char *text, size_t len, char *out,
     if (end - off >= klen && memcmp(text + off, key, klen) == 0) {
       size_t start = off + klen;
       size_t vlen = end - start;
-      if (vlen > 0 && text[start] == '"' && text[end - 1] == '"') {
+      while (vlen > 0 && text[start + vlen - 1] == '\r')
+        vlen--;
+      if (vlen >= 2 && text[start] == '"' && text[start + vlen - 1] == '"') {
         start++;
         vlen -= 2;
       }
       if (vlen >= cap)
         vlen = cap - 1;
       for (size_t i = 0; i < vlen; i++) {
-        char c = text[start + i];
-        if (c == '\r')
+        if (text[start + i] == '\r') {
           vlen = i;
+          break;
+        }
       }
       memcpy(out, text + start, vlen);
       out[vlen] = '\0';
@@ -157,33 +160,35 @@ size_t c2_linux_netlink_parse_addrs(const uint8_t *buf, size_t len,
   size_t count = 0;
   size_t off = 0;
   while (off < len) {
-    const struct nlmsghdr *nh = (const struct nlmsghdr *)(buf + off);
     size_t rem = len - off;
-    if (!valid_nlmsg(nh, rem))
+    if (rem < sizeof(struct nlmsghdr))
       break;
-    if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+    struct nlmsghdr nh;
+    memcpy(&nh, buf + off, sizeof(nh));
+    if (!valid_nlmsg(&nh, rem))
       break;
-    if (nh->nlmsg_type == RTM_NEWADDR &&
-        nh->nlmsg_len >= sizeof(*nh) + sizeof(struct ifaddrmsg)) {
-      const struct ifaddrmsg *ifa =
-          (const struct ifaddrmsg *)(buf + off + sizeof(*nh));
-      if (ifa->ifa_family == AF_INET) { /* AF_INET stable kernel value */
-        size_t attr_off = sizeof(*nh) + sizeof(*ifa);
-        size_t end = nh->nlmsg_len;
-        int have = 0;
+    if (nh.nlmsg_type == NLMSG_DONE || nh.nlmsg_type == NLMSG_ERROR)
+      break;
+    if (nh.nlmsg_type == RTM_NEWADDR &&
+        nh.nlmsg_len >= sizeof(nh) + sizeof(struct ifaddrmsg)) {
+      struct ifaddrmsg ifa;
+      memcpy(&ifa, buf + off + sizeof(nh), sizeof(ifa));
+      if (ifa.ifa_family == AF_INET) { /* AF_INET stable kernel value */
+        size_t attr_off = sizeof(nh) + sizeof(ifa);
+        size_t end = nh.nlmsg_len;
+        int have = 0; /* 1 = IFA_ADDRESS, 2 = IFA_LOCAL (preferred) */
         uint8_t addr[4] = {0, 0, 0, 0};
         while (attr_off + sizeof(struct rtattr) <= end) {
-          const struct rtattr *rta =
-              (const struct rtattr *)(buf + off + attr_off);
-          size_t rlen = rta->rta_len;
-          if (rlen < sizeof(*rta) || rlen > end - attr_off)
+          struct rtattr rta;
+          memcpy(&rta, buf + off + attr_off, sizeof(rta));
+          size_t rlen = rta.rta_len;
+          if (rlen < sizeof(rta) || rlen > end - attr_off)
             break;
-          if (rta->rta_type == IFA_ADDRESS || rta->rta_type == IFA_LOCAL) {
-            size_t alen = rlen - sizeof(*rta);
-            if (alen == 4) {
-              memcpy(addr, (const uint8_t *)(rta + 1), 4);
-              have = (rta->rta_type == IFA_LOCAL) ? 1 : (have ? have : 1);
-            }
+          if ((rta.rta_type == IFA_LOCAL ||
+               (rta.rta_type == IFA_ADDRESS && have == 0)) &&
+              rlen - sizeof(rta) == 4) {
+            memcpy(addr, buf + off + attr_off + sizeof(rta), 4);
+            have = (rta.rta_type == IFA_LOCAL) ? 2 : 1;
           }
           size_t step = rta_align(rlen);
           if (step == 0 || attr_off + step <= attr_off)
@@ -191,13 +196,13 @@ size_t c2_linux_netlink_parse_addrs(const uint8_t *buf, size_t len,
           attr_off += step;
         }
         if (have && count < cap) {
-          out[count].ifindex = ifa->ifa_index;
+          out[count].ifindex = ifa.ifa_index;
           memcpy(out[count].addr, addr, 4);
           count++;
         }
       }
     }
-    size_t step = nl_align(nh->nlmsg_len);
+    size_t step = nl_align(nh.nlmsg_len);
     if (step == 0 || off + step <= off)
       break;
     off += step;
@@ -212,22 +217,24 @@ size_t c2_linux_netlink_parse_links(const uint8_t *buf, size_t len,
   size_t count = 0;
   size_t off = 0;
   while (off < len) {
-    const struct nlmsghdr *nh = (const struct nlmsghdr *)(buf + off);
     size_t rem = len - off;
-    if (!valid_nlmsg(nh, rem))
+    if (rem < sizeof(struct nlmsghdr))
       break;
-    if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+    struct nlmsghdr nh;
+    memcpy(&nh, buf + off, sizeof(nh));
+    if (!valid_nlmsg(&nh, rem))
       break;
-    if (nh->nlmsg_type == RTM_NEWLINK &&
-        nh->nlmsg_len >= sizeof(*nh) + sizeof(struct ifinfomsg) &&
-        count < cap) {
-      const struct ifinfomsg *ifi =
-          (const struct ifinfomsg *)(buf + off + sizeof(*nh));
-      out[count].ifindex = ifi->ifi_index;
-      out[count].flags = ifi->ifi_flags;
+    if (nh.nlmsg_type == NLMSG_DONE || nh.nlmsg_type == NLMSG_ERROR)
+      break;
+    if (nh.nlmsg_type == RTM_NEWLINK &&
+        nh.nlmsg_len >= sizeof(nh) + sizeof(struct ifinfomsg) && count < cap) {
+      struct ifinfomsg ifi;
+      memcpy(&ifi, buf + off + sizeof(nh), sizeof(ifi));
+      out[count].ifindex = ifi.ifi_index;
+      out[count].flags = ifi.ifi_flags;
       count++;
     }
-    size_t step = nl_align(nh->nlmsg_len);
+    size_t step = nl_align(nh.nlmsg_len);
     if (step == 0 || off + step <= off)
       break;
     off += step;
