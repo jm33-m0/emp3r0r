@@ -341,7 +341,6 @@ int c2_win_sleepmask_sleep(unsigned seconds) {
   HANDLE h_capture_timer = NULL;
   HANDLE h_sync_timer = NULL;
   HANDLE queue = NULL;
-  DWORD old_protect = 0;
   int rc = -1;
 
   h_sync = c2_wa.create_event_a(NULL, FALSE, FALSE, NULL);
