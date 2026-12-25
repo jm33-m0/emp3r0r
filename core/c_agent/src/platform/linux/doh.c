@@ -212,15 +212,21 @@ static int resolve_type(const char *url, const c2_str *ca_pem, const char *host,
                         uint16_t qtype, uint16_t port, int socktype,
                         c2_doh_addrs *out) {
   uint8_t query[512];
-  uint8_t response[65536];
   size_t qlen = 0, rlen = 0;
   uint16_t id = random_id();
   if (build_query(host, qtype, id, query, sizeof(query), &qlen) != 0)
     return -1;
-  if (doh_post(url, ca_pem, query, qlen, response, sizeof(response), &rlen) !=
-      0)
+  /* Heap-allocate the 64 KiB DNS response buffer so worker threads with small
+   * stacks (e.g. musl's 128 KiB default) do not overflow. */
+  const size_t resp_cap = 65536u;
+  uint8_t *response = (uint8_t *)malloc(resp_cap);
+  if (response == NULL)
     return -1;
-  return parse_response(response, rlen, id, qtype, port, socktype, out);
+  int rc = -1;
+  if (doh_post(url, ca_pem, query, qlen, response, resp_cap, &rlen) == 0)
+    rc = parse_response(response, rlen, id, qtype, port, socktype, out);
+  free(response);
+  return rc;
 }
 #endif /* !DOH_FUZZ */
 

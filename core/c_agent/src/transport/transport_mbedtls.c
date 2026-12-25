@@ -46,11 +46,8 @@ static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
     long n = c2_linux_sendto(fd, buf + off, chunk, MSG_NOSIGNAL, NULL, 0);
     if (n == -EINTR)
       continue;
-    if (n < 0) {
-      if (n == -EAGAIN || n == -EWOULDBLOCK)
-        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    if (n < 0)
       return MBEDTLS_ERR_NET_SEND_FAILED;
-    }
     if (n == 0)
       return MBEDTLS_ERR_NET_SEND_FAILED;
     off += (size_t)n;
@@ -79,6 +76,8 @@ static int tls_io_send(void *ctx, const uint8_t *buf, size_t len) {
     if (chunk > (size_t)INT_MAX)
       chunk = (size_t)INT_MAX;
     int n = mbedtls_ssl_write(ssl, buf + off, chunk);
+    if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ)
+      continue;
     if (n <= 0)
       return -1;
     off += (size_t)n;
