@@ -148,11 +148,16 @@ $(BUILD)/test_linux_threads: tests/test_linux_threads.c tests/test.h \
 # which a sanitizer runtime's instrumentation/shadow mappings do not allow.
 $(BUILD)/test_linux_sleepmask: tests/test_linux_sleepmask.c tests/test.h \
                                 src/platform/linux/sleepmask.c \
+                                src/platform/linux/thread.c \
                                 src/platform/linux/os.c src/platform/linux/parsers.c \
+                                src/platform/linux/dynload.c \
+                                src/platform/linux/dynload_hosted.c \
                                 src/freestanding/maps.c | $(BUILD)
 	$(HOSTCC) $(WARN) -O1 -g $(INCLUDES) $(COV) $(DYNLOAD_MODE_CFLAG) \
-		$< src/platform/linux/sleepmask.c src/platform/linux/os.c \
-		src/platform/linux/parsers.c src/freestanding/maps.c -o $@
+		$< src/platform/linux/sleepmask.c src/platform/linux/thread.c \
+		src/platform/linux/os.c src/platform/linux/parsers.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
+		src/freestanding/maps.c -o $@
 
 $(BUILD)/test_rc4: tests/test_rc4.c src/freestanding/rc4.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/rc4.c -o $@
