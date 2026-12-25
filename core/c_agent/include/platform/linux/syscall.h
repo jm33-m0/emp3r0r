@@ -136,19 +136,26 @@ c2_linux_syscall6(long n, long a1, long a2, long a3, long a4, long a5,
                        : "memory");
   return r0;
 #elif defined(__i386__)
-  register long eax __asm__("eax") = n;
-  register long ebx __asm__("ebx") = a1;
-  register long ecx __asm__("ecx") = a2;
-  register long edx __asm__("edx") = a3;
-  register long esi __asm__("esi") = a4;
-  register long edi __asm__("edi") = a5;
-  register long ebp __asm__("ebp") = a6;
-  __asm__ __volatile__("int $0x80"
-                       : "+a"(eax)
-                       : "b"(ebx), "c"(ecx), "d"(edx), "S"(esi), "D"(edi),
-                         "r"(ebp)
-                       : "memory");
-  return eax;
+  long args[6] = {a1, a2, a3, a4, a5, a6};
+  const long *ap = args;
+  long ret = n;
+  /* Save %ebx (PIC register) and %ebp (frame pointer) around int $0x80 and
+   * load %ecx last so this works with both -fPIC and frame pointers. */
+  __asm__ __volatile__("pushl %%ebx\n\t"
+                       "pushl %%ebp\n\t"
+                       "movl 0(%%ecx), %%ebx\n\t"
+                       "movl 8(%%ecx), %%edx\n\t"
+                       "movl 12(%%ecx), %%esi\n\t"
+                       "movl 16(%%ecx), %%edi\n\t"
+                       "movl 20(%%ecx), %%ebp\n\t"
+                       "movl 4(%%ecx), %%ecx\n\t"
+                       "int $0x80\n\t"
+                       "popl %%ebp\n\t"
+                       "popl %%ebx"
+                       : "+a"(ret), "+c"(ap)
+                       :
+                       : "edx", "esi", "edi", "memory");
+  return ret;
 #else
 #error "unsupported Linux architecture in syscall.h"
 #endif
@@ -191,11 +198,22 @@ static inline long c2_linux_openat(int dirfd, const char *path, int flags,
   return C2_LX4(__NR_openat, dirfd, path, flags, mode);
 }
 
-static inline long c2_linux_pread64(int fd, void *buf, size_t len, long off) {
-  return C2_LX4(__NR_pread64, fd, buf, len, off);
+static inline long c2_linux_pread64(int fd, void *buf, size_t len,
+                                    uint64_t off) {
+#if defined(__arm__)
+  /* ARM EABI aligns the 64-bit loff_t argument to the (r4, r5) register pair. */
+  return C2_LX6(__NR_pread64, fd, buf, len, 0, (uint32_t)off,
+                (uint32_t)(off >> 32));
+#elif defined(__i386__)
+  return C2_LX5(__NR_pread64, fd, buf, len, (uint32_t)off,
+                (uint32_t)(off >> 32));
+#else
+  return C2_LX4(__NR_pread64, fd, buf, len, (long)off);
+#endif
 }
 
-static inline long c2_linux_mprotect(void *addr, size_t len, int prot) {
+static inline __attribute__((always_inline)) long
+c2_linux_mprotect(void *addr, size_t len, int prot) {
   return C2_LX3(__NR_mprotect, addr, len, prot);
 }
 
@@ -323,14 +341,15 @@ static inline long c2_linux_getdents64(int fd, void *buf, size_t len) {
 }
 
 static inline long c2_linux_mmap(void *addr, size_t len, int prot, int flags,
-                                 int fd, long off) {
+                                 int fd, uint64_t off) {
 #if defined(__i386__) || defined(__arm__)
   /* 32-bit kernels take the page offset through mmap2. */
-  if ((off & 4095) != 0)
+  if ((off & 4095u) != 0 || (off >> 12) > UINT32_MAX)
     return -22; /* -EINVAL */
-  return C2_LX6(__NR_mmap2, addr, len, prot, flags, fd, off >> 12);
+  return C2_LX6(__NR_mmap2, addr, len, prot, flags, fd,
+                (unsigned long)(off >> 12));
 #else
-  return C2_LX6(__NR_mmap, addr, len, prot, flags, fd, off);
+  return C2_LX6(__NR_mmap, addr, len, prot, flags, fd, (long)off);
 #endif
 }
 
@@ -338,8 +357,9 @@ static inline long c2_linux_munmap(void *addr, size_t len) {
   return C2_LX2(__NR_munmap, addr, len);
 }
 
-static inline long c2_linux_nanosleep(const struct c2_linux_timespec *req,
-                                      struct c2_linux_timespec *rem) {
+static inline __attribute__((always_inline)) long
+c2_linux_nanosleep(const struct c2_linux_timespec *req,
+                   struct c2_linux_timespec *rem) {
   return C2_LX2(__NR_nanosleep, req, rem);
 }
 
