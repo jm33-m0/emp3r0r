@@ -73,7 +73,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
-      $(BUILD)/test_fs_cmds $(BUILD)/test_module_cache \
+      $(BUILD)/test_fs_cmds $(BUILD)/test_fs_bof $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
       $(BUILD)/test_sleepmask_layout \
@@ -268,6 +268,10 @@ $(BUILD)/test_fs_cmds: tests/test_fs_cmds.c tests/test.h src/core/fs_cmds.c \
 		src/platform/linux/elfload.c src/platform/linux/dynload.c \
 		src/platform/linux/dynload_hosted.c src/core/common.c \
 		$(TINYCBOR_SRC) -o $@
+
+$(BUILD)/test_fs_bof: tests/test_fs_bof.c tests/test.h ../modules/fs/fs_bof.h \
+                      ../modules/fs/mv.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
 
 $(BUILD)/test_module: tests/test_module.c tests/test.h src/core/module.c \
                        src/core/common.c $(TINYCBOR_SRC) | $(BUILD)

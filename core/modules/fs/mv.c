@@ -34,7 +34,11 @@ void go(char *args, int len) {
     fs_error("mv: memfs paths are managed by the agent\n");
     return;
   }
-  if (fs_same_path(src, dst)) {
+  char resolved[FS_PATH_MAX];
+  const char *effective_dst =
+      fs_resolve_copy_dst(src, dst, resolved, sizeof(resolved)) == 0 ? resolved
+                                                                     : dst;
+  if (fs_same_path(src, effective_dst)) {
     fs_reply("%s has been moved to %s\n", src, dst);
     return;
   }

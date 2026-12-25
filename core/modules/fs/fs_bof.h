@@ -550,7 +550,8 @@ static inline int fs_same_path(const char *a, const char *b) {
 static inline int fs_copy_file(const char *src, const char *dst) {
   if (src == NULL || dst == NULL)
     return -1;
-  /* Copying a path onto itself must not truncate the source before reading it. */
+  /* Copying a path onto itself must not truncate the source before reading it.
+   */
   if (fs_same_path(src, dst))
     return 0;
   unsigned char *data = NULL;
@@ -575,19 +576,31 @@ static inline int fs_copy_file(const char *src, const char *dst) {
   return rc;
 }
 
+static inline int fs_resolve_copy_dst(const char *src, const char *dst,
+                                      char *out, size_t cap) {
+  if (src == NULL || dst == NULL || out == NULL || cap == 0)
+    return -1;
+  fs_stat_t st, dstat;
+  if (fs_stat_path(src, &st) == 0 && !S_ISDIR(st.st_mode) &&
+      fs_stat_path(dst, &dstat) == 0 && S_ISDIR(dstat.st_mode)) {
+    int n = snprintf(out, cap, "%s/%s", dst, fs_base_name(src));
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+  }
+  int n = snprintf(out, cap, "%s", dst);
+  return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+}
+
 static inline int fs_copy_path(const char *src, const char *dst) {
   fs_stat_t st;
   if (fs_stat_path(src, &st) != 0)
     return -1;
+  if (fs_same_path(src, dst))
+    return 0;
   if (!S_ISDIR(st.st_mode)) {
     char target[FS_PATH_MAX];
-    fs_stat_t dstat;
-    if (fs_stat_path(dst, &dstat) == 0 && S_ISDIR(dstat.st_mode)) {
-      if (snprintf(target, sizeof(target), "%s/%s", dst, fs_base_name(src)) >=
-          (int)sizeof(target))
-        return -1;
-      dst = target;
-    }
+    if (fs_resolve_copy_dst(src, dst, target, sizeof(target)) != 0)
+      return -1;
+    dst = target;
     /* A move copies then removes the source. When the destination already
      * names the same inode (for example a case-only rename on a case-folding
      * filesystem), copying onto it truncates the source before the read. */
@@ -658,7 +671,50 @@ static inline int fs_same_path(const char *a, const char *b) {
   DWORD ab = GetFileAttributesA(b);
   if (aa == INVALID_FILE_ATTRIBUTES || ab == INVALID_FILE_ATTRIBUTES)
     return 0;
+  HANDLE ha =
+      CreateFileA(a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  HANDLE hb =
+      CreateFileA(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE) {
+    BY_HANDLE_FILE_INFORMATION ia, ib;
+    BOOL oka = GetFileInformationByHandle(ha, &ia);
+    BOOL okb = GetFileInformationByHandle(hb, &ib);
+    CloseHandle(ha);
+    CloseHandle(hb);
+    if (oka && okb) {
+      return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+             ia.nFileIndexHigh == ib.nFileIndexHigh &&
+             ia.nFileIndexLow == ib.nFileIndexLow;
+    }
+  } else {
+    if (ha != INVALID_HANDLE_VALUE)
+      CloseHandle(ha);
+    if (hb != INVALID_HANDLE_VALUE)
+      CloseHandle(hb);
+  }
+  char fa[FS_PATH_MAX], fb[FS_PATH_MAX];
+  DWORD na = GetFullPathNameA(a, sizeof(fa), fa, NULL);
+  DWORD nb = GetFullPathNameA(b, sizeof(fb), fb, NULL);
+  if (na > 0 && na < sizeof(fa) && nb > 0 && nb < sizeof(fb))
+    return _stricmp(fa, fb) == 0;
   return _stricmp(a, b) == 0;
+}
+
+static inline int fs_resolve_copy_dst(const char *src, const char *dst,
+                                      char *out, size_t cap) {
+  if (src == NULL || dst == NULL || out == NULL || cap == 0)
+    return -1;
+  DWORD attr = GetFileAttributesA(src);
+  DWORD dattr = GetFileAttributesA(dst);
+  if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) &&
+      dattr != INVALID_FILE_ATTRIBUTES && (dattr & FILE_ATTRIBUTE_DIRECTORY)) {
+    int n = snprintf(out, cap, "%s\\%s", dst, fs_base_name(src));
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+  }
+  int n = snprintf(out, cap, "%s", dst);
+  return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
 static inline int fs_copy_path(const char *src, const char *dst) {
@@ -668,15 +724,12 @@ static inline int fs_copy_path(const char *src, const char *dst) {
   if (fs_same_path(src, dst))
     return 0;
   if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-    DWORD dattr = GetFileAttributesA(dst);
     char target[FS_PATH_MAX];
-    if (dattr != INVALID_FILE_ATTRIBUTES &&
-        (dattr & FILE_ATTRIBUTE_DIRECTORY)) {
-      if (snprintf(target, sizeof(target), "%s\\%s", dst, fs_base_name(src)) >=
-          (int)sizeof(target))
-        return -1;
-      dst = target;
-    }
+    if (fs_resolve_copy_dst(src, dst, target, sizeof(target)) != 0)
+      return -1;
+    dst = target;
+    if (fs_same_path(src, dst))
+      return 0;
     return CopyFileA(src, dst, FALSE) ? 0 : -1;
   }
 
