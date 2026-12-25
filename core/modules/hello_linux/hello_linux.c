@@ -33,7 +33,7 @@ static char *extract_string(datap *parser) {
   __builtin_memcpy(&len, parser->buffer, sizeof(len));
   parser->buffer += 4;
   parser->length -= 4;
-  if (len < 0 || len > parser->length)
+  if (len <= 0 || len > parser->length || parser->buffer[len - 1] != '\0')
     return NULL;
   char *out = parser->buffer;
   parser->buffer += len;

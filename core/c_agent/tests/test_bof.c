@@ -127,6 +127,25 @@ int main(void) {
   CHECK(out != NULL && strstr(out, "Hello World!") != NULL);
   free(out);
 
+  /* Empty packed string (len=0) and unterminated bytes must not over-read. */
+  {
+    uint8_t empty_arg[8] = {4, 0, 0, 0, 0, 0, 0, 0};
+    out = NULL;
+    CHECK_EQ_LONG(c2_bof_run(loader, loader_len, bof, bof_len, "go", empty_arg,
+                             sizeof(empty_arg), NULL, &out),
+                  C2_OK);
+    CHECK(out != NULL && strstr(out, "Hello World!") != NULL);
+    free(out);
+
+    uint8_t unterminated[11] = {7, 0, 0, 0, 3, 0, 0, 0, 'A', 'B', 'C'};
+    out = NULL;
+    CHECK_EQ_LONG(c2_bof_run(loader, loader_len, bof, bof_len, "go",
+                             unterminated, sizeof(unterminated), NULL, &out),
+                  C2_OK);
+    CHECK(out != NULL && strstr(out, "Hello World!") != NULL);
+    free(out);
+  }
+
   /* An unknown export must fail cleanly, not crash or leak an output. On
    * failure *out carries the loader's error message, if any. */
   out = NULL;
