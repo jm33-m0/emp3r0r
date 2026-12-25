@@ -44,6 +44,11 @@ int main(void) {
   for (size_t i = 0; i < CANARY_LEN; i++) {
     heap[i] = (unsigned char)(0x31u * (unsigned)i + 0x17u);
   }
+  /* A canary on the caller's stack, above the mask's stack margin, must be
+   * encrypted while the mask sleeps and restored on wake. */
+  volatile unsigned char stack_canary[CANARY_LEN];
+  for (size_t i = 0; i < CANARY_LEN; i++)
+    stack_canary[i] = (unsigned char)(0x5Au ^ (unsigned)i);
 
   int go[2], done[2];
   CHECK(pipe(go) == 0 && pipe(done) == 0);
@@ -62,37 +67,50 @@ int main(void) {
       _exit(3);
     unsigned char heap_before[CANARY_LEN], heap_during[CANARY_LEN];
     unsigned char code_before[64], code_during[64];
+    unsigned char stack_before[CANARY_LEN], stack_during[CANARY_LEN];
     read_mem(fd, (uintptr_t)heap, heap_before, sizeof(heap_before));
     read_mem(fd, (uintptr_t)(void *)&main, code_before, sizeof(code_before));
-    int saw_heap = 0, saw_code = 0;
+    read_mem(fd, (uintptr_t)(void *)stack_canary, stack_before,
+             sizeof(stack_before));
+    int saw_heap = 0, saw_code = 0, saw_stack = 0;
     for (int i = 0; i < 200; i++) {
       read_mem(fd, (uintptr_t)heap, heap_during, sizeof(heap_during));
       read_mem(fd, (uintptr_t)(void *)&main, code_during, sizeof(code_during));
+      read_mem(fd, (uintptr_t)(void *)stack_canary, stack_during,
+               sizeof(stack_during));
       if (memcmp(heap_before, heap_during, sizeof(heap_before)) != 0)
         saw_heap = 1;
       if (memcmp(code_before, code_during, sizeof(code_before)) != 0)
         saw_code = 1;
-      if (saw_heap && saw_code)
+      if (memcmp(stack_before, stack_during, sizeof(stack_before)) != 0)
+        saw_stack = 1;
+      if (saw_heap && saw_code && saw_stack)
         break;
       usleep(10000);
     }
     unsigned char heap_after[CANARY_LEN];
     unsigned char code_after[64];
+    unsigned char stack_after[CANARY_LEN];
     int restored = 0;
     for (int i = 0; i < 400; i++) {
       read_mem(fd, (uintptr_t)heap, heap_after, sizeof(heap_after));
       read_mem(fd, (uintptr_t)(void *)&main, code_after, sizeof(code_after));
+      read_mem(fd, (uintptr_t)(void *)stack_canary, stack_after,
+               sizeof(stack_after));
       if (memcmp(heap_before, heap_after, sizeof(heap_after)) == 0 &&
-          memcmp(code_before, code_after, sizeof(code_before)) == 0) {
+          memcmp(code_before, code_after, sizeof(code_before)) == 0 &&
+          memcmp(stack_before, stack_after, sizeof(stack_after)) == 0) {
         restored = 1;
         break;
       }
       usleep(10000);
     }
     close(fd);
-    _exit(saw_heap && saw_code && restored
+    _exit(saw_heap && saw_code && saw_stack && restored
               ? 0
-              : (restored ? (saw_heap ? (saw_code ? 6 : 5) : 4) : 7));
+              : (restored
+                     ? (saw_heap ? (saw_code ? (saw_stack ? 6 : 5) : 4) : 3)
+                     : 7));
   }
   close(go[0]);
   close(done[1]);
