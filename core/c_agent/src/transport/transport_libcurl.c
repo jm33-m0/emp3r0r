@@ -126,15 +126,6 @@ static int curl_load(void) {
     if (c2_lib_open(&g_curl.lib, sonames[i]) == 0)
       break;
   }
-  if (g_curl.lib.handle == NULL) {
-    /* The in-memory mapper cannot reproduce ELF TLS, which the TLS backend
-     * behind a distro libcurl (gnutls) needs. libcurl is a host library, so
-     * the host loader is the fallback. */
-    for (size_t i = 0; i < sonames_count; i++) {
-      if (c2_lib_open_host(&g_curl.lib, sonames[i]) == 0)
-        break;
-    }
-  }
   if (g_curl.lib.handle == NULL)
     goto fail;
 

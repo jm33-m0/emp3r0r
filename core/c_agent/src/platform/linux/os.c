@@ -1,9 +1,11 @@
 /*
- * platform.c — Linux implementation of the c2_platform contract.
+ * os.c — Linux implementation of the c2_platform contract.
  *
- * The dependency resolver is split out: dynload.c resolves libc's dl* entry
- * points from /proc/self/maps, elfload.c maps an ELF image in memory, and this
- * file exposes both through the backend-neutral c2_lib / c2_module API.
+ * Host facts, filesystem metadata, random bytes, time and process identity use
+ * the direct kernel entry wrappers in platform/linux/syscall.h instead of libc
+ * helpers. Username and IP enumeration avoid NSS and getifaddrs: /etc/passwd
+ * is parsed directly and addresses come from a netlink route dump. The
+ * dependency resolver and in-memory ELF loader live in libload.c/elfload.c.
  */
 
 #define _GNU_SOURCE
@@ -11,39 +13,32 @@
 #include "platform.h"
 
 #include "obf.h"
-#include "platform/linux/dynload.h"
-#include "platform/linux/elfload.h"
+#include "platform/linux/parsers.h"
+#include "platform/linux/syscall.h"
 
-#include <arpa/inet.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
+#include <linux/capability.h>
+#include <linux/if_addr.h>
+#include <linux/if_link.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/types.h>
 #include <net/if.h>
-#include <pwd.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
-/* getrandom(2) predates the glibc headers this tree builds against. The
- * numbers are stable kernel ABI; ENOSYS falls back to /dev/urandom. */
-#if !defined(SYS_getrandom)
-#if defined(__x86_64__)
-#define C2_SYS_GETRANDOM 318
-#elif defined(__aarch64__) || defined(__riscv)
-#define C2_SYS_GETRANDOM 278
-#elif defined(__i386__)
-#define C2_SYS_GETRANDOM 355
-#elif defined(__arm__)
-#define C2_SYS_GETRANDOM 384
-#else
-#define C2_SYS_GETRANDOM -1
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
 #endif
-#else
-#define C2_SYS_GETRANDOM SYS_getrandom
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
 #endif
 
 const char *c2_platform_goos(void) {
@@ -78,18 +73,52 @@ size_t c2_platform_bof_dependency(char *out, size_t cap) {
   return c2_obf_decode(name, sizeof(name), out, cap);
 }
 
+/* Read up to cap-1 bytes of a host file with direct syscalls. */
+static int read_file_bounded(const char *path, char *out, size_t cap,
+                             size_t *out_len) {
+  if (path == NULL || out == NULL || cap == 0)
+    return -1;
+  long fd = c2_linux_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0)
+    return -1;
+  size_t off = 0;
+  int ok = 0;
+  while (off + 1 < cap) {
+    long n = c2_linux_read((int)fd, out + off, cap - 1 - off);
+    if (n == -EINTR)
+      continue;
+    if (n < 0)
+      break;
+    if (n == 0) {
+      ok = 1;
+      break;
+    }
+    off += (size_t)n;
+  }
+  (void)c2_linux_close((int)fd);
+  out[off] = '\0';
+  if (out_len != NULL)
+    *out_len = off;
+  return ok ? 0 : -1;
+}
+
 int c2_platform_username(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  struct passwd pw;
-  struct passwd *found = NULL;
-  char buf[1024];
-  if (getpwuid_r(getuid(), &pw, buf, sizeof(buf), &found) != 0 ||
-      found == NULL || found->pw_name == NULL) {
+  const size_t buf_cap = 64u * 1024u;
+  char *buf = (char *)malloc(buf_cap);
+  if (buf == NULL)
+    return -1;
+  size_t len = 0;
+  int rc = read_file_bounded("/etc/passwd", buf, buf_cap, &len);
+  if (rc == 0)
+    rc = c2_linux_passwd_lookup_uid(buf, len, (uint32_t)c2_linux_getuid(), out,
+                                    cap);
+  free(buf);
+  if (rc != 0) {
     out[0] = '\0';
     return -1;
   }
-  snprintf(out, cap, "%s", found->pw_name);
   return 0;
 }
 
@@ -98,63 +127,183 @@ void c2_platform_process_facts(c2_process_facts *out) {
     return;
   memset(out, 0, sizeof(*out));
   out->has_pid = 1;
-  out->pid = (int64_t)getpid();
+  out->pid = (int64_t)c2_linux_getpid();
   out->has_ppid = 1;
-  out->ppid = (int64_t)getppid();
+  out->ppid = (int64_t)c2_linux_getppid();
 
-  int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    ssize_t n = read(fd, out->cmdline, sizeof(out->cmdline) - 1);
-    close(fd);
-    if (n > 0) {
-      out->cmdline[n] = '\0';
-      /* /proc/self/cmdline separates arguments with NUL. Flatten it so the
-       * command line is one printable string, like util.ProcCmdline. */
-      for (ssize_t i = 0; i + 1 < n; i++)
-        if (out->cmdline[i] == '\0')
-          out->cmdline[i] = ' ';
-      size_t len = strlen(out->cmdline);
-      while (len > 0 && out->cmdline[len - 1] == ' ')
-        out->cmdline[--len] = '\0';
-    }
+  size_t n = 0;
+  if (read_file_bounded("/proc/self/cmdline", out->cmdline,
+                        sizeof(out->cmdline), &n) == 0 &&
+      n > 0) {
+    n = c2_linux_cmdline_flatten(out->cmdline, n);
+    out->cmdline[n] = '\0';
   }
   if (out->cmdline[0] == '\0') {
-    /* cmdline can be empty when the kernel exposes no argument vector (for
-     * example a process that rewrote its own argv). comm is always present. */
-    int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
-    if (cfd >= 0) {
-      ssize_t n = read(cfd, out->cmdline, sizeof(out->cmdline) - 1);
-      close(cfd);
-      if (n > 0) {
-        out->cmdline[n] = '\0';
-        size_t len = strlen(out->cmdline);
-        while (len > 0 &&
-               (out->cmdline[len - 1] == '\n' || out->cmdline[len - 1] == '\r'))
-          out->cmdline[--len] = '\0';
-      }
+    size_t cn = 0;
+    if (read_file_bounded("/proc/self/comm", out->cmdline, sizeof(out->cmdline),
+                          &cn) == 0 &&
+        cn > 0) {
+      while (cn > 0 &&
+             (out->cmdline[cn - 1] == '\n' || out->cmdline[cn - 1] == '\r'))
+        cn--;
+      out->cmdline[cn] = '\0';
     }
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Netlink: primary IPv4 address without getifaddrs or NSS                    */
+/* ------------------------------------------------------------------------- */
+
+static int nl_open_route(uint32_t *seq_out) {
+  long fd = c2_linux_socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0)
+    return -1;
+  struct sockaddr_nl local;
+  memset(&local, 0, sizeof(local));
+  local.nl_family = AF_NETLINK;
+  if (c2_linux_bind((int)fd, &local, (unsigned int)sizeof(local)) < 0) {
+    (void)c2_linux_close((int)fd);
+    return -1;
+  }
+  struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+  (void)c2_linux_setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                            (unsigned int)sizeof(tv));
+  *seq_out = 0;
+  return (int)fd;
+}
+
+static int nl_send(int fd, uint16_t type, uint16_t flags, uint32_t seq,
+                   const void *payload, size_t payload_len) {
+  uint8_t msg[128];
+  if (sizeof(struct nlmsghdr) + payload_len > sizeof(msg))
+    return -1;
+  memset(msg, 0, sizeof(msg));
+  struct nlmsghdr *nh = (struct nlmsghdr *)msg;
+  nh->nlmsg_len = (uint32_t)(sizeof(*nh) + payload_len);
+  nh->nlmsg_type = type;
+  nh->nlmsg_flags = flags;
+  nh->nlmsg_seq = seq;
+  nh->nlmsg_pid = 0;
+  if (payload_len > 0)
+    memcpy(msg + sizeof(*nh), payload, payload_len);
+  struct sockaddr_nl kernel;
+  memset(&kernel, 0, sizeof(kernel));
+  kernel.nl_family = AF_NETLINK;
+  long rc = c2_linux_sendto(fd, msg, nh->nlmsg_len, 0, &kernel,
+                            (unsigned int)sizeof(kernel));
+  return rc == (long)nh->nlmsg_len ? 0 : -1;
+}
+
+/*
+ * Read one netlink dump into `buf` until NLMSG_DONE or NLMSG_ERROR. Returns
+ * the byte count written, or -1 on a socket error.
+ */
+static ssize_t nl_dump(int fd, uint16_t type, uint32_t seq, uint8_t *buf,
+                       size_t cap) {
+  struct ifinfomsg ifi;
+  struct ifaddrmsg ifa;
+  const void *payload = &ifa;
+  size_t payload_len = sizeof(ifa);
+  memset(&ifa, 0, sizeof(ifa));
+  ifa.ifa_family = AF_UNSPEC;
+  if (type == RTM_GETLINK) {
+    memset(&ifi, 0, sizeof(ifi));
+    ifi.ifi_family = AF_UNSPEC;
+    payload = &ifi;
+    payload_len = sizeof(ifi);
+  }
+  if (nl_send(fd, type, NLM_F_REQUEST | NLM_F_DUMP, seq, payload,
+              payload_len) != 0)
+    return -1;
+  size_t off = 0;
+  for (;;) {
+    long n = c2_linux_recvfrom(fd, buf + off, cap - off, 0, NULL, NULL);
+    if (n == -EINTR)
+      continue;
+    if (n <= 0)
+      return off > 0 ? (ssize_t)off : -1;
+    if (off + (size_t)n > cap)
+      return -1;
+    size_t scan = off;
+    off += (size_t)n;
+    int done = 0;
+    while (scan + sizeof(struct nlmsghdr) <= off) {
+      const struct nlmsghdr *nh = (const struct nlmsghdr *)(buf + scan);
+      if (nh->nlmsg_len < sizeof(*nh) || nh->nlmsg_len > off - scan)
+        break;
+      if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+        done = 1;
+        break;
+      }
+      size_t step =
+          (nh->nlmsg_len + NLMSG_ALIGNTO - 1) & ~(size_t)(NLMSG_ALIGNTO - 1);
+      if (step == 0)
+        break;
+      scan += step;
+    }
+    if (done)
+      return (ssize_t)off;
+    if (off == cap)
+      return -1;
+  }
+}
+
+static int link_usable(const c2_linux_iflink *links, size_t n,
+                       uint32_t ifindex) {
+  for (size_t i = 0; i < n; i++) {
+    if (links[i].ifindex != ifindex)
+      continue;
+    if ((links[i].flags & IFF_UP) == 0)
+      return 0;
+    if ((links[i].flags & IFF_LOOPBACK) != 0)
+      return 0;
+    return 1;
+  }
+  return 1; /* no link record: accept a non-loopback address */
 }
 
 int c2_platform_primary_ip(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  struct ifaddrs *ifs = NULL;
-  if (getifaddrs(&ifs) != 0)
+  uint32_t seq = 0;
+  int fd = nl_open_route(&seq);
+  if (fd < 0)
     return -1;
+  size_t max_buf = 64u * 1024u;
+  uint8_t *buf = (uint8_t *)malloc(max_buf);
+  if (buf == NULL) {
+    (void)c2_linux_close(fd);
+    return -1;
+  }
   int rc = -1;
-  for (struct ifaddrs *ifa = ifs; ifa != NULL; ifa = ifa->ifa_next) {
-    if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET)
+  ssize_t llen = nl_dump(fd, RTM_GETLINK, ++seq, buf, max_buf);
+  c2_linux_iflink links[64];
+  size_t nlinks = 0;
+  if (llen > 0)
+    nlinks = c2_linux_netlink_parse_links(buf, (size_t)llen, links,
+                                          sizeof(links) / sizeof(links[0]));
+  ssize_t alen = nl_dump(fd, RTM_GETADDR, ++seq, buf, max_buf);
+  c2_linux_ipv4 addrs[C2_LINUX_NETLINK_ADDR_MAX];
+  size_t naddrs = 0;
+  if (alen > 0)
+    naddrs = c2_linux_netlink_parse_addrs(buf, (size_t)alen, addrs,
+                                          sizeof(addrs) / sizeof(addrs[0]));
+  for (size_t i = 0; i < naddrs; i++) {
+    if (addrs[i].addr[0] == 127 || addrs[i].addr[0] == 0)
       continue;
-    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+    if (!link_usable(links, nlinks, addrs[i].ifindex))
       continue;
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
-    if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap) != NULL) {
+    int n = snprintf(out, cap, "%u.%u.%u.%u", (unsigned)addrs[i].addr[0],
+                     (unsigned)addrs[i].addr[1], (unsigned)addrs[i].addr[2],
+                     (unsigned)addrs[i].addr[3]);
+    if (n > 0 && (size_t)n < cap) {
       rc = 0;
       break;
     }
   }
-  freeifaddrs(ifs);
+  free(buf);
+  (void)c2_linux_close(fd);
   return rc;
 }
 
@@ -162,7 +311,7 @@ int c2_platform_kernel(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
   struct utsname u;
-  if (uname(&u) != 0)
+  if (c2_linux_uname(&u) != 0)
     return -1;
   snprintf(out, cap, "%s", u.release);
   return 0;
@@ -171,72 +320,68 @@ int c2_platform_kernel(char *out, size_t cap) {
 int c2_platform_os_version(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return -1;
-  FILE *f = fopen("/etc/os-release", "r");
-  if (f != NULL) {
-    char line[512];
-    while (fgets(line, sizeof(line), f) != NULL) {
-      if (strncmp(line, "PRETTY_NAME=", 12) != 0)
-        continue;
-      char *value = line + 12;
-      size_t len = strlen(value);
-      while (len > 0 && (value[len - 1] == '\n' || value[len - 1] == '\r'))
-        value[--len] = '\0';
-      if (len >= 2 && value[0] == '"' && value[len - 1] == '"') {
-        value++;
-        len -= 2;
-      }
-      if (len >= cap)
-        len = cap - 1;
-      memcpy(out, value, len);
-      out[len] = '\0';
-      fclose(f);
+  const size_t buf_cap = 16u * 1024u;
+  char *buf = (char *)malloc(buf_cap);
+  if (buf != NULL) {
+    size_t n = 0;
+    if (read_file_bounded("/etc/os-release", buf, buf_cap, &n) == 0 &&
+        c2_linux_os_release_pretty(buf, n, out, cap) == 0) {
+      free(buf);
       return 0;
     }
-    fclose(f);
+    free(buf);
   }
-
   struct utsname u;
-  if (uname(&u) != 0)
+  if (c2_linux_uname(&u) != 0)
     return -1;
   snprintf(out, cap, "%s %s", u.sysname, u.release);
   return 0;
 }
 
 int c2_platform_is_elevated(void) {
-  return geteuid() == 0;
+  if (c2_linux_geteuid() == 0)
+    return 1;
+  struct __user_cap_header_struct hdr;
+  struct __user_cap_data_struct data[2];
+  memset(&hdr, 0, sizeof(hdr));
+  memset(data, 0, sizeof(data));
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  if (c2_linux_capget(&hdr, data) != 0)
+    return 0;
+  uint32_t eff[2] = {data[0].effective, data[1].effective};
+  return c2_linux_caps_elevated(eff);
 }
 
 void c2_platform_sleep_ms(uint32_t ms) {
-  struct timespec ts = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
-  while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+  struct c2_linux_timespec ts;
+  ts.tv_sec = (long)(ms / 1000u);
+  ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+  while (c2_linux_nanosleep(&ts, &ts) == -EINTR)
     ;
 }
 
 uint64_t c2_platform_monotonic_ms(void) {
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+  struct c2_linux_timespec ts;
+  memset(&ts, 0, sizeof(ts));
+  if (c2_linux_clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
     return 0;
   return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 static int random_urandom(uint8_t *buf, size_t len) {
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  long fd = c2_linux_openat(AT_FDCWD, "/dev/urandom", O_RDONLY | O_CLOEXEC, 0);
   if (fd < 0)
     return -1;
   size_t off = 0;
   while (off < len) {
-    ssize_t n = read(fd, buf + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      close(fd);
-      return -1;
-    }
-    if (n == 0)
+    long n = c2_linux_read((int)fd, buf + off, len - off);
+    if (n == -EINTR)
+      continue;
+    if (n <= 0)
       break;
     off += (size_t)n;
   }
-  close(fd);
+  (void)c2_linux_close((int)fd);
   return off == len ? 0 : -1;
 }
 
@@ -245,35 +390,50 @@ int c2_platform_random(uint8_t *buf, size_t len) {
     return -1;
   if (len == 0)
     return 0;
-#if C2_SYS_GETRANDOM >= 0
   size_t off = 0;
   while (off < len) {
-    long n = syscall(C2_SYS_GETRANDOM, buf + off, len - off, 0);
+    long n = c2_linux_getrandom(buf + off, len - off, 0);
     if (n > 0) {
       off += (size_t)n;
       continue;
     }
-    if (n < 0 && errno == EINTR)
+    if (n == -EINTR)
       continue;
-    if (n < 0 && errno == ENOSYS)
+    if (n == -ENOSYS)
       break;
     return -1;
   }
   if (off == len)
     return 0;
   return random_urandom(buf + off, len - off);
-#else
-  return random_urandom(buf, len);
-#endif
 }
 
 /* ------------------------------------------------------------------------- */
 /* Filesystem                                                                */
 /* ------------------------------------------------------------------------- */
 
-c2_status c2_fs_stat_path(const char *path, c2_fs_stat *out) {
-  if (path == NULL || out == NULL)
-    return C2_ERR_ARG;
+static void statx_to_fs(const struct c2_linux_statx *sx, c2_fs_stat *out) {
+  memset(out, 0, sizeof(*out));
+  out->size = (uint64_t)sx->stx_size;
+  out->mtime = (int64_t)sx->stx_mtime.tv_sec;
+  out->mode = (uint32_t)sx->stx_mode;
+  out->is_dir = S_ISDIR(sx->stx_mode);
+  out->is_regular = S_ISREG(sx->stx_mode);
+  out->is_symlink = S_ISLNK(sx->stx_mode);
+}
+
+static c2_status stat_path_direct(const char *path, int flags,
+                                  c2_fs_stat *out) {
+  struct c2_linux_statx sx;
+  memset(&sx, 0, sizeof(sx));
+  long rc = c2_linux_statx(AT_FDCWD, path, flags, C2_STATX_BASIC_STATS, &sx);
+  if (rc == 0) {
+    statx_to_fs(&sx, out);
+    return C2_OK;
+  }
+  if (rc != -ENOSYS)
+    return C2_ERR_IO;
+  /* Pre-statx kernels: keep the accurate metadata path as a fallback. */
   struct stat sb;
   if (stat(path, &sb) != 0)
     return C2_ERR_IO;
@@ -287,43 +447,93 @@ c2_status c2_fs_stat_path(const char *path, c2_fs_stat *out) {
   return C2_OK;
 }
 
+c2_status c2_fs_stat_path(const char *path, c2_fs_stat *out) {
+  if (path == NULL || out == NULL)
+    return C2_ERR_ARG;
+  return stat_path_direct(path, 0, out);
+}
+
 c2_status c2_fs_list_dir(const char *path, c2_dir_cb cb, void *ctx) {
   if (path == NULL || cb == NULL)
     return C2_ERR_ARG;
-  DIR *d = opendir(path);
-  if (d == NULL)
+  long fd =
+      c2_linux_openat(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+  if (fd < 0)
     return C2_ERR_IO;
   c2_status st = C2_OK;
-  struct dirent *e;
-  while ((e = readdir(d)) != NULL) {
-    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+  uint8_t buf[8192];
+  for (;;) {
+    long n = c2_linux_getdents64((int)fd, buf, sizeof(buf));
+    if (n == -EINTR)
       continue;
-    char full[C2_PATH_MAX];
-    int n = snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
-    if (n < 0 || (size_t)n >= sizeof(full))
-      continue;
-    c2_fs_stat sb;
-    if (c2_fs_stat_path(full, &sb) != C2_OK)
-      continue;
-    if (cb(ctx, e->d_name, &sb) != 0)
+    if (n < 0) {
+      st = C2_ERR_IO;
+      break;
+    }
+    if (n == 0)
+      break;
+    size_t off = 0;
+    int stop = 0;
+    while (off + 19 <= (size_t)n) {
+      uint16_t reclen = 0;
+      memcpy(&reclen, buf + off + 16, sizeof(reclen));
+      if (reclen < 19 || off + reclen > (size_t)n)
+        break;
+      const char *name = (const char *)(buf + off + 19);
+      size_t max_name = (size_t)reclen - 19;
+      size_t nlen = 0;
+      while (nlen < max_name && name[nlen] != '\0')
+        nlen++;
+      if (nlen == max_name)
+        break;
+      if (!(nlen == 1 && name[0] == '.') &&
+          !(nlen == 2 && name[0] == '.' && name[1] == '.')) {
+        char full[C2_PATH_MAX];
+        size_t plen = strlen(path);
+        int w = snprintf(full, sizeof(full), "%s%s%s", path,
+                         (plen > 0 && path[plen - 1] == '/') ? "" : "/", name);
+        if (w > 0 && (size_t)w < sizeof(full)) {
+          c2_fs_stat sb;
+          if (c2_fs_stat_path(full, &sb) == C2_OK && cb(ctx, name, &sb) != 0) {
+            stop = 1;
+            break;
+          }
+        }
+      }
+      off += reclen;
+    }
+    if (stop)
       break;
   }
-  closedir(d);
+  (void)c2_linux_close((int)fd);
   return st;
 }
 
 c2_status c2_fs_cwd(char *out, size_t cap) {
   if (out == NULL || cap == 0)
     return C2_ERR_ARG;
-  if (getcwd(out, cap) == NULL)
+  long rc = c2_linux_getcwd(out, cap);
+  if (rc <= 0 || (size_t)rc > cap)
     return C2_ERR_IO;
+  out[cap - 1] = '\0';
   return C2_OK;
 }
 
 c2_status c2_fs_chdir(const char *path) {
-  if (path == NULL || path[0] == '\0' || chdir(path) != 0)
+  if (path == NULL || path[0] == '\0')
     return C2_ERR_IO;
-  return C2_OK;
+  return c2_linux_chdir(path) == 0 ? C2_OK : C2_ERR_IO;
+}
+
+static int make_dir(const char *path) {
+  long rc = c2_linux_mkdirat(AT_FDCWD, path, 0700);
+  if (rc == 0)
+    return 0;
+  if (rc == -EEXIST) {
+    c2_fs_stat sb;
+    return c2_fs_stat_path(path, &sb) == C2_OK && sb.is_dir ? 0 : -1;
+  }
+  return -1;
 }
 
 c2_status c2_fs_mkdir_p(const char *path) {
@@ -339,14 +549,14 @@ c2_status c2_fs_mkdir_p(const char *path) {
     if (*p != '/')
       continue;
     *p = '\0';
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+    if (tmp[0] != '\0' && make_dir(tmp) != 0)
       return C2_ERR_IO;
     *p = '/';
   }
   size_t tail = strlen(tmp);
   if (tail > 1 && tmp[tail - 1] == '/')
     tmp[tail - 1] = '\0';
-  if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+  if (make_dir(tmp) != 0)
     return C2_ERR_IO;
   return C2_OK;
 }
@@ -373,9 +583,9 @@ void c2_platform_wipe_rodata(void *ptr, size_t len) {
   uintptr_t addr = (uintptr_t)ptr;
   uintptr_t start = addr & ~((uintptr_t)page - 1);
   uintptr_t end = (addr + len + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
-  if (mprotect((void *)start, (size_t)(end - start), PROT_READ | PROT_WRITE) !=
-      0)
+  if (c2_linux_mprotect((void *)start, (size_t)(end - start),
+                        PROT_READ | PROT_WRITE) != 0)
     return;
   memset(ptr, 0, len);
-  (void)mprotect((void *)start, (size_t)(end - start), PROT_READ);
+  (void)c2_linux_mprotect((void *)start, (size_t)(end - start), PROT_READ);
 }

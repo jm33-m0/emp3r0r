@@ -23,7 +23,7 @@ import (
 var (
 	CAgentCryptoProviders    = []string{"mbedtls", "openssl"}
 	CAgentGzipProviders      = []string{"miniz", "none"}
-	CAgentTransportProviders = []string{"http_raw", "libcurl", "libssl", "tor", "winhttp"}
+	CAgentTransportProviders = []string{"http_raw", "mbedtls", "libcurl", "libssl", "tor", "winhttp"}
 	CAgentSpoofProviders     = []string{"smw", "none"}
 	CAgentSleepmaskProviders = []string{"sleepmask", "none"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
@@ -310,7 +310,7 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 			return fmt.Errorf("windows C agent supports only crypto=mbedtls")
 		}
 		if p.Transport != "" && p.Transport != "http_raw" && p.Transport != "winhttp" {
-			return fmt.Errorf("windows C agent supports only transport=http_raw or winhttp (libcurl and libssl are not native Windows transports)")
+			return fmt.Errorf("windows C agent supports only transport=http_raw or winhttp (mbedtls, libcurl, libssl, and tor are not Windows transports)")
 		}
 		if p.Rvvm != "" && p.Rvvm != "0" {
 			return fmt.Errorf("RVVM is Linux-only; set rvvm=0 for windows")
@@ -433,8 +433,9 @@ func readCAgentSpecFile(path string) ([]byte, error) {
 // cAgentTransportForEndpoint keeps the selected provider consistent with the
 // endpoint scheme. http_raw speaks plaintext only, so an https endpoint (or an
 // h2conn/quic channel, whose URL scheme is https) needs TLS: WinHTTP on
-// Windows, libssl on Linux. An explicit non-http_raw provider is left alone.
-func cAgentTransportForEndpoint(platform, transport, endpoint, channelMode string) string {
+// Windows, the vendored mbedTLS transport on Linux. An explicit non-http_raw
+// provider is left alone.
+func CAgentTransportForEndpoint(platform, transport, endpoint, channelMode string) string {
 	if transport != "" && transport != "http_raw" {
 		return transport
 	}
@@ -448,7 +449,7 @@ func cAgentTransportForEndpoint(platform, transport, endpoint, channelMode strin
 	if strings.EqualFold(platform, "windows") {
 		return "winhttp"
 	}
-	return "libssl"
+	return "mbedtls"
 }
 
 // GenerateCAgentWorkflow builds core/c_agent's reference agent. It reuses the
@@ -478,7 +479,7 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)
 	}
-	providers.Transport = cAgentTransportForEndpoint(providers.Platform,
+	providers.Transport = CAgentTransportForEndpoint(providers.Platform,
 		providers.Transport, live.RuntimeConfig.CCAddress,
 		live.RuntimeConfig.C2ChannelMode)
 

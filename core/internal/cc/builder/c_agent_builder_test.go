@@ -180,17 +180,17 @@ func TestCAgentTransportForEndpoint(t *testing.T) {
 		platform, transport, endpoint, channel, want string
 	}{
 		{"linux", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
-		{"linux", "http_raw", "https://c2:8443", "http_poll", "libssl"},
-		{"linux", "", "https://c2:8443", "http_poll", "libssl"},
+		{"linux", "http_raw", "https://c2:8443", "http_poll", "mbedtls"},
+		{"linux", "", "https://c2:8443", "http_poll", "mbedtls"},
 		{"windows", "http_raw", "https://c2:8443", "http_poll", "winhttp"},
 		{"windows", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
-		{"linux", "http_raw", "c2", "h2conn", "libssl"},
+		{"linux", "http_raw", "c2", "h2conn", "mbedtls"},
 		{"windows", "http_raw", "c2", "quic", "winhttp"},
 		{"linux", "tor", "https://c2:8443", "http_poll", "tor"},
 		{"windows", "winhttp", "http://c2", "http_poll", "winhttp"},
 	}
 	for _, c := range cases {
-		if got := cAgentTransportForEndpoint(c.platform, c.transport, c.endpoint, c.channel); got != c.want {
+		if got := CAgentTransportForEndpoint(c.platform, c.transport, c.endpoint, c.channel); got != c.want {
 			t.Errorf("platform=%s transport=%s endpoint=%s channel=%s: got %s, want %s",
 				c.platform, c.transport, c.endpoint, c.channel, got, c.want)
 		}

@@ -1,6 +1,11 @@
 /*
- * relay.c — Linux host primitive for BOFs: the SOCKS5 relay. Everything here is deliberately platform-local; core/bof_host.c keeps
- * the protocol-facing half of the same contract.
+ * relay.c — Linux host primitive for BOFs: the SOCKS5 relay.
+ *
+ * Relay managers are tracked workers (C2_LINUX_THREAD_KIND_RELAY), so the sleep
+ * mask can refuse to run while a relay is alive and the agent can wait for a
+ * manager to leave the image before masking. Each manager owns two short-lived
+ * pump threads that it joins itself; those are not tracked because the manager
+ * cannot become idle until both have exited.
  */
 
 #define _GNU_SOURCE
@@ -8,17 +13,15 @@
 
 #include "platform.h"
 
-#include "platform/linux/dynload.h"
+#include "platform/linux/thread.h"
 
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,59 +29,9 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define C2_PROXY_MAX 128
-#define C2_PROXY_READ_TIMEOUT_S 2
+#define C2_RELAY_READ_TIMEOUT_S 2
 #define C2_RELAY_IDLE_MIN_S 1
 #define C2_RELAY_IDLE_MAX_S (24 * 60 * 60)
-
-/* ------------------------------------------------------------------------- */
-
-/* ------------------------------------------------------------------------- */
-/* SOCKS5 relay                                                              */
-/* ------------------------------------------------------------------------- */
-
-/*
- * pthread is resolved from the loaded libc at run time: binary-translation
- * agents and raw PIC images have no dependency table for a -pthread
- * DT_NEEDED entry.
- */
-typedef int (*c2_pthread_create_fn)(pthread_t *, const void *,
-                                    void *(*)(void *), void *);
-typedef int (*c2_pthread_join_fn)(pthread_t, void **);
-typedef int (*c2_pthread_tryjoin_fn)(pthread_t, void **);
-
-static c2_pthread_create_fn g_pthread_create;
-static c2_pthread_join_fn g_pthread_join;
-static c2_pthread_tryjoin_fn g_pthread_tryjoin;
-
-static pthread_t g_relay_threads[C2_PROXY_MAX];
-static size_t g_relay_thread_count;
-
-static int pthread_runtime_load(void) {
-  static int state;
-  if (state != 0)
-    return state > 0 ? 0 : -1;
-
-  unsigned long end = 0;
-  unsigned long base = dynload_find_libc(&end);
-  if (base != 0 && end > base) {
-    size_t len = (size_t)(end - base);
-    g_pthread_create = (c2_pthread_create_fn)dynload_resolve_module(
-        (const void *)base, len, "pthread_create");
-    g_pthread_join = (c2_pthread_join_fn)dynload_resolve_module(
-        (const void *)base, len, "pthread_join");
-    g_pthread_tryjoin = (c2_pthread_tryjoin_fn)dynload_resolve_module(
-        (const void *)base, len, "pthread_tryjoin_np");
-  }
-
-  if (g_pthread_create == NULL || g_pthread_join == NULL ||
-      g_pthread_tryjoin == NULL) {
-    state = -1;
-    return -1;
-  }
-  state = 1;
-  return 0;
-}
 
 typedef struct {
   c2_secureconn sc;
@@ -165,28 +118,23 @@ static void *relay_c2_to_target(void *arg) {
   }
 }
 
-static void relay_join(pthread_t t) {
-  while (g_pthread_join(t, NULL) == EINTR)
-    ;
-}
-
 static void *relay_manager(void *arg) {
   c2_relay_ctx *r = (c2_relay_ctx *)arg;
   pthread_t up, down;
-  int have_up = g_pthread_create(&up, NULL, relay_target_to_c2, r) == 0;
+  int have_up = c2_linux_pthread_spawn(relay_target_to_c2, r, &up) == 0;
   if (!have_up)
     c2_secureconn_abort(&r->sc);
   int have_down =
-      have_up && g_pthread_create(&down, NULL, relay_c2_to_target, r) == 0;
+      have_up && c2_linux_pthread_spawn(relay_c2_to_target, r, &down) == 0;
   if (have_up && !have_down) {
     c2_secureconn_abort(&r->sc);
     shutdown(r->fd, SHUT_RDWR);
   }
 
   if (have_up)
-    relay_join(up);
+    (void)c2_linux_pthread_join(up);
   if (have_down)
-    relay_join(down);
+    (void)c2_linux_pthread_join(down);
 
   c2_secureconn_close(&r->sc);
   close(r->fd);
@@ -195,20 +143,11 @@ static void *relay_manager(void *arg) {
 }
 
 void c2_platform_relay_reap(void) {
-  if (g_relay_thread_count == 0 || g_pthread_tryjoin == NULL)
-    return;
-  size_t kept = 0;
-  for (size_t i = 0; i < g_relay_thread_count; i++) {
-    void *ret = NULL;
-    if (g_pthread_tryjoin(g_relay_threads[i], &ret) == 0)
-      continue;
-    g_relay_threads[kept++] = g_relay_threads[i];
-  }
-  g_relay_thread_count = kept;
+  c2_linux_thread_reap();
 }
 
 int c2_platform_relay_live(void) {
-  return g_relay_thread_count > 0 ? 1 : 0;
+  return c2_linux_threads_live(C2_LINUX_THREAD_KIND_RELAY) > 0 ? 1 : 0;
 }
 
 int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
@@ -223,15 +162,6 @@ int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
     idle_seconds = C2_RELAY_IDLE_MAX_S;
 
   c2_platform_relay_reap();
-  if (g_relay_thread_count >= C2_PROXY_MAX) {
-    c2_err_set(err, err_cap, "too many relays");
-    return C2_ERR_NOMEM;
-  }
-  if (pthread_runtime_load() != 0) {
-    c2_err_set(err, err_cap, "thread runtime unavailable");
-    return C2_ERR_UNSUPPORTED;
-  }
-
   c2_relay_ctx *r = (c2_relay_ctx *)calloc(1, sizeof(*r));
   if (r == NULL) {
     c2_err_set(err, err_cap, "out of memory");
@@ -242,14 +172,13 @@ int c2_platform_relay_start(c2_secureconn *sc, int fd, int idle_seconds,
   r->idle_s = idle_seconds;
   relay_touch(r);
 
-  pthread_t manager;
-  if (g_pthread_create(&manager, NULL, relay_manager, r) != 0) {
+  if (c2_linux_thread_start(relay_manager, r, C2_LINUX_THREAD_KIND_RELAY) !=
+      0) {
     memset(r, 0, sizeof(*r));
     free(r);
     c2_err_set(err, err_cap, "cannot start relay");
     return C2_ERR_NOMEM;
   }
-  g_relay_threads[g_relay_thread_count++] = manager;
   return C2_OK;
 }
 

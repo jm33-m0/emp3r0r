@@ -28,8 +28,15 @@ $(MBEDTLS_X509_LIB): $(MBEDTLS_CRYPTO_LIB)
 		CC="$(MBEDTLS_CC)" libmbedx509.a
 	cp $(MBEDTLS_DIR)/library/libmbedx509.a $@
 
+$(MBEDTLS_SSL_LIB): $(MBEDTLS_X509_LIB)
+	@mkdir -p $(dir $@)
+	$(MAKE) -C $(MBEDTLS_DIR)/library \
+		CC="$(MBEDTLS_CC)" libmbedtls.a
+	cp $(MBEDTLS_DIR)/library/libmbedtls.a $@
+
 vendor-mbedtls: $(MBEDTLS_CRYPTO_LIB)
 vendor-mbedtls-x509: $(MBEDTLS_X509_LIB)
+vendor-mbedtls-tls: $(MBEDTLS_SSL_LIB)
 
 # ---- hosted static library -------------------------------------------------
 lib: $(BUILD)/libagent.a

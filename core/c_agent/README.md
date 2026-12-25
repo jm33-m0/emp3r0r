@@ -1,6 +1,6 @@
 # emp3r0r C agent
 
-The C agent is the native counterpart of emp3r0r's Go agent for Linux and Windows: one hosted binary or PIC shared object (Linux), or an executable, DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command surface. It builds with the project's pinned `zig` toolchain and, by default, links no crypto or HTTP library at build time; `libcrypto`/`libcurl` are read into memory and mapped by the platform memmod-equivalent loader. Standard `dlopen`/`LoadLibraryA` paths are not used for dependencies, and each library is unmapped by `c2_lib_close` when its user finishes.
+The C agent is the native counterpart of emp3r0r's Go agent for Linux and Windows: one hosted binary or PIC shared object (Linux), or an executable, DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command surface. It builds with the project's pinned `zig` toolchain and, by default, needs no runtime crypto or HTTP library: vendored mbedTLS provides crypto and the Linux `mbedtls` transport provides HTTPS and DoH. Optional host libraries such as `libcrypto`, `libcurl`, and `libssl` are read into memory and mapped by the platform memmod-equivalent loader, not through `dlopen`/`LoadLibraryA`, and each is unmapped by `c2_lib_close` when its user finishes.
 
 ## Design
 
@@ -60,9 +60,9 @@ transport providers, BOF dispatch, and module caching are identical.
 | Libc      | `LIBC`      | Linux: `glibc` (default), `musl`; ignored on Windows                  |
 | Crypto    | `CRYPTO`    | `mbedtls` (vendored; default and the only Windows choice), `openssl` (Linux; runtime libcrypto via memmod) |
 | Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
-| Transport | `TRANSPORT` | `http_raw` (default), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux; runtime libs via memmod), or `transport_<name>.c` |
+| Transport | `TRANSPORT` | `http_raw` (default plain HTTP), `mbedtls` (vendored TLS on Linux; automatic for https endpoints), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux runtime libs via memmod), or `transport_<name>.c` |
 | Stack spoof | `SPOOF` | `smw` (default on Windows amd64; requires `nasm`), `none`, or `spoof_<name>.c` |
-| Sleep mask | `SLEEPMASK` | `sleepmask` (default on Windows amd64), `none`, or `sleepmask_<name>.c` |
+| Sleep mask | `SLEEPMASK` | `sleepmask` (default; timer-queue on Windows amd64, in-process XOR on Linux), `none`, or `sleepmask_<name>.c` |
 
 Crypto, gzip, and transport providers are one file each in the matching `src/`
 directory. A custom transport implements `c2_transport_create()` and
@@ -72,14 +72,18 @@ SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
 
 Windows stack-spoofing providers are one file each in `src/platform/windows/spoof_<name>.c` and implement `c2_stackspoof_invoke()` from `include/stackspoof.h`. The syscall backend offers every indirect call to the provider first and falls back to the plain `syscall; ret` path when the provider declines it. SilentMoonwalk (`spoof_smw.c`) is the first provider; its desync frame supports up to eight arguments, so wider calls use the fallback. `SPOOF=none` disables stack spoofing; stack spoofing is x64-only.
 
-Windows sleep-mask providers implement `c2_win_sleepmask_available()` and `c2_win_sleepmask_sleep()` from `src/platform/windows/sleepmask.h`. They are linked separately from the agent core, like stack spoofing: hosted executables and DLLs add the selected provider to the link, while PICO builds load it through `pico/sleepmask.spec` as `run %sleepmask`. The default amd64 provider (`sleepmask.c`) uses a timer-queue `NtContinue` chain to encrypt the agent image and tracked CRT heap during idle sleep; `SLEEPMASK=none` links `sleepmask_none.c` and falls back to an unmasked idle sleep. Sleep masking is x64-only.
+Windows sleep-mask providers implement `c2_win_sleepmask_available()` and `c2_win_sleepmask_sleep()` from `src/platform/windows/sleepmask.h`. They are linked separately from the agent core, like stack spoofing: hosted executables and DLLs add the selected provider to the link, while PICO builds load it through `pico/sleepmask.spec` as `run %sleepmask`. The default amd64 provider (`sleepmask.c`) uses a timer-queue `NtContinue` chain to encrypt the agent image and tracked CRT heap during idle sleep; `SLEEPMASK=none` links `sleepmask_none.c` and falls back to an unmasked idle sleep. Sleep masking is x64-only on Windows.
+
+Linux sleep-mask providers implement `c2_linux_sleepmask_available()` and `c2_linux_sleepmask_sleep()` from `include/platform/linux/sleepmask.h`. The default provider (`src/platform/linux/sleepmask.c`) keeps its own executing pages in the page-aligned `c2_mask_keep` section, masks the agent and loaded ELF images, heap and live stack with a fresh key, sleeps through a raw syscall, then restores the original protections and bytes. A stager-published mask takes precedence when present; otherwise the hosted agent uses the in-process provider. `SLEEPMASK=none` links `sleepmask_none.c`.
 
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
-The Windows default crypto is vendored mbedTLS, so the agent needs no libcrypto
-DLL. Windows HTTP/TLS uses native WinHTTP, whose DLL and entry points are
-resolved at runtime so the agent has no static WINHTTP import; libcurl, libssl
-and Tor are Linux-only.
+The Linux `mbedtls` transport and DoH resolver use the same vendored mbedTLS and
+verify the peer against the CA embedded in the agent config, so HTTPS needs no
+host library. `libcurl`, `libssl`, and Tor remain optional runtime-library or
+Linux-only providers. The Windows default crypto is vendored mbedTLS, so the
+agent needs no libcrypto DLL; Windows HTTP/TLS uses native WinHTTP, resolved at
+runtime so the agent has no static WINHTTP import.
 
 ### Lifecycle
 
@@ -97,9 +101,9 @@ sleeps. The stager publishes a mask entry point in its shared state block; the
 agent calls it from its sleep cycle. The stub encrypts the agent's images,
 heap, and stack with a fresh key and restores them on wake. The agent closes
 the message tunnel before masking, so no network traffic happens while masked.
-On Windows the separate `SLEEPMASK` provider fills the same role: the agent
-waits for tracked workers to exit, then runs its in-process mask and restores
-the image and heap before returning.
+A standalone hosted Linux agent uses the in-process `SLEEPMASK` provider with
+the same lifecycle; on both platforms the agent joins tracked workers and waits
+for the last one to leave the image before entering the mask.
 
 ### In-memory module runners
 
@@ -147,12 +151,14 @@ or the relay goes idle. Everything up to that socket — argument handling, name
 resolution, the dial and its deadline, error reporting — belongs to the BOF, and
 the agent adds no module-specific code. A relay must run on an agent thread
 because the loader unmaps the BOF object when its entry point returns and the
-RV32 guest is single threaded. Relay managers are the agent's only worker
-threads; `agent_sleep` joins every finished one and refuses to mask while any is
-still alive, because the stager mask encrypts the heap and every thread stack.
-Linux resolves `pthread` from the loaded libc at run time, so neither the
-shared-object nor the raw PIC build gains a `libpthread` dependency; Windows
-uses `CreateThread`. See [`docs/socks5_bof.md`](../../docs/socks5_bof.md).
+RV32 guest is single threaded. Relay managers and job workers are tracked: the
+Linux backend keeps them joinable in a shared registry, while Windows keeps
+their handles. `agent_sleep` refuses to mask while any worker is live and joins
+finished workers so no thread is still returning through the image when a mask
+is applied. Linux resolves `pthread` from the loaded libc at run time, so
+neither the shared-object nor the raw PIC build gains a `libpthread`
+dependency; Windows uses `CreateThread`. See
+[`docs/socks5_bof.md`](../../docs/socks5_bof.md).
 
 Operator uploads (`put`) need no BOF, and no code of their own: the agent
 handles `put` with the same fetch every module payload and dependency image
@@ -183,7 +189,9 @@ panic on malformed CBOR or frames.
 
 Release images carry no mbedTLS self-test vectors, no default route names, and no memfs or dependency-name literals: routes come from the config, and the remaining names are decoded from encoded bytes at use. The in-memory module loader zeroes the image header and import names, then the export names once every export has been resolved, and zeroes the whole mapping again before releasing it. Windows artifacts link through zig's lld without `/Brepro`, so they carry no `.buildid` section or REPRO debug entry, and only the DLL exposes `Run`.
 
-Commands execute on detached workers: the tunnel keeps reading while a module runs, a single dispatch lock keeps the shared memfs single-writer, and the tunnel is not closed until the last worker has sent its result. The `--token`, `--user`, and `--ticket` module options carried in `ResolvedInvocation` are retained: on Windows the worker impersonates the selected token, creates or reuses a netonly netlogon session for `--user`, and imports a base64 KRB-CRED with `--ticket` before running the payload; an unknown token is rejected. On other platforms the values are parsed but not acted on, matching the Go agent's stubs.
+Commands execute on tracked workers: the tunnel keeps reading while a module runs, a single dispatch lock keeps the shared memfs single-writer, and the tunnel is not closed until the last worker has sent its result and the sleep quiesce path has joined it. The `--token`, `--user`, and `--ticket` module options carried in `ResolvedInvocation` are retained: on Windows the worker impersonates the selected token, creates or reuses a netonly netlogon session for `--user`, and imports a base64 KRB-CRED with `--ticket` before running the payload; an unknown token is rejected. On other platforms the values are parsed but not acted on, matching the Go agent's stubs.
+
+The Linux backend uses a direct inline syscall layer (`include/platform/linux/syscall.h`) for sleep, monotonic time, randomness, memory protection, socket create/connect/send/receive, file metadata and directory enumeration instead of libc wrappers. Host facts avoid NSS and getifaddrs: the user name comes from a bounded `/etc/passwd` parse, the primary address from a netlink route dump, and check-in reads local files through the syscall layer. Elevation is reported for a root effective UID or an effective capability set that grants administrative operations (`CAP_DAC_OVERRIDE`, `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, and related capabilities), not only UID 0.
 
 On x64 Windows the backend reads each ntdll stub's service number and enters the kernel through a `syscall; ret` gadget for the native calls the agent needs: virtual memory allocation/protection/release, sleep, process query, file create/read/write/delete/attributes, file position/size, directory enumeration, rename, close, instruction-cache flush, waits, thread creation, path stat, and token elevation. A stub whose prelude no longer matches, a missing SSN, or a missing gadget falls back to the resolved Win32 entry point; `NtQuerySystemTime` is user-mode over `KUSER_SHARED_DATA` and always takes that fallback. APIs with no system-call equivalent, such as adapter enumeration, WinHTTP, Winsock, registry-backed computer names, environment reads, and current-directory handling, remain Win32/ntdll calls.
 
@@ -206,6 +214,7 @@ requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; t
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl
 make -C core/c_agent agent CRYPTO=mbedtls GZIP=none TRANSPORT=http_raw
+make -C core/c_agent agent TRANSPORT=mbedtls SLEEPMASK=sleepmask
 make -C core/c_agent agent BOF=0 RVVM=0
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 TRANSPORT=winhttp
 make -C core/c_agent agent PLATFORM=windows ARCH=amd64 SPOOF=smw SLEEPMASK=sleepmask

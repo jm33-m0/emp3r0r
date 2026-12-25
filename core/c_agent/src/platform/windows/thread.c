@@ -120,3 +120,11 @@ int c2_platform_thread_start(void *(*fn)(void *), void *arg) {
   workers_unlock();
   return 0;
 }
+
+int c2_platform_threads_idle(void) {
+  return c2_win_threads_idle();
+}
+
+int c2_platform_threads_wait_idle(uint32_t timeout_ms) {
+  return c2_win_threads_wait_idle(timeout_ms);
+}

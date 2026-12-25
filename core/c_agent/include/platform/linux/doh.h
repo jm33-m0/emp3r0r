@@ -37,8 +37,9 @@ typedef struct {
  * Resolve host:port over DoH. Returns 0 and fills out, or -1 on failure.
  * A numeric host is accepted directly without a network query.
  */
-int c2_doh_resolve(const c2_str *doh_url, const char *host, const char *port,
-                   int socktype, c2_doh_addrs *out);
+int c2_doh_resolve(const c2_str *doh_url, const c2_str *ca_pem,
+                   const char *host, const char *port, int socktype,
+                   c2_doh_addrs *out);
 
 #ifdef DOH_FUZZ
 /* Fuzz entry point: parse `data` as a DNS wire response without networking. */

@@ -2,7 +2,7 @@ SAN ?= -fsanitize=address,undefined -fno-omit-frame-pointer
 # Extra flags for the unit tests, e.g. `make test COV=--coverage SAN=` for
 # gcov instrumentation (see the `coverage` target).
 COV ?=
-TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV)
+TEST_CFLAGS = $(WARN) -O1 -g $(INCLUDES) $(SAN) $(COV) $(DYNLOAD_MODE_CFLAG)
 
 # ---- unit tests ------------------------------------------------------------
 # test_dynload needs the real dynamic loader and libc, so it is not linked with
@@ -66,6 +66,8 @@ ifneq ($(wildcard $(RVVM_MODULE_DIR)/rvvm.c),)
 endif
 
 test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
+      $(BUILD)/test_linux_parsers $(BUILD)/test_linux_threads \
+      $(BUILD)/test_linux_sleepmask \
       $(BUILD)/test_rc4 $(BUILD)/test_packer \
       $(BUILD)/test_net_parse $(BUILD)/test_dynload $(BUILD)/test_maps \
       $(BUILD)/test_auth $(BUILD)/test_messages \
@@ -130,6 +132,28 @@ $(BUILD)/test_beacon_timing: tests/test_beacon_timing.c tests/test.h \
                             include/beacon_timing.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
 
+$(BUILD)/test_linux_parsers: tests/test_linux_parsers.c tests/test.h \
+                              src/platform/linux/parsers.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/parsers.c -o $@
+
+$(BUILD)/test_linux_threads: tests/test_linux_threads.c tests/test.h \
+                              src/platform/linux/thread.c src/platform/linux/os.c \
+                              src/platform/linux/parsers.c src/platform/linux/dynload.c \
+                              src/platform/linux/dynload_hosted.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/thread.c \
+		src/platform/linux/os.c src/platform/linux/parsers.c \
+		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
+
+# The provider intentionally encrypts and reprotects the test's own image,
+# which a sanitizer runtime's instrumentation/shadow mappings do not allow.
+$(BUILD)/test_linux_sleepmask: tests/test_linux_sleepmask.c tests/test.h \
+                                src/platform/linux/sleepmask.c \
+                                src/platform/linux/os.c src/platform/linux/parsers.c \
+                                src/freestanding/maps.c | $(BUILD)
+	$(HOSTCC) $(WARN) -O1 -g $(INCLUDES) $(COV) $(DYNLOAD_MODE_CFLAG) \
+		$< src/platform/linux/sleepmask.c src/platform/linux/os.c \
+		src/platform/linux/parsers.c src/freestanding/maps.c -o $@
+
 $(BUILD)/test_rc4: tests/test_rc4.c src/freestanding/rc4.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/rc4.c -o $@
 
@@ -154,11 +178,11 @@ CRYPTO_COMMON_SRC = src/core/crypto.c src/core/common.c
 $(BUILD)/test_crypto_openssl: tests/test_crypto.c tests/test.h \
                                   $(CRYPTO_COMMON_SRC) \
                                   src/crypto/openssl.c \
-                                  src/platform/linux/os.c src/platform/linux/libload.c \
+                                  src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
                                   src/platform/linux/elfload.c \
                                   src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_crypto.c $(CRYPTO_COMMON_SRC) \
-		src/crypto/openssl.c src/platform/linux/os.c src/platform/linux/libload.c \
+		src/crypto/openssl.c src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
 		src/platform/linux/elfload.c src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
 $(BUILD)/test_crypto_mbedtls: tests/test_crypto.c tests/test.h \
@@ -175,11 +199,11 @@ $(BUILD)/test_auth: tests/test_auth.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 $(BUILD)/test_messages: tests/test_messages.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< $(C2_TEST_SRC) -o $@
 
-$(BUILD)/test_doh: tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/core/common.c \
+$(BUILD)/test_doh: tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/platform/linux/parsers.c src/core/common.c \
                    src/platform/linux/libload.c src/platform/linux/elfload.c \
                    src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                    tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/core/common.c \
+	$(HOSTCC) $(TEST_CFLAGS) -DDOH_FUZZ tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/platform/linux/parsers.c src/core/common.c \
 		src/platform/linux/libload.c src/platform/linux/elfload.c \
 		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
@@ -192,23 +216,23 @@ $(BUILD)/test_agent_info: tests/test_agent_info.c tests/test.h \
 $(BUILD)/test_config: tests/test_config.c tests/test.h \
                          src/core/config.c src/core/crypto.c src/core/common.c \
                          src/crypto/openssl.c \
-                         src/platform/linux/os.c src/platform/linux/libload.c \
+                         src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
                          src/platform/linux/elfload.c \
                          src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                          $(TINYCBOR_SRC) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_config.c src/core/config.c \
 		src/core/crypto.c src/core/common.c src/crypto/openssl.c \
-		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
 		src/platform/linux/elfload.c \
 		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c $(TINYCBOR_SRC) -o $@
 
 $(BUILD)/test_sysinfo: tests/test_sysinfo.c tests/test.h src/core/sysinfo.c \
-                         src/platform/linux/sysinfo.c src/platform/linux/os.c \
+                         src/platform/linux/sysinfo.c src/platform/linux/os.c src/platform/linux/parsers.c \
                          src/platform/linux/libload.c src/platform/linux/elfload.c \
                          src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                          $(C2_TEST_SRC) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_sysinfo.c src/core/sysinfo.c \
-		src/platform/linux/sysinfo.c src/platform/linux/os.c \
+		src/platform/linux/sysinfo.c src/platform/linux/os.c src/platform/linux/parsers.c \
 		src/platform/linux/libload.c src/platform/linux/elfload.c \
 		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
 		$(C2_TEST_SRC) -o $@
@@ -222,19 +246,20 @@ $(BUILD)/test_identity: tests/test_identity.c src/platform/linux/agent_identity.
 		$(STUB_SRC) -o $@
 
 $(BUILD)/test_stager_iface: tests/test_stager_iface.c src/platform/linux/stager_iface.c \
-                              tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/stager_iface.c -o $@
+                              src/platform/linux/sleepmask_none.c tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< src/platform/linux/stager_iface.c \
+		src/platform/linux/sleepmask_none.c -o $@
 
 $(BUILD)/platform_fixture.so: tests/platform_fixture.c | $(BUILD)
 	$(HOSTCC) -shared -fPIC -O2 -nostdlib -o $@ $<
 
 $(BUILD)/test_fs_cmds: tests/test_fs_cmds.c tests/test.h src/core/fs_cmds.c \
-                        src/platform/linux/os.c src/platform/linux/libload.c \
+                        src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
                         src/platform/linux/elfload.c src/platform/linux/dynload.c \
                         src/platform/linux/dynload_hosted.c src/core/common.c \
                         $(TINYCBOR_SRC) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_fs_cmds.c src/core/fs_cmds.c \
-		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
 		src/platform/linux/elfload.c src/platform/linux/dynload.c \
 		src/platform/linux/dynload_hosted.c src/core/common.c \
 		$(TINYCBOR_SRC) -o $@
@@ -253,12 +278,12 @@ $(BUILD)/test_module_cache: tests/test_module_cache.c tests/test.h \
 		$(GZIP_SRC) $(EXTRA_SRC) -o $@
 
 $(BUILD)/test_platform: tests/test_platform.c tests/test.h src/core/fs.c \
-                          src/platform/linux/os.c src/platform/linux/libload.c src/platform/linux/image.c \
+                          src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c src/platform/linux/image.c \
                           src/platform/linux/thread.c src/platform/linux/elfload.c src/platform/linux/dynload.c \
                           src/platform/linux/dynload_hosted.c \
                           $(BUILD)/platform_fixture.so | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -DPLATFORM_FIXTURE_PATH='"$(BUILD)/platform_fixture.so"' \
-	  tests/test_platform.c src/core/fs.c src/platform/linux/os.c src/platform/linux/libload.c \
+	  tests/test_platform.c src/core/fs.c src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
 	  src/platform/linux/thread.c src/platform/linux/image.c src/platform/linux/elfload.c \
 	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
 
@@ -268,13 +293,13 @@ $(BUILD)/test_gzip: tests/test_gzip.c $(GZIP_SRC) $(EXTRA_SRC) \
 
 $(BUILD)/test_memfile: tests/test_memfile.c src/core/memfile.c $(GZIP_SRC) \
                          $(EXTRA_SRC) src/core/crypto.c src/core/common.c \
-                         src/crypto/openssl.c src/platform/linux/os.c \
+                         src/crypto/openssl.c src/platform/linux/os.c src/platform/linux/parsers.c \
                          src/platform/linux/libload.c src/platform/linux/elfload.c \
                          src/platform/linux/dynload.c \
                          src/platform/linux/dynload_hosted.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/core/memfile.c $(GZIP_SRC) $(EXTRA_SRC) \
 		src/core/crypto.c src/core/common.c src/crypto/openssl.c \
-		src/platform/linux/os.c src/platform/linux/libload.c \
+		src/platform/linux/os.c src/platform/linux/parsers.c src/platform/linux/libload.c \
 		src/platform/linux/elfload.c src/platform/linux/dynload.c \
 		src/platform/linux/dynload_hosted.c -o $@
 

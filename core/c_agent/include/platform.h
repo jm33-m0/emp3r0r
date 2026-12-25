@@ -98,9 +98,21 @@ int c2_platform_is_elevated(void);
 
 void c2_platform_sleep_ms(uint32_t ms);
 
-/* Run fn(arg) on a detached thread. Returns 0 on success, -1 when the
- * platform cannot provide one; the caller then runs inline. */
+/* Run fn(arg) on a tracked worker thread. Returns 0 on success, -1 when the
+ * platform cannot provide one; the caller then runs inline. The platform keeps
+ * it joinable until c2_platform_threads_reap/idle observes its exit, so a
+ * sleep mask never encrypts an image while a worker is still returning. */
 int c2_platform_thread_start(void *(*fn)(void *), void *arg);
+
+/* 1 when every tracked worker has exited (finished workers are joined). */
+int c2_platform_threads_idle(void);
+
+/* Wait up to timeout_ms for tracked workers to exit; 1 when idle, 0 on
+ * timeout. */
+int c2_platform_threads_wait_idle(uint32_t timeout_ms);
+
+/* Time the agent allows tracked workers to finish before a mask attempt. */
+#define C2_PLATFORM_WORKER_QUIESCE_MS 100u
 
 /* Monotonic milliseconds since an unspecified epoch. */
 uint64_t c2_platform_monotonic_ms(void);
@@ -121,19 +133,11 @@ int c2_platform_random(uint8_t *buf, size_t len);
 typedef struct c2_lib {
   void *handle;
   void *state;
-  int host_loaded; /* opened with the host loader instead of the ELF mapper */
 } c2_lib;
 
 /* Open the first usable name; returns 0 on success. */
 int c2_lib_open(c2_lib *lib, const char *name);
 
-/*
- * Open a library that is already present on the host through the host dynamic
- * loader. Used as a fallback for a library whose dependency graph needs what a
- * manual mapper cannot reproduce (TLS, IFUNC setups). Never used for an image
- * held in memory.
- */
-int c2_lib_open_host(c2_lib *lib, const char *name);
 void *c2_lib_sym(const c2_lib *lib, const char *name);
 void c2_lib_close(c2_lib *lib);
 

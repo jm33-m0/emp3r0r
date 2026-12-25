@@ -9,8 +9,6 @@
 
 #include "platform.h"
 
-#include "platform/linux/dynload.h"
-
 #include "platform/linux/elfload.h"
 
 #include "obf.h"
@@ -285,39 +283,15 @@ int c2_lib_open(c2_lib *lib, const char *name) {
   return 0;
 }
 
-/* Process-wide context for the host-loader fallback; the agent is
- * single-threaded for transport work. */
-static dynload g_host_loader;
-
-int c2_lib_open_host(c2_lib *lib, const char *name) {
-  if (lib == NULL || name == NULL || name[0] == '\0')
-    return -1;
-  void *handle = dynload_open(&g_host_loader, name, RTLD_LAZY | RTLD_LOCAL);
-  if (handle == NULL)
-    return -1;
-  lib->handle = handle;
-  lib->host_loaded = 1;
-  return 0;
-}
-
 void *c2_lib_sym(const c2_lib *lib, const char *name) {
   if (lib == NULL || lib->handle == NULL || name == NULL)
     return NULL;
-  if (lib->host_loaded)
-    return dynload_sym(&g_host_loader, lib->handle, name);
   return elfload_sym((const elfload_module *)lib->handle, name);
 }
 
 void c2_lib_close(c2_lib *lib) {
   if (lib == NULL)
     return;
-  if (lib->host_loaded) {
-    if (lib->handle != NULL)
-      (void)dynload_close(&g_host_loader, lib->handle);
-    lib->handle = NULL;
-    lib->host_loaded = 0;
-    return;
-  }
   if (lib->handle != NULL)
     elfload_free((elfload_module *)lib->handle);
   lib_deps *deps = (lib_deps *)lib->state;

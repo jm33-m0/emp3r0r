@@ -175,7 +175,10 @@ static void obuf_printf(obuf *b, const char *fmt, ...) {
  * in flight; until then the agent sleeps like a plain process.
  */
 static void agent_sleep(const c2_agent_config *cfg, unsigned secs) {
-  if (c2_bof_work_quiesce() != 0) {
+  /* Join finished workers and wait for the last one to leave the image before
+   * an in-process or stager mask encrypts it. */
+  if (c2_bof_work_quiesce() != 0 ||
+      c2_platform_threads_wait_idle(C2_PLATFORM_WORKER_QUIESCE_MS) != 1) {
     c2_platform_sleep_ms(secs * 1000u);
     return;
   }

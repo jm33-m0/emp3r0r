@@ -21,12 +21,14 @@
 #include "../platform/windows/afd.h"
 #else
 #include "platform/linux/doh.h"
+#include "platform/linux/syscall.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -186,29 +188,30 @@ static int raw_recv_some(void *ctx, uint8_t *buf, size_t cap) {
 #else
 static int connect_with_timeout(int fd, const struct sockaddr *addr,
                                 socklen_t addrlen, int timeout_s) {
-  int flags = fcntl(fd, F_GETFL, 0);
+  long flags = c2_linux_fcntl(fd, F_GETFL, 0);
   if (flags < 0)
     return -1;
-  if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+  if (c2_linux_fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
     return -1;
 
-  int rc = connect(fd, addr, addrlen);
-  if (rc < 0 && errno != EINPROGRESS)
+  long rc = c2_linux_connect(fd, addr, (unsigned int)addrlen);
+  if (rc < 0 && rc != -EINPROGRESS)
     return -1;
   if (rc < 0) {
     struct pollfd pfd = {.fd = fd, .events = POLLOUT};
     int wait_ms = timeout_s > 0 ? timeout_s * 1000 : 30000;
     do {
-      rc = poll(&pfd, 1, wait_ms);
-    } while (rc < 0 && errno == EINTR);
+      rc = c2_linux_poll(&pfd, 1, wait_ms);
+    } while (rc == -EINTR);
     if (rc <= 0)
       return -1;
     int err = 0;
-    socklen_t elen = sizeof(err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0)
+    unsigned int elen = sizeof(err);
+    if (c2_linux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
+        err != 0)
       return -1;
   }
-  if (fcntl(fd, F_SETFL, flags) < 0)
+  if (c2_linux_fcntl(fd, F_SETFL, flags) < 0)
     return -1;
   return 0;
 }
@@ -219,21 +222,20 @@ static void set_io_timeout(int fd, int timeout_s) {
   struct timeval tv;
   tv.tv_sec = timeout_s;
   tv.tv_usec = 0;
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  (void)c2_linux_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                            (unsigned int)sizeof(tv));
+  (void)c2_linux_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv,
+                            (unsigned int)sizeof(tv));
 }
 
 static int raw_send_all(void *ctx, const uint8_t *buf, size_t len) {
   int fd = *(int *)ctx;
   size_t off = 0;
   while (off < len) {
-    ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    if (n == 0)
+    long n = c2_linux_sendto(fd, buf + off, len - off, MSG_NOSIGNAL, NULL, 0);
+    if (n == -EINTR)
+      continue;
+    if (n <= 0)
       return -1;
     off += (size_t)n;
   }
@@ -243,8 +245,8 @@ static int raw_send_all(void *ctx, const uint8_t *buf, size_t len) {
 static int raw_recv_some(void *ctx, uint8_t *buf, size_t cap) {
   int fd = *(int *)ctx;
   for (;;) {
-    ssize_t n = recv(fd, buf, cap, 0);
-    if (n < 0 && errno == EINTR)
+    long n = c2_linux_recvfrom(fd, buf, cap, 0, NULL, NULL);
+    if (n == -EINTR)
       continue;
     return n < 0 ? -1 : (int)n;
   }
@@ -255,7 +257,7 @@ static void raw_close(int fd) {
 #ifdef _WIN32
   c2_win_afd_close(fd);
 #else
-  close(fd);
+  (void)c2_linux_close(fd);
 #endif
 }
 
@@ -479,8 +481,9 @@ c2_status hp_http_exchange(const hp_http_request *req, const char *path,
 }
 
 int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
-                        const c2_str *doh_url) {
+                        const c2_str *doh_url, const c2_str *ca_pem) {
 #ifdef _WIN32
+  (void)ca_pem;
   if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0)
     return -1;
   if (timeout_s <= 0)
@@ -491,19 +494,21 @@ int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
 #else
   if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0) {
     c2_doh_addrs resolved;
-    if (c2_doh_resolve(doh_url, host, port, SOCK_STREAM, &resolved) != 0)
+    if (c2_doh_resolve(doh_url, ca_pem, host, port, SOCK_STREAM, &resolved) !=
+        0)
       return -1;
     int fd = -1;
     for (size_t i = 0; i < resolved.count; i++) {
       const c2_doh_addr *a = &resolved.addrs[i];
-      fd = socket(a->family, a->socktype, a->protocol);
-      if (fd < 0)
+      long s = c2_linux_socket(a->family, a->socktype, a->protocol);
+      if (s < 0)
         continue;
+      fd = (int)s;
       set_io_timeout(fd, timeout_s);
       if (connect_with_timeout(fd, (const struct sockaddr *)&a->addr,
                                a->addr_len, timeout_s) == 0)
         break;
-      close(fd);
+      (void)c2_linux_close(fd);
       fd = -1;
     }
     return fd;
@@ -521,9 +526,10 @@ int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
 
   int fd = -1;
   for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0)
+    long s = c2_linux_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s < 0)
       continue;
+    fd = (int)s;
     set_io_timeout(fd, timeout_s);
     if (connect_with_timeout(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen,
                              timeout_s) == 0)
@@ -552,8 +558,8 @@ c2_status hp_http_raw_perform(const hp_http_request *req) {
     return C2_ERR_UNSUPPORTED; /* the libssl transport handles https */
 
   RAW_TRACE("[http_raw] %s %s:%s%s\n", req->method, host, port, path);
-  int fd =
-      hp_http_tcp_connect(host, port, (int)req->timeout_s, req->doh_server);
+  int fd = hp_http_tcp_connect(host, port, (int)req->timeout_s, req->doh_server,
+                               req->ca_pem);
   if (fd < 0) {
     RAW_TRACE("[http_raw] connect failed: %s:%s\n", host, port);
     return C2_ERR_IO;

@@ -35,7 +35,7 @@ int main(void) {
 
     CHECK_EQ_LONG(maps[3].prot, PROT_READ);
     CHECK_EQ_LONG(maps[3].anonymous, 0);
-    CHECK_EQ_LONG(maps[3].special, C2_MAP_SPECIAL_NONE);
+    CHECK_EQ_LONG(maps[3].special, C2_MAP_SPECIAL_KERNEL);
 
     CHECK_EQ_LONG(maps[4].prot, PROT_READ | PROT_WRITE | PROT_EXEC);
     CHECK_EQ_LONG(maps[4].anonymous, 1);
@@ -71,7 +71,7 @@ int main(void) {
     CHECK_EQ_LONG(maps[2].special, C2_MAP_SPECIAL_STACK);
     for (size_t i = 3; i < 6; i++) {
       CHECK_EQ_LONG(maps[i].anonymous, 0);
-      CHECK_EQ_LONG(maps[i].special, C2_MAP_SPECIAL_NONE);
+      CHECK_EQ_LONG(maps[i].special, C2_MAP_SPECIAL_KERNEL);
     }
   }
 

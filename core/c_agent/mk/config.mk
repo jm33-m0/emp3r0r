@@ -109,8 +109,24 @@ ifeq ($(ARCH),riscv64)
 endif
 
 HOSTED_CFLAGS = $(HOSTED_TARGET) $(DYNLOAD_MODE_CFLAG)
+ifeq ($(ARCH),386)
+  # The 6-argument direct syscall wrapper uses %ebp for the kernel ABI.
+  HOSTED_CFLAGS += -fomit-frame-pointer
+endif
 PLATFORM_LIBS =
 PLATFORM_LDFLAGS =
+# Pluggable in-process sleep mask for Linux. The provider keeps its executing
+# pages in the c2_mask_keep section and masks the rest of the process.
+SLEEPMASK ?= sleepmask
+ifeq ($(SLEEPMASK),sleepmask)
+SLEEPMASK_SRC = src/platform/linux/sleepmask.c
+else ifeq ($(SLEEPMASK),none)
+SLEEPMASK_SRC = src/platform/linux/sleepmask_none.c
+else ifneq ($(wildcard src/platform/linux/sleepmask_$(SLEEPMASK).c),)
+SLEEPMASK_SRC = src/platform/linux/sleepmask_$(SLEEPMASK).c
+else
+$(error unsupported SLEEPMASK=$(SLEEPMASK) for PLATFORM=linux; use sleepmask, none, or a src/platform/linux/sleepmask_$(SLEEPMASK).c provider)
+endif
 
 else ifeq ($(PLATFORM),windows)
 ifeq ($(ARCH),amd64)
@@ -147,9 +163,6 @@ WINDOWS_LDFLAGS = -lldmingw -NOLOGO -NODEFAULTLIB -MACHINE:$(WINDOWS_MACHINE) \
 STACKSPOOF_SRC =
 STACKSPOOF_ASM =
 STACKSPOOF_CFLAGS =
-# Pluggable in-process sleep mask. The provider is linked separately from the
-# agent core and the PICO core COFF, like the stack-spoofing provider.
-SLEEPMASK_SRC =
 ifeq ($(ARCH),amd64)
 SPOOF ?= smw
 ifeq ($(SPOOF),smw)
@@ -177,6 +190,7 @@ $(error SPOOF=$(SPOOF) is supported only for PLATFORM=windows ARCH=amd64)
 endif
 endif
 
+# Pluggable in-process sleep mask for Windows (amd64 only).
 ifeq ($(ARCH),amd64)
 SLEEPMASK ?= sleepmask
 ifeq ($(SLEEPMASK),sleepmask)
@@ -205,9 +219,10 @@ endif
 # ---- provider selection ----------------------------------------------------
 # CRYPTO:    mbedtls (default, vendored) | openssl (Linux, system libcrypto)
 # GZIP:      miniz (default, vendored) | none
-# TRANSPORT: http_raw (default, raw TCP) | libcurl (HTTP poll via dynload) |
-#            libssl (raw TCP + TLS via dynload) | tor (SOCKS5 duplex stream) |
-#            winhttp (native Windows HTTP/TLS) | transport_<name>.c
+# TRANSPORT: http_raw (default, raw TCP) | mbedtls (self-contained TLS) |
+#            libcurl (HTTP poll via dynload) | libssl (raw TCP + TLS via dynload) |
+#            tor (SOCKS5 duplex stream) | winhttp (native Windows HTTP/TLS) |
+#            transport_<name>.c
 ifeq ($(PLATFORM),windows)
 # Windows uses the vendored mbedTLS; host-specific OpenSSL DLLs are not part of
 # the native Windows build.
@@ -228,13 +243,17 @@ TRANSPORT_SRC = src/transport/transport_$(TRANSPORT).c
 # Transports that only supply the HTTP engine reuse the shared http_poll state
 # machine. A fully custom transport implements c2_transport_create() and
 # c2_transport_name() itself and needs no entry here.
-HTTP_POLL_TRANSPORTS := libcurl http_raw libssl winhttp
+HTTP_POLL_TRANSPORTS := libcurl http_raw libssl mbedtls winhttp
 TRANSPORT_CFLAG =
 TRANSPORT_SUPPORT_SRC =
 ifneq ($(filter $(TRANSPORT),$(HTTP_POLL_TRANSPORTS)),)
   TRANSPORT_SUPPORT_SRC = src/transport/http_poll.c
 endif
 ifeq ($(TRANSPORT),libssl)
+  TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
+  TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
+else ifeq ($(TRANSPORT),mbedtls)
+  # The mbedTLS provider reuses the shared raw HTTP exchange for plain URLs.
   TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
   TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
 else ifeq ($(TRANSPORT),tor)
@@ -249,8 +268,10 @@ HOSTED_CFLAGS += $(TRANSPORT_CFLAG)
 # vendor/mbedtls/README.emp3r0r.md; the .a files are gitignored build artifacts.
 MBEDTLS_DIR ?= vendor/mbedtls
 MBEDTLS_INC = -I$(MBEDTLS_DIR)/include
-MBEDTLS_CRYPTO_LIB = $(BUILD)/mbedtls/libmbedcrypto.a
-MBEDTLS_X509_LIB = $(BUILD)/mbedtls/libmbedx509.a
+MBEDTLS_LIBDIR = $(BUILD)/mbedtls/$(PLATFORM)-$(ARCH)
+MBEDTLS_CRYPTO_LIB = $(MBEDTLS_LIBDIR)/libmbedcrypto.a
+MBEDTLS_X509_LIB = $(MBEDTLS_LIBDIR)/libmbedx509.a
+MBEDTLS_SSL_LIB = $(MBEDTLS_LIBDIR)/libmbedtls.a
 
 # Vendored miniz amalgamation (MIT), compiled only when GZIP=miniz. See
 # vendor/miniz/README.emp3r0r.md.
@@ -292,6 +313,24 @@ ifneq ($(TRANSPORT),libcurl)
   endif
 endif
 
+# DoH and TRANSPORT=mbedtls share one vendored-mbedTLS HTTPS implementation.
+# When another Linux transport is selected, it is compiled as a helper with the
+# exported transport entry points suppressed.
+TLS_HTTP_SRC =
+TLS_HTTP_CFLAG =
+ifeq ($(PLATFORM),linux)
+  ifneq ($(TRANSPORT),mbedtls)
+    ifneq ($(DOH_SRC),)
+      TLS_HTTP_SRC = src/transport/transport_mbedtls.c
+      TLS_HTTP_CFLAG = -DC2_TLS_HTTP_HELPER=1
+    endif
+  endif
+endif
+ifneq ($(TLS_HTTP_SRC),)
+  TRANSPORT_SUPPORT_SRC += $(TLS_HTTP_SRC)
+  HOSTED_CFLAGS += $(TLS_HTTP_CFLAG)
+endif
+
 # OS backends. Every platform provides the same files; Linux additionally
 # carries the ELF/loader pair.
 PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
@@ -301,7 +340,8 @@ PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
                $(PLATFORM_DIR)/dynload.c
 ifeq ($(PLATFORM),linux)
   PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c \
-                  $(PLATFORM_DIR)/dynload_hosted.c
+                  $(PLATFORM_DIR)/dynload_hosted.c $(PLATFORM_DIR)/parsers.c \
+                  src/freestanding/maps.c
 endif
 ifeq ($(PLATFORM),windows)
   PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
@@ -326,19 +366,52 @@ else
     $(error TRANSPORT=winhttp is Windows-only)
   endif
 endif
+ifeq ($(PLATFORM),windows)
+  ifeq ($(TRANSPORT),mbedtls)
+    $(error TRANSPORT=mbedtls is Linux-only; use TRANSPORT=winhttp on Windows)
+  endif
+endif
 
 EXTRA_SRC =
 EXTRA_LIBS =
 EXTRA_INCLUDES =
-# The WinHTTP transport replaces the Windows certificate store with the CA
-# embedded in the agent config, so it verifies the peer chain with the vendored
-# X.509 parser. libmbedx509 precedes libmbedcrypto: the linker scans archives
-# left to right and the X.509 objects reference crypto symbols.
+# Vendored mbedTLS is linked when crypto uses it and when HTTP/TLS needs the
+# X.509 parser (WinHTTP, the mbedTLS transport) or the TLS client (Linux DoH).
+# Archives are ordered TLS -> X.509 -> crypto because the linker scans left to
+# right and each layer references the next.
+NEEDS_MBEDTLS_TLS =
+NEEDS_MBEDTLS_X509 =
+ifeq ($(TRANSPORT),mbedtls)
+  NEEDS_MBEDTLS_TLS = 1
+endif
 ifeq ($(TRANSPORT),winhttp)
+  NEEDS_MBEDTLS_X509 = 1
+endif
+ifeq ($(PLATFORM),linux)
+  ifneq ($(DOH_SRC),)
+    NEEDS_MBEDTLS_TLS = 1
+  endif
+endif
+ifeq ($(NEEDS_MBEDTLS_TLS),1)
+  NEEDS_MBEDTLS_X509 = 1
+endif
+NEEDS_MBEDTLS_CRYPTO =
+ifeq ($(CRYPTO),mbedtls)
+  NEEDS_MBEDTLS_CRYPTO = 1
+endif
+ifneq ($(filter $(NEEDS_MBEDTLS_TLS) $(NEEDS_MBEDTLS_X509),1),)
+  NEEDS_MBEDTLS_CRYPTO = 1
+endif
+ifeq ($(NEEDS_MBEDTLS_TLS),1)
+  EXTRA_LIBS += $(MBEDTLS_SSL_LIB)
+endif
+ifeq ($(NEEDS_MBEDTLS_X509),1)
   EXTRA_LIBS += $(MBEDTLS_X509_LIB)
 endif
-ifeq ($(CRYPTO),mbedtls)
+ifeq ($(NEEDS_MBEDTLS_CRYPTO),1)
   EXTRA_LIBS += $(MBEDTLS_CRYPTO_LIB)
+endif
+ifneq ($(filter $(NEEDS_MBEDTLS_TLS) $(NEEDS_MBEDTLS_X509) $(NEEDS_MBEDTLS_CRYPTO),1),)
   EXTRA_INCLUDES += $(MBEDTLS_INC)
 endif
 ifeq ($(GZIP),miniz)
@@ -349,8 +422,8 @@ endif
 # addressed as "<name>.h" or "util/<name>.h", so a bare <strings.h> from
 # glibc can never be intercepted. Vendor headers keep -I so both "cbor.h" and
 # <cbor.h> work.
-INCLUDES = -iquote include -Ivendor/tinycbor -Ivendor/miniz $(MINIZ_DEFS) \
-           $(EXTRA_INCLUDES)
+INCLUDES = -iquote include -iquote src/transport -Ivendor/tinycbor -Ivendor/miniz \
+           $(MINIZ_DEFS) $(EXTRA_INCLUDES)
 
 # Vendored tinycbor (MIT). See vendor/tinycbor/README.md.
 TINYCBOR_SRC = vendor/tinycbor/cborencoder.c \
@@ -386,4 +459,4 @@ BUILD = build
 PE_IDENTITY_DIR ?= src/pe_identity
 PE_IDENTITY ?= $(BUILD)/pe_identity
 
-.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean e2e-windows

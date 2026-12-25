@@ -79,6 +79,8 @@ static int line_is_anonymous(const char *line, size_t len, int *special) {
     *special = C2_MAP_SPECIAL_STACK;
     return 1;
   }
+  if (plen > 0 && path[0] == '[')
+    *special = C2_MAP_SPECIAL_KERNEL;
   return 0;
 }
 

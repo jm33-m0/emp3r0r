@@ -24,7 +24,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (maps[i].anonymous != 0 && maps[i].anonymous != 1)
       c2_fuzz_fail("anonymous flag is not boolean");
     if (maps[i].special < C2_MAP_SPECIAL_NONE ||
-        maps[i].special > C2_MAP_SPECIAL_STACK)
+        maps[i].special > C2_MAP_SPECIAL_KERNEL)
       c2_fuzz_fail("special map class out of range");
   }
 

@@ -3,9 +3,6 @@
 
 #include <stdint.h>
 
-/* Time the stager gives tracked workers to leave the image before masking. */
-#define C2_WIN_WORKER_QUIESCE_MS 100u
-
 /* 1 when every worker started by c2_platform_thread_start() has exited. */
 int c2_win_threads_idle(void);
 

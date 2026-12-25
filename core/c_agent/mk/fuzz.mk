@@ -41,6 +41,7 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_secureconn $(BUILD)/fuzz_text $(BUILD)/fuzz_encdec \
       $(GZIP_FUZZ) $(BOF_FUZZ) $(RVVM_FUZZ) $(BUILD)/fuzz_dynload $(BUILD)/fuzz_maps \
       $(BUILD)/fuzz_mask_maps $(BUILD)/fuzz_mask_ranges \
+      $(BUILD)/fuzz_linux_parsers \
       $(BUILD)/fuzz_module $(BUILD)/fuzz_strings $(BUILD)/fuzz_elfload \
       $(BUILD)/fuzz_doh $(BUILD)/fuzz_http_raw $(BUILD)/fuzz_image $(BUILD)/fuzz_lzss \
       $(BUILD)/fuzz_crt_format $(BUILD)/fuzz_crt_parse $(BUILD)/fuzz_crt_strftime \
@@ -173,8 +174,14 @@ $(BUILD)/fuzz_mask_maps: fuzz/fuzz_mask_maps.c $(FUZZ_DRIVER) src/freestanding/m
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/freestanding/maps.c -o $@
 
 $(BUILD)/fuzz_mask_ranges: fuzz/fuzz_mask_ranges.c $(FUZZ_DRIVER) \
-                           ../modules/stager_linux/mask_ranges.h fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -I../modules/stager_linux $< $(FUZZ_DRIVER) -o $@
+                           include/util/mask_ranges.h fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) -o $@
+
+$(BUILD)/fuzz_linux_parsers: fuzz/fuzz_linux_parsers.c $(FUZZ_DRIVER) \
+                              src/platform/linux/parsers.c \
+                              fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) \
+		src/platform/linux/parsers.c -o $@
 
 $(BUILD)/fuzz_module: fuzz/fuzz_module.c $(FUZZ_DRIVER) src/core/module.c \
                       src/core/common.c $(TINYCBOR_SRC) fuzz/fuzz_common.h | $(BUILD)
@@ -197,7 +204,7 @@ $(BUILD)/fuzz_http_raw: fuzz/fuzz_http_raw.c $(FUZZ_DRIVER) \
                         src/platform/linux/libload.c src/platform/linux/elfload.c \
                         src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                         fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -DHTTP_RAW_FUZZ -Isrc/transport $< $(FUZZ_DRIVER) \
+	$(HOSTCC) $(FUZZ_CFLAGS) -DHTTP_RAW_FUZZ -DDOH_FUZZ -Isrc/transport $< $(FUZZ_DRIVER) \
 		src/transport/transport_http_raw.c src/platform/linux/doh.c \
 		src/platform/linux/libload.c src/platform/linux/elfload.c \
 		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@

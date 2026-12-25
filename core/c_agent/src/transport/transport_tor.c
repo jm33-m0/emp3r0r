@@ -308,7 +308,7 @@ static c2_status tor_open(void *ctx, const char *url,
                      sizeof(proxy_port), "9050") != 0)
     return C2_ERR_ARG;
 
-  int fd = hp_http_tcp_connect(proxy_host, proxy_port, 30, NULL);
+  int fd = hp_http_tcp_connect(proxy_host, proxy_port, 30, NULL, NULL);
   if (fd < 0)
     return C2_ERR_IO;
   if (socks5_connect(fd, host, port) != 0) {

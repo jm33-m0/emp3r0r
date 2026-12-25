@@ -18,6 +18,7 @@
 #define C2_MAP_SPECIAL_NONE 0
 #define C2_MAP_SPECIAL_HEAP 1
 #define C2_MAP_SPECIAL_STACK 2
+#define C2_MAP_SPECIAL_KERNEL 3 /* [vdso], [vvar], [anon:...]: never masked */
 
 struct c2_map {
   uintptr_t start;

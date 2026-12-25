@@ -54,7 +54,7 @@ c2_status c2_gather_agent_info(c2_agent_info *info, const c2_agent_config *cfg,
   info->user = c2_sysinfo_cstr(st, user);
 
   char cwd[512] = "";
-  if (getcwd(cwd, sizeof(cwd)) != NULL)
+  if (c2_fs_cwd(cwd, sizeof(cwd)) == C2_OK)
     info->cwd = c2_sysinfo_cstr(st, cwd);
 
   c2_process_facts process;

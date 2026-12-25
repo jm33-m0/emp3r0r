@@ -1,4 +1,4 @@
-#include "mask_ranges.h"
+#include "util/mask_ranges.h"
 
 #include "fuzz_common.h"
 

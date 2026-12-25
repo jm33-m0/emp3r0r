@@ -10,7 +10,7 @@
 int main(void) {
   c2_str doh = c2_str_lit("https://1.1.1.1/dns-query");
   c2_doh_addrs out;
-  CHECK(c2_doh_resolve(&doh, "127.0.0.1", "443", SOCK_STREAM, &out) == 0);
+  CHECK(c2_doh_resolve(&doh, NULL, "127.0.0.1", "443", SOCK_STREAM, &out) == 0);
   CHECK(out.count == 1);
   if (out.count == 1) {
     CHECK(out.addrs[0].family == AF_INET);
@@ -19,8 +19,8 @@ int main(void) {
         (const struct sockaddr_in *)&out.addrs[0].addr;
     CHECK(sin->sin_port == htons(443));
   }
-  CHECK(c2_doh_resolve(&doh, "::1", "443", SOCK_STREAM, &out) == 0);
+  CHECK(c2_doh_resolve(&doh, NULL, "::1", "443", SOCK_STREAM, &out) == 0);
   CHECK(out.count == 1 && out.addrs[0].family == AF_INET6);
-  CHECK(c2_doh_resolve(&doh, "", "443", SOCK_STREAM, &out) != 0);
+  CHECK(c2_doh_resolve(&doh, NULL, "", "443", SOCK_STREAM, &out) != 0);
   TEST_DONE();
 }

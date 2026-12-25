@@ -38,10 +38,11 @@ editable Crystal Palace spec (--spec, default PICO spec pico/agent.spec).
 
 The default http_poll transport dials the plain HTTP listener on --cc-http-port
 when --cc is a bare hostname. With an explicit https:// URL it uses TLS through
-the C2 TLS frontend or an external TLS front proxy. Linux uses http_raw by
-default; TLS requires --transport libcurl or libssl. Windows uses http_raw or
-native WinHTTP/Windows TLS with --transport winhttp; libcurl and libssl are not
-Windows transports.
+the C2 TLS frontend or an external TLS front proxy. Linux uses http_raw for
+plain HTTP and the vendored mbedtls transport for https; libssl and libcurl
+remain available as runtime-library transports. Windows uses http_raw or
+native WinHTTP/Windows TLS with --transport winhttp; mbedtls, libcurl, libssl,
+and tor are not Windows transports.
 
 A custom transport is one --transport choice:
   --transport <name> --transport-option key=value
@@ -58,7 +59,7 @@ Examples:
   generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format dll
   generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format pico
   generate_c --cc c2.example.com --type windows_gnu --arch amd64 --format pico --spec ./custom.spec
-  generate_c --cc https://front.example.com --type linux_glibc --arch amd64 --transport libssl
+  generate_c --cc https://front.example.com --type linux_glibc --arch amd64 --transport mbedtls
   generate_c --cc https://c2.example.com:8443 --type linux_glibc --arch amd64 --transport libcurl
   generate_c --cc https://c2.example.com:8443 --type windows_gnu --arch amd64 --transport winhttp
   generate_c --cc c2.example.com --interval 60 --jitter 50
