@@ -13,6 +13,36 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.17.0](https://github.com/jm33-m0/emp3r0r/compare/v5.16.3...v5.17.0) (2026-12-25)
+
+
+### Features
+
+* **c_agent:** add kill date ([619861b](https://github.com/jm33-m0/emp3r0r/commit/619861bf800a8742a6cffb9e6f2a17bbcd23cee9))
+* **c_agent:** add sleepmask and harden runtime validation in detect loop ([a954211](https://github.com/jm33-m0/emp3r0r/commit/a9542115ef1277c59abc4e3906bca77f9cbc5204))
+* **c_agent:** encrypt the Windows thread stack during masked sleep ([f86a159](https://github.com/jm33-m0/emp3r0r/commit/f86a159072f56fffbec73d8044019025338b90c2))
+* **c_agent:** harden Linux backend and add in-process sleep mask ([bc2376a](https://github.com/jm33-m0/emp3r0r/commit/bc2376a8fd84f3e5e210e7b58d98016112d9fce5))
+* **c_agent:** use AFD sockets for raw HTTP transport ([13ccfae](https://github.com/jm33-m0/emp3r0r/commit/13ccfae2516a216731adbc08932f60a1efe82dd6))
+* **detection:** add runtime validation ([bc06360](https://github.com/jm33-m0/emp3r0r/commit/bc0636028cb9fe8f9a8dadeffc9af8845061b8cd))
+
+
+### Bug Fixes
+
+* **c_agent:** drop the unused old_protect local in the Windows sleep mask ([3f4665c](https://github.com/jm33-m0/emp3r0r/commit/3f4665cd13091e0cb8a95480f0fe61070f95e0ef))
+* **c_agent:** fix 32-bit Linux direct syscalls and force-inline mask syscalls ([2de6579](https://github.com/jm33-m0/emp3r0r/commit/2de65795c44dabb710e6ed3b63ef0720bad2080d))
+* **c_agent:** fix Linux sleep-mask stack range, page size, I-cache flush, and worker guard ([11a6580](https://github.com/jm33-m0/emp3r0r/commit/11a65808fc60d7fcec15ee9408fe4890ca1a91a5))
+* **c_agent:** fix Linux worker registry idle race and slot exhaustion ([0fbac21](https://github.com/jm33-m0/emp3r0r/commit/0fbac219cd062eaf41ede532f5fd9a098a759023))
+* **c_agent:** fix mbedTLS send timeout handling and heap-allocate DoH response buffer ([1b2c844](https://github.com/jm33-m0/emp3r0r/commit/1b2c844ab37b4dc147075a9f7a642945fc588f43))
+* **c_agent:** fix os-release underflow, netlink IFA_LOCAL/alignment, and os.c readers ([31ce650](https://github.com/jm33-m0/emp3r0r/commit/31ce65070429f9bf3ab71819320b1ac526763eb5))
+* **c_agent:** fix Windows worker wait race and sleep-mask timer arming/layout bounds ([07182f8](https://github.com/jm33-m0/emp3r0r/commit/07182f8097cab52d5cb0608eabe92915377f46ff))
+* **c_agent:** isolate per-target mbedTLS builds with -fPIC and link raw HTTP helper ([ce90007](https://github.com/jm33-m0/emp3r0r/commit/ce90007fa8057e263e188c81cf4eb0cc95d26d84))
+* **c_agent:** refuse Windows sleep mask while a worker is live ([92a3101](https://github.com/jm33-m0/emp3r0r/commit/92a31017276b390ceffea6d01038c5d4843fc2d7))
+* **c_agent:** track shared mappings in maps parser and skip them in sleep masks ([afef850](https://github.com/jm33-m0/emp3r0r/commit/afef850da464eda97b45e146280aa40822924d93))
+* **modules:** guard empty and unterminated args in hello_linux ([993dc70](https://github.com/jm33-m0/emp3r0r/commit/993dc7076c1a160674a9661bacfc837447cae830))
+* **modules:** make hello_linux RV32-buildable and guard self-copy/move ([9f89330](https://github.com/jm33-m0/emp3r0r/commit/9f893305da05472e8ad1cafc1852196b1ab2d0e0))
+* **modules:** prevent mv self-delete into parent dir and harden Windows fs_same_path ([51965ba](https://github.com/jm33-m0/emp3r0r/commit/51965bacb65eda42a852a31fce0d57d14cb78daa))
+* **stager_linux:** give the mask_ranges shim its own include guard ([51bfeb7](https://github.com/jm33-m0/emp3r0r/commit/51bfeb7d944d33561d2163bf578c4d90c3e188af))
+
 ## [5.16.3](https://github.com/jm33-m0/emp3r0r/compare/v5.16.2...v5.16.3) (2026-12-21)
 
 
