@@ -34,6 +34,10 @@ void go(char *args, int len) {
     fs_error("mv: memfs paths are managed by the agent\n");
     return;
   }
+  if (fs_same_path(src, dst)) {
+    fs_reply("%s has been moved to %s\n", src, dst);
+    return;
+  }
   if (fs_copy_path(src, dst) != 0) {
     fs_reply("Failed to move (copy) %s to %s\n", src, dst);
     return;

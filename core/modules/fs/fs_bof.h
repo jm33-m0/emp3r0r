@@ -537,9 +537,22 @@ static inline int fs_rm_rf(const char *path) {
   return rc;
 }
 
+static inline int fs_same_path(const char *a, const char *b) {
+  if (a == NULL || b == NULL)
+    return 0;
+  if (strcmp(a, b) == 0)
+    return 1;
+  fs_stat_t ast, bst;
+  return fs_stat_path(a, &ast) == 0 && fs_stat_path(b, &bst) == 0 &&
+         ast.st_dev == bst.st_dev && ast.st_ino == bst.st_ino;
+}
+
 static inline int fs_copy_file(const char *src, const char *dst) {
   if (src == NULL || dst == NULL)
     return -1;
+  /* Copying a path onto itself must not truncate the source before reading it. */
+  if (fs_same_path(src, dst))
+    return 0;
   unsigned char *data = NULL;
   size_t len = 0;
   if (fs_read_file(src, &data, &len) != 0)
@@ -575,6 +588,11 @@ static inline int fs_copy_path(const char *src, const char *dst) {
         return -1;
       dst = target;
     }
+    /* A move copies then removes the source. When the destination already
+     * names the same inode (for example a case-only rename on a case-folding
+     * filesystem), copying onto it truncates the source before the read. */
+    if (fs_same_path(src, dst))
+      return 0;
     return fs_copy_file(src, dst);
   }
 
@@ -633,10 +651,22 @@ static inline int fs_rm_rf(const char *path) {
   return RemoveDirectoryA(path) ? 0 : -1;
 }
 
+static inline int fs_same_path(const char *a, const char *b) {
+  if (a == NULL || b == NULL)
+    return 0;
+  DWORD aa = GetFileAttributesA(a);
+  DWORD ab = GetFileAttributesA(b);
+  if (aa == INVALID_FILE_ATTRIBUTES || ab == INVALID_FILE_ATTRIBUTES)
+    return 0;
+  return _stricmp(a, b) == 0;
+}
+
 static inline int fs_copy_path(const char *src, const char *dst) {
   DWORD attr = GetFileAttributesA(src);
   if (attr == INVALID_FILE_ATTRIBUTES)
     return -1;
+  if (fs_same_path(src, dst))
+    return 0;
   if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
     DWORD dattr = GetFileAttributesA(dst);
     char target[FS_PATH_MAX];
