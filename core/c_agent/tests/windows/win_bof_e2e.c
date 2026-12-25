@@ -242,8 +242,10 @@ static void sleepmask_check(void) {
     memset(secret, 0x5A, 4096);
     volatile unsigned char *dangling = secret;
     free(secret);
-    check(dangling[0] == 0 && dangling[2048] == 0 && dangling[4095] == 0,
-          "free zeroes heap block");
+    /* free() zeroes the user area before returning it to the process heap;
+     * RtlFreeHeap may then reuse the first bytes for free-list links, so the
+     * tail is what proves the zeroing happened. */
+    check(dangling[2048] == 0 && dangling[4095] == 0, "free zeroes heap block");
   }
 
   check(c2_win_threads_idle() == 1, "no workers before thread start");
