@@ -73,13 +73,21 @@ int main(void) {
   CHECK(c2_platform_threads_wait_idle(5000) == 1);
   CHECK(atomic_load(&g_ran) == 16);
 
-  /* More sequential workers than registry slots must reuse cleared slots. */
+  /* More sequential workers than registry slots must reuse cleared slots,
+   * including when no explicit wait_idle runs between spawns. */
   atomic_store(&g_ran, 0);
-  for (int round = 0; round < 4; round++) {
-    for (int i = 0; i < 80; i++)
-      CHECK(c2_platform_thread_start(worker_quick, NULL) == 0);
-    CHECK(c2_platform_threads_wait_idle(5000) == 1);
+  for (int i = 0; i < 320; i++) {
+    int started = 0;
+    for (int retry = 0; retry < 1000; retry++) {
+      if (c2_platform_thread_start(worker_quick, NULL) == 0) {
+        started = 1;
+        break;
+      }
+      c2_platform_sleep_ms(1);
+    }
+    CHECK(started == 1);
   }
+  CHECK(c2_platform_threads_wait_idle(5000) == 1);
   CHECK(atomic_load(&g_ran) == 320);
   CHECK(c2_platform_threads_idle() == 1);
   TEST_DONE();

@@ -106,31 +106,40 @@ static void *thread_trampoline(void *arg) {
   return NULL;
 }
 
-static int slot_start(int kind, void *(*fn)(void *), void *arg, int tracked) {
-  if (fn == NULL || pthread_runtime_load() != 0)
-    return -1;
-  if (!tracked)
-    return g_create(NULL, NULL, fn, arg) == 0 ? 0 : -1;
-
-  /* Publish the tid before the wrapper can become reapable: the lock stays
-   * held across pthread_create, which only performs a clone syscall. */
-  slots_lock();
-  c2_worker_slot *slot = NULL;
+static c2_worker_slot *find_free_slot_locked(int kind, void *(*fn)(void *),
+                                             void *arg) {
   for (size_t i = 0; i < C2_LINUX_MAX_THREADS; i++) {
     if (!g_slots[i].in_use) {
-      slot = &g_slots[i];
+      c2_worker_slot *slot = &g_slots[i];
       memset(slot, 0, sizeof(*slot));
       slot->in_use = 1;
       slot->kind = kind;
       slot->fn = fn;
       slot->arg = arg;
       atomic_init(&slot->done, 0);
-      break;
+      return slot;
     }
   }
+  return NULL;
+}
+
+static int slot_start(int kind, void *(*fn)(void *), void *arg) {
+  if (fn == NULL || pthread_runtime_load() != 0)
+    return -1;
+
+  /* Publish the tid before the wrapper can become reapable: the lock stays
+   * held across pthread_create, which only performs a clone syscall. */
+  slots_lock();
+  c2_worker_slot *slot = find_free_slot_locked(kind, fn, arg);
   if (slot == NULL) {
     slots_unlock();
-    return -1;
+    c2_linux_thread_reap();
+    slots_lock();
+    slot = find_free_slot_locked(kind, fn, arg);
+    if (slot == NULL) {
+      slots_unlock();
+      return -1;
+    }
   }
   pthread_t tid;
   int rc = g_create(&tid, NULL, thread_trampoline, slot);
@@ -159,7 +168,7 @@ int c2_linux_pthread_join(pthread_t tid) {
 }
 
 int c2_linux_thread_start(void *(*fn)(void *), void *arg, int kind) {
-  return slot_start(kind, fn, arg, 1);
+  return slot_start(kind, fn, arg);
 }
 
 /* Join finished slots outside the registry lock. */
@@ -168,7 +177,7 @@ void c2_linux_thread_reap(void) {
     return;
   for (;;) {
     pthread_t tid;
-    int found = 0;
+    size_t idx = C2_LINUX_MAX_THREADS;
     slots_lock();
     for (size_t i = 0; i < C2_LINUX_MAX_THREADS; i++) {
       c2_worker_slot *s = &g_slots[i];
@@ -176,37 +185,36 @@ void c2_linux_thread_reap(void) {
           atomic_load_explicit(&s->done, memory_order_acquire)) {
         s->reaping = 1;
         tid = s->tid;
-        found = 1;
+        idx = i;
         break;
       }
     }
     slots_unlock();
-    if (!found)
+    if (idx == C2_LINUX_MAX_THREADS)
       break;
     (void)c2_linux_pthread_join(tid);
     slots_lock();
-    for (size_t i = 0; i < C2_LINUX_MAX_THREADS; i++) {
-      c2_worker_slot *s = &g_slots[i];
-      if (s->in_use && s->reaping && s->tid == tid) {
-        memset(s, 0, sizeof(*s));
-        break;
-      }
-    }
+    memset(&g_slots[idx], 0, sizeof(g_slots[idx]));
     slots_unlock();
   }
 }
 
-int c2_linux_threads_live(int kind) {
+/* Count slots whose OS thread has not yet been joined and cleared (including
+ * workers currently being reaped so callers never observe false idle). */
+static int slots_in_use(int kind) {
   int live = 0;
   slots_lock();
   for (size_t i = 0; i < C2_LINUX_MAX_THREADS; i++) {
     c2_worker_slot *s = &g_slots[i];
-    if (s->in_use && (kind < 0 || s->kind == kind) &&
-        !atomic_load_explicit(&s->done, memory_order_acquire))
+    if (s->in_use && (kind < 0 || s->kind == kind))
       live++;
   }
   slots_unlock();
   return live;
+}
+
+int c2_linux_threads_live(int kind) {
+  return slots_in_use(kind);
 }
 
 int c2_platform_thread_start(void *(*fn)(void *), void *arg) {
@@ -215,23 +223,23 @@ int c2_platform_thread_start(void *(*fn)(void *), void *arg) {
 
 int c2_platform_threads_idle(void) {
   c2_linux_thread_reap();
-  if (c2_linux_threads_live(-1) == 0) {
+  if (slots_in_use(-1) == 0) {
     /* Join anything that finished between the reap and the count. */
     c2_linux_thread_reap();
-    return c2_linux_threads_live(-1) == 0;
+    return slots_in_use(-1) == 0;
   }
   return 0;
 }
 
 int c2_platform_threads_wait_idle(uint32_t timeout_ms) {
   if (pthread_runtime_load() != 0)
-    return 0;
+    return slots_in_use(-1) == 0 ? 1 : 0;
   uint64_t deadline = c2_platform_monotonic_ms() + timeout_ms;
   for (;;) {
     c2_linux_thread_reap();
-    if (c2_linux_threads_live(-1) == 0) {
+    if (slots_in_use(-1) == 0) {
       c2_linux_thread_reap();
-      if (c2_linux_threads_live(-1) == 0)
+      if (slots_in_use(-1) == 0)
         return 1;
     }
     if (timeout_ms == 0)
