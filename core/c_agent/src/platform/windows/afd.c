@@ -36,7 +36,6 @@
 /* Native create disposition/options; kept local so the AFD path does not
  * depend on Win32 header spellings. */
 #define C2_AFD_FILE_OPEN_IF 3u
-#define C2_AFD_FILE_SYNCHRONOUS_IO_NONALERT 0x20u
 
 #define C2_AFD_STATUS_SUCCESS 0u
 #define C2_AFD_STATUS_PENDING 0x00000103u
@@ -275,10 +274,12 @@ static int afd_open_socket(int family, HANDLE *out) {
   ea.open_packet.protocol = C2_AFD_PROTO_TCP;
   ea.open_packet.transport_device_name_length = 0;
 
+  /* Asynchronous open: NtDeviceIoControlFile returns STATUS_PENDING so the
+   * event wait in afd_ioctl can enforce the socket's receive timeout. */
   return c2_win_nt_create_file_device(
       path, path_chars, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, C2_AFD_FILE_OPEN_IF,
-      C2_AFD_FILE_SYNCHRONOUS_IO_NONALERT, &ea, (uint32_t)sizeof(ea), out);
+      FILE_SHARE_READ | FILE_SHARE_WRITE, C2_AFD_FILE_OPEN_IF, 0, &ea,
+      (uint32_t)sizeof(ea), out);
 }
 
 static uint32_t afd_ioctl(c2_afd_socket *sock, uint32_t code, const void *in,

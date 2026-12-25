@@ -96,6 +96,69 @@ static void afd_roundtrip_check(void) {
   closesocket(listener);
 }
 
+typedef struct {
+  SOCKET listener;
+  SOCKET client;
+  volatile int accepted;
+} afd_hold_ctx;
+
+static DWORD WINAPI afd_hold_thread(LPVOID arg) {
+  afd_hold_ctx *ctx = (afd_hold_ctx *)arg;
+  ctx->client = accept(ctx->listener, NULL, NULL);
+  if (ctx->client == INVALID_SOCKET)
+    return 0;
+  ctx->accepted = 1;
+  /* Hold the connection open without sending: the client's receive must time
+   * out instead of blocking in the kernel. */
+  Sleep(10000);
+  return 0;
+}
+
+static void afd_timeout_check(void) {
+  afd_hold_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  check(ctx.listener != INVALID_SOCKET, "winsock hold listener socket");
+  if (ctx.listener == INVALID_SOCKET)
+    return;
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  check(bind(ctx.listener, (const struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+            listen(ctx.listener, 1) == 0,
+        "winsock hold listener bind/listen");
+  int addr_len = (int)sizeof(addr);
+  check(getsockname(ctx.listener, (struct sockaddr *)&addr, &addr_len) == 0,
+        "winsock hold getsockname");
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%u", (unsigned)ntohs(addr.sin_port));
+  HANDLE thread = CreateThread(NULL, 0, afd_hold_thread, &ctx, 0, NULL);
+  check(thread != NULL, "start hold thread");
+  int slot = c2_win_afd_connect("127.0.0.1", port_str, 1200);
+  check(slot >= 0, "AFD connect (timeout case)");
+  if (slot >= 0) {
+    static const uint8_t ping[] = "ping";
+    check(c2_win_afd_send(slot, ping, sizeof(ping) - 1) == 4,
+          "AFD send (timeout case)");
+    uint8_t buf[16];
+    unsigned long long start = GetTickCount64();
+    int n = c2_win_afd_recv(slot, buf, sizeof(buf));
+    unsigned long long elapsed = GetTickCount64() - start;
+    check(n < 0 && elapsed >= 900 && elapsed < 6000,
+          "AFD receive honors socket timeout");
+    c2_win_afd_close(slot);
+  }
+  if (thread != NULL) {
+    WaitForSingleObject(thread, 1500);
+    CloseHandle(thread);
+  }
+  if (ctx.client != INVALID_SOCKET)
+    closesocket(ctx.client);
+  closesocket(ctx.listener);
+}
+
 static DWORD WINAPI thread_probe(LPVOID arg) {
   *(volatile int *)arg = 1;
   return 0;
@@ -453,6 +516,7 @@ int main(int argc, char **argv) {
   }
   thread_start_spoof_check();
   afd_roundtrip_check();
+  afd_timeout_check();
   guest_report(g_failed == 0 ? "AFD_ROUNDTRIP_OK\n" : "AFD_ROUNDTRIP_FAIL\n");
   {
     void *page = c2_win_alloc(NULL, 0x1000, PAGE_READWRITE);
