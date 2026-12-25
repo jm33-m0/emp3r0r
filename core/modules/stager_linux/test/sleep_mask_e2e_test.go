@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -79,11 +80,19 @@ func TestCAgentSleepMask(t *testing.T) {
 	marker := []byte("unsupported command\n")
 
 	// Wait until the agent's anonymous ELF copies are mapped and then all
-	// disappear behind the first failed check-in's sleep mask. Malasada can
-	// leave more than one anonymous ELF copy (the mapped segments and its
-	// decompressed SO buffer), so every one must be masked.
-	var originals map[uint64][]byte
+	// disappear behind the first failed check-in's sleep mask. Malasada stage0
+	// decompresses the SO into a temporary anonymous buffer and unmaps it once
+	// the PT_LOAD segments are copied, so refresh and prune tracked bases on
+	// every poll instead of latching a stale unmapped address.
+	var tracker anonELFTracker
 	masked := false
+	readMem := func(addr uint64, buf []byte) error {
+		return readProcMem(pid, addr, buf)
+	}
+	hasMarker := func() bool {
+		has, _ := procMemContains(pid, marker, true)
+		return has
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -91,40 +100,22 @@ func TestCAgentSleepMask(t *testing.T) {
 			t.Fatalf("stager exited before masking: %v\nOutput:\n%s", werr, out.String())
 		default:
 		}
-		if len(originals) == 0 {
-			if has, _ := procMemContains(pid, marker, true); has {
-				bases := findAnonymousELFs(pid)
-				if len(bases) > 0 {
-					originals = make(map[uint64][]byte, len(bases))
-					for _, b := range bases {
-						page := make([]byte, 4096)
-						if err := readProcMem(pid, b, page); err == nil {
-							originals[b] = page
-						}
-					}
-				}
-			}
-		}
-		if len(originals) > 0 {
-			masked = true
-			for b, original := range originals {
-				cur := make([]byte, len(original))
-				if err := readProcMem(pid, b, cur); err != nil || bytes.Equal(cur, original) {
-					masked = false
-					break
-				}
-			}
-			if masked {
+		if maps, err := readProcMaps(pid); err == nil {
+			if tracker.poll(maps, hasMarker, readMem) {
+				masked = true
 				break
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(originals) == 0 {
+	if !tracker.seenELF {
 		t.Fatalf("agent ELF copies never appeared in the stager process.\nOutput:\n%s", out.String())
 	}
 	if !masked {
-		t.Fatalf("agent image was never masked.\nOutput:\n%s", out.String())
+		maps, _ := readProcMaps(pid)
+		badExec, _ := unmaskedExecMappings(pid, stagerImage)
+		t.Fatalf("agent image was never masked.\ntracked=%#x elfs=%#x badExec=%+v\nanonMaps:\n%s\nOutput:\n%s",
+			tracker.trackedBases(), findAnonymousELFs(pid), badExec, formatAnonMaps(maps), out.String())
 	}
 
 	// While masked, no agent plaintext string and no anonymous agent ELF may
@@ -181,9 +172,16 @@ func TestCAgentSleepMask(t *testing.T) {
 	reMasked := false
 	deadline = time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(findAnonymousELFs(pid)) == 0 {
-			reMasked = true
-			break
+		select {
+		case werr := <-doneChan:
+			t.Fatalf("stager exited while waiting for re-mask: %v\nOutput:\n%s", werr, out.String())
+		default:
+		}
+		if maps, err := readProcMaps(pid); err == nil {
+			if len(findAnonymousELFsInMaps(maps, readMem)) == 0 {
+				reMasked = true
+				break
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -202,6 +200,124 @@ type procMap struct {
 	end   uint64
 	perms string
 	path  string
+}
+
+// anonELFTracker tracks anonymous ELF header pages across polls until every
+// surviving ELF mapping has been masked in place. Temporary loader mappings
+// that are unmapped before sleep (such as stage0's decompressed ELF buffer)
+// are pruned once they leave /proc/<pid>/maps so they never block detection.
+type anonELFTracker struct {
+	seenMarker bool
+	seenELF    bool
+	originals  map[uint64][]byte
+}
+
+func anonReadableContains(maps []procMap, addr, length uint64) bool {
+	if length == 0 || addr > ^uint64(0)-length {
+		return false
+	}
+	end := addr + length
+	for _, m := range maps {
+		if m.path != "" || !strings.HasPrefix(m.perms, "r") {
+			continue
+		}
+		if m.start <= addr && end <= m.end {
+			return true
+		}
+	}
+	return false
+}
+
+func findAnonymousELFsInMaps(maps []procMap, readPage func(addr uint64, buf []byte) error) []uint64 {
+	var bases []uint64
+	for _, m := range maps {
+		if m.path != "" || !strings.HasPrefix(m.perms, "r") || m.end-m.start < 4 {
+			continue
+		}
+		var magic [4]byte
+		if readPage(m.start, magic[:]) == nil &&
+			magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F' {
+			bases = append(bases, m.start)
+		}
+	}
+	return bases
+}
+
+func (tr *anonELFTracker) poll(maps []procMap, hasMarker func() bool, readPage func(addr uint64, buf []byte) error) bool {
+	if tr.originals == nil {
+		tr.originals = make(map[uint64][]byte)
+	}
+	if !tr.seenMarker {
+		if !hasMarker() {
+			return false
+		}
+		tr.seenMarker = true
+	}
+
+	anonByStart := make(map[uint64]procMap)
+	for _, m := range maps {
+		if m.path != "" || !strings.HasPrefix(m.perms, "r") || m.end-m.start < 4 {
+			continue
+		}
+		anonByStart[m.start] = m
+	}
+	elfBases := findAnonymousELFsInMaps(maps, readPage)
+
+	// Drop bases whose mappings were unmapped (e.g. stage0's temporary depack
+	// buffer). Using containment rather than exact start equality keeps a base
+	// tracked even if mprotect(..., RW) merges its VMA with a preceding rw-p VMA.
+	for b, original := range tr.originals {
+		if !anonReadableContains(maps, b, uint64(len(original))) {
+			delete(tr.originals, b)
+		}
+	}
+
+	for _, b := range elfBases {
+		if _, ok := tr.originals[b]; ok {
+			continue
+		}
+		m := anonByStart[b]
+		pageLen := uint64(4096)
+		if m.end-m.start < pageLen {
+			pageLen = m.end - m.start
+		}
+		page := make([]byte, pageLen)
+		if readPage(b, page) == nil {
+			tr.originals[b] = page
+			tr.seenELF = true
+		}
+	}
+
+	if len(elfBases) > 0 || len(tr.originals) == 0 {
+		return false
+	}
+	for b, original := range tr.originals {
+		cur := make([]byte, len(original))
+		if err := readPage(b, cur); err != nil || bytes.Equal(cur, original) {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *anonELFTracker) trackedBases() []uint64 {
+	bases := make([]uint64, 0, len(tr.originals))
+	for b := range tr.originals {
+		bases = append(bases, b)
+	}
+	slices.Sort(bases)
+	return bases
+}
+
+func formatAnonMaps(maps []procMap) string {
+	var b strings.Builder
+	for _, m := range maps {
+		if m.path != "" {
+			continue
+		}
+		fmt.Fprintf(&b, "  %x-%x %s\n", m.start, m.end, m.perms)
+	}
+	return b.String()
 }
 
 func readProcMaps(pid int) ([]procMap, error) {
@@ -248,18 +364,9 @@ func findAnonymousELFs(pid int) []uint64 {
 	if err != nil {
 		return nil
 	}
-	var bases []uint64
-	for _, m := range maps {
-		if m.path != "" || !strings.HasPrefix(m.perms, "r") || m.end-m.start < 4 {
-			continue
-		}
-		var magic [4]byte
-		if readProcMem(pid, m.start, magic[:]) == nil &&
-			magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F' {
-			bases = append(bases, m.start)
-		}
-	}
-	return bases
+	return findAnonymousELFsInMaps(maps, func(addr uint64, buf []byte) error {
+		return readProcMem(pid, addr, buf)
+	})
 }
 
 func procMemContains(pid int, needle []byte, anonymousOnly bool) (bool, error) {
