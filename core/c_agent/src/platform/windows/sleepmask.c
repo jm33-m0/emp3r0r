@@ -5,21 +5,25 @@
  * thread captures its own context, then a chain of NtContinue callbacks calls
  * VirtualProtect, SystemFunction032 (RC4), WaitForSingleObject and SetEvent
  * entirely from system DLL code. The main thread is blocked in
- * WaitForSingleObject while the agent image and tracked heap blocks are
- * encrypted, so no agent code executes until the chain has decrypted and
- * restored every page.
+ * WaitForSingleObject while the agent image, tracked heap blocks and the
+ * calling thread's committed stack are encrypted, so no agent code executes
+ * until the chain has decrypted and restored every page. This matches the
+ * stack and heap encryption Brute Ratel documents for its sleeping threads.
  *
  * The allocations containing code and data are found by VirtualQuery on a
  * function in the image and on the API table, covering PE executables, DLLs,
- * PICO containers and loaders that map code and data separately. The
- * per-region original protections are restored after decryption.
+ * PICO containers and loaders that map code and data separately. The stack
+ * allocation is found from a local variable and masked from its lowest
+ * committed region to the allocation end. The per-region original protections
+ * are restored after decryption.
  *
  * Timer callbacks are created inactive and armed only after every operation is
  * queued, so a timer-queue allocation failure cannot leave a partially armed
- * chain. The timer chain's CONTEXT/USTRING scratch lives on the main thread
- * stack, outside the encrypted image. The chain only runs code in ntdll,
- * kernel32 and advapi32 (cryptsp via the advapi32 forwarder), the same
- * external-code requirement as Ekko.
+ * chain. The timer chain's CONTEXT/USTRING scratch lives in a raw VirtualAlloc
+ * control block outside the CRT heap list, so the main thread's stack can be
+ * encrypted while it waits. The chain only runs code in ntdll, kernel32 and
+ * advapi32 (cryptsp via the advapi32 forwarder), the same external-code
+ * requirement as Ekko.
  */
 
 #define WIN32_LEAN_AND_MEAN
