@@ -1,6 +1,6 @@
 # emp3r0r C agent
 
-The C agent is the native counterpart of emp3r0r's Go agent for Linux and Windows: one hosted binary or PIC shared object (Linux), or an executable, DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command surface. It builds with the project's pinned `zig` toolchain and, by default, needs no runtime crypto or HTTP library: vendored mbedTLS provides crypto and the Linux `mbedtls` transport provides HTTPS and DoH. Optional host libraries such as `libcrypto`, `libcurl`, and `libssl` are read into memory and mapped by the platform memmod-equivalent loader, not through `dlopen`/`LoadLibraryA`, and each is unmapped by `c2_lib_close` when its user finishes.
+The C agent is the native counterpart of emp3r0r's Go agent for Linux and Windows: one hosted binary or PIC shared object (Linux), or an executable, DLL, or Crystal Palace PICO (Windows), speaking the same CBOR C2 protocol and running the same command surface. It builds with the project's pinned `zig` toolchain and, by default, needs no runtime crypto, HTTP, or DNS library: vendored mbedTLS provides crypto and the `mbedtls` HTTP/TLS transport (AFD sockets on Windows), and the default `doh` resolver uses vendored SPCDNS over that HTTPS client. Optional host libraries such as `libcrypto`, `libcurl`, and `libssl` are read into memory and mapped by the platform memmod-equivalent loader, not through `dlopen`/`LoadLibraryA`, and each is unmapped by `c2_lib_close` when its user finishes.
 
 ## Design
 
@@ -60,15 +60,12 @@ transport providers, BOF dispatch, and module caching are identical.
 | Libc      | `LIBC`      | Linux: `glibc` (default), `musl`; ignored on Windows                  |
 | Crypto    | `CRYPTO`    | `mbedtls` (vendored; default and the only Windows choice), `openssl` (Linux; runtime libcrypto via memmod) |
 | Gzip      | `GZIP`      | `miniz` (vendored), `none`                                            |
-| Transport | `TRANSPORT` | `http_raw` (default plain HTTP), `mbedtls` (vendored TLS on Linux; automatic for https endpoints), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux runtime libs via memmod), or `transport_<name>.c` |
+| Transport | `TRANSPORT` | `mbedtls` (default TLS+HTTP; AFD sockets on Windows), `http_raw` (plain HTTP), `winhttp` (Windows native HTTP/TLS), `libcurl`, `libssl`/`tor` (Linux runtime libs via memmod), or `transport_<name>.c` |
+| Resolver  | `RESOLVER`  | `doh` (default; vendored SPCDNS + mbedTLS HTTPS), `system` (OS resolver), or `resolver_<name>.c` |
 | Stack spoof | `SPOOF` | `smw` (default on Windows amd64; requires `nasm`), `none`, or `spoof_<name>.c` |
 | Sleep mask | `SLEEPMASK` | `sleepmask` (default; timer-queue on Windows amd64, in-process XOR on Linux), `none`, or `sleepmask_<name>.c` |
 
-Crypto, gzip, and transport providers are one file each in the matching `src/`
-directory. A custom transport implements `c2_transport_create()` and
-`c2_transport_name()`, reads `cfg->cc_address` and
-`c2_agent_config_option(cfg, "key")`, and returns a raw `c2_stream`. The Tor
-SOCKS5 provider in `src/transport/transport_tor.c` is the reference.
+Crypto, gzip, transport, and resolver providers are one file each in the matching `src/` directory. A custom transport implements `c2_transport_create()` and `c2_transport_name()`, reads `cfg->cc_address` and `c2_agent_config_option(cfg, "key")`, and returns a raw `c2_stream`; the Tor SOCKS5 provider in `src/transport/transport_tor.c` is the reference. A custom resolver implements `c2_resolver_provider_name()` and `c2_resolver_provider_lookup()`; see [`docs/resolver.md`](../../docs/resolver.md).
 
 Windows stack-spoofing providers are one file each in `src/platform/windows/spoof_<name>.c` and implement `c2_stackspoof_invoke()` from `include/stackspoof.h`. The syscall backend offers every indirect call to the provider first and falls back to the plain `syscall; ret` path when the provider declines it. SilentMoonwalk (`spoof_smw.c`) is the first provider; its desync frame supports up to eight arguments, so wider calls use the fallback. `SPOOF=none` disables stack spoofing; stack spoofing is x64-only.
 
@@ -80,12 +77,7 @@ Linux sleep-mask providers implement `c2_linux_sleepmask_available()` and `c2_li
 
 On Linux the hosted agent links libc dynamically; static libc is not supported
 because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
-The Linux `mbedtls` transport and DoH resolver use the same vendored mbedTLS and
-verify the peer against the CA embedded in the agent config, so HTTPS needs no
-host library. `libcurl`, `libssl`, and Tor remain optional runtime-library or
-Linux-only providers. The Windows default crypto is vendored mbedTLS, so the
-agent needs no libcrypto DLL; Windows HTTP/TLS uses native WinHTTP, resolved at
-runtime so the agent has no static WINHTTP import.
+The `mbedtls` transport and DoH resolver use the same vendored mbedTLS and verify the peer against the CA embedded in the agent config, so HTTPS needs no host library. On Windows the same transport uses AFD sockets and the vendored TLS client, and the DoH provider additionally trusts the Windows certificate store for public resolvers. `libcurl`, `libssl`, and Tor remain optional runtime-library or Linux-only providers; WinHTTP remains available with `TRANSPORT=winhttp`.
 
 ### Lifecycle
 
@@ -132,12 +124,7 @@ Module payloads are content-addressed in memfs by the C2 archive SHA-256
 gunzip; the first run stores the decompressed object, and a cache write that
 exceeds the memfs budget leaves the object usable for the current run.
 
-A third entry point needs no dispatch: `!proxy_start --token <t> --target
-<host:port>` is the SOCKS5 pivot command the C2 sends to every agent. The agent
-fetches the `socks5` BOF by its stable hosted name (`socks5.<arch>.gz`, which the
-operator hosted when it ran `socks_start`), caches it in memfs, and runs its `go`
-entry with the token and target. See
-[`docs/socks5_bof.md`](../../docs/socks5_bof.md).
+A third entry point needs no dispatch: `!proxy_start --token <t> --target <host:port>` is the SOCKS5 pivot command the C2 sends to every agent. The agent fetches the `socks5` BOF by its stable hosted name (`socks5.<arch>.gz`, which the operator hosted when it ran `socks_start`), caches it in memfs, and runs its `go` entry with the token and target. See [`docs/socks5_bof.md`](../../docs/socks5_bof.md). While a pivot is bound, `!proxy_tune --mode on --interval <s> --window <s>` temporarily retunes the poll profile and `--mode off` restores it. The C2 DNS helper uses `!dns_query --token <t> --query <base64> [--server host[:port]]`, which forwards to the requested UDP server when present and otherwise resolves A/AAAA through the selected resolver module; both commands are implemented natively in `src/core/agent.c`.
 
 The BOF host bridge exposes `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`,
 `RelaySocket`, `ListDir`, and `Free`. On Windows the COFF loader exposes the
@@ -211,7 +198,7 @@ make -C core/c_agent coverage        # gcov coverage
 `ARCH` selects `amd64`, `386`, `arm`, `arm64`, or `riscv64`; `riscv64`
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
-`PLATFORM=windows` selects the Windows backend. Windows uses `TRANSPORT=http_raw` (default, plain HTTP) or `TRANSPORT=winhttp` (native HTTP and TLS); `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`. On amd64 Windows the default `SLEEPMASK=sleepmask` provider encrypts the agent image regions, mapped PE module allocations, tracked CRT heap and the calling thread's committed stack during idle sleep with a timer-queue NtContinue chain (SystemFunction032 RC4), clearing RX before encryption and restoring each region's original protection before it wakes; the provider is linked separately from the agent core, and `SLEEPMASK=none` disables it.
+`PLATFORM=windows` selects the Windows backend. Windows defaults to `TRANSPORT=mbedtls` (vendored TLS+HTTP over AFD) with `RESOLVER=doh`, and also supports `TRANSPORT=http_raw` and `TRANSPORT=winhttp`; `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`. On amd64 Windows the default `SLEEPMASK=sleepmask` provider encrypts the agent image regions, mapped PE module allocations, tracked CRT heap and the calling thread's committed stack during idle sleep with a timer-queue NtContinue chain (SystemFunction032 RC4), clearing RX before encryption and restoring each region's original protection before it wakes; the provider is linked separately from the agent core, and `SLEEPMASK=none` disables it.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl

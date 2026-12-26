@@ -121,6 +121,7 @@ func TestValidateCAgentProviders(t *testing.T) {
 		{Crypto: "bogus"},
 		{Gzip: "zlib"},
 		{Transport: "quic"},
+		{Transport: "h2conn"},
 		{Transport: "../mydns"},
 		{Transport: "MyDNS"},
 		{Dynload: "magic"},
@@ -181,11 +182,12 @@ func TestCAgentTransportForEndpoint(t *testing.T) {
 	}{
 		{"linux", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
 		{"linux", "http_raw", "https://c2:8443", "http_poll", "mbedtls"},
+		{"linux", "", "http://c2:8080", "http_poll", "mbedtls"},
 		{"linux", "", "https://c2:8443", "http_poll", "mbedtls"},
-		{"windows", "http_raw", "https://c2:8443", "http_poll", "winhttp"},
+		{"windows", "http_raw", "https://c2:8443", "http_poll", "mbedtls"},
 		{"windows", "http_raw", "http://c2:8080", "http_poll", "http_raw"},
-		{"linux", "http_raw", "c2", "h2conn", "mbedtls"},
-		{"windows", "http_raw", "c2", "quic", "winhttp"},
+		{"linux", "http_raw", "http://c2", "h2conn", "http_raw"},
+		{"windows", "http_raw", "http://c2", "quic", "http_raw"},
 		{"linux", "tor", "https://c2:8443", "http_poll", "tor"},
 		{"windows", "winhttp", "http://c2", "http_poll", "winhttp"},
 	}
@@ -222,7 +224,7 @@ func TestCAgentArtifactName(t *testing.T) {
 
 	// Empty provider fields must describe the Makefile defaults, not an empty
 	// or timestamped name.
-	wantDefault := "c_agent_linux_amd64_exe_glibc-2.17_http-raw_mbedtls_miniz_auto_11111111"
+	wantDefault := "c_agent_linux_amd64_exe_glibc-2.17_mbedtls_mbedtls_miniz_auto_11111111"
 	if got := cAgentArtifactName(CAgentProviders{}, nil, agentUUID); got != wantDefault {
 		t.Fatalf("default artifact name = %q, want %q", got, wantDefault)
 	}
@@ -600,6 +602,15 @@ func TestCAgentWindowsProviders(t *testing.T) {
 	if !strings.HasPrefix(picoName, "c_agent_windows_amd64_pico_") || !strings.HasSuffix(picoName, ".pico.bin") {
 		t.Fatalf("windows pico artifact name = %q", picoName)
 	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Transport: "mbedtls"}); err != nil {
+		t.Fatalf("windows mbedtls rejected: %v", err)
+	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Resolver: "system"}); err != nil {
+		t.Fatalf("windows system resolver rejected: %v", err)
+	}
+	if err := ValidateCAgentProviders(CAgentProviders{Platform: "windows", Resolver: "bad/value"}); err == nil {
+		t.Fatal("invalid resolver name accepted")
+	}
 	for _, p := range []CAgentProviders{
 		{Platform: "windows", Format: "so"},
 		{Platform: "windows", Transport: "libcurl"},
@@ -779,6 +790,31 @@ func peExportNames(path string, f *pe.File) ([]string, error) {
 		names = append(names, string(name))
 	}
 	return names, nil
+}
+
+func TestCAgentOptionWarnings(t *testing.T) {
+	doh := "https://1.1.1.1/dns-query"
+	warnings := CAgentOptionWarnings(
+		CAgentProviders{Transport: "mbedtls", Resolver: "system"},
+		AgentConfig{DoHServer: &doh},
+	)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "--doh") {
+		t.Fatalf("resolver=system warnings = %v, want --doh warning", warnings)
+	}
+	warnings = CAgentOptionWarnings(
+		CAgentProviders{Transport: "mbedtls", Resolver: "doh"},
+		AgentConfig{TransportOptions: map[string]string{"zone": "example"}},
+	)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "--transport-option") {
+		t.Fatalf("builtin transport warnings = %v, want --transport-option warning", warnings)
+	}
+	warnings = CAgentOptionWarnings(
+		CAgentProviders{Transport: "tor", Resolver: "doh"},
+		AgentConfig{TransportOptions: map[string]string{"socks5": "127.0.0.1:9050"}},
+	)
+	if len(warnings) != 0 {
+		t.Fatalf("custom transport warnings = %v, want none", warnings)
+	}
 }
 
 func TestParseCAgentTarget(t *testing.T) {

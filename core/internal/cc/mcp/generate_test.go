@@ -141,7 +141,8 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 	}
 	want := builder.CAgentProviders{
 		Platform: "linux", Crypto: builder.CAgentCryptoProviders[0], Gzip: builder.CAgentGzipProviders[0],
-		Transport: builder.CAgentTransportProviders[0], Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
+		Transport: builder.CAgentTransportProviders[0], Resolver: builder.CAgentResolverProviders[0],
+		Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
 		Libc: builder.CAgentLibcs[0], Arch: builder.CAgentArches[0],
 		Format: builder.CAgentFormats[0], Bof: "1", Rvvm: "1",
 	}

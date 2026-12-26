@@ -23,7 +23,8 @@ import (
 var (
 	CAgentCryptoProviders    = []string{"mbedtls", "openssl"}
 	CAgentGzipProviders      = []string{"miniz", "none"}
-	CAgentTransportProviders = []string{"http_raw", "mbedtls", "libcurl", "libssl", "tor", "winhttp"}
+	CAgentTransportProviders = []string{"mbedtls", "http_raw", "libcurl", "libssl", "tor", "winhttp"}
+	CAgentResolverProviders  = []string{"doh", "system"}
 	CAgentSpoofProviders     = []string{"smw", "none"}
 	CAgentSleepmaskProviders = []string{"sleepmask", "none"}
 	// DYNLOAD_MODE picks the libc symbols dynload resolves: auto
@@ -59,6 +60,7 @@ type CAgentProviders struct {
 	Crypto    string // CRYPTO=
 	Gzip      string // GZIP=
 	Transport string // TRANSPORT=
+	Resolver  string // RESOLVER=doh|system (or a custom provider)
 	Dynload   string // DYNLOAD_MODE=
 	Glibc     string // GLIBC_VERSION=
 	Libc      string // LIBC=
@@ -90,6 +92,7 @@ func cAgentProviderSpecs(p CAgentProviders) []cAgentProviderSpec {
 		{group: "crypto", varname: "CRYPTO", value: p.Crypto, allowed: CAgentCryptoProviders},
 		{group: "gzip", varname: "GZIP", value: p.Gzip, allowed: CAgentGzipProviders},
 		{group: "transport", varname: "TRANSPORT", value: p.Transport, allowed: CAgentTransportProviders},
+		{group: "resolver", varname: "RESOLVER", value: p.Resolver, allowed: CAgentResolverProviders},
 		{group: "dynload", varname: "DYNLOAD_MODE", value: p.Dynload, allowed: CAgentDynloadModes},
 		{group: "glibc", varname: "GLIBC_VERSION", value: p.Glibc, allowed: CAgentGlibcVersions},
 		{group: "libc", varname: "LIBC", value: p.Libc, allowed: CAgentLibcs},
@@ -263,6 +266,12 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 			}
 			continue
 		}
+		if spec.group == "resolver" && !slices.Contains(spec.allowed, spec.value) {
+			if !validCustomTransportName(spec.value) {
+				return fmt.Errorf("invalid custom resolver provider %q (use lower-case letters, digits, '-' or '_')", spec.value)
+			}
+			continue
+		}
 		valid := false
 		for _, a := range spec.allowed {
 			if a == spec.value {
@@ -309,8 +318,8 @@ func ValidateCAgentProviders(p CAgentProviders) error {
 		if p.Crypto != "" && p.Crypto != "mbedtls" {
 			return fmt.Errorf("windows C agent supports only crypto=mbedtls")
 		}
-		if p.Transport != "" && p.Transport != "http_raw" && p.Transport != "winhttp" {
-			return fmt.Errorf("windows C agent supports only transport=http_raw or winhttp (mbedtls, libcurl, libssl, and tor are not Windows transports)")
+		if p.Transport != "" && p.Transport != "mbedtls" && p.Transport != "http_raw" && p.Transport != "winhttp" {
+			return fmt.Errorf("windows C agent supports only transport=mbedtls, http_raw, or winhttp (libcurl, libssl, and tor are not Windows transports)")
 		}
 		if p.Rvvm != "" && p.Rvvm != "0" {
 			return fmt.Errorf("RVVM is Linux-only; set rvvm=0 for windows")
@@ -430,26 +439,45 @@ func readCAgentSpecFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// cAgentTransportForEndpoint keeps the selected provider consistent with the
-// endpoint scheme. http_raw speaks plaintext only, so an https endpoint (or an
-// h2conn/quic channel, whose URL scheme is https) needs TLS: WinHTTP on
-// Windows, the vendored mbedTLS transport on Linux. An explicit non-http_raw
-// provider is left alone.
+// CAgentTransportForEndpoint keeps the selected provider consistent with the
+// endpoint scheme. http_raw speaks plaintext only, so an https endpoint needs
+// TLS: the vendored mbedTLS transport (which uses AFD on Windows). An explicit
+// provider other than http_raw is left alone.
 func CAgentTransportForEndpoint(platform, transport, endpoint, channelMode string) string {
-	if transport != "" && transport != "http_raw" {
+	_ = platform
+	_ = channelMode
+	if transport == "" {
+		return "mbedtls"
+	}
+	if transport != "http_raw" {
 		return transport
 	}
 	secure := strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "https://")
-	if channelMode == "h2conn" || channelMode == "quic" {
-		secure = true
-	}
 	if !secure {
 		return "http_raw"
 	}
-	if strings.EqualFold(platform, "windows") {
-		return "winhttp"
-	}
 	return "mbedtls"
+}
+
+// CAgentOptionWarnings reports accepted generator options that the selected C
+// agent configuration ignores.
+func CAgentOptionWarnings(p CAgentProviders, opts AgentConfig) []string {
+	var warnings []string
+	resolver := p.Resolver
+	if resolver == "" {
+		resolver = CAgentResolverProviders[0]
+	}
+	if resolver == "system" && opts.DoHServer != nil && strings.TrimSpace(*opts.DoHServer) != "" {
+		warnings = append(warnings, "--doh is ignored with resolver=system")
+	}
+	transport := p.Transport
+	if transport == "" {
+		transport = CAgentTransportProviders[0]
+	}
+	if len(opts.TransportOptions) > 0 && IsBuiltinCAgentTransport(transport) {
+		warnings = append(warnings, fmt.Sprintf("--transport-option is ignored by builtin transport %s", transport))
+	}
+	return warnings
 }
 
 // GenerateCAgentWorkflow builds core/c_agent's reference agent. It reuses the
@@ -476,6 +504,12 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 			return nil, err
 		}
 	}
+	if opts.C2ChannelMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*opts.C2ChannelMode))
+		if mode == "h2conn" || mode == "quic" {
+			return nil, fmt.Errorf("C agent does not support C2 channel mode %q", *opts.C2ChannelMode)
+		}
+	}
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)
 	}
@@ -491,6 +525,12 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 		provider := filepath.Join(srcDir, "src", "transport", "transport_"+providers.Transport+".c")
 		if !util.IsFileExist(provider) {
 			return nil, fmt.Errorf("C transport provider %q not found at %s", providers.Transport, provider)
+		}
+	}
+	if providers.Resolver != "" && !slices.Contains(CAgentResolverProviders, providers.Resolver) {
+		provider := filepath.Join(srcDir, "src", "resolver", "resolver_"+providers.Resolver+".c")
+		if !util.IsFileExist(provider) {
+			return nil, fmt.Errorf("C resolver provider %q not found at %s", providers.Resolver, provider)
 		}
 	}
 

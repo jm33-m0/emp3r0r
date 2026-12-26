@@ -36,13 +36,7 @@ The PICO links a reusable relinkable agent COFF with the encrypted config and
 the selected transport, stack-spoofing, and sleep-mask packages through an
 editable Crystal Palace spec (--spec, default PICO spec pico/agent.spec).
 
-The default http_poll transport dials the plain HTTP listener on --cc-http-port
-when --cc is a bare hostname. With an explicit https:// URL it uses TLS through
-the C2 TLS frontend or an external TLS front proxy. Linux uses http_raw for
-plain HTTP and the vendored mbedtls transport for https; libssl and libcurl
-remain available as runtime-library transports. Windows uses http_raw or
-native WinHTTP/Windows TLS with --transport winhttp; mbedtls, libcurl, libssl,
-and tor are not Windows transports.
+The default http_poll channel dials the plain HTTP listener on --cc-http-port when --cc is a bare hostname. The default mbedtls transport handles both plain HTTP (through the shared raw HTTP exchange) and HTTPS (through vendored mbedTLS). On Windows it uses AFD sockets; native WinHTTP is available with --transport winhttp. libssl, libcurl, and tor are Linux runtime-library transports. The default resolver provider is doh (vendored SPCDNS + the mbedTLS HTTPS client); --resolver system selects the OS resolver and a custom resolver provider must exist as core/c_agent/src/resolver/resolver_<name>.c. Unsupported provider names and platform-incompatible options are rejected; --doh with --resolver system and --transport-option with a builtin transport are ignored with a warning.
 
 A custom transport is one --transport choice:
   --transport <name> --transport-option key=value
@@ -82,8 +76,9 @@ Examples:
 
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
 	cmd.Flags().String("cc-http-port", live.RuntimeConfig.CCHTTPPort, "Port for HTTP polling/beaconing")
-	cmd.Flags().String("doh", "", "DNS over HTTPS resolver URL. Example: https://1.1.1.1/dns-query")
-	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider or custom transport name, available: %v (Windows: winhttp or http_raw)", builder.CAgentTransportProviders))
+	cmd.Flags().String("doh", "", "DNS over HTTPS resolver URL (default https://1.1.1.1/dns-query)")
+	cmd.Flags().String("resolver", builder.CAgentResolverProviders[0], fmt.Sprintf("DNS resolver provider or custom resolver name, available: %v (default doh)", builder.CAgentResolverProviders))
+	cmd.Flags().String("transport", builder.CAgentTransportProviders[0], fmt.Sprintf("Transport provider or custom transport name, available: %v (default mbedtls)", builder.CAgentTransportProviders))
 	cmd.Flags().StringSlice("transport-option", nil, "Custom transport option as key=value (repeatable)")
 
 	cmd.Flags().Int("interval", 60, "C2 beacon interval in seconds")
@@ -95,7 +90,7 @@ Examples:
 	addFlagToGroup(cmd, "Target Options", "type", "arch", "format")
 	addFlagToGroup(cmd, "Build Options", "crypto", "gzip", "bof", "spec")
 	addFlagToGroup(cmd, "Linux Options", "glibc-version", "rvvm")
-	addFlagToGroup(cmd, "C2 Options", "cc", "cc-http-port", "doh", "transport", "transport-option")
+	addFlagToGroup(cmd, "C2 Options", "cc", "cc-http-port", "doh", "resolver", "transport", "transport-option")
 	addFlagToGroup(cmd, "Beaconing Options", "interval", "jitter", "poll-window", "offline-grace", "kill-date")
 	markFlagPlatform(cmd, "linux", "rvvm")
 	markFlagTargetTypes(cmd, []string{"linux_glibc"}, "glibc-version")
@@ -119,6 +114,7 @@ Examples:
 		"cc":            carapace.ActionValues(c2AddressCompletions()...),
 		"cc-http-port":  carapace.ActionValues(c2PortCompletions()...),
 		"doh":           carapace.ActionValues("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://9.9.9.9/dns-query"),
+		"resolver":      carapace.ActionValues(builder.CAgentResolverProviders...),
 		"transport":     carapace.ActionValues(builder.CAgentTransportProviders...),
 		"spec":          carapace.ActionFiles(),
 		"interval":      carapace.ActionValues("30", "60", "120", "300"),
@@ -208,6 +204,7 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		Crypto:    crypto,
 		Gzip:      flagString(cmd, "gzip"),
 		Transport: provider,
+		Resolver:  flagString(cmd, "resolver"),
 		Dynload:   dynload,
 		Glibc:     glibcVersion,
 		Libc:      libc,
@@ -267,11 +264,10 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		logging.Infof("C agent transport: channel=%s transport=%s endpoint=%s",
 			channelMode, providers.Transport, endpoint)
 		if strings.HasPrefix(endpoint, "https://") && providers.Transport == "http_raw" {
-			if providers.Platform == "windows" {
-				logging.Warningf("http_raw does not support TLS; use --transport winhttp")
-			} else {
-				logging.Warningf("http_raw does not support TLS; use --transport libcurl or --transport libssl")
-			}
+			logging.Warningf("http_raw does not support TLS; use --transport mbedtls or --transport winhttp")
+		}
+		for _, warning := range builder.CAgentOptionWarnings(providers, opts) {
+			logging.Warningf("%s", warning)
 		}
 	}()
 }
