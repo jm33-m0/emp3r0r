@@ -75,20 +75,10 @@ void c2_sysinfo_transport_label(const c2_agent_config *cfg, char *out,
   if (out == NULL || cap == 0)
     return;
   c2_str mode = cfg != NULL ? cfg->c2_channel_mode : c2_str_of(NULL, 0);
-  const char *label = NULL;
   if (mode.ptr == NULL || mode.len == 0 ||
       (mode.len == strlen("http_poll") &&
-       memcmp(mode.ptr, "http_poll", mode.len) == 0))
-    label = "HTTP";
-  else if (mode.len == strlen("h2conn") &&
-           memcmp(mode.ptr, "h2conn", mode.len) == 0)
-    label = "HTTP2";
-  else if (mode.len == strlen("quic") &&
-           memcmp(mode.ptr, "quic", mode.len) == 0)
-    label = "QUIC";
-
-  if (label != NULL) {
-    snprintf(out, cap, "%s", label);
+       memcmp(mode.ptr, "http_poll", mode.len) == 0)) {
+    snprintf(out, cap, "HTTP");
     return;
   }
   size_t n = mode.len < cap - 1 ? mode.len : cap - 1;

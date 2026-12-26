@@ -86,19 +86,16 @@ static c2_status sign_der(const c2_crypto_backend *be,
   return C2_OK;
 }
 /* Target passed to the transport, mirroring the Go agent's framing:
- *   http_poll  -> http://<host>:<CCHTTPPort><C2Path>
- *   h2conn/quic-> https://<host>:<CCH2Port><C2Path>
- *   custom     -> cc_address untouched; the provider owns the address format
- * A cc_address that already carries a scheme (full URL) is used as-is. */
+ *   http_poll -> http://<host>:<CCHTTPPort><C2Path>
+ *   custom    -> cc_address untouched; the provider owns the address format
+ * Unsupported built-in channel modes are rejected during config decode. A
+ * cc_address that already carries a scheme (full URL) is used as-is. */
 static c2_status build_url(const c2_agent_config *cfg, char *out, size_t cap) {
   c2_str base = cfg->cc_address;
   c2_str path = cfg->http.c2_path;
   if (base.len > 0 && base.ptr == NULL)
     return C2_ERR_ARG;
-  int is_http = c2_str_equal(cfg->c2_channel_mode, C2_CHANNEL_DEFAULT);
-  int is_duplex_http = c2_str_equal(cfg->c2_channel_mode, "h2conn") ||
-                       c2_str_equal(cfg->c2_channel_mode, "quic");
-  if (!is_http && !is_duplex_http) {
+  if (!c2_str_equal(cfg->c2_channel_mode, C2_CHANNEL_DEFAULT)) {
     if (base.len + 1 > cap)
       return C2_ERR_NOMEM;
     if (base.len > 0)
@@ -118,7 +115,7 @@ static c2_status build_url(const c2_agent_config *cfg, char *out, size_t cap) {
 
   size_t o = 0;
   if (!has_scheme) {
-    const char *scheme = is_http ? "http://" : "https://";
+    const char *scheme = "http://";
     size_t sl = strlen(scheme);
     if (o + sl + base.len > cap)
       return C2_ERR_NOMEM;
@@ -126,7 +123,7 @@ static c2_status build_url(const c2_agent_config *cfg, char *out, size_t cap) {
     o += sl;
     memcpy(out + o, base.ptr, base.len);
     o += base.len;
-    c2_str port = is_http ? cfg->cc_http_port : cfg->cc_h2_port;
+    c2_str port = cfg->cc_http_port;
     if (port.len) {
       if (o + 1 + port.len > cap)
         return C2_ERR_NOMEM;

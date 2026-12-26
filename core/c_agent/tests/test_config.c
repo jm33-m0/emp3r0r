@@ -92,7 +92,8 @@ static void enc_transport_options(CborEncoder *m) {
   CHECK(cbor_encoder_close_container(m, &opts) == CborNoError);
 }
 
-static size_t build_full_config(uint8_t *buf, size_t cap, int pairs) {
+static size_t build_full_config(uint8_t *buf, size_t cap, int pairs,
+                                const char *channel) {
   CborEncoder e, m;
   cbor_encoder_init(&e, buf, cap, 0);
   CHECK(cbor_encoder_create_map(&e, &m, pairs) == CborNoError);
@@ -111,7 +112,7 @@ static size_t build_full_config(uint8_t *buf, size_t cap, int pairs) {
   enc_int(&m, C2_KEY_CFG_POLL_INTERVAL, 10);
   enc_int(&m, C2_KEY_CFG_KILL_DATE, 1893456000);
   enc_bool(&m, C2_KEY_CFG_IS_RUN_BY_STAGER, 1);
-  enc_text(&m, C2_KEY_CFG_C2_CHANNEL_MODE, "h2conn");
+  enc_text(&m, C2_KEY_CFG_C2_CHANNEL_MODE, channel);
   enc_routes(&m);
   enc_profile(&m, 2);
   enc_transport_options(&m);
@@ -126,7 +127,7 @@ int main(void) {
 
   /* Full config: every communication key is decoded, nested maps included. */
   {
-    size_t n = build_full_config(buf, sizeof(buf), 20);
+    size_t n = build_full_config(buf, sizeof(buf), 20, "http_poll");
     memset(&cfg, 0, sizeof(cfg));
     c2_str hk[4], hv[4];
     cfg.http.header_keys = hk;
@@ -142,7 +143,7 @@ int main(void) {
     CHECK(cfg.agent_uuid_sig.len == 3 &&
           memcmp(cfg.agent_uuid_sig.ptr, "sig", 3) == 0);
     CHECK(c2_str_equal(cfg.agent_tag, "abcd1234"));
-    CHECK(c2_str_equal(cfg.c2_channel_mode, "h2conn"));
+    CHECK(c2_str_equal(cfg.c2_channel_mode, "http_poll"));
     CHECK_EQ_LONG(cfg.padding_min, 16);
     CHECK_EQ_LONG(cfg.padding_max, 64);
     CHECK_EQ_LONG(cfg.jitter, 20);
@@ -163,6 +164,15 @@ int main(void) {
         c2_str_equal(c2_agent_config_option(&cfg, "socks5"), "127.0.0.1:9050"));
     CHECK(c2_str_equal(c2_agent_config_option(&cfg, "zone"), "example.onion"));
     CHECK(c2_agent_config_option(&cfg, "missing").len == 0);
+  }
+
+  /* The C agent implements HTTP polling only; unsupported built-in channel
+   * modes must be rejected instead of being mislabeled as HTTP/2 or QUIC. */
+  for (size_t i = 0; i < 2; i++) {
+    const char *mode = i == 0 ? "h2conn" : "quic";
+    size_t n = build_full_config(buf, sizeof(buf), 20, mode);
+    memset(&cfg, 0, sizeof(cfg));
+    CHECK(decode_cfg(buf, n, &cfg) == C2_ERR_PROTO);
   }
 
   /* Go encodes a nil TransportOptions map as CBOR null. */
@@ -256,7 +266,7 @@ int main(void) {
     c2_crypto_backend *be = c2_crypto_open();
     CHECK(be != NULL);
     if (be != NULL) {
-      size_t n = build_full_config(buf, sizeof(buf), 20);
+      size_t n = build_full_config(buf, sizeof(buf), 20, "http_poll");
       uint8_t enc[4096];
       size_t enc_len = 0;
       c2_str magic = c2_str_lit("test-magic");

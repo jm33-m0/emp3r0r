@@ -219,6 +219,9 @@ c2_status c2_agent_config_decode(CborValue *r, c2_agent_config *cfg) {
     return C2_ERR_PROTO;
   if (!cfg->c2_channel_mode.ptr)
     cfg->c2_channel_mode = c2_str_lit(C2_CHANNEL_DEFAULT);
+  if (c2_str_equal(cfg->c2_channel_mode, "h2conn") ||
+      c2_str_equal(cfg->c2_channel_mode, "quic"))
+    return C2_ERR_PROTO;
   return C2_OK;
 }
 
