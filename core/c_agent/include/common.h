@@ -286,16 +286,18 @@ static inline long c2_hex_decode(const char *in, size_t n, uint8_t *out,
   return (long)(n / 2);
 }
 
-static inline size_t c2_base64url_encoded_len(size_t n) {
+static inline size_t c2_base64_encoded_len(size_t n) {
   return ((n + 2u) / 3u) * 4u;
 }
 
-/* Encode n bytes as URL-safe base64. Returns chars written or 0 on overflow. */
-static inline size_t c2_base64url_encode(const uint8_t *in, size_t n, char *out,
-                                         size_t cap) {
-  static const char tbl[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  size_t need = c2_base64url_encoded_len(n);
+static inline size_t c2_base64url_encoded_len(size_t n) {
+  return c2_base64_encoded_len(n);
+}
+
+static inline size_t c2_base64_encode_tbl(const uint8_t *in, size_t n,
+                                          char *out, size_t cap,
+                                          const char *tbl) {
+  size_t need = c2_base64_encoded_len(n);
   if (need > cap)
     return 0;
   size_t o = 0;
@@ -311,6 +313,22 @@ static inline size_t c2_base64url_encode(const uint8_t *in, size_t n, char *out,
     out[o++] = (i + 2 < n) ? tbl[v & 0x3f] : '=';
   }
   return o;
+}
+
+/* Encode n bytes as URL-safe base64. Returns chars written or 0 on overflow. */
+static inline size_t c2_base64url_encode(const uint8_t *in, size_t n, char *out,
+                                         size_t cap) {
+  static const char tbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  return c2_base64_encode_tbl(in, n, out, cap, tbl);
+}
+
+/* Encode n bytes as standard padded base64. Returns chars or 0 on overflow. */
+static inline size_t c2_base64_encode(const uint8_t *in, size_t n, char *out,
+                                      size_t cap) {
+  static const char tbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  return c2_base64_encode_tbl(in, n, out, cap, tbl);
 }
 
 static inline int c2_base64url_value(char c) {
