@@ -13,6 +13,7 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
+	"github.com/jm33-m0/emp3r0r/core/internal/transport"
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
@@ -802,16 +803,20 @@ func TestGenerateCAgentRejectsUnsupportedChannel(t *testing.T) {
 	}
 
 	// An omitted opts.C2ChannelMode must still reject an unsupported mode
-	// loaded from emp3r0r.json by MakeConfig.
+	// loaded from emp3r0r.json before MakeConfig touches certs or runtime state.
 	work := t.TempDir()
 	origWorkspace := live.EmpWorkSpace
 	origCfgFile := live.EmpConfigFile
+	origServerCrt := transport.ServerCrtFile
 	origCfg := live.GetRuntimeConfig()
 	live.EmpWorkSpace = work
 	live.EmpConfigFile = filepath.Join(work, "emp3r0r.json")
+	transport.ServerCrtFile = filepath.Join(work, "missing-server-cert.pem")
+	live.SetRuntimeConfig(&def.Config{C2ChannelMode: def.C2ChannelModeDefault})
 	t.Cleanup(func() {
 		live.EmpWorkSpace = origWorkspace
 		live.EmpConfigFile = origCfgFile
+		transport.ServerCrtFile = origServerCrt
 		live.SetRuntimeConfig(origCfg)
 	})
 	if err := os.WriteFile(live.EmpConfigFile, []byte(`{"cc_address":"c2.example.com","c2_channel_mode":"quic"}`), 0o600); err != nil {
@@ -820,6 +825,9 @@ func TestGenerateCAgentRejectsUnsupportedChannel(t *testing.T) {
 	_, err := GenerateCAgentWorkflowAt(t.TempDir(), AgentConfig{}, CAgentProviders{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "does not support C2 channel mode") {
 		t.Fatalf("inherited quic channel mode: err = %v, want unsupported channel error", err)
+	}
+	if got := live.GetRuntimeConfig().C2ChannelMode; got != def.C2ChannelModeDefault {
+		t.Fatalf("rejected channel mutated RuntimeConfig.C2ChannelMode to %q, want %q", got, def.C2ChannelModeDefault)
 	}
 }
 

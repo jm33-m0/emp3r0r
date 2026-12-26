@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/config"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 	"github.com/jm33-m0/emp3r0r/core/lib/cagent"
@@ -523,6 +524,33 @@ func GenerateCAgentWorkflow(opts AgentConfig, providers CAgentProviders, signAge
 	return GenerateCAgentWorkflowAt(cAgentSourceDir(), opts, providers, signAgentFn)
 }
 
+// validateCAgentChannelMode rejects C2 channel modes the C agent cannot speak
+// before MakeConfig mutates runtime state, updates C2 certificates, or rewrites
+// emp3r0r.json.
+func validateCAgentChannelMode(opts AgentConfig) error {
+	var mode string
+	if opts.C2ChannelMode != nil {
+		mode = *opts.C2ChannelMode
+	} else {
+		var cfg def.Config
+		if cur := live.GetRuntimeConfig(); cur != nil {
+			cfg = *cur
+		}
+		if util.IsExist(live.EmpConfigFile) {
+			if data, err := os.ReadFile(live.EmpConfigFile); err == nil {
+				_ = config.ReadJSONConfig(data, &cfg)
+			}
+		}
+		mode = cfg.C2ChannelMode
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "h2conn", "quic":
+		return fmt.Errorf("C agent does not support C2 channel mode %q", mode)
+	default:
+		return nil
+	}
+}
+
 // GenerateCAgentWorkflowAt builds the C agent from an explicit source tree.
 // The detection loop passes the repository or installed core/c_agent directory
 // it exposes to the model, so an agent source edit is built and detonated
@@ -539,11 +567,8 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 			return nil, err
 		}
 	}
-	if opts.C2ChannelMode != nil {
-		mode := strings.ToLower(strings.TrimSpace(*opts.C2ChannelMode))
-		if mode == "h2conn" || mode == "quic" {
-			return nil, fmt.Errorf("C agent does not support C2 channel mode %q", *opts.C2ChannelMode)
-		}
+	if err := validateCAgentChannelMode(opts); err != nil {
+		return nil, err
 	}
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)

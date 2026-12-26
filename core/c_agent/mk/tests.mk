@@ -260,7 +260,6 @@ $(BUILD)/test_resolver_cache: tests/test_resolver_cache.c tests/test.h \
 		vendor/spcdns/codec.c -o $@
 
 $(BUILD)/test_doh_live: tests/test_doh_live.c tests/test.h \
-                         tests/doh_live_cert.txt tests/doh_live_key.txt \
                          src/resolver/resolver.c src/resolver/resolver_doh.c \
                          vendor/spcdns/codec.c \
                          src/transport/transport_mbedtls.c \

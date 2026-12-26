@@ -348,10 +348,8 @@ func TestGenerateCAgentRejectsInvalidShellcodeTargetsSynchronously(t *testing.T)
 			if err := root.Execute(); err != nil {
 				t.Fatalf("execute %v: %v", tc.args, err)
 			}
+			waitForSubstring(t, &logBuf, tc.want)
 			out := logBuf.String()
-			if !strings.Contains(out, tc.want) {
-				t.Fatalf("output = %q, want %q", out, tc.want)
-			}
 			if strings.Contains(out, "Generating C agent in the background") {
 				t.Fatalf("invalid shellcode target started background build: %q", out)
 			}
