@@ -13,6 +13,26 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.18.0](https://github.com/jm33-m0/emp3r0r/compare/v5.17.0...v5.18.0) (2026-12-26)
+
+
+### Features
+
+* **c_agent:** add pluggable DoH resolver ([41dc806](https://github.com/jm33-m0/emp3r0r/commit/41dc806f07a9e9603e9dd556052e56b782e762cc))
+* **c_agent:** add self-contained mbedTLS transport over AFD ([1b09368](https://github.com/jm33-m0/emp3r0r/commit/1b0936847f66ce29d8d366b407e77146fbf96596))
+
+
+### Bug Fixes
+
+* **c_agent:** default generators to mbedTLS and expose resolver ([c9d29c1](https://github.com/jm33-m0/emp3r0r/commit/c9d29c1d07869c2245b29dad92b53833da5886dc))
+* **c_agent:** guard unused syscall helpers and stop AFD hold thread cleanly ([d2b6f66](https://github.com/jm33-m0/emp3r0r/commit/d2b6f66d902c650ca75f41a119b686b737fe6d5a))
+* **c_agent:** harden resolver ([e3f1595](https://github.com/jm33-m0/emp3r0r/commit/e3f15953b441c34de67ed97930110b73be2dbd52))
+* **c_agent:** honor AFD receive timeout by opening sockets asynchronously ([c88ecb2](https://github.com/jm33-m0/emp3r0r/commit/c88ecb2669ed3374a9451be95b6c860b3ed6a7d0))
+* **c_agent:** implement missing dns_query and proxy_tune commands ([07533ba](https://github.com/jm33-m0/emp3r0r/commit/07533badb587b0e1643f3031f88463a568f6ed3e))
+* **c_agent:** indirect timer-chain sleep mask and spoofed Windows thread starts ([d677ef2](https://github.com/jm33-m0/emp3r0r/commit/d677ef269ba765623db0f801d432079f73902a19))
+* **c_agent:** reject unsupported h2conn and quic channel modes ([4867543](https://github.com/jm33-m0/emp3r0r/commit/4867543f5feabfe26bb766146d63ecf5704cfb99))
+* **operator:** align console generate_c with MCP build plan ([8dd63c0](https://github.com/jm33-m0/emp3r0r/commit/8dd63c0dc13f38481cb29d66e0d8eaf3dfd04e35))
+
 ## [5.17.0](https://github.com/jm33-m0/emp3r0r/compare/v5.16.3...v5.17.0) (2026-12-25)
 
 
