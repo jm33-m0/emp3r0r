@@ -11,13 +11,18 @@
 #include "platform.h"
 #include "test.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -264,6 +269,110 @@ static void test_lib_and_module(void) {
   free(image);
 }
 
+static int udp_responder_start(uint16_t *port) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return -1;
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return -1;
+  }
+  socklen_t len = sizeof(addr);
+  if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
+    close(fd);
+    return -1;
+  }
+  *port = ntohs(addr.sin_port);
+  pid_t pid = fork();
+  if (pid == 0) {
+    alarm(5);
+    uint8_t query[128];
+    struct sockaddr_in peer;
+    socklen_t peer_len = sizeof(peer);
+    ssize_t n = recvfrom(fd, query, sizeof(query), 0, (struct sockaddr *)&peer,
+                         &peer_len);
+    if (n < 12)
+      _exit(2);
+    uint8_t reply[128];
+    memcpy(reply, query, (size_t)n);
+    reply[2] = 0x81;
+    reply[3] = 0x80;
+    ssize_t sent =
+        sendto(fd, reply, (size_t)n, 0, (struct sockaddr *)&peer, peer_len);
+    close(fd);
+    _exit(sent == n ? 0 : 3);
+  }
+  close(fd);
+  return (int)pid;
+}
+
+static void test_resolution_roots_and_udp(void) {
+  c2_host_addr addr;
+  memset(&addr, 0, sizeof(addr));
+  CHECK(c2_platform_parse_ip("192.0.2.7", &addr) == 0);
+  CHECK(addr.family == C2_HOST_FAMILY_V4 && addr.addr[3] == 7);
+  memset(&addr, 0, sizeof(addr));
+  CHECK(c2_platform_parse_ip("2001:db8::1", &addr) == 0);
+  CHECK(addr.family == C2_HOST_FAMILY_V6 && addr.addr[15] == 1);
+  CHECK(c2_platform_parse_ip("not-an-ip", &addr) != 0);
+
+  c2_host_addr addrs[C2_HOST_ADDR_MAX];
+  size_t count = 0;
+  CHECK(c2_platform_resolve_host("localhost", addrs, C2_HOST_ADDR_MAX,
+                                 &count) == 0);
+  CHECK(count > 0);
+  CHECK(c2_platform_resolve_host("", addrs, C2_HOST_ADDR_MAX, &count) != 0);
+
+  int have_system_roots =
+      access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0 ||
+      access("/etc/pki/tls/certs/ca-bundle.crt", R_OK) == 0 ||
+      access("/etc/ssl/cert.pem", R_OK) == 0;
+  if (have_system_roots) {
+    uint8_t *roots = NULL, *copy = NULL;
+    size_t roots_len = 0, copy_len = 0;
+    CHECK(c2_platform_system_roots_pem(&roots, &roots_len) == 0);
+    CHECK(roots != NULL && roots_len > 0);
+    CHECK(roots != NULL &&
+          memmem(roots, roots_len, "BEGIN CERTIFICATE", 17) != NULL);
+    CHECK(c2_platform_system_roots_pem(&copy, &copy_len) == 0);
+    CHECK(copy != NULL && copy_len == roots_len);
+    if (copy != NULL && roots != NULL && copy_len == roots_len)
+      CHECK(memcmp(copy, roots, roots_len) == 0);
+    free(copy);
+    free(roots);
+  }
+
+  uint8_t query[12] = {0x12, 0x34, 0x01, 0x00, 0x00, 0x01,
+                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  uint8_t reply[32];
+  size_t reply_len = 0;
+  uint16_t port = 0;
+  pid_t child = (pid_t)udp_responder_start(&port);
+  CHECK(child > 0);
+  if (child > 0) {
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%u", (unsigned)port);
+    CHECK(c2_platform_udp_exchange("127.0.0.1", port_text, query, sizeof(query),
+                                   reply, sizeof(reply), &reply_len,
+                                   2000) == 0);
+    CHECK_EQ_LONG(reply_len, sizeof(query));
+    CHECK(reply[0] == 0x12 && reply[1] == 0x34 && reply[2] == 0x81 &&
+          reply[3] == 0x80);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  size_t bad_len = 1;
+  CHECK(c2_platform_udp_exchange("127.0.0.1", "0", query, sizeof(query), reply,
+                                 sizeof(reply), &bad_len, 100) == -1);
+  CHECK_EQ_LONG(bad_len, 0);
+}
+
 static void *thread_flag(void *arg) {
   atomic_store_explicit((atomic_int *)arg, 1, memory_order_release);
   return NULL;
@@ -286,6 +395,7 @@ int main(void) {
   test_filesystem();
   test_clock_random_and_wipe();
   test_lib_and_module();
+  test_resolution_roots_and_udp();
   test_thread_start();
   TEST_DONE();
 }

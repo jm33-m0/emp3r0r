@@ -792,6 +792,16 @@ func peExportNames(path string, f *pe.File) ([]string, error) {
 	return names, nil
 }
 
+func TestGenerateCAgentRejectsUnsupportedChannel(t *testing.T) {
+	for _, mode := range []string{"h2conn", "quic"} {
+		m := mode
+		_, err := GenerateCAgentWorkflowAt(t.TempDir(), AgentConfig{C2ChannelMode: &m}, CAgentProviders{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "does not support C2 channel mode") {
+			t.Fatalf("channel mode %s: err = %v, want unsupported channel error", mode, err)
+		}
+	}
+}
+
 func TestCAgentOptionWarnings(t *testing.T) {
 	doh := "https://1.1.1.1/dns-query"
 	warnings := CAgentOptionWarnings(

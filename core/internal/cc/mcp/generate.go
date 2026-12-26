@@ -594,6 +594,7 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 		"format":       spec.Providers.Format,
 		"cc":           spec.CC,
 		"transport":    spec.Providers.Transport,
+		"resolver":     spec.Providers.Resolver,
 		"channel_mode": spec.ChannelMode,
 		"spec":         spec.Providers.Spec,
 		"endpoint":     endpoint,

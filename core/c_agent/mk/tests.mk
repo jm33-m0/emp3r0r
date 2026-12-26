@@ -73,7 +73,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_net_parse $(BUILD)/test_dynload $(BUILD)/test_maps \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
-      $(BUILD)/test_resolver_cache \
+      $(BUILD)/test_resolver_cache $(BUILD)/test_doh_live \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
       $(BUILD)/test_fs_cmds $(BUILD)/test_fs_bof $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
@@ -231,6 +231,28 @@ $(BUILD)/test_resolver_cache: tests/test_resolver_cache.c tests/test.h \
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_resolver_cache.c \
 		src/resolver/resolver.c src/resolver/resolver_doh.c \
 		vendor/spcdns/codec.c -o $@
+
+$(BUILD)/test_doh_live: tests/test_doh_live.c tests/test.h \
+                         tests/doh_live_cert.txt tests/doh_live_key.txt \
+                         src/resolver/resolver.c src/resolver/resolver_doh.c \
+                         vendor/spcdns/codec.c \
+                         src/transport/transport_mbedtls.c \
+                         src/transport/transport_http_raw.c \
+                         src/platform/linux/os.c src/platform/linux/parsers.c \
+                         src/platform/linux/libload.c src/platform/linux/elfload.c \
+                         src/platform/linux/dynload.c \
+                         src/platform/linux/dynload_hosted.c src/core/common.c \
+                         $(MBEDTLS_SSL_LIB) $(MBEDTLS_X509_LIB) \
+                         $(MBEDTLS_CRYPTO_LIB) | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $(MBEDTLS_INC) -DC2_TLS_HTTP_HELPER \
+		-DHP_HTTP_RAW_AS_HELPER=1 tests/test_doh_live.c \
+		src/resolver/resolver.c src/resolver/resolver_doh.c \
+		vendor/spcdns/codec.c src/transport/transport_mbedtls.c \
+		src/transport/transport_http_raw.c src/platform/linux/os.c \
+		src/platform/linux/parsers.c src/platform/linux/libload.c \
+		src/platform/linux/elfload.c src/platform/linux/dynload.c \
+		src/platform/linux/dynload_hosted.c src/core/common.c \
+		$(MBEDTLS_SSL_LIB) $(MBEDTLS_X509_LIB) $(MBEDTLS_CRYPTO_LIB) -o $@
 
 $(BUILD)/test_agent_info: tests/test_agent_info.c tests/test.h \
                              src/core/agent_info.c src/core/common.c \

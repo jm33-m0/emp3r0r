@@ -157,6 +157,19 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 	}
 }
 
+func TestNewCBuildSpecResolver(t *testing.T) {
+	spec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Resolver: new("system")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Providers.Resolver != "system" || spec.Flags["resolver"] != "system" {
+		t.Fatalf("resolver = %q flags=%q, want system", spec.Providers.Resolver, spec.Flags["resolver"])
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Resolver: new("../bad")}); err == nil {
+		t.Fatal("invalid resolver accepted")
+	}
+}
+
 func TestNewCBuildSpecWindows(t *testing.T) {
 	spec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "windows_gnu"})
 	if err != nil {
