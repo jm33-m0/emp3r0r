@@ -318,7 +318,7 @@ static c2_status hp_http_ssl_perform(const hp_http_request *req,
     return C2_ERR_UNSUPPORTED;
 
   int fd = hp_http_tcp_connect(host, port, (int)req->timeout_s, req->doh_server,
-                               req->ca_pem);
+                               req->ca_pem, req->resolve_system);
   if (fd < 0)
     return C2_ERR_IO;
 

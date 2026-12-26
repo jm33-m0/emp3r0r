@@ -3,22 +3,16 @@
  *
  * Plain HTTP URLs use the shared raw exchange; https:// URLs wrap the same
  * hp_http_io contract in an mbedTLS client connection verified against the CA
- * embedded in the agent config. Select with TRANSPORT=mbedtls. The same entry
- * point is compiled as a helper for DoH when another transport is selected,
- * so there is one TLS implementation and no host library dependency.
+ * embedded in the agent config (and, for DoH, optionally the platform trust
+ * store). Select with TRANSPORT=mbedtls or link it as the DoH TLS helper.
  */
 
 #include "http_poll.h"
 #include "http_wire.h"
 
 #include "platform.h"
-#include "platform/linux/tls_http.h"
+#include "tls_http.h"
 
-#if defined(C2_PLATFORM_LINUX)
-
-#include "platform/linux/syscall.h"
-
-#include <errno.h>
 #include <limits.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/net_sockets.h>
@@ -27,7 +21,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(C2_PLATFORM_LINUX)
+#include "platform/linux/syscall.h"
+
+#include <errno.h>
 #include <sys/socket.h>
+#elif defined(C2_PLATFORM_WINDOWS)
+#include "../platform/windows/afd.h"
+#endif
 
 static int tls_entropy(void *ctx, unsigned char *out, size_t len) {
   (void)ctx;
@@ -43,14 +45,19 @@ static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
     size_t chunk = len - off;
     if (chunk > (size_t)INT_MAX)
       chunk = (size_t)INT_MAX;
+#if defined(C2_PLATFORM_LINUX)
     long n = c2_linux_sendto(fd, buf + off, chunk, MSG_NOSIGNAL, NULL, 0);
     if (n == -EINTR)
       continue;
-    if (n < 0)
-      return MBEDTLS_ERR_NET_SEND_FAILED;
-    if (n == 0)
+    if (n <= 0)
       return MBEDTLS_ERR_NET_SEND_FAILED;
     off += (size_t)n;
+#else
+    int n = c2_win_afd_send(fd, buf + off, chunk);
+    if (n <= 0)
+      return MBEDTLS_ERR_NET_SEND_FAILED;
+    off += (size_t)n;
+#endif
   }
   return (int)len;
 }
@@ -59,12 +66,19 @@ static int tls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
   int fd = *(int *)ctx;
   size_t chunk = len > (size_t)INT_MAX ? (size_t)INT_MAX : len;
   for (;;) {
+#if defined(C2_PLATFORM_LINUX)
     long n = c2_linux_recvfrom(fd, buf, chunk, 0, NULL, NULL);
     if (n == -EINTR)
       continue;
     if (n < 0)
       return MBEDTLS_ERR_NET_RECV_FAILED;
     return (int)n;
+#else
+    int n = c2_win_afd_recv(fd, buf, chunk);
+    if (n < 0)
+      return MBEDTLS_ERR_NET_RECV_FAILED;
+    return n;
+#endif
   }
 }
 
@@ -95,23 +109,51 @@ static int tls_io_recv(void *ctx, uint8_t *buf, size_t cap) {
       return n;
     if (n == 0 || n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
       return 0;
-    if (n == MBEDTLS_ERR_SSL_WANT_READ)
+    if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE)
       continue;
     return -1;
   }
 }
 
-static int tls_load_ca(mbedtls_x509_crt *ca, const c2_str *pem) {
-  if (pem == NULL || pem->ptr == NULL || pem->len == 0)
+static int tls_parse_pem(mbedtls_x509_crt *ca, const uint8_t *data, size_t len,
+                         int allow_partial) {
+  if (data == NULL || len == 0)
     return -1;
-  unsigned char *buf = (unsigned char *)malloc(pem->len + 1);
+  unsigned char *buf = (unsigned char *)malloc(len + 1);
   if (buf == NULL)
     return -1;
-  memcpy(buf, pem->ptr, pem->len);
-  buf[pem->len] = '\0';
-  int rc = mbedtls_x509_crt_parse(ca, buf, pem->len + 1);
+  memcpy(buf, data, len);
+  buf[len] = '\0';
+  int rc = mbedtls_x509_crt_parse(ca, buf, len + 1);
   free(buf);
-  return rc == 0 ? 0 : -1;
+  if (rc == 0)
+    return 0;
+  return allow_partial && rc > 0 ? 0 : -1;
+}
+
+static int tls_load_ca(mbedtls_x509_crt *ca, const c2_str *pem,
+                       int system_roots) {
+  int loaded = 0;
+  if (pem != NULL && pem->ptr != NULL && pem->len > 0) {
+    if (tls_parse_pem(ca, (const uint8_t *)pem->ptr, pem->len, 0) != 0)
+      return -1;
+    loaded = 1;
+  }
+  if (system_roots) {
+    uint8_t *roots = NULL;
+    size_t roots_len = 0;
+    if (c2_platform_system_roots_pem(&roots, &roots_len) == 0 &&
+        roots != NULL && roots_len > 0) {
+      int rc = tls_parse_pem(ca, roots, roots_len, 1);
+      free(roots);
+      if (rc != 0)
+        return -1;
+      loaded = 1;
+    } else if (!loaded) {
+      return -1;
+    }
+  }
+  return loaded ? 0 : -1;
 }
 
 c2_status c2_tls_http_perform(const struct hp_http_request *req) {
@@ -130,7 +172,7 @@ c2_status c2_tls_http_perform(const struct hp_http_request *req) {
     return hp_http_raw_perform(req);
 
   int fd = hp_http_tcp_connect(host, port, (int)req->timeout_s, req->doh_server,
-                               req->ca_pem);
+                               req->ca_pem, req->resolve_system);
   if (fd < 0)
     return C2_ERR_IO;
 
@@ -144,7 +186,7 @@ c2_status c2_tls_http_perform(const struct hp_http_request *req) {
   mbedtls_x509_crt_init(&ca);
 
   c2_status st = C2_ERR_IO;
-  if (tls_load_ca(&ca, req->ca_pem) != 0) {
+  if (tls_load_ca(&ca, req->ca_pem, req->trust_system_roots) != 0) {
     st = C2_ERR_AUTH;
     goto out;
   }
@@ -182,7 +224,11 @@ out:
   mbedtls_ssl_config_free(&conf);
   mbedtls_ctr_drbg_free(&drbg);
   mbedtls_x509_crt_free(&ca);
+#if defined(C2_PLATFORM_LINUX)
   (void)c2_linux_close(fd);
+#else
+  c2_win_afd_close(fd);
+#endif
   return st;
 }
 
@@ -194,24 +240,4 @@ c2_status hp_http_perform(const hp_http_request *req) {
 const char *c2_transport_name(void) {
   return "mbedtls";
 }
-#endif
-
-#else /* !C2_PLATFORM_LINUX */
-
-c2_status c2_tls_http_perform(const struct hp_http_request *req) {
-  (void)req;
-  return C2_ERR_UNSUPPORTED;
-}
-
-#ifndef C2_TLS_HTTP_HELPER
-c2_status hp_http_perform(const hp_http_request *req) {
-  (void)req;
-  return C2_ERR_UNSUPPORTED;
-}
-
-const char *c2_transport_name(void) {
-  return "mbedtls";
-}
-#endif
-
 #endif

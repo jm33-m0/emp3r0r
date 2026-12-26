@@ -26,6 +26,9 @@ void *c2_win_module_load(const char *name);
 void *c2_win_module_load_xor(uint32_t hash, const uint8_t *name, size_t len,
                              uint8_t key);
 
+/* Load crypt32.dll on demand (certificate store trust-root enumeration). */
+void *c2_win_load_crypt32(void);
+
 /* Resolve an export by name, hash or ordinal from a module base. */
 void *c2_win_module_symbol(void *base, const char *name, unsigned ordinal);
 void *c2_win_module_symbol_hash(void *base, uint32_t hash, unsigned ordinal);

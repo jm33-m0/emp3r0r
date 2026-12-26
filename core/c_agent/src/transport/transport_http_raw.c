@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 
 #include "http_wire.h"
+#include "resolver.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -20,12 +21,13 @@
 #ifdef _WIN32
 #include "../platform/windows/afd.h"
 #else
-#include "platform/linux/doh.h"
 #include "platform/linux/syscall.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -162,9 +164,11 @@ int hp_http_parse_url(const char *url, char *host, size_t host_cap, char *port,
     memcpy(port, p, pl);
     port[pl] = '\0';
   } else {
-    if (port_cap < 3)
+    const char *def = is_tls ? "443" : "80";
+    size_t dl = strlen(def) + 1;
+    if (port_cap < dl)
       return -1;
-    memcpy(port, "80", 3);
+    memcpy(port, def, dl);
   }
   return 0;
 }
@@ -261,19 +265,65 @@ static void raw_close(int fd) {
 #endif
 }
 
-/* Read the complete HTTP response until the peer closes the connection. */
-static int read_all(const hp_http_io *io, bytebuf *out, size_t cap) {
-  uint8_t tmp[8192];
+/* Locate the end of the response headers in a partially received response. */
+static size_t response_header_end(const uint8_t *buf, size_t len) {
+  if (buf == NULL || len < 4)
+    return 0;
+  for (size_t i = 0; i + 3 < len; i++) {
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
+        buf[i + 3] == '\n')
+      return i + 4;
+  }
+  return 0;
+}
+
+/* Return 1 when a chunked body has its terminating zero-length chunk and
+ * trailer terminator, 0 when more bytes are required, and -1 on malformed
+ * framing. */
+static int chunked_complete(const uint8_t *body, size_t len) {
+  size_t pos = 0;
   for (;;) {
-    int n = io->recv_some(io->ctx, tmp, sizeof(tmp));
-    if (n < 0)
-      return -1;
-    if (n == 0)
+    size_t line_end = pos;
+    while (line_end + 1 < len &&
+           !(body[line_end] == '\r' && body[line_end + 1] == '\n'))
+      line_end++;
+    if (line_end + 1 >= len)
       return 0;
-    if (out->len + (size_t)n > cap)
+    char sizebuf[32];
+    size_t n = 0;
+    while (pos < line_end && n + 1 < sizeof(sizebuf)) {
+      char c = (char)body[pos++];
+      if (c == ';')
+        break;
+      sizebuf[n++] = c;
+    }
+    sizebuf[n] = '\0';
+    char *endp = NULL;
+    unsigned long chunk = strtoul(sizebuf, &endp, 16);
+    if (endp == sizebuf)
       return -1;
-    if (bb_put(out, tmp, (size_t)n) != 0)
+    pos = line_end + 2;
+    if (chunk == 0) {
+      for (;;) {
+        if (pos + 1 >= len)
+          return 0;
+        if (body[pos] == '\r' && body[pos + 1] == '\n')
+          return 1;
+        while (pos + 1 < len && !(body[pos] == '\r' && body[pos + 1] == '\n'))
+          pos++;
+        if (pos + 1 >= len)
+          return 0;
+        pos += 2;
+      }
+    }
+    if (chunk > len - pos)
+      return 0;
+    pos += (size_t)chunk;
+    if (pos + 1 >= len)
+      return 0;
+    if (body[pos] != '\r' || body[pos + 1] != '\n')
       return -1;
+    pos += 2;
   }
 }
 
@@ -358,6 +408,42 @@ static int decode_chunked(const uint8_t *body, size_t body_len,
     pos += 2;
   }
   return -1;
+}
+
+/* Return 1 once raw holds a complete HTTP response, 0 when more bytes are
+ * needed, and -1 for invalid framing. A response with Content-Length or
+ * chunked framing is complete before the connection closes; waiting for EOF
+ * would hang against keep-alive servers. */
+static int response_complete(const uint8_t *raw, size_t raw_len,
+                             size_t resp_cap) {
+  size_t header_end = response_header_end(raw, raw_len);
+  if (header_end == 0)
+    return 0;
+  const char *text = (const char *)raw;
+  if (header_end < 12 || strncmp(text, "HTTP/", 5) != 0)
+    return -1;
+  size_t headers_len = header_end - 4;
+  size_t headers_scan = headers_len + 2;
+  size_t body_len = raw_len - header_end;
+  char hval[128];
+  int has_len =
+      header_value(text, headers_scan, "Content-Length", hval, sizeof(hval));
+  if (has_len < 0)
+    return -1;
+  if (has_len > 0) {
+    char *endp = NULL;
+    unsigned long long want = strtoull(hval, &endp, 10);
+    if (endp == hval || want > resp_cap)
+      return -1;
+    return body_len >= want ? 1 : 0;
+  }
+  int chunked =
+      header_value(text, headers_scan, "Transfer-Encoding", hval, sizeof(hval));
+  if (chunked < 0)
+    return -1;
+  if (chunked > 0 && ci_eq_n(hval, strlen(hval), "chunked"))
+    return chunked_complete(raw + header_end, body_len);
+  return 0;
 }
 
 static c2_status parse_response(hp_http_request *req, const uint8_t *raw,
@@ -467,8 +553,33 @@ c2_status hp_http_exchange(const hp_http_request *req, const char *path,
   bytebuf raw = {malloc(raw_cap + 1), 0, raw_cap};
   if (raw.p == NULL)
     return C2_ERR_NOMEM;
-  int read_rc = read_all(io, &raw, raw_cap);
-  if (read_rc != 0) {
+  uint8_t tmp[8192];
+  for (;;) {
+    int complete =
+        raw.len > 0 ? response_complete(raw.p, raw.len, req->resp_cap) : 0;
+    if (complete == 1)
+      break;
+    if (complete < 0) {
+      free(raw.p);
+      return C2_ERR_IO;
+    }
+    int n = io->recv_some(io->ctx, tmp, sizeof(tmp));
+    if (n < 0) {
+      free(raw.p);
+      return C2_ERR_IO;
+    }
+    if (n == 0)
+      break;
+    if (raw.len + (size_t)n > raw_cap) {
+      free(raw.p);
+      return C2_ERR_IO;
+    }
+    if (bb_put(&raw, tmp, (size_t)n) != 0) {
+      free(raw.p);
+      return C2_ERR_IO;
+    }
+  }
+  if (raw.len == 0) {
     free(raw.p);
     return C2_ERR_IO;
   }
@@ -480,64 +591,90 @@ c2_status hp_http_exchange(const hp_http_request *req, const char *path,
   return st;
 }
 
-int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
-                        const c2_str *doh_url, const c2_str *ca_pem) {
-#ifdef _WIN32
-  (void)ca_pem;
-  if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0)
+static int raw_parse_port(const char *port, uint16_t *out) {
+  if (port == NULL || port[0] == '\0' || out == NULL)
     return -1;
+  uint32_t value = 0;
+  for (const char *p = port; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9')
+      return -1;
+    value = value * 10u + (uint32_t)(*p - '0');
+    if (value > 65535u)
+      return -1;
+  }
+  if (value == 0)
+    return -1;
+  *out = (uint16_t)value;
+  return 0;
+}
+
+int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
+                        const c2_str *doh_url, const c2_str *ca_pem,
+                        int resolve_system) {
+  if (host == NULL || port == NULL)
+    return -1;
+  uint16_t port_number = 0;
+  if (raw_parse_port(port, &port_number) != 0)
+    return -1;
+  c2_resolver_config rcfg;
+  memset(&rcfg, 0, sizeof(rcfg));
+  rcfg.doh_server = doh_url;
+  rcfg.ca_pem = ca_pem;
+  c2_resolver_addrs addrs;
+  int rc = resolve_system ? c2_resolver_resolve_system(host, &addrs)
+                          : c2_resolver_resolve(&rcfg, host, &addrs);
+  if (rc != 0 || addrs.count == 0)
+    return -1;
+
+#ifdef _WIN32
   if (timeout_s <= 0)
     timeout_s = 30;
   if (timeout_s > 0x7fffffff / 1000)
     timeout_s = 0x7fffffff / 1000;
-  return c2_win_afd_connect(host, port, (uint32_t)timeout_s * 1000u);
-#else
-  if (doh_url != NULL && doh_url->ptr != NULL && doh_url->len > 0) {
-    c2_doh_addrs resolved;
-    if (c2_doh_resolve(doh_url, ca_pem, host, port, SOCK_STREAM, &resolved) !=
-        0)
-      return -1;
-    int fd = -1;
-    for (size_t i = 0; i < resolved.count; i++) {
-      const c2_doh_addr *a = &resolved.addrs[i];
-      long s = c2_linux_socket(a->family, a->socktype, a->protocol);
-      if (s < 0)
-        continue;
-      fd = (int)s;
-      set_io_timeout(fd, timeout_s);
-      if (connect_with_timeout(fd, (const struct sockaddr *)&a->addr,
-                               a->addr_len, timeout_s) == 0)
-        break;
-      (void)c2_linux_close(fd);
-      fd = -1;
-    }
-    return fd;
+  uint32_t timeout_ms = (uint32_t)timeout_s * 1000u;
+  for (size_t i = 0; i < addrs.count; i++) {
+    int slot = c2_win_afd_connect_addr(
+        addrs.addrs[i].family, addrs.addrs[i].addr, addrs.addrs[i].scope_id,
+        port_number, timeout_ms);
+    if (slot >= 0)
+      return slot;
   }
-#endif
-
-#ifndef _WIN32
-  struct addrinfo hints;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_family = AF_UNSPEC;
-  struct addrinfo *res = NULL;
-  if (getaddrinfo(host, port, &hints, &res) != 0 || res == NULL)
-    return -1;
-
+  return -1;
+#else
   int fd = -1;
-  for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-    long s = c2_linux_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+  for (size_t i = 0; i < addrs.count; i++) {
+    const c2_resolver_addr *a = &addrs.addrs[i];
+    int family = a->family == C2_HOST_FAMILY_V4 ? AF_INET : AF_INET6;
+    long s = c2_linux_socket(family, SOCK_STREAM, 0);
     if (s < 0)
       continue;
     fd = (int)s;
     set_io_timeout(fd, timeout_s);
-    if (connect_with_timeout(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen,
-                             timeout_s) == 0)
-      break;
+    struct sockaddr_in sin;
+    struct sockaddr_in6 sin6;
+    const struct sockaddr *sa = NULL;
+    socklen_t salen = 0;
+    if (family == AF_INET) {
+      memset(&sin, 0, sizeof(sin));
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons(port_number);
+      memcpy(&sin.sin_addr, a->addr, 4);
+      sa = (const struct sockaddr *)&sin;
+      salen = sizeof(sin);
+    } else {
+      memset(&sin6, 0, sizeof(sin6));
+      sin6.sin6_family = AF_INET6;
+      sin6.sin6_port = htons(port_number);
+      memcpy(&sin6.sin6_addr, a->addr, 16);
+      sin6.sin6_scope_id = a->scope_id;
+      sa = (const struct sockaddr *)&sin6;
+      salen = sizeof(sin6);
+    }
+    if (connect_with_timeout(fd, sa, salen, timeout_s) == 0)
+      return fd;
     raw_close(fd);
     fd = -1;
   }
-  freeaddrinfo(res);
   return fd;
 #endif
 }
@@ -559,7 +696,7 @@ c2_status hp_http_raw_perform(const hp_http_request *req) {
 
   RAW_TRACE("[http_raw] %s %s:%s%s\n", req->method, host, port, path);
   int fd = hp_http_tcp_connect(host, port, (int)req->timeout_s, req->doh_server,
-                               req->ca_pem);
+                               req->ca_pem, req->resolve_system);
   if (fd < 0) {
     RAW_TRACE("[http_raw] connect failed: %s:%s\n", host, port);
     return C2_ERR_IO;

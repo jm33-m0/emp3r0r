@@ -26,10 +26,13 @@ int hp_http_parse_url(const char *url, char *host, size_t host_cap, char *port,
                       size_t port_cap, char *path, size_t path_cap,
                       char *authority, size_t auth_cap, int *tls);
 
-/* Connect a TCP socket to host:port, returning the fd or -1. `ca_pem` is the
- * trust anchor for an HTTPS DoH resolver when `doh_url` is set. */
+/* Connect a TCP socket to host:port, returning the fd or -1. `doh_url` and
+ * `ca_pem` configure the resolver provider for the target host; when
+ * `resolve_system` is non-zero the OS resolver is used instead (DoH
+ * bootstrap and proxy endpoints). */
 int hp_http_tcp_connect(const char *host, const char *port, int timeout_s,
-                        const c2_str *doh_url, const c2_str *ca_pem);
+                        const c2_str *doh_url, const c2_str *ca_pem,
+                        int resolve_system);
 
 /* Perform one request/response over an already connected hp_http_io. */
 c2_status hp_http_exchange(const hp_http_request *req, const char *path,
