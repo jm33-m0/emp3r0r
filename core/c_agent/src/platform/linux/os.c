@@ -16,6 +16,7 @@
 #include "platform/linux/parsers.h"
 #include "platform/linux/syscall.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -25,6 +26,10 @@
 #include <linux/rtnetlink.h>
 #include <linux/types.h>
 #include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -390,6 +395,258 @@ int c2_platform_is_elevated(void) {
     return 0;
   uint32_t eff[2] = {data[0].effective, data[1].effective};
   return c2_linux_caps_elevated(eff);
+}
+
+int c2_platform_parse_ip(const char *host, c2_host_addr *out) {
+  if (host == NULL || host[0] == '\0' || out == NULL)
+    return -1;
+  memset(out, 0, sizeof(*out));
+  struct in_addr a4;
+  if (inet_pton(AF_INET, host, &a4) == 1) {
+    out->family = C2_HOST_FAMILY_V4;
+    memcpy(out->addr, &a4, 4);
+    return 0;
+  }
+  struct in6_addr a6;
+  if (inet_pton(AF_INET6, host, &a6) == 1) {
+    out->family = C2_HOST_FAMILY_V6;
+    memcpy(out->addr, &a6, 16);
+    return 0;
+  }
+  return -1;
+}
+
+static int host_addr_seen(const c2_host_addr *addrs, size_t count,
+                          const c2_host_addr *candidate) {
+  for (size_t i = 0; i < count; i++) {
+    if (addrs[i].family == candidate->family &&
+        addrs[i].scope_id == candidate->scope_id &&
+        memcmp(addrs[i].addr, candidate->addr,
+               candidate->family == C2_HOST_FAMILY_V4 ? 4 : 16) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+int c2_platform_resolve_host(const char *host, c2_host_addr *out, size_t max,
+                             size_t *count) {
+  if (count != NULL)
+    *count = 0;
+  if (host == NULL || host[0] == '\0' || out == NULL || max == 0)
+    return -1;
+  c2_host_addr numeric;
+  if (c2_platform_parse_ip(host, &numeric) == 0) {
+    out[0] = numeric;
+    if (count != NULL)
+      *count = 1;
+    return 0;
+  }
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *res = NULL;
+  if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL)
+    return -1;
+  size_t n = 0;
+  for (struct addrinfo *ai = res; ai != NULL && n < max; ai = ai->ai_next) {
+    c2_host_addr a;
+    memset(&a, 0, sizeof(a));
+    if (ai->ai_family == AF_INET &&
+        ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
+      a.family = C2_HOST_FAMILY_V4;
+      memcpy(a.addr, &sin->sin_addr, 4);
+    } else if (ai->ai_family == AF_INET6 &&
+               ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+      const struct sockaddr_in6 *sin6 =
+          (const struct sockaddr_in6 *)ai->ai_addr;
+      a.family = C2_HOST_FAMILY_V6;
+      memcpy(a.addr, &sin6->sin6_addr, 16);
+      a.scope_id = (uint32_t)sin6->sin6_scope_id;
+    } else {
+      continue;
+    }
+    if (!host_addr_seen(out, n, &a))
+      out[n++] = a;
+  }
+  freeaddrinfo(res);
+  if (count != NULL)
+    *count = n;
+  return n > 0 ? 0 : -1;
+}
+
+static int parse_port_number(const char *port, uint16_t *out) {
+  if (port == NULL || port[0] == '\0' || out == NULL)
+    return -1;
+  uint32_t value = 0;
+  for (const char *p = port; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9')
+      return -1;
+    value = value * 10u + (uint32_t)(*p - '0');
+    if (value > 65535u)
+      return -1;
+  }
+  if (value == 0)
+    return -1;
+  *out = (uint16_t)value;
+  return 0;
+}
+
+int c2_platform_udp_exchange(const char *host, const char *port,
+                             const uint8_t *query, size_t query_len,
+                             uint8_t *reply, size_t reply_cap,
+                             size_t *reply_len, uint32_t timeout_ms) {
+  if (reply_len != NULL)
+    *reply_len = 0;
+  if (host == NULL || port == NULL || query == NULL || reply == NULL ||
+      reply_cap == 0 || query_len == 0)
+    return -1;
+  uint16_t port_number = 0;
+  if (parse_port_number(port, &port_number) != 0)
+    return -1;
+  c2_host_addr addrs[C2_HOST_ADDR_MAX];
+  size_t count = 0;
+  if (c2_platform_resolve_host(host, addrs, C2_HOST_ADDR_MAX, &count) != 0 ||
+      count == 0)
+    return -1;
+  if (timeout_ms == 0)
+    timeout_ms = 10000;
+  if (timeout_ms > 60000)
+    timeout_ms = 60000;
+
+  for (size_t i = 0; i < count; i++) {
+    int family = addrs[i].family == C2_HOST_FAMILY_V4 ? AF_INET : AF_INET6;
+    long fd = c2_linux_socket(family, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0)
+      continue;
+    struct sockaddr_in sin;
+    struct sockaddr_in6 sin6;
+    const struct sockaddr *sa = NULL;
+    socklen_t salen = 0;
+    if (family == AF_INET) {
+      memset(&sin, 0, sizeof(sin));
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons(port_number);
+      memcpy(&sin.sin_addr, addrs[i].addr, 4);
+      sa = (const struct sockaddr *)&sin;
+      salen = sizeof(sin);
+    } else {
+      memset(&sin6, 0, sizeof(sin6));
+      sin6.sin6_family = AF_INET6;
+      sin6.sin6_port = htons(port_number);
+      memcpy(&sin6.sin6_addr, addrs[i].addr, 16);
+      sin6.sin6_scope_id = addrs[i].scope_id;
+      sa = (const struct sockaddr *)&sin6;
+      salen = sizeof(sin6);
+    }
+    if (c2_linux_connect((int)fd, sa, (unsigned int)salen) != 0) {
+      (void)c2_linux_close((int)fd);
+      continue;
+    }
+    long sent = c2_linux_sendto((int)fd, query, query_len, 0, NULL, 0);
+    if (sent != (long)query_len) {
+      (void)c2_linux_close((int)fd);
+      continue;
+    }
+    uint64_t deadline = c2_platform_monotonic_ms() + timeout_ms;
+    for (;;) {
+      uint64_t now = c2_platform_monotonic_ms();
+      if (now >= deadline)
+        break;
+      struct pollfd pfd;
+      memset(&pfd, 0, sizeof(pfd));
+      pfd.fd = (int)fd;
+      pfd.events = POLLIN;
+      long wait = (long)(deadline - now);
+      long prc;
+      do {
+        prc = c2_linux_poll(&pfd, 1, wait);
+      } while (prc == -EINTR);
+      if (prc <= 0)
+        break;
+      long n = c2_linux_recvfrom((int)fd, reply, reply_cap, 0, NULL, NULL);
+      if (n == -EINTR)
+        continue;
+      if (n < 12)
+        break;
+      if (reply[0] != query[0] || reply[1] != query[1])
+        continue;
+      if (reply_len != NULL)
+        *reply_len = (size_t)n;
+      (void)c2_linux_close((int)fd);
+      return 0;
+    }
+    (void)c2_linux_close((int)fd);
+  }
+  return -1;
+}
+
+/* Re-reading the CA bundle for every DoH request is needless disk I/O. */
+static uint8_t *g_roots_cache;
+static size_t g_roots_cache_len;
+static atomic_flag g_roots_cache_lock = ATOMIC_FLAG_INIT;
+
+static void roots_lock(void) {
+  while (atomic_flag_test_and_set_explicit(&g_roots_cache_lock,
+                                           memory_order_acquire))
+    ;
+}
+
+static void roots_unlock(void) {
+  atomic_flag_clear_explicit(&g_roots_cache_lock, memory_order_release);
+}
+
+static int roots_return_copy(uint8_t **out, size_t *out_len) {
+  uint8_t *copy = (uint8_t *)malloc(g_roots_cache_len);
+  if (copy == NULL)
+    return -1;
+  memcpy(copy, g_roots_cache, g_roots_cache_len);
+  *out = copy;
+  *out_len = g_roots_cache_len;
+  return 0;
+}
+
+int c2_platform_system_roots_pem(uint8_t **out, size_t *out_len) {
+  if (out == NULL || out_len == NULL)
+    return -1;
+  *out = NULL;
+  *out_len = 0;
+  roots_lock();
+  if (g_roots_cache != NULL) {
+    int rc = roots_return_copy(out, out_len);
+    roots_unlock();
+    return rc;
+  }
+  roots_unlock();
+
+  static const char *const paths[] = {
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/ssl/cert.pem",
+  };
+  const size_t cap = 4u * 1024u * 1024u;
+  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL)
+      return -1;
+    size_t len = 0;
+    if (read_file_bounded(paths[i], buf, cap, &len) != 0 || len == 0) {
+      free(buf);
+      continue;
+    }
+    roots_lock();
+    if (g_roots_cache == NULL) {
+      g_roots_cache = (uint8_t *)buf;
+      g_roots_cache_len = len;
+      buf = NULL;
+    }
+    int rc = roots_return_copy(out, out_len);
+    roots_unlock();
+    free(buf);
+    return rc;
+  }
+  return -1;
 }
 
 void c2_platform_sleep_ms(uint32_t ms) {

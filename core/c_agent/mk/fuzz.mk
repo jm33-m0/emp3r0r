@@ -191,23 +191,21 @@ $(BUILD)/fuzz_module: fuzz/fuzz_module.c $(FUZZ_DRIVER) src/core/module.c \
 $(BUILD)/fuzz_strings: fuzz/fuzz_strings.c $(FUZZ_DRIVER) src/freestanding/strings.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -fno-builtin $< $(FUZZ_DRIVER) src/freestanding/strings.c -o $@
 
-$(BUILD)/fuzz_doh: fuzz/fuzz_doh.c $(FUZZ_DRIVER) src/platform/linux/doh.c \
-                  src/platform/linux/libload.c src/platform/linux/elfload.c \
-                  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
+$(BUILD)/fuzz_doh: fuzz/fuzz_doh.c $(FUZZ_DRIVER) src/resolver/resolver.c \
+                  vendor/spcdns/codec.c fuzz/fuzz_resolver_stubs.c \
                   fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -DDOH_FUZZ $< $(FUZZ_DRIVER) \
-		src/platform/linux/doh.c src/platform/linux/libload.c src/platform/linux/elfload.c \
-		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
+	$(HOSTCC) $(FUZZ_CFLAGS) -DC2_RESOLVER_FUZZ $< $(FUZZ_DRIVER) \
+		src/resolver/resolver.c vendor/spcdns/codec.c \
+		fuzz/fuzz_resolver_stubs.c -o $@
 
 $(BUILD)/fuzz_http_raw: fuzz/fuzz_http_raw.c $(FUZZ_DRIVER) \
-                        src/transport/transport_http_raw.c src/platform/linux/doh.c \
-                        src/platform/linux/libload.c src/platform/linux/elfload.c \
-                        src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
+                        src/transport/transport_http_raw.c \
+                        src/resolver/resolver.c vendor/spcdns/codec.c \
+                        fuzz/fuzz_resolver_stubs.c \
                         fuzz/fuzz_common.h | $(BUILD)
-	$(HOSTCC) $(FUZZ_CFLAGS) -DHTTP_RAW_FUZZ -DDOH_FUZZ -Isrc/transport $< $(FUZZ_DRIVER) \
-		src/transport/transport_http_raw.c src/platform/linux/doh.c \
-		src/platform/linux/libload.c src/platform/linux/elfload.c \
-		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
+	$(HOSTCC) $(FUZZ_CFLAGS) -DHTTP_RAW_FUZZ -Isrc/transport $< $(FUZZ_DRIVER) \
+		src/transport/transport_http_raw.c src/resolver/resolver.c \
+		vendor/spcdns/codec.c fuzz/fuzz_resolver_stubs.c -o $@
 
 $(BUILD)/fuzz_lzss: fuzz/fuzz_lzss.c $(FUZZ_DRIVER) \
                     ../modules/stager_linux/lzss.h fuzz/fuzz_common.h | $(BUILD)

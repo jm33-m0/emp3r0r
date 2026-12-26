@@ -215,8 +215,9 @@ endif
 # ---- provider selection ----------------------------------------------------
 # CRYPTO:    mbedtls (default, vendored) | openssl (Linux, system libcrypto)
 # GZIP:      miniz (default, vendored) | none
-# TRANSPORT: http_raw (default, raw TCP) | mbedtls (self-contained TLS) |
-#            libcurl (HTTP poll via dynload) | libssl (raw TCP + TLS via dynload) |
+# TRANSPORT: mbedtls (default, TLS+HTTP; AFD on Windows) |
+#            http_raw (plain HTTP) | libcurl (HTTP poll via dynload) |
+#            libssl (raw TCP + TLS via dynload) |
 #            tor (SOCKS5 duplex stream) | winhttp (native Windows HTTP/TLS) |
 #            transport_<name>.c
 ifeq ($(PLATFORM),windows)
@@ -231,7 +232,26 @@ else
 CRYPTO ?= mbedtls
 endif
 GZIP ?= miniz
-TRANSPORT ?= http_raw
+# TLS+HTTP by default: the mbedtls provider handles plain HTTP and HTTPS
+# (Windows sockets use AFD), with the shared raw HTTP exchange behind it.
+TRANSPORT ?= mbedtls
+# RESOLVER: doh (default, vendored SPCDNS + mbedTLS HTTPS) | system (OS
+# resolver) | resolver_<name>.c. The selected provider owns name resolution
+# for transports and for `!dns_query`.
+RESOLVER ?= doh
+RESOLVER_SRC =
+RESOLVER_NEEDS_TLS =
+ifeq ($(RESOLVER),doh)
+  RESOLVER_SRC = src/resolver/resolver.c src/resolver/resolver_doh.c
+  RESOLVER_NEEDS_TLS = 1
+else ifeq ($(RESOLVER),system)
+  RESOLVER_SRC = src/resolver/resolver.c src/resolver/resolver_system.c
+else ifneq ($(wildcard src/resolver/resolver_$(RESOLVER).c),)
+  RESOLVER_SRC = src/resolver/resolver.c src/resolver/resolver_$(RESOLVER).c
+else
+  $(error unsupported RESOLVER=$(RESOLVER); use doh, system, or a src/resolver/resolver_$(RESOLVER).c provider)
+endif
+SPCDNS_SRC = vendor/spcdns/codec.c
 
 CRYPTO_SRC = src/crypto/$(CRYPTO).c
 GZIP_SRC = src/gzip/$(GZIP).c
@@ -293,7 +313,6 @@ endif
 PLATFORM_DIR = src/platform/$(PLATFORM)
 BOF_SRC =
 RVVM_SRC =
-DOH_SRC =
 ifeq ($(BOF),1)
   BOF_SRC = $(PLATFORM_DIR)/bof.c
 endif
@@ -301,33 +320,22 @@ ifeq ($(RVVM),1)
   RVVM_SRC = $(PLATFORM_DIR)/rvvm.c
 endif
 
-# DoH is implemented by the raw-socket transports and by libssl (which reuses
-# the raw HTTP helper). libcurl uses its native CURLOPT_DOH_URL support, so the
-# standalone resolver is not linked in that build.
-ifneq ($(TRANSPORT),libcurl)
-  ifeq ($(PLATFORM),linux)
-    DOH_SRC = $(PLATFORM_DIR)/doh.c
-  endif
-endif
-
 # DoH and TRANSPORT=mbedtls share one vendored-mbedTLS HTTPS implementation.
-# When another Linux transport is selected, it is compiled as a helper with the
+# When another transport is selected, it is compiled as a helper with the
 # exported transport entry points suppressed.
 TLS_HTTP_SRC =
 TLS_HTTP_CFLAG =
-ifeq ($(PLATFORM),linux)
+ifeq ($(RESOLVER_NEEDS_TLS),1)
   ifneq ($(TRANSPORT),mbedtls)
-    ifneq ($(DOH_SRC),)
-      TLS_HTTP_SRC = src/transport/transport_mbedtls.c
-      TLS_HTTP_CFLAG = -DC2_TLS_HTTP_HELPER=1
-    endif
+    TLS_HTTP_SRC = src/transport/transport_mbedtls.c
+    TLS_HTTP_CFLAG = -DC2_TLS_HTTP_HELPER=1
   endif
 endif
 ifneq ($(TLS_HTTP_SRC),)
   TRANSPORT_SUPPORT_SRC += $(TLS_HTTP_SRC)
   HOSTED_CFLAGS += $(TLS_HTTP_CFLAG)
   # transport_mbedtls.c calls hp_http_* from transport_http_raw.c; ensure a
-  # custom Linux transport still links it as a helper when DoH is enabled.
+  # custom transport still links it as a helper when DoH is enabled.
   ifeq ($(filter src/transport/transport_http_raw.c,$(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)),)
     TRANSPORT_SUPPORT_SRC += src/transport/transport_http_raw.c
     TRANSPORT_CFLAG = -DHP_HTTP_RAW_AS_HELPER=1
@@ -363,16 +371,11 @@ endif
 # libssl and Tor are POSIX-only.
 ifeq ($(PLATFORM),windows)
   ifneq ($(filter $(TRANSPORT),libcurl libssl tor),)
-    $(error Windows C agent supports only TRANSPORT=http_raw or winhttp)
+    $(error Windows C agent supports only TRANSPORT=http_raw, mbedtls, or winhttp)
   endif
 else
   ifeq ($(TRANSPORT),winhttp)
     $(error TRANSPORT=winhttp is Windows-only)
-  endif
-endif
-ifeq ($(PLATFORM),windows)
-  ifeq ($(TRANSPORT),mbedtls)
-    $(error TRANSPORT=mbedtls is Linux-only; use TRANSPORT=winhttp on Windows)
   endif
 endif
 
@@ -380,7 +383,7 @@ EXTRA_SRC =
 EXTRA_LIBS =
 EXTRA_INCLUDES =
 # Vendored mbedTLS is linked when crypto uses it and when HTTP/TLS needs the
-# X.509 parser (WinHTTP, the mbedTLS transport) or the TLS client (Linux DoH).
+# X.509 parser (WinHTTP, the mbedTLS transport) or the TLS client (DoH/mbedtls).
 # Archives are ordered TLS -> X.509 -> crypto because the linker scans left to
 # right and each layer references the next.
 NEEDS_MBEDTLS_TLS =
@@ -391,10 +394,8 @@ endif
 ifeq ($(TRANSPORT),winhttp)
   NEEDS_MBEDTLS_X509 = 1
 endif
-ifeq ($(PLATFORM),linux)
-  ifneq ($(DOH_SRC),)
-    NEEDS_MBEDTLS_TLS = 1
-  endif
+ifeq ($(RESOLVER_NEEDS_TLS),1)
+  NEEDS_MBEDTLS_TLS = 1
 endif
 ifeq ($(NEEDS_MBEDTLS_TLS),1)
   NEEDS_MBEDTLS_X509 = 1
@@ -426,7 +427,8 @@ endif
 # addressed as "<name>.h" or "util/<name>.h", so a bare <strings.h> from
 # glibc can never be intercepted. Vendor headers keep -I so both "cbor.h" and
 # <cbor.h> work.
-INCLUDES = -iquote include -iquote src/transport -Ivendor/tinycbor -Ivendor/miniz \
+INCLUDES = -iquote include -iquote src/transport -iquote src/resolver \
+           -iquote vendor/spcdns -Ivendor/tinycbor -Ivendor/miniz \
            $(MINIZ_DEFS) $(EXTRA_INCLUDES)
 
 # Vendored tinycbor (MIT). See vendor/tinycbor/README.md.
@@ -450,7 +452,8 @@ CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/module_ca
            src/core/bof_host.c src/core/fetch.c src/core/bof_args.c \
            src/core/module.c src/core/agent_args.c src/core/sysinfo.c
 
-PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
+PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) \
+               $(RESOLVER_SRC) $(SPCDNS_SRC) \
                $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
                $(SLEEPMASK_SRC) $(EXTRA_SRC)
 

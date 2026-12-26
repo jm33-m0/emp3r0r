@@ -93,6 +93,39 @@ int c2_platform_os_version(char *out, size_t cap);
 int c2_platform_is_elevated(void);
 
 /* ------------------------------------------------------------------------- */
+/* Name resolution and trust roots                                            */
+/* ------------------------------------------------------------------------- */
+
+#define C2_HOST_FAMILY_V4 4
+#define C2_HOST_FAMILY_V6 6
+#define C2_HOST_ADDR_MAX 16
+
+typedef struct c2_host_addr {
+  uint8_t family; /* C2_HOST_FAMILY_V4 or C2_HOST_FAMILY_V6 */
+  uint8_t addr[16];
+  uint32_t scope_id; /* IPv6 scope id, usually 0 */
+} c2_host_addr;
+
+/* Parse a numeric IPv4/IPv6 literal. Returns 0 and fills out, else -1. */
+int c2_platform_parse_ip(const char *host, c2_host_addr *out);
+
+/* Resolve host with the OS resolver, including numeric addresses. Returns 0
+ * and sets count when at least one address was found. */
+int c2_platform_resolve_host(const char *host, c2_host_addr *out, size_t max,
+                             size_t *count);
+
+/* Send one UDP datagram to host:port and wait for one reply. Returns 0 and
+ * sets reply_len on success. Used by `!dns_query --server` forwarding. */
+int c2_platform_udp_exchange(const char *host, const char *port,
+                             const uint8_t *query, size_t query_len,
+                             uint8_t *reply, size_t reply_cap,
+                             size_t *reply_len, uint32_t timeout_ms);
+
+/* Load the OS trust store as a NUL-terminated PEM bundle. On success returns
+ * 0 and hands a malloc'd buffer to the caller. */
+int c2_platform_system_roots_pem(uint8_t **out, size_t *out_len);
+
+/* ------------------------------------------------------------------------- */
 /* Time, sleep and randomness                                                 */
 /* ------------------------------------------------------------------------- */
 

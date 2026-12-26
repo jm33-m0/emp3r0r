@@ -15,7 +15,8 @@ PICO_SPEC ?= pico/agent.spec
 # link-time inputs. The selected packages are spec fragments loaded with
 # `run %transport`, `run %spoof`, and `run %sleepmask`; the top-level spec is
 # editable.
-PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC) \
+PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) \
+                 $(RESOLVER_SRC) $(SPCDNS_SRC) \
                  $(GZIP_SRC) $(CRYPTO_SRC) $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) \
                  src/core/agent.c
 PICO_TRANSPORT_SRC = $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)
@@ -97,13 +98,28 @@ pico_list = $(subst $(pico_space),$(pico_comma),$(strip $(1)))
 pico_obj_name = $(patsubst %.c,%.o,$(subst /,_,$(patsubst ../%,modules/%,$(1))))
 PICO_MBEDTLS_CRYPTO_OBJECTS = $(sort $(patsubst $(BUILD)/%,../%,$(wildcard $(PICO_MBEDTLS_DIR)/crypto/*.o)))
 PICO_MBEDTLS_X509_OBJECTS = $(sort $(patsubst $(BUILD)/%,../%,$(wildcard $(PICO_MBEDTLS_DIR)/x509/*.o)))
+# The agent's TLS transport supplies its own AFD BIO; mbedtls_net_poll's
+# ws2_32 dependency is unused and would become an import in the merged PICO.
+PICO_MBEDTLS_TLS_OBJECTS = $(filter-out %/net_sockets.o,$(sort $(patsubst $(BUILD)/%,../%,$(wildcard $(PICO_MBEDTLS_DIR)/tls/*.o))))
 PICO_AGENT_OBJECTS = $(sort $(addprefix $(PICO_AGENT_REL)/,$(call pico_obj_name,$(PICO_AGENT_SRC))) \
                             $(if $(WINDOWS_ASM_SRC),$(PICO_AGENT_REL)/syscall_amd64.o))
 PICO_AGENT_MERGE_OBJECTS = $(filter-out $(PICO_AGENT_REL)/src_core_agent.o,$(PICO_AGENT_OBJECTS))
-PICO_TRANSPORT_OBJECTS = $(sort $(addprefix $(PICO_TRANSPORT_REL)/,$(call pico_obj_name,$(PICO_TRANSPORT_SRC))))
-ifeq ($(TRANSPORT),winhttp)
-PICO_TRANSPORT_OBJECTS += $(PICO_MBEDTLS_X509_OBJECTS)
+PICO_TRANSPORT_NEEDS_TLS =
+ifeq ($(TRANSPORT),mbedtls)
+PICO_TRANSPORT_NEEDS_TLS = 1
 endif
+ifeq ($(RESOLVER_NEEDS_TLS),1)
+PICO_TRANSPORT_NEEDS_TLS = 1
+endif
+PICO_TRANSPORT_OBJECTS = $(sort $(addprefix $(PICO_TRANSPORT_REL)/,$(call pico_obj_name,$(PICO_TRANSPORT_SRC))))
+PICO_TRANSPORT_MBEDTLS_OBJECTS =
+ifeq ($(TRANSPORT),winhttp)
+PICO_TRANSPORT_MBEDTLS_OBJECTS += $(PICO_MBEDTLS_X509_OBJECTS)
+endif
+ifeq ($(PICO_TRANSPORT_NEEDS_TLS),1)
+PICO_TRANSPORT_MBEDTLS_OBJECTS += $(PICO_MBEDTLS_TLS_OBJECTS) $(PICO_MBEDTLS_X509_OBJECTS)
+endif
+PICO_TRANSPORT_OBJECTS += $(sort $(PICO_TRANSPORT_MBEDTLS_OBJECTS))
 PICO_SPOOF_OBJECTS = $(sort $(addprefix $(PICO_SPOOF_REL)/,$(call pico_obj_name,$(PICO_SMW_SRC))))
 PICO_SLEEPMASK_OBJECTS = $(sort $(addprefix $(PICO_SLEEPMASK_REL)/,$(call pico_obj_name,$(PICO_SLEEPMASK_SRC))))
 PICO_TRANSPORT_ARGS = %transport_objects="$(call pico_list,$(PICO_TRANSPORT_OBJECTS))"
@@ -163,18 +179,19 @@ ifeq ($(ARCH),amd64)
 # Build the vendored mbedTLS objects with the PICO flags in a private copy
 # under $(PICO_MBEDTLS_DIR) so parallel builds never race on $(MBEDTLS_DIR).
 $(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) $(PICO_UNIQUE) $(PICO_MAKEFILES) | $(BUILD)
-	@rm -rf "$(PICO_MBEDTLS_DIR)" && mkdir -p "$(PICO_MBEDTLS_DIR)/crypto" "$(PICO_MBEDTLS_DIR)/x509"
+	@rm -rf "$(PICO_MBEDTLS_DIR)" && mkdir -p "$(PICO_MBEDTLS_DIR)/crypto" "$(PICO_MBEDTLS_DIR)/x509" "$(PICO_MBEDTLS_DIR)/tls"
 	@cp -R "$(MBEDTLS_DIR)" "$(PICO_MBEDTLS_DIR)/src"
 	@cp include/mbedtls_agent_config.h "$(PICO_MBEDTLS_DIR)/src/include/mbedtls_agent_config.h"
 	@find "$(PICO_MBEDTLS_DIR)/src" -type f \( -name '*.o' -o -name '*.a' \) -delete
 	$(MAKE) -C "$(PICO_MBEDTLS_DIR)/src/library" CC="$(PICO_MBEDTLS_CC)" CFLAGS="$(PICO_BASE_CFLAGS)" \
-		libmbedcrypto.a libmbedx509.a
+		libmbedcrypto.a libmbedx509.a libmbedtls.a
 	@set -e; \
 	(cd "$(PICO_MBEDTLS_DIR)/crypto" && $(AR) x ../src/library/libmbedcrypto.a); \
 	(cd "$(PICO_MBEDTLS_DIR)/x509" && $(AR) x ../src/library/libmbedx509.a); \
+	(cd "$(PICO_MBEDTLS_DIR)/tls" && $(AR) x ../src/library/libmbedtls.a); \
 	rm -rf "$(PICO_MBEDTLS_DIR)/src"
 	@set -e; \
-	for d in crypto x509; do \
+	for d in crypto x509 tls; do \
 	  for o in "$(PICO_MBEDTLS_DIR)/$$d"/*.o; do \
 	    h=$$(printf '%s' "$$o" | cksum | cut -d' ' -f1); \
 	    "$(PICO_UNIQUE)" "$$o" "$$o.u" "s$$h"; mv "$$o.u" "$$o"; \
@@ -183,7 +200,7 @@ $(PICO_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/
 	@touch "$@"
 
 pico-agent: $(PICO_AGENT_COFF)
-pico-transport: $(PICO_TRANSPORT_SPEC) $(PICO_TRANSPORT_STAMP) $(if $(filter winhttp,$(TRANSPORT)),$(PICO_MBEDTLS_STAMP))
+pico-transport: $(PICO_TRANSPORT_SPEC) $(PICO_TRANSPORT_STAMP) $(PICO_MBEDTLS_STAMP)
 pico-spoof: $(PICO_SPOOF_SPEC) $(PICO_SPOOF_STAMP)
 pico-sleepmask: $(PICO_SLEEPMASK_SPEC) $(PICO_SLEEPMASK_STAMP)
 pico-config: $(PICO_CONFIG_OBJ)
@@ -263,8 +280,11 @@ $(PICO_STAGED_SPEC): $(PICO_SPEC) FORCE | $(PICO_DIR)
 $(BUILD)/agent.pico.bin: $(PICO_STAGED_SPEC) $(PICO_AGENT_COFF) $(PICO_CONFIG_OBJ) $(PICO_TRANSPORT_SPEC) $(PICO_SPOOF_SPEC) $(PICO_SLEEPMASK_SPEC) $(PICO_TRANSPORT_STAMP) $(PICO_SPOOF_STAMP) $(PICO_SLEEPMASK_STAMP) $(PICO_MBEDTLS_STAMP) $(PICO_UNIQUE) | $(BUILD)
 	@test -f "$(CRYSTALPALACE_JAR)" || { echo "Crystal Palace jar not found: $(CRYSTALPALACE_JAR)" >&2; exit 1; }
 	@test -n "$(call pico_list,$(PICO_TRANSPORT_OBJECTS))" || { echo "no PICO transport objects to link" >&2; exit 1; }
-	@if [ "$(TRANSPORT)" = "winhttp" ] && [ -z "$(call pico_list,$(PICO_MBEDTLS_X509_OBJECTS))" ]; then \
-	  echo "no PICO mbedTLS x509 objects found in $(PICO_MBEDTLS_DIR)/x509" >&2; exit 1; \
+	@if [ "$(TRANSPORT)" = "winhttp" ] || [ "$(PICO_TRANSPORT_NEEDS_TLS)" = "1" ]; then \
+	  test -n "$(call pico_list,$(PICO_MBEDTLS_X509_OBJECTS))" || { echo "no PICO mbedTLS x509 objects found in $(PICO_MBEDTLS_DIR)/x509" >&2; exit 1; }; \
+	fi
+	@if [ "$(PICO_TRANSPORT_NEEDS_TLS)" = "1" ]; then \
+	  test -n "$(call pico_list,$(PICO_MBEDTLS_TLS_OBJECTS))" || { echo "no PICO mbedTLS tls objects found in $(PICO_MBEDTLS_DIR)/tls" >&2; exit 1; }; \
 	fi
 	@test -n "$(call pico_list,$(PICO_SPOOF_OBJECTS))" || { echo "no PICO spoof objects to link" >&2; exit 1; }
 	@test -n "$(call pico_list,$(PICO_SLEEPMASK_OBJECTS))" || { echo "no PICO sleep-mask objects to link" >&2; exit 1; }

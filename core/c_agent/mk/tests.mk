@@ -69,9 +69,11 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_linux_parsers $(BUILD)/test_linux_threads \
       $(BUILD)/test_linux_sleepmask \
       $(BUILD)/test_rc4 $(BUILD)/test_packer \
+      $(BUILD)/test_http_wire \
       $(BUILD)/test_net_parse $(BUILD)/test_dynload $(BUILD)/test_maps \
       $(BUILD)/test_auth $(BUILD)/test_messages \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
+      $(BUILD)/test_resolver_cache \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
       $(BUILD)/test_fs_cmds $(BUILD)/test_fs_bof $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
@@ -162,6 +164,12 @@ $(BUILD)/test_linux_sleepmask: tests/test_linux_sleepmask.c tests/test.h \
 $(BUILD)/test_rc4: tests/test_rc4.c src/freestanding/rc4.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< src/freestanding/rc4.c -o $@
 
+$(BUILD)/test_http_wire: tests/test_http_wire.c tests/test.h \
+                         src/transport/http_wire.h src/transport/http_poll.h \
+                         src/transport/transport_http_raw.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $< \
+		src/transport/transport_http_raw.c -Wl,--gc-sections -o $@
+
 $(BUILD)/test_packer: tests/test_packer.c src/freestanding/packer.c src/freestanding/strings.c tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -fno-builtin $< src/freestanding/packer.c src/freestanding/strings.c -o $@
 
@@ -204,13 +212,25 @@ $(BUILD)/test_auth: tests/test_auth.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 $(BUILD)/test_messages: tests/test_messages.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< $(C2_TEST_SRC) -o $@
 
-$(BUILD)/test_doh: tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/platform/linux/parsers.c src/core/common.c \
+$(BUILD)/test_doh: tests/test_doh.c src/resolver/resolver.c \
+                   vendor/spcdns/codec.c src/platform/linux/os.c \
+                   src/platform/linux/parsers.c src/core/common.c \
                    src/platform/linux/libload.c src/platform/linux/elfload.c \
                    src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c \
                    tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) -DDOH_FUZZ tests/test_doh.c src/platform/linux/doh.c src/platform/linux/os.c src/platform/linux/parsers.c src/core/common.c \
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_doh.c src/resolver/resolver.c \
+		vendor/spcdns/codec.c src/platform/linux/os.c \
+		src/platform/linux/parsers.c src/core/common.c \
 		src/platform/linux/libload.c src/platform/linux/elfload.c \
 		src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
+
+$(BUILD)/test_resolver_cache: tests/test_resolver_cache.c tests/test.h \
+                              src/resolver/resolver.c \
+                              src/resolver/resolver_doh.c \
+                              vendor/spcdns/codec.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_resolver_cache.c \
+		src/resolver/resolver.c src/resolver/resolver_doh.c \
+		vendor/spcdns/codec.c -o $@
 
 $(BUILD)/test_agent_info: tests/test_agent_info.c tests/test.h \
                              src/core/agent_info.c src/core/common.c \

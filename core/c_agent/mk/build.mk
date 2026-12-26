@@ -65,7 +65,8 @@ CONFIG_SRC ?=
 # packer and the debug shim are stager/test-only; four of the six vendored
 # tinycbor translation units are never called by the agent. Dropping them by
 # name keeps the binary small even before --gc-sections.
-AGENT_COMMON_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) $(DOH_SRC)
+AGENT_COMMON_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) \
+                   $(RESOLVER_SRC) $(SPCDNS_SRC)
 
 AGENT_CONFIG_SRC =
 ifneq ($(strip $(CONFIG_SRC)),)
