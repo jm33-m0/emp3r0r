@@ -214,9 +214,6 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		Rvvm:      builder.BoolProvider(rvvm),
 		Spec:      flagString(cmd, "spec"),
 	}
-	if providers.Format == "shellcode" {
-		providers.Format = "so"
-	}
 	opts := builder.AgentConfig{
 		CCAddress:            getStringOptPtr(cmd, "cc"),
 		CCHTTPPort:           getStringOptPtr(cmd, "cc-http-port"),
@@ -237,11 +234,8 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		logging.Errorf("Invalid C agent providers: %v", err)
 		return
 	}
-	plan := builder.PlanCAgent(opts, providers, channelMode)
-	providers.Transport = plan.Transport
-	providers.Resolver = plan.Resolver
-	for _, warning := range plan.Warnings {
-		logging.Warningf("%s", warning)
+	if providers.Format == "shellcode" {
+		providers.Format = "so"
 	}
 
 	logging.Infof("Generating C agent in the background; output follows")
@@ -249,11 +243,19 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		generationMu.Lock()
 		defer generationMu.Unlock()
 
+		plan := builder.PlanCAgent(opts, providers, channelMode)
+		providers.Transport = plan.Transport
+		providers.Resolver = plan.Resolver
+		for _, warning := range plan.Warnings {
+			logging.Warningf("%s", warning)
+		}
+
 		res, err := builder.GenerateCAgentWorkflow(opts, providers, client.SignAgent)
 		if err != nil {
 			logging.Errorf("Failed to generate C agent: %v", err)
 			return
 		}
+		plan = builder.PlanCAgent(opts, providers, channelMode)
 
 		if requestedShellcode {
 			logging.Successf("Generated C agent shared object: %s (%d bytes)", res.OutputFile, util.FileSize(res.OutputFile))

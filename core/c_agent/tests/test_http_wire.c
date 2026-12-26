@@ -127,5 +127,36 @@ int main(void) {
                           "zz\r\nhello\r\n0\r\n\r\n";
   CHECK(run_exchange(bad_chunk, 4, body, sizeof(body), &body_len, &status,
                      &extra) != C2_OK);
+
+  const char *trailing_junk_chunk = "HTTP/1.1 200 OK\r\n"
+                                    "Transfer-Encoding: chunked\r\n"
+                                    "\r\n"
+                                    "5xyz\r\nhello\r\n0\r\n\r\n";
+  CHECK(run_exchange(trailing_junk_chunk, 4, body, sizeof(body), &body_len,
+                     &status, &extra) != C2_OK);
+
+  const char *neg_chunk = "HTTP/1.1 200 OK\r\n"
+                          "Transfer-Encoding: chunked\r\n"
+                          "\r\n"
+                          "-1\r\nhello\r\n0\r\n\r\n";
+  CHECK(run_exchange(neg_chunk, 4, body, sizeof(body), &body_len, &status,
+                     &extra) != C2_OK);
+
+  const char *bad_len = "HTTP/1.1 200 OK\r\n"
+                        "Content-Length: 5xyz\r\n"
+                        "\r\n"
+                        "hello";
+  CHECK(run_exchange(bad_len, 8, body, sizeof(body), &body_len, &status,
+                     &extra) != C2_OK);
+
+  const char *no_content = "HTTP/1.1 204 No Content\r\n"
+                           "Connection: keep-alive\r\n"
+                           "\r\n";
+  CHECK(run_exchange(no_content, 6, body, sizeof(body), &body_len, &status,
+                     &extra) == C2_OK);
+  CHECK(status == 204);
+  CHECK(body_len == 0);
+  CHECK(extra == 0);
+
   TEST_DONE();
 }

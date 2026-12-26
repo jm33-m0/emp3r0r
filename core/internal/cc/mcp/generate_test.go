@@ -307,6 +307,19 @@ func TestGenerateSchemasExposeProviderChoices(t *testing.T) {
 	if _, ok := props["platform"]; ok {
 		t.Fatal("generate_c schema still has platform")
 	}
+	resolverProp, ok := props["resolver"].(map[string]any)
+	if !ok {
+		t.Fatal("generate_c schema is missing resolver")
+	}
+	if _, hasEnum := resolverProp["enum"]; hasEnum {
+		t.Fatalf("generate_c resolver schema should allow custom providers without enum: %v", resolverProp)
+	}
+	if _, err := newCBuildSpec(cGenerateArgs{
+		CC:       new("c2.example.com"),
+		Resolver: new("custom_dns"),
+	}); err != nil {
+		t.Fatalf("custom resolver rejected: %v", err)
+	}
 }
 
 func TestGenerationReviewHasNoTargetCapabilities(t *testing.T) {

@@ -92,6 +92,7 @@ static int resolver_lookup_type(const c2_resolver_config *cfg, const char *host,
     return C2_RESOLVER_NOT_FOUND;
 
   if (c2_str_eq_ci(clean, "localhost")) {
+    size_t before = out->count;
     if (want_family == C2_HOST_FAMILY_V4) {
       static const uint8_t v4[4] = {127, 0, 0, 1};
       c2_resolver_add_addr(out, C2_HOST_FAMILY_V4, v4, 0);
@@ -100,20 +101,23 @@ static int resolver_lookup_type(const c2_resolver_config *cfg, const char *host,
                                      0, 0, 0, 0, 0, 0, 0, 1};
       c2_resolver_add_addr(out, C2_HOST_FAMILY_V6, v6, 0);
     }
-    return out->count > 0 ? C2_RESOLVER_FOUND : C2_RESOLVER_NOT_FOUND;
+    return out->count > before ? C2_RESOLVER_FOUND : C2_RESOLVER_NO_DATA;
   }
 
   c2_host_addr numeric;
   if (c2_platform_parse_ip(clean, &numeric) == 0) {
-    if (numeric.family == want_family)
+    if (numeric.family == want_family) {
+      size_t before = out->count;
       c2_resolver_add_addr(out, numeric.family, numeric.addr, numeric.scope_id);
-    return out->count > 0 ? C2_RESOLVER_FOUND : C2_RESOLVER_NOT_FOUND;
+      return out->count > before ? C2_RESOLVER_FOUND : C2_RESOLVER_NO_DATA;
+    }
+    return C2_RESOLVER_NO_DATA;
   }
 
   size_t before = out->count;
   int rc = c2_resolver_provider_lookup(cfg, clean, qtype, out);
   if (rc == C2_RESOLVER_FOUND && out->count == before)
-    return C2_RESOLVER_NOT_FOUND;
+    return C2_RESOLVER_NO_DATA;
   return rc;
 }
 
@@ -134,7 +138,7 @@ int c2_resolver_dns_build_query(const char *host, uint16_t qtype, uint16_t id,
   if (out_len == NULL)
     return -1;
   *out_len = 0;
-  if (host == NULL || out == NULL || cap < 12)
+  if (host == NULL || out == NULL || cap < 12 || qtype == RR_OPT)
     return -1;
   char name[256];
   if (clean_host(host, name, sizeof(name)) != 0)
@@ -211,6 +215,8 @@ int c2_resolver_dns_decode_addrs(const uint8_t *response, size_t len,
     *rcode = (int)resp->rcode;
   for (size_t i = 0; i < resp->ancount; i++) {
     dns_answer_t *ans = &resp->answers[i];
+    if (ans->generic.class != CLASS_IN)
+      continue;
     if (ans->generic.type == RR_A && qtype == RR_A) {
       c2_resolver_add_addr(out, C2_HOST_FAMILY_V4,
                            (const uint8_t *)&ans->a.address, 0);
@@ -362,7 +368,7 @@ int c2_resolver_query(const c2_resolver_config *cfg, const uint8_t *query,
     int rc = resolver_lookup_type(cfg, qname, qtype, &addrs);
     if (rc == C2_RESOLVER_NOT_FOUND)
       rcode = RCODE_NAME_ERROR;
-    else if (rc != C2_RESOLVER_FOUND)
+    else if (rc != C2_RESOLVER_FOUND && rc != C2_RESOLVER_NO_DATA)
       rcode = RCODE_SERVER_FAILURE;
   }
   return build_dns_reply(id, rd, qname, qtype, &addrs, rcode, reply, reply_cap,
@@ -414,13 +420,20 @@ int c2_resolver_forward_udp(const uint8_t *query, size_t query_len,
   if (query == NULL || query_len < 12 || query_len > C2_RESOLVER_QUERY_MAX ||
       reply == NULL || reply_cap == 0)
     return -1;
+  uint16_t id = 0, qtype = 0;
+  int rd = 0;
+  char qname[256];
+  if (parse_query_packet(query, query_len, &id, &qtype, &rd, qname,
+                         sizeof(qname)) != 0)
+    return -1;
   char host[256], port[16];
   if (split_server(server, host, sizeof(host), port, sizeof(port)) != 0)
     return -1;
   size_t rlen = 0;
   if (c2_platform_udp_exchange(host, port, query, query_len, reply, reply_cap,
                                &rlen, timeout_ms) != 0 ||
-      rlen < 12 || reply[0] != query[0] || reply[1] != query[1])
+      rlen < 12 || reply[0] != query[0] || reply[1] != query[1] ||
+      (reply[2] & 0x80u) == 0)
     return -1;
   if (reply_len != NULL)
     *reply_len = rlen;

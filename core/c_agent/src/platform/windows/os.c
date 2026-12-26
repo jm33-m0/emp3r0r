@@ -223,12 +223,13 @@ int c2_platform_parse_ip(const char *host, c2_host_addr *out) {
   }
   c2_rtl_ipv6_parse_fn parse6 = (c2_rtl_ipv6_parse_fn)c2_win_module_symbol_hash(
       ntdll, C2_HASH_RTLIPV6STRINGTOADDRESSEXA, 0);
-  if (parse6 != NULL) {
+  if (parse6 != NULL && strchr(host, '[') == NULL &&
+      strchr(host, ']') == NULL) {
     struct in6_addr a6;
     ULONG scope = 0;
     USHORT port_unused = 0;
     memset(&a6, 0, sizeof(a6));
-    if (parse6(host, &a6, &scope, &port_unused) == 0) {
+    if (parse6(host, &a6, &scope, &port_unused) == 0 && port_unused == 0) {
       out->family = C2_HOST_FAMILY_V6;
       memcpy(out->addr, &a6, 16);
       out->scope_id = (uint32_t)scope;
@@ -278,12 +279,12 @@ int c2_platform_resolve_host(const char *host, c2_host_addr *out, size_t max,
     c2_host_addr a;
     memset(&a, 0, sizeof(a));
     if (ai->ai_family == AF_INET &&
-        ai->ai_addrlen >= (int)sizeof(struct sockaddr_in)) {
+        ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
       const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
       a.family = C2_HOST_FAMILY_V4;
       memcpy(a.addr, &sin->sin_addr, 4);
     } else if (ai->ai_family == AF_INET6 &&
-               ai->ai_addrlen >= (int)sizeof(struct sockaddr_in6)) {
+               ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
       const struct sockaddr_in6 *sin6 =
           (const struct sockaddr_in6 *)ai->ai_addr;
       a.family = C2_HOST_FAMILY_V6;
@@ -325,7 +326,7 @@ int c2_platform_udp_exchange(const char *host, const char *port,
   if (reply_len != NULL)
     *reply_len = 0;
   if (host == NULL || port == NULL || query == NULL || reply == NULL ||
-      reply_cap == 0 || query_len == 0 || query_len > 0x7fffffff)
+      reply_cap == 0 || query_len < 2 || query_len > 0x7fffffff)
     return -1;
   uint16_t port_number = 0;
   if (win_parse_port(port, &port_number) != 0)

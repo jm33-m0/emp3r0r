@@ -1,6 +1,7 @@
 /*
  * Live DoH over TLS test: real resolver_doh + vendored mbedTLS transport/HTTP
- * against a loopback HTTPS DoH server using a real certificate and key.
+ * against a loopback HTTPS DoH server using an ephemeral self-signed P-256
+ * certificate generated at test startup.
  * The TLS server accepts exactly two exchanges (A and AAAA); the third lookup
  * must be a cache hit and therefore make no new connection.
  */
@@ -14,7 +15,10 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <mbedtls/ctr_drbg.h>
+#include <mbedtls/ecp.h>
 #include <mbedtls/entropy.h>
+#include <mbedtls/md.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
@@ -29,42 +33,61 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static char *slurp(const char *path, size_t *len) {
-  FILE *f = fopen(path, "rb");
-  if (f == NULL)
-    return NULL;
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return NULL;
-  }
-  long n = ftell(f);
-  if (n < 0 || fseek(f, 0, SEEK_SET) != 0) {
-    fclose(f);
-    return NULL;
-  }
-  char *buf = (char *)malloc((size_t)n + 1);
-  if (buf == NULL) {
-    fclose(f);
-    return NULL;
-  }
-  size_t got = fread(buf, 1, (size_t)n, f);
-  fclose(f);
-  buf[got] = '\0';
-  *len = got;
-  return buf;
-}
+/* Generate an ephemeral self-signed ECDSA P-256 certificate for 127.0.0.1 so
+ * the test ships no committed private key and works under any system clock. */
+static int generate_loopback_cert(char *cert_pem, size_t cert_cap,
+                                  size_t *cert_len, char *key_pem,
+                                  size_t key_cap, size_t *key_len) {
+  mbedtls_entropy_context entropy;
+  mbedtls_ctr_drbg_context drbg;
+  mbedtls_pk_context key;
+  mbedtls_x509write_cert crt;
+  mbedtls_entropy_init(&entropy);
+  mbedtls_ctr_drbg_init(&drbg);
+  mbedtls_pk_init(&key);
+  mbedtls_x509write_crt_init(&crt);
+  int rc = -1;
+  static const unsigned char serial[] = {0x01};
+  /* DER SubjectAltName: SEQUENCE { [7] IMPLICIT OCTET STRING 127.0.0.1 }. */
+  static const unsigned char san_ip[] = {0x30, 0x06, 0x87, 0x04, 127, 0, 0, 1};
 
-static int find_fixture(const char *name, char *out, size_t cap) {
-  const char *prefixes[] = {"tests/", "../tests/", "core/c_agent/tests/"};
-  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s%s", prefixes[i], name);
-    if (access(path, R_OK) == 0) {
-      snprintf(out, cap, "%s", path);
-      return 0;
-    }
-  }
-  return -1;
+  if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                            (const unsigned char *)"doh-cert", 8) != 0)
+    goto out;
+  if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) !=
+          0 ||
+      mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key),
+                          mbedtls_ctr_drbg_random, &drbg) != 0)
+    goto out;
+  mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+  mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+  mbedtls_x509write_crt_set_subject_key(&crt, &key);
+  mbedtls_x509write_crt_set_issuer_key(&crt, &key);
+  if (mbedtls_x509write_crt_set_subject_name(&crt, "CN=127.0.0.1") != 0 ||
+      mbedtls_x509write_crt_set_issuer_name(&crt, "CN=127.0.0.1") != 0 ||
+      mbedtls_x509write_crt_set_serial_raw(&crt, (unsigned char *)serial,
+                                           sizeof(serial)) != 0 ||
+      mbedtls_x509write_crt_set_validity(&crt, "20000101000000",
+                                         "20991231235959") != 0 ||
+      mbedtls_x509write_crt_set_basic_constraints(&crt, 1, -1) != 0 ||
+      mbedtls_x509write_crt_set_extension(
+          &crt, MBEDTLS_OID_SUBJECT_ALT_NAME,
+          MBEDTLS_OID_SIZE(MBEDTLS_OID_SUBJECT_ALT_NAME), 0, san_ip,
+          sizeof(san_ip)) != 0)
+    goto out;
+  if (mbedtls_x509write_crt_pem(&crt, (unsigned char *)cert_pem, cert_cap,
+                                mbedtls_ctr_drbg_random, &drbg) != 0 ||
+      mbedtls_pk_write_key_pem(&key, (unsigned char *)key_pem, key_cap) != 0)
+    goto out;
+  *cert_len = strlen(cert_pem);
+  *key_len = strlen(key_pem);
+  rc = 0;
+out:
+  mbedtls_x509write_crt_free(&crt);
+  mbedtls_pk_free(&key);
+  mbedtls_ctr_drbg_free(&drbg);
+  mbedtls_entropy_free(&entropy);
+  return rc;
 }
 
 static int ssl_send(void *ctx, const unsigned char *buf, size_t len) {
@@ -92,6 +115,20 @@ static int ssl_recv(void *ctx, unsigned char *buf, size_t len) {
       return n == 0 ? 0 : -1;
     return (int)n;
   }
+}
+
+static int ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *buf,
+                         size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    int n = mbedtls_ssl_write(ssl, buf + off, len - off);
+    if (n == MBEDTLS_ERR_SSL_WANT_WRITE || n == MBEDTLS_ERR_SSL_WANT_READ)
+      continue;
+    if (n <= 0)
+      return -1;
+    off += (size_t)n;
+  }
+  return 0;
 }
 
 static int contains_ci(const char *haystack, size_t hay_len,
@@ -240,16 +277,9 @@ static int handle_client(int fd, mbedtls_ssl_config *conf) {
                           dns_len);
   if (http_len <= 0 || http_len >= (int)sizeof(http))
     goto out;
-  if (mbedtls_ssl_write(&ssl, (const unsigned char *)http, (size_t)http_len) !=
-      http_len)
+  if (ssl_write_all(&ssl, (const unsigned char *)http, (size_t)http_len) != 0 ||
+      ssl_write_all(&ssl, dns, dns_len) != 0)
     goto out;
-  size_t off = 0;
-  while (off < dns_len) {
-    int n = mbedtls_ssl_write(&ssl, dns + off, dns_len - off);
-    if (n <= 0)
-      goto out;
-    off += (size_t)n;
-  }
   (void)mbedtls_ssl_close_notify(&ssl);
   rc = 0;
 out:
@@ -257,13 +287,9 @@ out:
   return rc;
 }
 
-static int doh_server_run(int listen_fd, const char *cert_path,
-                          const char *key_path, int connections) {
-  size_t cert_len = 0, key_len = 0;
-  char *cert_pem = slurp(cert_path, &cert_len);
-  char *key_pem = slurp(key_path, &key_len);
-  if (cert_pem == NULL || key_pem == NULL)
-    return 2;
+static int doh_server_run(int listen_fd, const char *cert_pem, size_t cert_len,
+                          const char *key_pem, size_t key_len,
+                          int connections) {
   mbedtls_entropy_context entropy;
   mbedtls_ctr_drbg_context drbg;
   mbedtls_x509_crt cert;
@@ -312,29 +338,24 @@ out:
   mbedtls_x509_crt_free(&cert);
   mbedtls_ctr_drbg_free(&drbg);
   mbedtls_entropy_free(&entropy);
-  free(cert_pem);
-  free(key_pem);
   return rc;
 }
 
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
-  char cert_path[512] = {0}, key_path[512] = {0};
-  CHECK(find_fixture("doh_live_cert.txt", cert_path, sizeof(cert_path)) == 0);
-  CHECK(find_fixture("doh_live_key.txt", key_path, sizeof(key_path)) == 0);
+  char cert_pem[4096] = {0};
+  char key_pem[4096] = {0};
   size_t cert_len = 0, key_len = 0;
-  char *cert_pem = cert_path[0] ? slurp(cert_path, &cert_len) : NULL;
-  char *key_pem = key_path[0] ? slurp(key_path, &key_len) : NULL;
-  CHECK(cert_pem != NULL && cert_len > 100);
-  CHECK(key_pem != NULL && key_len > 100);
-  if (cert_pem == NULL || key_pem == NULL) {
-    free(cert_pem);
-    free(key_pem);
+  CHECK(generate_loopback_cert(cert_pem, sizeof(cert_pem), &cert_len, key_pem,
+                               sizeof(key_pem), &key_len) == 0);
+  CHECK(cert_len > 100 && key_len > 100);
+  if (cert_len == 0 || key_len == 0)
     TEST_DONE();
-  }
 
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   CHECK(listen_fd >= 0);
+  if (listen_fd < 0)
+    TEST_DONE();
   int one = 1;
   setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   struct sockaddr_in addr;
@@ -342,24 +363,26 @@ int main(void) {
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = 0;
-  CHECK(bind(listen_fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
-  CHECK(listen(listen_fd, 4) == 0);
   socklen_t addr_len = sizeof(addr);
-  CHECK(getsockname(listen_fd, (struct sockaddr *)&addr, &addr_len) == 0);
+  if (bind(listen_fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      listen(listen_fd, 4) != 0 ||
+      getsockname(listen_fd, (struct sockaddr *)&addr, &addr_len) != 0) {
+    CHECK(0);
+    close(listen_fd);
+    TEST_DONE();
+  }
   uint16_t port = ntohs(addr.sin_port);
 
   pid_t child = fork();
   CHECK(child >= 0);
   if (child == 0) {
     alarm(15);
-    int rc = doh_server_run(listen_fd, cert_path, key_path, 2);
+    int rc = doh_server_run(listen_fd, cert_pem, cert_len, key_pem, key_len, 2);
     close(listen_fd);
     _exit(rc);
   }
   if (child < 0) {
     close(listen_fd);
-    free(cert_pem);
-    free(key_pem);
     TEST_DONE();
   }
   close(listen_fd);
@@ -393,7 +416,5 @@ int main(void) {
   int status = 0;
   CHECK(waitpid(child, &status, 0) == child);
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  free(cert_pem);
-  free(key_pem);
   TEST_DONE();
 }

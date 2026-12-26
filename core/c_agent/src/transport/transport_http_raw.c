@@ -13,6 +13,7 @@
 #include "http_wire.h"
 #include "resolver.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -280,6 +281,54 @@ static size_t response_header_end(const uint8_t *buf, size_t len) {
 /* Return 1 when a chunked body has its terminating zero-length chunk and
  * trailer terminator, 0 when more bytes are required, and -1 on malformed
  * framing. */
+/* Parse a strict hexadecimal chunk-size token (optional BWS + `;ext`). */
+static int parse_hex_size(const uint8_t *line, size_t len, unsigned long *out) {
+  if (line == NULL || out == NULL)
+    return -1;
+  size_t end = 0;
+  while (end < len && line[end] != ';')
+    end++;
+  while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t'))
+    end--;
+  if (end == 0)
+    return -1;
+  unsigned long val = 0;
+  for (size_t i = 0; i < end; i++) {
+    unsigned char c = line[i];
+    unsigned digit = 0;
+    if (c >= '0' && c <= '9')
+      digit = (unsigned)(c - '0');
+    else if (c >= 'a' && c <= 'f')
+      digit = (unsigned)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F')
+      digit = (unsigned)(c - 'A' + 10);
+    else
+      return -1;
+    if (val > (ULONG_MAX - digit) / 16ul)
+      return -1;
+    val = val * 16ul + digit;
+  }
+  *out = val;
+  return 0;
+}
+
+/* Parse a strict unsigned decimal integer with no sign or trailing characters. */
+static int parse_dec_u64(const char *s, unsigned long long *out) {
+  if (s == NULL || s[0] == '\0' || out == NULL)
+    return -1;
+  unsigned long long val = 0;
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9')
+      return -1;
+    unsigned digit = (unsigned)(*p - '0');
+    if (val > (ULLONG_MAX - digit) / 10ull)
+      return -1;
+    val = val * 10ull + digit;
+  }
+  *out = val;
+  return 0;
+}
+
 static int chunked_complete(const uint8_t *body, size_t len) {
   size_t pos = 0;
   for (;;) {
@@ -289,18 +338,8 @@ static int chunked_complete(const uint8_t *body, size_t len) {
       line_end++;
     if (line_end + 1 >= len)
       return 0;
-    char sizebuf[32];
-    size_t n = 0;
-    while (pos < line_end && n + 1 < sizeof(sizebuf)) {
-      char c = (char)body[pos++];
-      if (c == ';')
-        break;
-      sizebuf[n++] = c;
-    }
-    sizebuf[n] = '\0';
-    char *endp = NULL;
-    unsigned long chunk = strtoul(sizebuf, &endp, 16);
-    if (endp == sizebuf)
+    unsigned long chunk = 0;
+    if (parse_hex_size(body + pos, line_end - pos, &chunk) != 0)
       return -1;
     pos = line_end + 2;
     if (chunk == 0) {
@@ -377,21 +416,10 @@ static int decode_chunked(const uint8_t *body, size_t body_len,
       line_end++;
     if (line_end + 1 >= body_len)
       return -1;
-    char sizebuf[32];
-    size_t n = 0;
-    while (pos < line_end && n + 1 < sizeof(sizebuf)) {
-      char c = (char)body[pos++];
-      if (c == ';')
-        break;
-      sizebuf[n++] = c;
-    }
-    /* Skip any chunk extension to the end of the line. */
-    pos = line_end + 2;
-    sizebuf[n] = '\0';
-    char *endp = NULL;
-    unsigned long chunk = strtoul(sizebuf, &endp, 16);
-    if (endp == sizebuf)
+    unsigned long chunk = 0;
+    if (parse_hex_size(body + pos, line_end - pos, &chunk) != 0)
       return -1;
+    pos = line_end + 2;
     if (chunk == 0) {
       *out_len = out;
       return 0;
@@ -420,8 +448,14 @@ static int response_complete(const uint8_t *raw, size_t raw_len,
   if (header_end == 0)
     return 0;
   const char *text = (const char *)raw;
-  if (header_end < 12 || strncmp(text, "HTTP/", 5) != 0)
+  if (header_end < 16 || strncmp(text, "HTTP/", 5) != 0)
     return -1;
+  char *st_end = NULL;
+  long status = strtol(text + 8, &st_end, 10);
+  if (st_end == text + 8 || status < 100 || status > 999)
+    return -1;
+  if (status < 200 || status == 204 || status == 304)
+    return 1;
   size_t headers_len = header_end - 4;
   size_t headers_scan = headers_len + 2;
   size_t body_len = raw_len - header_end;
@@ -431,9 +465,8 @@ static int response_complete(const uint8_t *raw, size_t raw_len,
   if (has_len < 0)
     return -1;
   if (has_len > 0) {
-    char *endp = NULL;
-    unsigned long long want = strtoull(hval, &endp, 10);
-    if (endp == hval || want > resp_cap)
+    unsigned long long want = 0;
+    if (parse_dec_u64(hval, &want) != 0 || want > resp_cap)
       return -1;
     return body_len >= want ? 1 : 0;
   }
@@ -471,9 +504,8 @@ static c2_status parse_response(hp_http_request *req, const uint8_t *raw,
   if (has_len < 0)
     return C2_ERR_IO;
   if (has_len > 0) {
-    char *e = NULL;
-    unsigned long long want = strtoull(hval, &e, 10);
-    if (e == hval)
+    unsigned long long want = 0;
+    if (parse_dec_u64(hval, &want) != 0)
       return C2_ERR_IO;
     if (want > req->resp_cap)
       return C2_ERR_NOMEM;

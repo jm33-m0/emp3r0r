@@ -379,8 +379,12 @@ static size_t afd_add_ipv6(c2_afd_target *out, size_t count, size_t max,
 
 static int afd_connect_targets(const c2_afd_target *targets,
                                size_t target_count, uint32_t timeout_ms) {
-  if (targets == NULL || target_count == 0)
+  if (targets == NULL || target_count == 0 || c2_win_api_init() != 0)
     return -1;
+  if (timeout_ms == 0)
+    timeout_ms = 30000u;
+  else if (timeout_ms == INFINITE || timeout_ms > 0x7fffffffu)
+    timeout_ms = 0x7fffffffu;
   int slot = afd_reserve_slot();
   if (slot < 0)
     return -1;
@@ -435,10 +439,6 @@ int c2_win_afd_connect_addr(uint8_t family, const uint8_t *addr,
                             uint32_t timeout_ms) {
   if (addr == NULL || port == 0)
     return -1;
-  if (timeout_ms == 0)
-    timeout_ms = 30000u;
-  else if (timeout_ms == INFINITE || timeout_ms > 0x7fffffffu)
-    timeout_ms = 0x7fffffffu;
   c2_afd_target target;
   memset(&target, 0, sizeof(target));
   if (family == C2_HOST_FAMILY_V4) {

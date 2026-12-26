@@ -217,7 +217,7 @@ c2_status c2_agent_config_decode(CborValue *r, c2_agent_config *cfg) {
   if (cfg->routes.checkin.ptr == NULL || cfg->routes.checkin.len == 0 ||
       cfg->routes.msg.ptr == NULL || cfg->routes.msg.len == 0)
     return C2_ERR_PROTO;
-  if (!cfg->c2_channel_mode.ptr)
+  if (!cfg->c2_channel_mode.ptr || cfg->c2_channel_mode.len == 0)
     cfg->c2_channel_mode = c2_str_lit(C2_CHANNEL_DEFAULT);
   if (c2_str_equal(cfg->c2_channel_mode, "h2conn") ||
       c2_str_equal(cfg->c2_channel_mode, "quic"))

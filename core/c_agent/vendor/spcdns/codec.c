@@ -792,10 +792,10 @@ static dns_rcode_t encode_answer(
   if (answer->generic.type == RR_OPT)
   {
     answer->opt.class = answer->opt.udp_payload;
-    answer->opt.ttl   = ((data->rcode >> 4)  & 0xFF)    << 24
-                      | (answer->opt.version & 0xFF)    << 16
-                      | (answer->opt.fdo ? 0x80 : 0x00) <<  8
-                      | htons(answer->opt.z & 0xFFFF)
+    answer->opt.ttl   = (((uint32_t)(data->rcode >> 4) & 0xFFu) << 24)
+                      | (((uint32_t)answer->opt.version & 0xFFu) << 16)
+                      | ((answer->opt.fdo ? 0x80u : 0x00u) << 8)
+                      | (uint32_t)htons(answer->opt.z & 0xFFFF)
                       ;
   }
   
@@ -1122,6 +1122,9 @@ static dns_rcode_t read_string(
   assert(dcontext_okay(data));
   assert(result != NULL);
   
+  if (data->parse.size < 1)
+    return RCODE_FORMAT_ERROR;
+    
   len = *data->parse.ptr;
   
   if (data->dest.size < len + 1) /* adjust for NUL byte */
@@ -1344,12 +1347,14 @@ static inline dns_rcode_t decode_rr_soa(
   assert(dcontext_okay(data));
   assert(psoa != NULL);
   
+  size_t start_size = data->parse.size;
   rc = read_domain(data,&psoa->mname);
   if (rc != RCODE_OKAY) return rc;
   rc = read_domain(data,&psoa->rname);
   if (rc != RCODE_OKAY) return rc;
   
-  if (len < 20)
+  size_t consumed = start_size - data->parse.size;
+  if (consumed > len || len - consumed < 20 || data->parse.size < 20)
     return RCODE_FORMAT_ERROR;
     
   psoa->serial  = read_uint32(&data->parse);
@@ -1636,16 +1641,16 @@ static inline dns_rcode_t decode_rr_opt(
     {
       size_t size;
       
-      if (len < 4)
+      if (length < 4)
         return RCODE_FORMAT_ERROR;
         
       opt->numopts++;
       size    = (((size_t)scan[2] << 8) | (size_t)scan[3]) + 4;
-      scan   += size;
       
       if (size > length)
         return RCODE_FORMAT_ERROR;
         
+      scan   += size;
       length -= size;
     }
     

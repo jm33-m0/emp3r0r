@@ -91,7 +91,7 @@ func (a *Actions) generateTools() map[string]Tool {
 				Type: "function",
 				Function: FunctionDef{
 					Name:        "generate_c",
-					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. type is the target type: linux_glibc (default), linux_musl, or windows_gnu. The type encodes OS, libc ABI and toolchain; arch is amd64 (default); Linux also supports 386, arm, arm64, and riscv64, Windows supports 386 and arm64. format is exe (default), dll, pico, so, or shellcode; Windows supports exe, dll, and pico, and shellcode is Linux glibc+amd64 only. transport is mbedtls (default, TLS+HTTP), http_raw (plain HTTP), libcurl, libssl, tor, or winhttp; Windows supports mbedtls, http_raw, and native WinHTTP/TLS via winhttp. A custom provider is selected by transport. resolver is doh (default, vendored SPCDNS + mbedtls HTTPS) or system. crypto is mbedtls (default) or openssl (Linux only); gzip is miniz (default) or none; glibc_version is 2.17 (default) or 2.34 and applies only to linux_glibc. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
+					Description: "Build the native C agent on this operator host. Screened, audited, and serialized with other builds. type is the target type: linux_glibc (default), linux_musl, or windows_gnu. The type encodes OS, libc ABI and toolchain; arch is amd64 (default); Linux also supports 386, arm, arm64, and riscv64, Windows supports 386 and arm64. format is exe (default), dll, pico, so, or shellcode; Windows supports exe, dll, and pico, and shellcode is Linux glibc+amd64 only. transport is mbedtls (default, TLS+HTTP), http_raw (plain HTTP), libcurl, libssl, tor, or winhttp; Windows supports mbedtls, http_raw, and native WinHTTP/TLS via winhttp. A custom provider is selected by transport. resolver is doh (default, vendored SPCDNS + mbedtls HTTPS), system, or a custom resolver_<name>.c provider. crypto is mbedtls (default) or openssl (Linux only); gzip is miniz (default) or none; glibc_version is 2.17 (default) or 2.34 and applies only to linux_glibc. bof and rvvm default to true. Beacon defaults are interval 60, jitter 50, poll_window 5, offline_grace 0. Omit cc to use the configured C2 address; pass an explicit http(s) URL for TLS. Returns executed, agent_uuid, output_file, source_dir, config_size, endpoint, transport, resolver, channel_mode, warnings, opsec, and decision. For format=shellcode, pass output_file to stager_linux as agent-pic; for exe or so, output_file is the deployment artifact. Never execute build outputs on the operator host. Example: {\"type\":\"glibc\",\"arch\":\"amd64\",\"format\":\"shellcode\"} then module stager_linux with agent-pic=<output_file>. A cc name not covered by the C2 certificate is added automatically: the C2 adds the name, regenerates the certificate only when the SAN set changes, and reloads the in-process certificate used by new TLS/QUIC handshakes; it does not restart. An external TLS front proxy or CDN must still cover the name itself, and custom transports skip this certificate automation.",
 					Parameters: ObjectSchema(map[string]any{
 						"type": map[string]any{
 							"type":        "string",
@@ -106,7 +106,7 @@ func (a *Actions) generateTools() map[string]Tool {
 						"cc":           StringProp("C2 hostname, or an explicit http(s) URL for TLS. Omit to use the C2 address already configured on this operator; never guess or substitute 127.0.0.1."),
 						"cc_http_port": StringProp("HTTP polling port baked into the agent."),
 						"doh":          StringProp("DNS over HTTPS resolver URL. Default https://1.1.1.1/dns-query."),
-						"resolver":     map[string]any{"type": "string", "enum": builder.CAgentResolverProviders, "description": "DNS resolver provider. Default doh (vendored SPCDNS + mbedtls HTTPS); system selects the OS resolver."},
+						"resolver":     StringProp("DNS resolver provider: doh (default, vendored SPCDNS + mbedtls HTTPS), system (OS resolver), or a custom resolver_<name>.c provider."),
 						"transport_options": map[string]any{
 							"type":                 "object",
 							"description":          "Custom transport options as key to value.",
@@ -452,7 +452,10 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 	if err != nil {
 		return nil, err
 	}
-	httpPort := live.RuntimeConfig.CCHTTPPort
+	httpPort := ""
+	if cfg := live.GetRuntimeConfig(); cfg != nil {
+		httpPort = cfg.CCHTTPPort
+	}
 	if args.CCHTTPPort != nil && strings.TrimSpace(*args.CCHTTPPort) != "" {
 		httpPort = strings.TrimSpace(*args.CCHTTPPort)
 	}

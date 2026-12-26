@@ -52,12 +52,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #if defined(_WIN32)
-#  include <winsock2.h>
-#  ifdef _MSC_VER
-#    include <ws2tcpip.h>
-#  else
-#    include <wspiapi.h>
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
 #  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
    typedef uint32_t in_addr_t;
 #elif defined(__unix__) || defined (__APPLE__)
 #   include <arpa/inet.h>

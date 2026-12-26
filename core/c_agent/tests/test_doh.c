@@ -7,7 +7,6 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -117,6 +116,48 @@ static void test_udp_forwarding(void) {
                                 &reply_len, 100) == -1);
   CHECK(c2_resolver_forward_udp(query, query_len, "127.0.0.1:0", reply,
                                 sizeof(reply), &reply_len, 100) == -1);
+  /* Non-DNS raw bytes must be rejected before touching UDP. */
+  static const uint8_t junk[16] = "not-a-dns-query";
+  CHECK(c2_resolver_forward_udp(junk, sizeof(junk), "127.0.0.1:53", reply,
+                                sizeof(reply), &reply_len, 100) == -1);
+}
+
+static void test_spcdns_malformed_rrs(void) {
+  c2_resolver_addrs answers;
+  int rcode = 0;
+  /* Truncated OPT with 4-byte option + 2 trailing bytes (RDLENGTH=6). */
+  static const uint8_t bad_opt[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x01, 0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x06, 0x00, 0x0a, 0x00, 0x00, 0xaa, 0xbb,
+  };
+  CHECK(c2_resolver_dns_decode_addrs(bad_opt, sizeof(bad_opt), 0x1234, RR_A,
+                                     &answers, &rcode) != 0);
+  /* Truncated SOA: RDLENGTH=20 but two root labels consume 2 bytes leaving 18. */
+  static const uint8_t bad_soa[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00,
+      0x14, 0x00, 0x00, 0,    0,    0,    0,    0,    0,    0,    0,
+      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+  };
+  CHECK(c2_resolver_dns_decode_addrs(bad_soa, sizeof(bad_soa), 0x1234, RR_A,
+                                     &answers, &rcode) != 0);
+  /* Empty HINFO RR (RDLENGTH=0 at EOF). */
+  static const uint8_t bad_hinfo[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00,
+  };
+  CHECK(c2_resolver_dns_decode_addrs(bad_hinfo, sizeof(bad_hinfo), 0x1234, RR_A,
+                                     &answers, &rcode) != 0);
+  /* Non-CLASS_IN A record must be ignored. */
+  static const uint8_t non_in_a[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, /* CLASS_CH */
+      0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 192,  0,    2,    9,
+  };
+  CHECK(c2_resolver_dns_decode_addrs(non_in_a, sizeof(non_in_a), 0x1234, RR_A,
+                                     &answers, &rcode) == 0);
+  CHECK(answers.count == 0);
 }
 
 int main(void) {
@@ -167,7 +208,15 @@ int main(void) {
     CHECK(answers.addrs[1].addr[3] == 2);
   }
 
-  /* NXDOMAIN mapping and malformed query rejection. */
+  /* NXDOMAIN and NODATA mapping and malformed query rejection. */
+  g_lookup_status = C2_RESOLVER_NO_DATA;
+  CHECK(c2_resolver_query(&cfg, query, query_len, reply, sizeof(reply),
+                          &reply_len) == 0);
+  CHECK(c2_resolver_dns_decode_addrs(reply, reply_len, 0x1234, RR_A, &answers,
+                                     &rcode) == 0);
+  CHECK(rcode == 0);
+  CHECK(answers.count == 0);
+
   g_lookup_status = C2_RESOLVER_NOT_FOUND;
   CHECK(c2_resolver_query(&cfg, query, query_len, reply, sizeof(reply),
                           &reply_len) == 0);
@@ -200,6 +249,7 @@ int main(void) {
     CHECK(answers.addrs[0].family == C2_HOST_FAMILY_V6);
     CHECK(answers.addrs[0].addr[15] == 1);
   }
+  test_spcdns_malformed_rrs();
   test_udp_forwarding();
   TEST_DONE();
 }

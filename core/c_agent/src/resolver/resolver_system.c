@@ -4,8 +4,6 @@
 
 #include "resolver_internal.h"
 
-#include <string.h>
-
 const char *c2_resolver_provider_name(void) {
   return "system";
 }
@@ -29,5 +27,5 @@ int c2_resolver_provider_lookup(const c2_resolver_config *cfg, const char *host,
       c2_resolver_add_addr(out, all.addrs[i].family, all.addrs[i].addr,
                            all.addrs[i].scope_id);
   }
-  return out->count > before ? C2_RESOLVER_FOUND : C2_RESOLVER_NOT_FOUND;
+  return out->count > before ? C2_RESOLVER_FOUND : C2_RESOLVER_NO_DATA;
 }

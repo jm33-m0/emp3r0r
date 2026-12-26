@@ -58,7 +58,7 @@ PICO_MBEDTLS_CC = $(CC) $(HOSTED_TARGET) \
                   -DMBEDTLS_USER_CONFIG_FILE='\"mbedtls_agent_config.h\"'
 # Key each package's object directory by only the flags that affect that
 # package, so switching SPOOF or TRANSPORT reuses the compiled agent core.
-PICO_AGENT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(filter-out $(TRANSPORT_CFLAG),$(HOSTED_CFLAGS))|$(GZIP)|$(CRYPTO)' | cksum | cut -d' ' -f1)
+PICO_AGENT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(filter-out $(TRANSPORT_CFLAG) $(TLS_HTTP_CFLAG),$(HOSTED_CFLAGS))|$(GZIP)|$(CRYPTO)|$(RESOLVER)' | cksum | cut -d' ' -f1)
 PICO_TRANSPORT_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
 PICO_SPOOF_FLAGS_KEY := $(shell printf '%s' '$(PICO_SMW_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)
 PICO_SLEEPMASK_FLAGS_KEY := $(shell printf '%s' '$(PICO_CFLAGS)|$(HOSTED_CFLAGS)' | cksum | cut -d' ' -f1)

@@ -470,13 +470,16 @@ type CAgentPlan struct {
 // warnings for a C agent build. It uses the requested options, not mutable
 // runtime state left by an earlier operation.
 func PlanCAgent(opts AgentConfig, p CAgentProviders, channelMode string) CAgentPlan {
-	cc := live.RuntimeConfig.CCAddress
-	if opts.CCAddress != nil {
-		cc = *opts.CCAddress
+	var cc, httpPort string
+	if cfg := live.GetRuntimeConfig(); cfg != nil {
+		cc = cfg.CCAddress
+		httpPort = cfg.CCHTTPPort
 	}
-	httpPort := live.RuntimeConfig.CCHTTPPort
-	if opts.CCHTTPPort != nil {
-		httpPort = *opts.CCHTTPPort
+	if opts.CCAddress != nil && strings.TrimSpace(*opts.CCAddress) != "" {
+		cc = strings.TrimSpace(*opts.CCAddress)
+	}
+	if opts.CCHTTPPort != nil && strings.TrimSpace(*opts.CCHTTPPort) != "" {
+		httpPort = strings.TrimSpace(*opts.CCHTTPPort)
 	}
 	endpoint := CAgentEndpoint(cc, httpPort, channelMode)
 	p.Transport = CAgentTransportForEndpoint(p.Platform, p.Transport, endpoint, channelMode)
@@ -544,6 +547,10 @@ func GenerateCAgentWorkflowAt(sourceDir string, opts AgentConfig, providers CAge
 	}
 	if err := MakeConfig(opts); err != nil {
 		return nil, fmt.Errorf("configure agent: %w", err)
+	}
+	effectiveMode := strings.ToLower(strings.TrimSpace(live.RuntimeConfig.C2ChannelMode))
+	if effectiveMode == "h2conn" || effectiveMode == "quic" {
+		return nil, fmt.Errorf("C agent does not support C2 channel mode %q", live.RuntimeConfig.C2ChannelMode)
 	}
 	providers.Transport = CAgentTransportForEndpoint(providers.Platform,
 		providers.Transport, live.RuntimeConfig.CCAddress,

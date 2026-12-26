@@ -174,9 +174,10 @@ Linux C agent
 - generate_c with type=linux_glibc, arch=amd64, format=shellcode, then run_module
   stager_linux with agent-pic=<output_file>. module_help stager_linux returns
   the formats, download mode, option defaults, and output rules.
-- The shellcode is malasada raw PIC, not an ELF. Its transport
-  library must exist on the target: http_raw (the generate_c default) or
-  libcurl when HTTP/HTTPS is wanted. That is not an operator-host concern.
+- The shellcode is malasada raw PIC, not an ELF. The default mbedtls transport
+  is self-contained (vendored TLS+HTTP, no host crypto library needed); http_raw
+  speaks plain HTTP and libcurl loads libcurl on the target. That is not an
+  operator-host concern.
 
 Windows loader
 - generate or generate_c produces a Windows PE for type=windows_dll or

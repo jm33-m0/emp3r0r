@@ -258,7 +258,7 @@ static int pending_append(hp_ctx *h, const uint8_t *data, size_t len) {
 /* User-configurable window for draining queued commands after hello. The
  * agent closes the tunnel and masks when it expires. */
 static long hp_read_timeout_s(const c2_agent_config *cfg) {
-  long timeout = cfg->poll_window;
+  long timeout = __atomic_load_n(&cfg->poll_window, __ATOMIC_RELAXED);
   if (timeout <= 0)
     timeout = 5; /* C2_DEFAULT_POLL_WINDOW */
   if (timeout > 3600)

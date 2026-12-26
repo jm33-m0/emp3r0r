@@ -130,7 +130,7 @@ typedef struct {
   c2_str agent_uuid;
   c2_bytes agent_uuid_sig; /* raw CA signature over the UUID */
   c2_str agent_tag;
-  c2_str c2_channel_mode; /* "http_poll" (default), "h2conn", "quic", ... */
+  c2_str c2_channel_mode; /* "http_poll" (default) or a custom transport mode */
 
   int32_t padding_min;
   int32_t padding_max;

@@ -75,9 +75,7 @@ On Windows amd64, threads created by the agent start through a spoofed ntdll sta
 
 Linux sleep-mask providers implement `c2_linux_sleepmask_available()` and `c2_linux_sleepmask_sleep()` from `include/platform/linux/sleepmask.h`. The default provider (`src/platform/linux/sleepmask.c`) keeps its own executing pages in the page-aligned `c2_mask_keep` section, masks the agent and loaded ELF images, heap and live stack with a fresh key, sleeps through a raw syscall, then restores the original protections and bytes. A stager-published mask takes precedence when present; otherwise the hosted agent uses the in-process provider. `SLEEPMASK=none` links `sleepmask_none.c`.
 
-On Linux the hosted agent links libc dynamically; static libc is not supported
-because the dependency resolver needs a dynamic loader and `/proc/self/maps`.
-The `mbedtls` transport and DoH resolver use the same vendored mbedTLS and verify the peer against the CA embedded in the agent config, so HTTPS needs no host library. On Windows the same transport uses AFD sockets and the vendored TLS client, and the DoH provider additionally trusts the Windows certificate store for public resolvers. `libcurl`, `libssl`, and Tor remain optional runtime-library or Linux-only providers; WinHTTP remains available with `TRANSPORT=winhttp`.
+On Linux the hosted agent links libc dynamically; static libc is not supported because the dependency resolver needs a dynamic loader and `/proc/self/maps`. The `mbedtls` transport and DoH resolver use the same vendored mbedTLS and verify the peer against the CA embedded in the agent config, so HTTPS needs no host library. On Windows the same transport uses AFD sockets and the vendored TLS client, and the DoH provider trusts the platform certificate store on both Linux and Windows for public resolvers. `libcurl`, `libssl`, and Tor remain optional runtime-library or Linux-only providers; WinHTTP remains available with `TRANSPORT=winhttp`.
 
 ### Lifecycle
 

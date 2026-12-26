@@ -171,7 +171,7 @@ c2_status c2_tls_http_perform(const struct hp_http_request *req) {
   if (req->resolve_system != 1 || req->trust_system_roots != 1 ||
       req->doh_server != NULL || req->timeout_s <= 0)
     g_request_errors++;
-  if (req->ca_pem != g_cfg->ca_pem)
+  if (g_cfg != NULL && req->ca_pem != g_cfg->ca_pem)
     g_request_errors++;
 
   *req->status = g_status;
@@ -288,9 +288,13 @@ int main(void) {
   CHECK(lookup(&cfg, "servfail.test", RR_A, &out) == C2_RESOLVER_ERROR);
   CHECK(g_tls_calls == 13);
 
+  /* Empty NOERROR (NODATA) returns C2_RESOLVER_NO_DATA and is cached so
+   * IPv4-only hosts do not repeat HTTPS AAAA lookups on every poll. */
   g_rcode = 0;
   g_no_addresses = 1;
-  CHECK(lookup(&cfg, "empty.test", RR_A, &out) == C2_RESOLVER_NOT_FOUND);
+  CHECK(lookup(&cfg, "empty.test", RR_AAAA, &out) == C2_RESOLVER_NO_DATA);
+  CHECK(g_tls_calls == 14);
+  CHECK(lookup(&cfg, "empty.test", RR_AAAA, &out) == C2_RESOLVER_NO_DATA);
   CHECK(g_tls_calls == 14);
   g_no_addresses = 0;
 
@@ -299,6 +303,13 @@ int main(void) {
   CHECK(lookup(&cfg, "missing.test", RR_A, &out) == C2_RESOLVER_NOT_FOUND);
   CHECK(g_tls_calls == 15);
   CHECK(lookup(&cfg, "missing.test", RR_A, &out) == C2_RESOLVER_NOT_FOUND);
+  CHECK(g_tls_calls == 16);
+
+  /* Plaintext http:// DoH endpoints are rejected before issuing a request. */
+  g_rcode = 0;
+  c2_str bad_doh = c2_str_lit("http://1.1.1.1/dns-query");
+  c2_resolver_config bad_cfg = {&bad_doh, &ca};
+  CHECK(lookup(&bad_cfg, "example.test", RR_A, &out) == C2_RESOLVER_ERROR);
   CHECK(g_tls_calls == 16);
 
   TEST_DONE();

@@ -500,7 +500,7 @@ int c2_platform_udp_exchange(const char *host, const char *port,
   if (reply_len != NULL)
     *reply_len = 0;
   if (host == NULL || port == NULL || query == NULL || reply == NULL ||
-      reply_cap == 0 || query_len == 0)
+      reply_cap == 0 || query_len < 2)
     return -1;
   uint16_t port_number = 0;
   if (parse_port_number(port, &port_number) != 0)
@@ -565,8 +565,9 @@ int c2_platform_udp_exchange(const char *host, const char *port,
       } while (prc == -EINTR);
       if (prc <= 0)
         break;
-      long n = c2_linux_recvfrom((int)fd, reply, reply_cap, 0, NULL, NULL);
-      if (n == -EINTR)
+      long n = c2_linux_recvfrom((int)fd, reply, reply_cap, MSG_DONTWAIT, NULL,
+                                 NULL);
+      if (n == -EINTR || n == -EAGAIN || n == -EWOULDBLOCK)
         continue;
       if (n < 12)
         break;
@@ -598,10 +599,11 @@ static void roots_unlock(void) {
 }
 
 static int roots_return_copy(uint8_t **out, size_t *out_len) {
-  uint8_t *copy = (uint8_t *)malloc(g_roots_cache_len);
+  uint8_t *copy = (uint8_t *)malloc(g_roots_cache_len + 1);
   if (copy == NULL)
     return -1;
   memcpy(copy, g_roots_cache, g_roots_cache_len);
+  copy[g_roots_cache_len] = '\0';
   *out = copy;
   *out_len = g_roots_cache_len;
   return 0;
@@ -635,6 +637,10 @@ int c2_platform_system_roots_pem(uint8_t **out, size_t *out_len) {
       free(buf);
       continue;
     }
+    char *shrunk = (char *)realloc(buf, len + 1);
+    if (shrunk != NULL)
+      buf = shrunk;
+    buf[len] = '\0';
     roots_lock();
     if (g_roots_cache == NULL) {
       g_roots_cache = (uint8_t *)buf;

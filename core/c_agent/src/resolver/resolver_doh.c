@@ -22,7 +22,7 @@
 #define DOH_CACHE_ENTRIES 16u
 #define DOH_CACHE_TTL_MS 60000u
 #define DOH_URL_MAX 512u
-#define DOH_SERVER_KEY_MAX 192u
+#define DOH_SERVER_KEY_MAX DOH_URL_MAX
 
 typedef struct {
   int used;
@@ -47,6 +47,20 @@ static void doh_cache_unlock(void) {
   atomic_flag_clear_explicit(&g_doh_cache_lock, memory_order_release);
 }
 
+static int is_https_url(const char *url) {
+  static const char prefix[] = "https://";
+  if (url == NULL)
+    return 0;
+  for (size_t i = 0; i < sizeof(prefix) - 1; i++) {
+    unsigned char c = (unsigned char)url[i];
+    if (c >= 'A' && c <= 'Z')
+      c = (unsigned char)(c + 32);
+    if (c != (unsigned char)prefix[i])
+      return 0;
+  }
+  return url[sizeof(prefix) - 1] != '\0';
+}
+
 static int doh_effective_url(const c2_str *doh_url, char *url, size_t cap) {
   if (url == NULL || cap < 2)
     return -1;
@@ -55,7 +69,7 @@ static int doh_effective_url(const c2_str *doh_url, char *url, size_t cap) {
       return -1;
     memcpy(url, doh_url->ptr, doh_url->len);
     url[doh_url->len] = '\0';
-    return 0;
+    return is_https_url(url) ? 0 : -1;
   }
   size_t n = sizeof(C2_RESOLVER_DEFAULT_DOH) - 1;
   if (n >= cap)
@@ -65,9 +79,10 @@ static int doh_effective_url(const c2_str *doh_url, char *url, size_t cap) {
 }
 
 static int doh_cache_get(const char *server, const char *host, uint16_t qtype,
-                         c2_resolver_addrs *out) {
+                         c2_resolver_addrs *out, int *out_rc) {
   uint64_t now = c2_platform_monotonic_ms();
-  if (now == 0 || server == NULL || host == NULL || out == NULL)
+  if (now == 0 || server == NULL || host == NULL || out == NULL ||
+      out_rc == NULL)
     return 0;
   int hit = 0;
   doh_cache_lock();
@@ -85,6 +100,7 @@ static int doh_cache_get(const char *server, const char *host, uint16_t qtype,
     for (size_t j = 0; j < e->addrs.count; j++)
       c2_resolver_add_addr(out, e->addrs.addrs[j].family,
                            e->addrs.addrs[j].addr, e->addrs.addrs[j].scope_id);
+    *out_rc = e->addrs.count > 0 ? C2_RESOLVER_FOUND : C2_RESOLVER_NO_DATA;
     hit = 1;
     break;
   }
@@ -95,19 +111,21 @@ static int doh_cache_get(const char *server, const char *host, uint16_t qtype,
 static void doh_cache_put(const char *server, const char *host, uint16_t qtype,
                           const c2_resolver_addrs *addrs) {
   uint64_t now = c2_platform_monotonic_ms();
-  if (now == 0 || server == NULL || host == NULL || addrs == NULL ||
-      addrs->count == 0)
+  if (now == 0 || server == NULL || host == NULL || addrs == NULL)
     return;
   if (strlen(server) >= DOH_SERVER_KEY_MAX ||
       strlen(host) >= sizeof(g_doh_cache[0].host))
     return;
   doh_cache_lock();
   doh_cache_entry *slot = NULL;
+  doh_cache_entry *free_slot = NULL;
   for (unsigned i = 0; i < DOH_CACHE_ENTRIES; i++) {
     doh_cache_entry *e = &g_doh_cache[i];
     if (!e->used || e->expires_ms <= now) {
-      slot = e;
-      break;
+      e->used = 0;
+      if (free_slot == NULL)
+        free_slot = e;
+      continue;
     }
     if (e->qtype == qtype && strcmp(e->server, server) == 0 &&
         c2_str_eq_ci(e->host, host)) {
@@ -115,6 +133,8 @@ static void doh_cache_put(const char *server, const char *host, uint16_t qtype,
       break;
     }
   }
+  if (slot == NULL)
+    slot = free_slot;
   if (slot == NULL)
     slot = &g_doh_cache[g_doh_cache_next++ % DOH_CACHE_ENTRIES];
   memset(slot, 0, sizeof(*slot));
@@ -191,9 +211,10 @@ int c2_resolver_provider_lookup(const c2_resolver_config *cfg, const char *host,
   const c2_str *doh_url = cfg != NULL ? cfg->doh_server : NULL;
   char server[DOH_SERVER_KEY_MAX] = {0};
   if (doh_effective_url(doh_url, server, sizeof(server)) != 0)
-    server[0] = '\0';
-  else if (doh_cache_get(server, host, qtype, out))
-    return C2_RESOLVER_FOUND;
+    return C2_RESOLVER_ERROR;
+  int cached_rc = C2_RESOLVER_ERROR;
+  if (doh_cache_get(server, host, qtype, out, &cached_rc))
+    return cached_rc;
   uint8_t query[512];
   size_t query_len = 0;
   uint16_t id = doh_query_id();
@@ -221,7 +242,9 @@ int c2_resolver_provider_lookup(const c2_resolver_config *cfg, const char *host,
     } else if (rcode != RCODE_OKAY) {
       rc = C2_RESOLVER_ERROR;
     } else if (got.count == 0) {
-      rc = C2_RESOLVER_NOT_FOUND;
+      if (server[0] != '\0')
+        doh_cache_put(server, host, qtype, &got);
+      rc = C2_RESOLVER_NO_DATA;
     } else {
       for (size_t i = 0; i < got.count; i++)
         c2_resolver_add_addr(out, got.addrs[i].family, got.addrs[i].addr,

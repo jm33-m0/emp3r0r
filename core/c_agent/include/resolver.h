@@ -34,6 +34,7 @@ typedef struct {
 /* Provider result codes (internal providers also use these). */
 #define C2_RESOLVER_FOUND 0
 #define C2_RESOLVER_NOT_FOUND 1
+#define C2_RESOLVER_NO_DATA 2
 #define C2_RESOLVER_ERROR -1
 
 /* Name of the selected provider, e.g. "doh" or "system". */

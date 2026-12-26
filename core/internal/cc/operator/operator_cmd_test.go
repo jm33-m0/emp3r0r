@@ -318,3 +318,43 @@ func TestConsoleCommandsRouteOutputAndErrorsToLogging(t *testing.T) {
 	}
 	waitForSubstring(t, &logBuf, "console-routing-sentinel")
 }
+
+func TestGenerateCAgentRejectsInvalidShellcodeTargetsSynchronously(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "musl shellcode",
+			args: []string{"generate_c", "--type", "linux_musl", "--format", "shellcode", "--cc", "c2.example.com"},
+			want: "glibc-only",
+		},
+		{
+			name: "arm64 shellcode",
+			args: []string{"generate_c", "--type", "linux_glibc", "--arch", "arm64", "--format", "shellcode", "--cc", "c2.example.com"},
+			want: "amd64-only",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf syncBuffer
+			logging.SetOutput(&logBuf)
+			t.Cleanup(func() { logging.SetOutput(io.Discard) })
+
+			app := console.New(AppName)
+			root := Emp3r0rCommands(app)()
+			root.SetArgs(tc.args)
+			if err := root.Execute(); err != nil {
+				t.Fatalf("execute %v: %v", tc.args, err)
+			}
+			out := logBuf.String()
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output = %q, want %q", out, tc.want)
+			}
+			if strings.Contains(out, "Generating C agent in the background") {
+				t.Fatalf("invalid shellcode target started background build: %q", out)
+			}
+		})
+	}
+}

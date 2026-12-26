@@ -85,9 +85,36 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
 
+# Host-built mbedTLS archives for native host unit tests (test_doh_live and
+# test_crypto_mbedtls), isolated from cross-target $(MBEDTLS_LIBDIR) so
+# `make test` works on any host arch or cross-build setting.
+HOST_MBEDTLS_LIBDIR = $(BUILD)/mbedtls/host
+HOST_MBEDTLS_STAMP = $(HOST_MBEDTLS_LIBDIR)/.built
+HOST_MBEDTLS_CRYPTO_LIB = $(HOST_MBEDTLS_LIBDIR)/libmbedcrypto.a
+HOST_MBEDTLS_X509_LIB = $(HOST_MBEDTLS_LIBDIR)/libmbedx509.a
+HOST_MBEDTLS_SSL_LIB = $(HOST_MBEDTLS_LIBDIR)/libmbedtls.a
+HOST_MBEDTLS_CC = $(HOSTCC) $(MBEDTLS_USER_CFLAGS) -fPIC \
+                  -ffunction-sections -fdata-sections
+
+$(HOST_MBEDTLS_STAMP): include/mbedtls_agent_config.h $(wildcard $(MBEDTLS_DIR)/library/*.c) | $(BUILD)
+	@rm -rf "$(HOST_MBEDTLS_LIBDIR)/src" && mkdir -p "$(HOST_MBEDTLS_LIBDIR)"
+	@cp -R "$(MBEDTLS_DIR)" "$(HOST_MBEDTLS_LIBDIR)/src"
+	@find "$(HOST_MBEDTLS_LIBDIR)/src" -type f \( -name '*.o' -o -name '*.a' \) -delete
+	$(MAKE) -C "$(HOST_MBEDTLS_LIBDIR)/src/library" CC="$(HOST_MBEDTLS_CC)" \
+		libmbedcrypto.a libmbedx509.a libmbedtls.a
+	cp "$(HOST_MBEDTLS_LIBDIR)/src/library/libmbedcrypto.a" "$(HOST_MBEDTLS_CRYPTO_LIB)"
+	cp "$(HOST_MBEDTLS_LIBDIR)/src/library/libmbedx509.a" "$(HOST_MBEDTLS_X509_LIB)"
+	cp "$(HOST_MBEDTLS_LIBDIR)/src/library/libmbedtls.a" "$(HOST_MBEDTLS_SSL_LIB)"
+	@rm -rf "$(HOST_MBEDTLS_LIBDIR)/src"
+	@touch "$@"
+
+$(HOST_MBEDTLS_CRYPTO_LIB) $(HOST_MBEDTLS_X509_LIB) $(HOST_MBEDTLS_SSL_LIB): $(HOST_MBEDTLS_STAMP)
+	@test -f "$@"
+
 # The self-contained backend is only built when mbedTLS is vendored.
-test-mbedtls: vendor-mbedtls $(BUILD)/test_crypto_mbedtls
+test-mbedtls: $(BUILD)/test_crypto_mbedtls $(BUILD)/test_doh_live
 	@echo "--- $(BUILD)/test_crypto_mbedtls"; ./$(BUILD)/test_crypto_mbedtls
+	@echo "--- $(BUILD)/test_doh_live"; ./$(BUILD)/test_doh_live
 
 $(BUILD)/test_crt_format: tests/test_crt_format.c tests/test.h \
                             src/platform/windows/crt_format.c | $(BUILD)
@@ -201,10 +228,10 @@ $(BUILD)/test_crypto_openssl: tests/test_crypto.c tests/test.h \
 $(BUILD)/test_crypto_mbedtls: tests/test_crypto.c tests/test.h \
                                  $(CRYPTO_COMMON_SRC) \
                                  src/crypto/mbedtls.c \
-                                 $(MBEDTLS_CRYPTO_LIB) | $(BUILD)
+                                 $(HOST_MBEDTLS_CRYPTO_LIB) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $(MBEDTLS_INC) tests/test_crypto.c \
 		$(CRYPTO_COMMON_SRC) src/crypto/mbedtls.c \
-		$(MBEDTLS_CRYPTO_LIB) -o $@
+		$(HOST_MBEDTLS_CRYPTO_LIB) -o $@
 
 $(BUILD)/test_auth: tests/test_auth.c $(C2_TEST_SRC) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< $(C2_TEST_SRC) -o $@
@@ -242,8 +269,8 @@ $(BUILD)/test_doh_live: tests/test_doh_live.c tests/test.h \
                          src/platform/linux/libload.c src/platform/linux/elfload.c \
                          src/platform/linux/dynload.c \
                          src/platform/linux/dynload_hosted.c src/core/common.c \
-                         $(MBEDTLS_SSL_LIB) $(MBEDTLS_X509_LIB) \
-                         $(MBEDTLS_CRYPTO_LIB) | $(BUILD)
+                         $(HOST_MBEDTLS_SSL_LIB) $(HOST_MBEDTLS_X509_LIB) \
+                         $(HOST_MBEDTLS_CRYPTO_LIB) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $(MBEDTLS_INC) -DC2_TLS_HTTP_HELPER \
 		-DHP_HTTP_RAW_AS_HELPER=1 tests/test_doh_live.c \
 		src/resolver/resolver.c src/resolver/resolver_doh.c \
@@ -252,7 +279,7 @@ $(BUILD)/test_doh_live: tests/test_doh_live.c tests/test.h \
 		src/platform/linux/parsers.c src/platform/linux/libload.c \
 		src/platform/linux/elfload.c src/platform/linux/dynload.c \
 		src/platform/linux/dynload_hosted.c src/core/common.c \
-		$(MBEDTLS_SSL_LIB) $(MBEDTLS_X509_LIB) $(MBEDTLS_CRYPTO_LIB) -o $@
+		$(HOST_MBEDTLS_SSL_LIB) $(HOST_MBEDTLS_X509_LIB) $(HOST_MBEDTLS_CRYPTO_LIB) -o $@
 
 $(BUILD)/test_agent_info: tests/test_agent_info.c tests/test.h \
                              src/core/agent_info.c src/core/common.c \
