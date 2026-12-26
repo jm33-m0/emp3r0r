@@ -802,6 +802,40 @@ func TestGenerateCAgentRejectsUnsupportedChannel(t *testing.T) {
 	}
 }
 
+func TestPlanCAgent(t *testing.T) {
+	cc := "https://front.example.com:8443/"
+	port := "8080"
+	doh := "https://1.1.1.1/dns-query"
+	opts := AgentConfig{CCAddress: &cc, CCHTTPPort: &port, DoHServer: &doh}
+	plan := PlanCAgent(opts, CAgentProviders{Platform: "linux", Transport: "http_raw", Resolver: "system"}, "http_poll")
+	if plan.Endpoint != "https://front.example.com:8443" {
+		t.Fatalf("endpoint = %q, want https URL from options", plan.Endpoint)
+	}
+	if plan.Transport != "mbedtls" {
+		t.Fatalf("transport = %q, want mbedtls for https endpoint", plan.Transport)
+	}
+	if plan.Resolver != "system" {
+		t.Fatalf("resolver = %q, want system", plan.Resolver)
+	}
+	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "--doh") {
+		t.Fatalf("warnings = %v, want --doh warning", plan.Warnings)
+	}
+
+	cc = "c2.example.com"
+	port = "12356"
+	opts = AgentConfig{CCAddress: &cc, CCHTTPPort: &port}
+	plan = PlanCAgent(opts, CAgentProviders{Platform: "linux"}, "http_poll")
+	if plan.Endpoint != "http://c2.example.com:12356" {
+		t.Fatalf("endpoint = %q", plan.Endpoint)
+	}
+	if plan.Transport != "mbedtls" || plan.Resolver != "doh" {
+		t.Fatalf("defaults = transport %q resolver %q, want mbedtls/doh", plan.Transport, plan.Resolver)
+	}
+	if len(plan.Warnings) != 0 {
+		t.Fatalf("default warnings = %v, want none", plan.Warnings)
+	}
+}
+
 func TestCAgentOptionWarnings(t *testing.T) {
 	doh := "https://1.1.1.1/dns-query"
 	warnings := CAgentOptionWarnings(

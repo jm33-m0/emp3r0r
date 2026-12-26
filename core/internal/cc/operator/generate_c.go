@@ -233,6 +233,16 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		// Mark it so the agent binds the stager mask and identity FDs.
 		IsStager: requestedShellcode,
 	}
+	if err := builder.ValidateCAgentProviders(providers); err != nil {
+		logging.Errorf("Invalid C agent providers: %v", err)
+		return
+	}
+	plan := builder.PlanCAgent(opts, providers, channelMode)
+	providers.Transport = plan.Transport
+	providers.Resolver = plan.Resolver
+	for _, warning := range plan.Warnings {
+		logging.Warningf("%s", warning)
+	}
 
 	logging.Infof("Generating C agent in the background; output follows")
 	go func() {
@@ -260,15 +270,8 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		}
 		logging.Infof("C agent UUID: %s", util.AgentRef(res.AgentUUID))
 		logging.Infof("Config payload: %d bytes, encrypted with the C2 MagicString", res.ConfigSize)
-		endpoint := builder.CAgentEndpoint(live.RuntimeConfig.CCAddress, live.RuntimeConfig.CCHTTPPort, channelMode)
-		logging.Infof("C agent transport: channel=%s transport=%s endpoint=%s",
-			channelMode, providers.Transport, endpoint)
-		if strings.HasPrefix(endpoint, "https://") && providers.Transport == "http_raw" {
-			logging.Warningf("http_raw does not support TLS; use --transport mbedtls or --transport winhttp")
-		}
-		for _, warning := range builder.CAgentOptionWarnings(providers, opts) {
-			logging.Warningf("%s", warning)
-		}
+		logging.Infof("C agent transport: channel=%s transport=%s resolver=%s endpoint=%s",
+			channelMode, plan.Transport, plan.Resolver, plan.Endpoint)
 	}()
 }
 

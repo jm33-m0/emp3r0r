@@ -459,6 +459,38 @@ func CAgentTransportForEndpoint(platform, transport, endpoint, channelMode strin
 	return "mbedtls"
 }
 
+type CAgentPlan struct {
+	Endpoint  string
+	Transport string
+	Resolver  string
+	Warnings  []string
+}
+
+// PlanCAgent resolves the effective endpoint, transport, resolver and option
+// warnings for a C agent build. It uses the requested options, not mutable
+// runtime state left by an earlier operation.
+func PlanCAgent(opts AgentConfig, p CAgentProviders, channelMode string) CAgentPlan {
+	cc := live.RuntimeConfig.CCAddress
+	if opts.CCAddress != nil {
+		cc = *opts.CCAddress
+	}
+	httpPort := live.RuntimeConfig.CCHTTPPort
+	if opts.CCHTTPPort != nil {
+		httpPort = *opts.CCHTTPPort
+	}
+	endpoint := CAgentEndpoint(cc, httpPort, channelMode)
+	p.Transport = CAgentTransportForEndpoint(p.Platform, p.Transport, endpoint, channelMode)
+	if p.Resolver == "" {
+		p.Resolver = CAgentResolverProviders[0]
+	}
+	return CAgentPlan{
+		Endpoint:  endpoint,
+		Transport: p.Transport,
+		Resolver:  p.Resolver,
+		Warnings:  CAgentOptionWarnings(p, opts),
+	}
+}
+
 // CAgentOptionWarnings reports accepted generator options that the selected C
 // agent configuration ignores.
 func CAgentOptionWarnings(p CAgentProviders, opts AgentConfig) []string {

@@ -584,7 +584,7 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 		providers.Format = "so"
 	}
 	res, err := builder.GenerateCAgentWorkflow(spec.Config, providers, client.SignAgent)
-	endpoint := builder.CAgentEndpoint(live.RuntimeConfig.CCAddress, live.RuntimeConfig.CCHTTPPort, spec.ChannelMode)
+	plan := builder.PlanCAgent(spec.Config, providers, spec.ChannelMode)
 	result := map[string]any{
 		"executed":     err == nil,
 		"type":         spec.Target,
@@ -593,11 +593,11 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 		"arch":         spec.Providers.Arch,
 		"format":       spec.Providers.Format,
 		"cc":           spec.CC,
-		"transport":    spec.Providers.Transport,
-		"resolver":     spec.Providers.Resolver,
+		"transport":    plan.Transport,
+		"resolver":     plan.Resolver,
 		"channel_mode": spec.ChannelMode,
 		"spec":         spec.Providers.Spec,
-		"endpoint":     endpoint,
+		"endpoint":     plan.Endpoint,
 		"opsec":        review,
 		"decision":     decision,
 	}
@@ -627,10 +627,7 @@ func (a *Actions) runCBuild(spec *cBuildSpec) map[string]any {
 		result["error"] = err.Error()
 	}
 	warnings := append([]string{}, decision.Warnings...)
-	if strings.HasPrefix(endpoint, "https://") && spec.Providers.Transport == "http_raw" {
-		warnings = append(warnings, "http_raw does not support TLS; use transport mbedtls or winhttp")
-	}
-	warnings = append(warnings, builder.CAgentOptionWarnings(spec.Providers, spec.Config)...)
+	warnings = append(warnings, plan.Warnings...)
 	if len(warnings) > 0 {
 		result["warnings"] = warnings
 	}

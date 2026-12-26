@@ -114,10 +114,24 @@ func TestGenerateCommandsDocumentTransportPorts(t *testing.T) {
 	}
 
 	generateC := gen_c_cmd()
-	for _, want := range []string{"http_poll", "--cc-http-port", "https://", "libssl", "libcurl", "tor", "linux_glibc", "windows_gnu"} {
+	for _, want := range []string{"http_poll", "--cc-http-port", "https://", "libssl", "libcurl", "tor", "linux_glibc", "windows_gnu", "mbedtls", "doh", "--resolver", "ignored with a warning"} {
 		if !strings.Contains(generateC.Long, want) {
 			t.Errorf("generate_c help does not mention %q", want)
 		}
+	}
+}
+
+func TestGenerateCAgentRejectsUnsupportedConsoleTransport(t *testing.T) {
+	t.Cleanup(func() { logging.SetOutput(io.Discard) })
+	for _, mode := range []string{"h2conn", "quic"} {
+		var logBuf syncBuffer
+		logging.SetOutput(&logBuf)
+		cmd := gen_c_cmd()
+		cmd.SetArgs([]string{"--cc", "c2.example.com", "--transport", mode})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("generate_c --transport %s: %v", mode, err)
+		}
+		waitForSubstring(t, &logBuf, "is a C2 channel mode")
 	}
 }
 
