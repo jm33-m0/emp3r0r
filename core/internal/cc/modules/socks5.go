@@ -91,25 +91,15 @@ func HostSocks5Relay(target *def.Emp3r0rAgent) error {
 		return hostWindowsSocks5Relay(ctx, target, arch)
 	}
 
-	// x86-64 runs the native object through the BOF loader; every other arch
-	// runs the RV32 guest through the interpreter.
-	if arch == "amd64" {
-		if _, err := ensureModuleDependencyHosted(ctx, "coffloader_linux"); err != nil {
-			return fmt.Errorf("host the BOF loader: %w", err)
-		}
-		if _, err := ensureModuleDependencyHosted(ctx, ModSocks5); err != nil {
-			return fmt.Errorf("host %s: %w", ModSocks5, err)
-		}
-		logging.Infof("%s: hosted the relay BOF and its loader for agent %s", ModSocks5, util.AgentRef(target.UUID))
-		return nil
-	}
-
+	// Every Linux C agent runs the RV32 guest through the built-in interpreter;
+	// no coffloader_linux dependency is required.
 	config, ok := def.GetModule(ModSocks5)
 	if !ok || config == nil || len(config.AgentConfig.Files) == 0 || config.Path == "" {
 		return fmt.Errorf("module %s is not installed", ModSocks5)
 	}
 	rvFile := riscvPayloadPath(config.AgentConfig.Files[0])
-	if !util.IsFileExist(filepath.Join(config.Path, rvFile)) {
+	rvPath := filepath.Join(config.Path, rvFile)
+	if !util.IsFileExist(rvPath) || riscvPayloadStale(config, rvPath) {
 		if err := buildRiscvPayload(config, nil); err != nil {
 			return fmt.Errorf("build the RV32 relay: %w", err)
 		}
@@ -118,7 +108,7 @@ func HostSocks5Relay(target *def.Emp3r0rAgent) error {
 	if err != nil {
 		return fmt.Errorf("host the RV32 relay: %w", err)
 	}
-	checksum := crypto.SHA256SumFile(filepath.Join(config.Path, rvFile))
+	checksum := crypto.SHA256SumFile(rvPath)
 	if checksum == "" {
 		return fmt.Errorf("cannot hash %s", rvFile)
 	}

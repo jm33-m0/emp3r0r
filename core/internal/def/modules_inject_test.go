@@ -113,3 +113,70 @@ func TestInjectTokenOption(t *testing.T) {
 		}
 	}
 }
+
+func TestInjectRiscvOptionAndForAgentDependencies(t *testing.T) {
+	linuxMod := &ModuleConfig{
+		Name:        "test_linux_coff_riscv",
+		Platform:    "Linux",
+		AgentConfig: AgentModuleConfig{Type: "coff"},
+	}
+	InjectRiscvOption(linuxMod)
+	opt, ok := linuxMod.Options["riscv"]
+	if !ok || opt == nil {
+		t.Fatal("linux coff module missing injected riscv option")
+	}
+	if opt.Val != "1" || opt.Type != "bool" {
+		t.Fatalf("linux riscv option = %+v, want Val=1 Type=bool", opt)
+	}
+	if !OptionWasInjected(linuxMod.Name, "riscv") {
+		t.Fatal("linux riscv option not tracked as injected")
+	}
+
+	winMod := &ModuleConfig{
+		Name:        "test_win_coff_riscv",
+		Platform:    "Windows",
+		AgentConfig: AgentModuleConfig{Type: "coff"},
+	}
+	InjectRiscvOption(winMod)
+	winOpt, ok := winMod.Options["riscv"]
+	if !ok || winOpt == nil {
+		t.Fatal("windows coff module missing injected riscv option")
+	}
+	if winOpt.Val != "0" {
+		t.Fatalf("windows riscv option Val = %q, want 0", winOpt.Val)
+	}
+
+	// ForAgent must not auto-inject coffloader_linux for Linux COFF variants,
+	// while still injecting coffloader for Windows COFF variants.
+	linuxVariant := &ModuleConfig{
+		Name:     "test_dual_linux",
+		Platform: "Linux",
+		AgentVariants: map[string]AgentModuleVariant{
+			"c": {AgentConfig: AgentModuleConfig{Type: "coff", Files: []string{"a.o"}}},
+		},
+	}
+	resolvedLinux := linuxVariant.ForAgent("c")
+	for _, dep := range resolvedLinux.Dependencies {
+		if dep == "coffloader_linux" || dep == "coffloader" {
+			t.Fatalf("Linux COFF ForAgent unexpectedly injected dependency %q: %v", dep, resolvedLinux.Dependencies)
+		}
+	}
+
+	winVariant := &ModuleConfig{
+		Name:     "test_dual_win",
+		Platform: "Windows",
+		AgentVariants: map[string]AgentModuleVariant{
+			"c": {AgentConfig: AgentModuleConfig{Type: "coff", Files: []string{"a.x64.o"}}},
+		},
+	}
+	resolvedWin := winVariant.ForAgent("c")
+	hasWinLoader := false
+	for _, dep := range resolvedWin.Dependencies {
+		if dep == "coffloader" {
+			hasWinLoader = true
+		}
+	}
+	if !hasWinLoader {
+		t.Fatalf("Windows COFF ForAgent missing coffloader dependency: %v", resolvedWin.Dependencies)
+	}
+}

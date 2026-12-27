@@ -6,8 +6,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/ftp"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/network"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/paths"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/context"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
@@ -1564,7 +1566,11 @@ func TestDispatchModuleRejectsRiscvOnGoAgent(t *testing.T) {
 	}
 	def.InjectRiscvOption(mod)
 	def.Modules.Store(mod.Name, mod)
-	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+	registerModuleRunner(mod.Name, moduleCustom)
+	t.Cleanup(func() {
+		def.Modules.Delete(mod.Name)
+		deleteModuleRunner(mod.Name)
+	})
 
 	goAgent := &def.Emp3r0rAgent{
 		UUID:      "88888888-8888-4888-8888-888888888888",
@@ -1579,5 +1585,183 @@ func TestDispatchModuleRejectsRiscvOnGoAgent(t *testing.T) {
 	}
 	if jobID != "" {
 		t.Fatalf("rejected dispatch returned non-empty job ID %q", jobID)
+	}
+}
+
+func TestShouldUseRiscvMatrix(t *testing.T) {
+	linuxCOFF := &def.ModuleConfig{Platform: "Linux", AgentConfig: def.AgentModuleConfig{Type: "coff"}}
+	winCOFF := &def.ModuleConfig{Platform: "Windows", AgentConfig: def.AgentModuleConfig{Type: "coff"}}
+	starlark := &def.ModuleConfig{Platform: "Linux", AgentConfig: def.AgentModuleConfig{Type: "starlark"}}
+
+	linuxC := &def.Emp3r0rAgent{GOOS: "linux", GOArch: "amd64", AgentImpl: "c"}
+	linuxGo := &def.Emp3r0rAgent{GOOS: "linux", GOArch: "amd64", AgentImpl: "go"}
+	winC := &def.Emp3r0rAgent{GOOS: "windows", GOArch: "amd64", AgentImpl: "c"}
+
+	cases := []struct {
+		name         string
+		target       *def.Emp3r0rAgent
+		mod          *def.ModuleConfig
+		flags        map[string]string
+		wantUse      bool
+		wantExplicit bool
+	}{
+		{"linux c default", linuxC, linuxCOFF, nil, true, false},
+		{"linux c explicit false", linuxC, linuxCOFF, map[string]string{"riscv": "false"}, false, true},
+		{"linux c explicit true", linuxC, linuxCOFF, map[string]string{"riscv": "1"}, true, true},
+		{"linux go default", linuxGo, linuxCOFF, nil, false, false},
+		{"linux go explicit true", linuxGo, linuxCOFF, map[string]string{"riscv": "true"}, true, true},
+		{"windows c default", winC, winCOFF, nil, false, false},
+		{"linux c starlark default", linuxC, starlark, nil, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotUse, gotExplicit := shouldUseRiscv(tc.target, tc.mod, tc.flags)
+			if gotUse != tc.wantUse || gotExplicit != tc.wantExplicit {
+				t.Fatalf("shouldUseRiscv = (%v, %v), want (%v, %v)", gotUse, gotExplicit, tc.wantUse, tc.wantExplicit)
+			}
+		})
+	}
+}
+
+func TestDispatchLinuxCOFFDefaultAndOptOut(t *testing.T) {
+	stubRemoteDownloads(t)
+	origRoot, origSender, origActive := paths.WWWRoot, CmdSender, live.ActiveModule
+	t.Cleanup(func() {
+		paths.WWWRoot = origRoot
+		CmdSender = origSender
+		live.ActiveModule = origActive
+		network.WWWDownloads.Delete(network.LocalWWWDownloadKey("coffloader_linux.amd64.gz"))
+	})
+
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "probe.o"), []byte("native-obj"), 0o600); err != nil {
+		t.Fatalf("write probe.o: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "probe.rv"), []byte("rv32-guest"), 0o600); err != nil {
+		t.Fatalf("write probe.rv: %v", err)
+	}
+	mod := &def.ModuleConfig{
+		Name:        "linux_coff_dispatch_probe",
+		Platform:    "Linux",
+		Path:        modDir,
+		AgentConfig: def.AgentModuleConfig{Type: "coff", Files: []string{"probe.o"}},
+		Invocation:  def.InvocationSpec{Coff: &def.CoffInvocation{Export: "go"}},
+	}
+	def.InjectRiscvOption(mod)
+	def.Modules.Store(mod.Name, mod)
+	registerModuleRunner(mod.Name, moduleCustom)
+	t.Cleanup(func() {
+		def.Modules.Delete(mod.Name)
+		deleteModuleRunner(mod.Name)
+	})
+
+	loaderDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(loaderDir, "coffloader_linux.so"), []byte("linux-loader"), 0o600); err != nil {
+		t.Fatalf("write loader: %v", err)
+	}
+	origLoader, hadLoader := def.GetModule("coffloader_linux")
+	def.Modules.Store("coffloader_linux", &def.ModuleConfig{
+		Name:        "coffloader_linux",
+		Platform:    "Linux",
+		Path:        loaderDir,
+		AgentConfig: def.AgentModuleConfig{Type: "so", Files: []string{"coffloader_linux.so"}},
+	})
+	t.Cleanup(func() {
+		if hadLoader {
+			def.Modules.Store("coffloader_linux", origLoader)
+		} else {
+			def.Modules.Delete("coffloader_linux")
+		}
+	})
+
+	linuxC := &def.Emp3r0rAgent{
+		UUID: "99999999-9999-4999-8999-999999999991", Tag: "c-linux",
+		GOOS: "linux", GOArch: "amd64", AgentImpl: "c",
+	}
+	linuxGo := &def.Emp3r0rAgent{
+		UUID: "99999999-9999-4999-8999-999999999992", Tag: "go-linux",
+		GOOS: "linux", GOArch: "amd64", AgentImpl: "go",
+	}
+
+	var sent string
+	CmdSender = func(cmd, _, _ string) error {
+		sent = cmd
+		return nil
+	}
+
+	// Default Linux C agent dispatch uses RVVM with no coffloader_linux hosted.
+	paths.WWWRoot = t.TempDir()
+	network.WWWDownloads.Delete(network.LocalWWWDownloadKey("coffloader_linux.amd64.gz"))
+	if _, err := DispatchModule(linuxC, mod.Name, nil); err != nil {
+		t.Fatalf("DispatchModule(linux C default): %v", err)
+	}
+	if !strings.Contains(sent, "--type rv") || strings.Contains(sent, "--dep_checksum") {
+		t.Fatalf("Linux C default command = %q, want --type rv without --dep_checksum", sent)
+	}
+	if _, err := os.Stat(filepath.Join(paths.WWWRoot, "coffloader_linux.amd64.gz")); err == nil {
+		t.Fatal("coffloader_linux.amd64.gz was hosted for default Linux C RVVM dispatch")
+	}
+
+	// Explicit --riscv=false on a Linux C agent opts into native COFF + coffloader_linux.
+	paths.WWWRoot = t.TempDir()
+	network.WWWDownloads.Delete(network.LocalWWWDownloadKey("coffloader_linux.amd64.gz"))
+	sent = ""
+	if _, err := DispatchModule(linuxC, mod.Name, map[string]string{"riscv": "false"}); err != nil {
+		t.Fatalf("DispatchModule(linux C --riscv=false): %v", err)
+	}
+	if !strings.Contains(sent, "--type coff") || !strings.Contains(sent, "--dep_checksum") {
+		t.Fatalf("Linux C --riscv=false command = %q, want --type coff with --dep_checksum", sent)
+	}
+	if _, err := os.Stat(filepath.Join(paths.WWWRoot, "coffloader_linux.amd64.gz")); err != nil {
+		t.Fatalf("coffloader_linux.amd64.gz missing for --riscv=false: %v", err)
+	}
+
+	// Linux Go agent with unset riscv selects native COFF + coffloader_linux.
+	paths.WWWRoot = t.TempDir()
+	network.WWWDownloads.Delete(network.LocalWWWDownloadKey("coffloader_linux.amd64.gz"))
+	sent = ""
+	if _, err := DispatchModule(linuxGo, mod.Name, nil); err != nil {
+		t.Fatalf("DispatchModule(linux Go default): %v", err)
+	}
+	if !strings.Contains(sent, "--type coff") || !strings.Contains(sent, "--dep_checksum") {
+		t.Fatalf("Linux Go default command = %q, want --type coff with --dep_checksum", sent)
+	}
+	if _, err := os.Stat(filepath.Join(paths.WWWRoot, "coffloader_linux.amd64.gz")); err != nil {
+		t.Fatalf("coffloader_linux.amd64.gz missing for Linux Go dispatch: %v", err)
+	}
+}
+
+func TestRiscvPayloadStale(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "bof.c")
+	rvPath := filepath.Join(dir, "bof.rv")
+	if err := os.WriteFile(srcPath, []byte("int go(void){return 0;}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &def.ModuleConfig{Path: dir}
+
+	if !riscvPayloadStale(cfg, rvPath) {
+		t.Fatal("missing .rv should be reported stale")
+	}
+	if err := os.WriteFile(rvPath, []byte("rv-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	older := now.Add(-10 * time.Second)
+	if err := os.Chtimes(srcPath, older, older); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(rvPath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if riscvPayloadStale(cfg, rvPath) {
+		t.Fatal("fresh .rv newer than source was reported stale")
+	}
+	newer := now.Add(10 * time.Second)
+	if err := os.Chtimes(srcPath, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	if !riscvPayloadStale(cfg, rvPath) {
+		t.Fatal(".rv older than source was not reported stale")
 	}
 }

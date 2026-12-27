@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	c2context "github.com/jm33-m0/emp3r0r/core/internal/cc/context"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/jobs"
@@ -12,6 +13,10 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
+
+// dispatchMu serializes module selection around dispatch: the module runner
+// reads live.ActiveModule, which the console also owns.
+var dispatchMu sync.Mutex
 
 // BuildLocalModule builds one C2-local module with the given flag values and
 // returns its build log. Local modules do not produce an agent job; the
@@ -191,8 +196,6 @@ func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, fla
 		for name, value := range flags {
 			dispatchFlags[name] = value
 		}
-		// The caller opted into the RV32 guest path. The C2 builds and links
-		// the guest on first use and reuses it afterwards.
 		dispatchFlags["riscv"] = "1"
 		dispatchFlags["skip_rv_build"] = "1"
 	}

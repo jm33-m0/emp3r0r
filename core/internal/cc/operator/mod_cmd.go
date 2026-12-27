@@ -135,6 +135,13 @@ func runModuleByName(cmd *cobra.Command, modName string) {
 		// its JSON default; we read it and never write it back into the shared
 		// module config (Options.Val stays pristine).
 		if flag.Value.Type() == "bool" {
+			// Leave untouched injected switches (such as --riscv) unset so the
+			// dispatcher picks the target-appropriate default (RVVM on Linux C
+			// agents, native COFF on Go/Windows agents) while explicit
+			// --riscv / --riscv=false overrides still take effect.
+			if !flag.Changed && def.OptionWasInjected(mod.Name, optName) {
+				continue
+			}
 			b, err := cmd.Flags().GetBool(optName)
 			if err != nil {
 				logging.Errorf("module %s: read flag %s: %v", mod.Name, optName, err)

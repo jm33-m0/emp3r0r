@@ -8,11 +8,7 @@ File transfer has two directions and two entry points:
   `put --file <hosted name> --path <dest> --checksum <sha256>`; the agent
   fetches it, streams the body to the destination and verifies the digest before
   committing, writing a `.part` file and renaming it only on success.
-- `get` (agent -> operator) is the operator command; it dispatches the
-  `get_file` Linux BOF (`core/modules/file_transfer_bof`). The C2 registers an
-  FTP stream, hands the BOF its token and the resume offset, and the agent
-  streams the file to the operator over the FTP route. `get_file` remains the
-  module command (and is the only one that takes `--riscv`).
+- `get` (agent -> operator) is the operator command; it dispatches the `get_file` Linux BOF (`core/modules/file_transfer_bof`). The C2 registers an FTP stream, hands the BOF its token and the resume offset, and the agent streams the file to the operator over the FTP route. `get_file` remains available directly as a module command and runs in the built-in RV32 interpreter by default on Linux C agents.
 
 ## Downloads are operator-initiated
 
@@ -63,27 +59,20 @@ takes:
 The operator command spells the filter `--regex` and adds `--recursive`: it lists
 the directory through the module, then runs one transfer per listed file.
 
-`get` uses the module on Linux x86-64 C agents, the only agents that install
-the BOF host bridge. Go agents and other platforms keep using the agent's
-built-in `get` command, so they are unaffected.
+`get` uses the module on all Linux C agent architectures (`amd64`, `386`, `arm`, `arm64`, `riscv64`) through the built-in RV32 interpreter. Go agents and Windows agents keep using the agent's built-in `get` command, so they are unaffected.
 
-The C2 stats `path`, registers the FTP stream, and passes the token plus the
-resume offset of any partial download to the BOF. The agent streams the file as
-consecutive gzip members, so neither the BOF nor the agent holds it in memory.
-For a directory the BOF prints the matching file paths instead of sending data.
+The C2 stats `path`, registers the FTP stream, and passes the token plus the resume offset of any partial download to the guest. The agent streams the file as consecutive gzip members, so neither the guest nor the agent holds it in memory. For a directory the guest prints the matching file paths instead of sending data.
 
 ```text
 get --path /etc/hosts
 get --recursive --regex '\.log$' --path /var/log
 get_file --path /etc/hosts
-get_file --riscv --path /etc/hosts
+get_file --riscv=false --path /etc/hosts
 ```
 
 ## Prerequisites
 
-- `get` and `get_file` need a Linux agent built from `core/c_agent` with BOF
-  support, and the `coffloader_linux` dependency (hosted automatically).
-  `--riscv` uses the agent's built-in RV32 interpreter (`RVVM=1`).
+- `get` and `get_file` need a Linux C agent built with `RVVM=1` (the default on Linux); no `coffloader_linux` dependency is required. Passing `--riscv=false` opts into native BOF execution on Linux C agents built with `BOF=1`.
 
 ## Sleep mask
 

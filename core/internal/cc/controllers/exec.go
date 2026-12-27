@@ -2,13 +2,16 @@ package controllers
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/agents"
 	c2context "github.com/jm33-m0/emp3r0r/core/internal/cc/context"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
+
+// execRawCommand dispatches one raw command; swapped in unit tests.
+var execRawCommand = ExecuteCommand
 
 // ExecuteRawCommand sends a raw command to one target or all connected targets.
 func ExecuteRawCommand(ctx *c2context.C2Context) {
@@ -18,28 +21,23 @@ func ExecuteRawCommand(ctx *c2context.C2Context) {
 			logging.Errorf("Option 'cmd_to_exec' not found")
 			return
 		}
-		// A C agent has no command interpreter: it runs the exec BOF with the
-		// operator's command, and the BOF's output comes back as the job's
-		// result like any other module run.
-		if agent := agents.GetAgentByTag(agentTag); modules.CanRunExecBOF(agent) {
-			command := ctx.Flags["exec_cmd"]
-			if command == "" {
-				logging.Errorf("exec: no command for agent %s", agentTag)
-				return
-			}
-			// The console's `--no-shell` selects a direct exec instead of
-			// /bin/sh -c.
-			shell := ctx.Flags["exec_shell"] != "0"
-			if _, err := modules.DispatchExec(agent, command, shell); err != nil {
-				logging.Errorf("exec on %s: %v", agentTag, err)
-			}
+		// C agents enforce zero process creation by design; raw command
+		// execution is disabled and operators use in-memory modules instead.
+		var agent *def.Emp3r0rAgent
+		if ctx.Target != nil && ctx.Target.Tag == agentTag {
+			agent = ctx.Target
+		} else {
+			agent = agents.GetAgentByTag(agentTag)
+		}
+		if agent != nil && strings.EqualFold(agent.AgentImpl, "c") {
+			logging.Errorf("exec is disabled on C agents by design (zero process creation); use in-memory modules instead")
 			return
 		}
 		jobID := ""
 		if ctx.Job != nil {
 			jobID = ctx.Job.ID
 		}
-		err := ExecuteCommand(cmdOpt, jobID, agentTag)
+		err := execRawCommand(cmdOpt, jobID, agentTag)
 		if err != nil {
 			logging.Errorf("ExecuteCommand: %v", err)
 		}

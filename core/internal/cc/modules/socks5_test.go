@@ -15,66 +15,74 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 )
 
-// socks5HostedModule registers a module whose payload exists in a temp dir, so
-// the hosting path builds nothing and exercises compression and registration.
-func socks5HostedModule(t *testing.T, name string) {
+// socks5HostedRVModule registers a socks5 module whose prebuilt RV32 guest
+// payload exists in a temp dir, so the hosting path builds nothing and
+// exercises compression and registration.
+func socks5HostedRVModule(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	payload := name + ".bin"
-	if err := os.WriteFile(filepath.Join(dir, payload), []byte("payload-"+name), 0o600); err != nil {
-		t.Fatalf("write %s: %v", payload, err)
+	if err := os.WriteFile(filepath.Join(dir, "socks5.rv"), []byte("rv32-socks5-guest"), 0o600); err != nil {
+		t.Fatalf("write socks5.rv: %v", err)
 	}
-	def.Modules.Store(name, &def.ModuleConfig{
-		Name:        name,
+	def.Modules.Store(ModSocks5, &def.ModuleConfig{
+		Name:        ModSocks5,
 		Platform:    "Linux",
 		Path:        dir,
-		AgentConfig: def.AgentModuleConfig{Type: "coff", Files: []string{payload}},
+		AgentConfig: def.AgentModuleConfig{Type: "coff", Files: []string{"socks5.o"}},
 	})
 }
 
-// TestHostSocks5RelayForCAgent checks that the operator hosts exactly the two
-// archives a C agent fetches by name when it serves a pivot connection.
+// TestHostSocks5RelayForCAgent checks that every Linux C agent architecture
+// (including amd64) gets socks5.<arch>.gz hosted from the RV32 guest with no
+// coffloader_linux dependency.
 func TestHostSocks5RelayForCAgent(t *testing.T) {
-	stubRemoteDownloads(t)
-	origRoot := paths.WWWRoot
-	paths.WWWRoot = t.TempDir()
-	t.Cleanup(func() {
-		paths.WWWRoot = origRoot
-		for _, name := range []string{"socks5.amd64.gz", "coffloader_linux.amd64.gz"} {
-			network.WWWDownloads.Delete(network.LocalWWWDownloadKey(name))
-		}
-	})
-	for _, name := range []string{ModSocks5, "coffloader_linux"} {
-		name := name
-		orig, had := def.GetModule(name)
-		t.Cleanup(func() {
-			if had {
-				def.Modules.Store(name, orig)
-			} else {
-				def.Modules.Delete(name)
+	for _, arch := range []string{"amd64", "arm64"} {
+		arch := arch
+		t.Run(arch, func(t *testing.T) {
+			stubRemoteDownloads(t)
+			origRoot := paths.WWWRoot
+			paths.WWWRoot = t.TempDir()
+			socksName := "socks5." + arch + ".gz"
+			loaderName := "coffloader_linux." + arch + ".gz"
+			t.Cleanup(func() {
+				paths.WWWRoot = origRoot
+				network.WWWDownloads.Delete(network.LocalWWWDownloadKey(socksName))
+				network.WWWDownloads.Delete(network.LocalWWWDownloadKey(loaderName))
+			})
+			orig, had := def.GetModule(ModSocks5)
+			t.Cleanup(func() {
+				if had {
+					def.Modules.Store(ModSocks5, orig)
+				} else {
+					def.Modules.Delete(ModSocks5)
+				}
+			})
+			socks5HostedRVModule(t)
+
+			agent := &def.Emp3r0rAgent{
+				UUID: "33333333-3333-4333-8333-333333333333", Tag: "socks5-c-" + arch,
+				GOOS: "linux", GOArch: arch, AgentImpl: "c",
+			}
+			if err := HostSocks5Relay(agent); err != nil {
+				t.Fatalf("HostSocks5Relay(%s): %v", arch, err)
+			}
+			val, ok := network.WWWDownloads.Load(network.LocalWWWDownloadKey(socksName))
+			if !ok {
+				t.Fatalf("%s was not registered for the agent", socksName)
+			}
+			if got := val.(*network.WWWDownload).AgentUUID; got != agent.UUID {
+				t.Fatalf("%s is registered for %q, want %q", socksName, got, agent.UUID)
+			}
+			if _, err := os.Stat(filepath.Join(paths.WWWRoot, socksName)); err != nil {
+				t.Fatalf("%s was not written to the WWW root: %v", socksName, err)
+			}
+			if _, ok := network.WWWDownloads.Load(network.LocalWWWDownloadKey(loaderName)); ok {
+				t.Fatalf("%s must not be registered for RVVM Linux C agents", loaderName)
+			}
+			if _, err := os.Stat(filepath.Join(paths.WWWRoot, loaderName)); err == nil {
+				t.Fatalf("%s must not be written to the WWW root", loaderName)
 			}
 		})
-		socks5HostedModule(t, name)
-	}
-
-	agent := &def.Emp3r0rAgent{
-		UUID: "33333333-3333-4333-8333-333333333333", Tag: "socks5-c",
-		GOOS: "linux", GOArch: "amd64", AgentImpl: "c",
-	}
-	if err := HostSocks5Relay(agent); err != nil {
-		t.Fatalf("HostSocks5Relay: %v", err)
-	}
-	for _, name := range []string{"socks5.amd64.gz", "coffloader_linux.amd64.gz"} {
-		val, ok := network.WWWDownloads.Load(network.LocalWWWDownloadKey(name))
-		if !ok {
-			t.Fatalf("%s was not registered for the agent", name)
-		}
-		if got := val.(*network.WWWDownload).AgentUUID; got != agent.UUID {
-			t.Fatalf("%s is registered for %q, want %q", name, got, agent.UUID)
-		}
-		if _, err := os.Stat(filepath.Join(paths.WWWRoot, name)); err != nil {
-			t.Fatalf("%s was not written to the WWW root: %v", name, err)
-		}
 	}
 }
 

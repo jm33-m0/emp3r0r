@@ -103,10 +103,10 @@ const linuxCOFFConfig = `[
   }
 ]`
 
-// TestReadConfigsLinuxBOFDependency pins that Linux COFF modules depend on
-// coffloader_linux — whether declared in config.json or injected automatically
-// — never on the Windows coffloader, and that an explicit declaration is not
-// duplicated by the injection.
+// TestReadConfigsLinuxBOFDependency pins that Linux COFF modules do not
+// auto-inject coffloader_linux (they default to RVVM on Linux C agents, and
+// native runs resolve coffloader_linux on demand), never depend on the Windows
+// coffloader, and preserve an explicit coffloader_linux declaration if present.
 func TestReadConfigsLinuxBOFDependency(t *testing.T) {
 	configs, err := ReadConfigs(writeConfig(t, linuxCOFFConfig))
 	if err != nil {
@@ -116,6 +116,10 @@ func TestReadConfigsLinuxBOFDependency(t *testing.T) {
 		t.Fatalf("expected 2 modules, got %d", len(configs))
 	}
 
+	wantDeps := map[string]int{
+		"mod_linux":          0,
+		"mod_linux_explicit": 1,
+	}
 	for _, config := range configs {
 		linuxDeps := 0
 		for _, dep := range config.Dependencies {
@@ -126,8 +130,8 @@ func TestReadConfigsLinuxBOFDependency(t *testing.T) {
 				t.Errorf("%s must not depend on the Windows coffloader: %v", config.Name, config.Dependencies)
 			}
 		}
-		if linuxDeps != 1 {
-			t.Errorf("%s dependencies = %v, want exactly one coffloader_linux", config.Name, config.Dependencies)
+		if want := wantDeps[config.Name]; linuxDeps != want {
+			t.Errorf("%s dependencies = %v, want %d coffloader_linux", config.Name, config.Dependencies, want)
 		}
 	}
 }

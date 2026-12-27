@@ -15,7 +15,7 @@
  * the agent environment into the guest and converts failures to c2_status.
  */
 
-#include "bof.h"
+#include "bof_host.h"
 #include "common.h"
 
 #include <stdio.h>

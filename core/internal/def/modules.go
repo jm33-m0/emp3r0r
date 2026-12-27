@@ -221,25 +221,16 @@ func (m *ModuleConfig) ForAgent(impl string) *ModuleConfig {
 		cp.Invocation.DllFileParam = variant.DllFileParam
 	}
 	deps := append([]string(nil), m.Dependencies...)
-	if strings.EqualFold(variant.AgentConfig.Type, "coff") {
-		loader := ""
-		switch {
-		case IsWindowsPlatform(cp.Platform):
-			loader = "coffloader"
-		case IsLinuxPlatform(cp.Platform):
-			loader = "coffloader_linux"
+	if strings.EqualFold(variant.AgentConfig.Type, "coff") && IsWindowsPlatform(cp.Platform) {
+		found := false
+		for _, dep := range deps {
+			if strings.EqualFold(dep, "coffloader") {
+				found = true
+				break
+			}
 		}
-		if loader != "" {
-			found := false
-			for _, dep := range deps {
-				if strings.EqualFold(dep, loader) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				deps = append(deps, loader)
-			}
+		if !found {
+			deps = append(deps, "coffloader")
 		}
 	}
 	cp.Dependencies = deps
@@ -628,10 +619,10 @@ func tokenContextType(t string) bool {
 	}
 }
 
-// InjectRiscvOption adds the universal "riscv" option to COFF modules. When
-// set, the C2 recompiles the BOF for RV32 and runs it in the Linux C agent's
-// built-in interpreter instead of the native loader. Module-declared options
-// always win.
+// InjectRiscvOption adds the universal "riscv" option to COFF modules. On
+// Linux C agents, RV32 execution in the built-in interpreter is the default;
+// --riscv=false opts back into native BOF execution when the agent was built
+// with BOF=1. Module-declared options always win.
 func InjectRiscvOption(mod *ModuleConfig) {
 	if mod == nil || mod.IsLocal || !moduleHasAgentType(mod, func(t string) bool {
 		return strings.EqualFold(strings.TrimSpace(t), "coff")
@@ -644,10 +635,14 @@ func InjectRiscvOption(mod *ModuleConfig) {
 	if _, exists := mod.Options["riscv"]; exists {
 		return
 	}
+	defaultVal := "0"
+	if IsLinuxPlatform(mod.Platform) {
+		defaultVal = "1"
+	}
 	mod.Options["riscv"] = &ModOption{
 		Name: "riscv",
-		Desc: "Recompile this BOF for RISC-V and run it in the in-memory interpreter",
-		Val:  "0",
+		Desc: "Run this BOF in the built-in RISC-V interpreter (default on Linux C agents; pass --riscv=false for native BOF)",
+		Val:  defaultVal,
 		Type: "bool",
 	}
 	markOptionInjected(mod.Name, "riscv")

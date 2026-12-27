@@ -70,14 +70,6 @@ const char *c2_platform_module_ext(void) {
   return "so";
 }
 
-size_t c2_platform_bof_dependency(char *out, size_t cap) {
-  /* "coffloader_linux", XORed with C2_OBF_KEY. */
-  static const uint8_t name[] = {0x39, 0x35, 0x3c, 0x3c, 0x36, 0x35,
-                                 0x3b, 0x3e, 0x3f, 0x28, 0x05, 0x36,
-                                 0x33, 0x34, 0x2f, 0x22};
-  return c2_obf_decode(name, sizeof(name), out, cap);
-}
-
 /* Read up to cap-1 bytes of a host file with direct syscalls. Succeeds with
  * a bounded prefix if the file exceeds cap-1 bytes. */
 static int read_file_bounded(const char *path, char *out, size_t cap,

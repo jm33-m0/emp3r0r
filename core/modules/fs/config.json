@@ -4,12 +4,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "List a directory on a Linux C agent",
-    "help": "Return the same CBOR []util.Dentry the Go agent's ls produces. Requires coffloader_linux.",
+    "help": "Return the same CBOR []util.Dentry the Go agent's ls produces.",
     "examples": ["fs_ls_linux --dst /tmp"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "dst", "description": "Directory to list", "default": ".", "type": "cstr", "required": false}
     ],
@@ -38,12 +37,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Read a file on a Linux C agent",
-    "help": "Print a file's content, or a hex dump for binary data, like the Go agent's cat. Requires coffloader_linux.",
+    "help": "Print a file's content, or a hex dump for binary data, like the Go agent's cat.",
     "examples": ["fs_cat_linux --dst /etc/hosts"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "dst", "description": "File to read", "default": "", "type": "cstr", "required": true}
     ],
@@ -72,12 +70,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Change the Linux C agent working directory",
-    "help": "Change the process working directory and print the new absolute path. Requires coffloader_linux.",
+    "help": "Change the process working directory and print the new absolute path.",
     "examples": ["fs_cd_linux --dst /tmp"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "dst", "description": "Target path", "default": "", "type": "cstr", "required": true}
     ],
@@ -106,12 +103,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Print the Linux C agent working directory",
-    "help": "Print the process working directory. Requires coffloader_linux.",
+    "help": "Print the process working directory.",
     "examples": ["fs_pwd_linux"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [],
     "agent_config": {"exec": "", "type": "coff", "files": ["fs_pwd_linux_amd64.o", "fs_pwd_linux_386.o"]},
     "invocation": {"coff_export": "go"}
@@ -136,12 +132,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Remove a path on a Linux C agent",
-    "help": "Remove a file or directory recursively. Requires coffloader_linux.",
+    "help": "Remove a file or directory recursively.",
     "examples": ["fs_rm_linux --dst /tmp/old"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "dst", "description": "Path to remove", "default": "", "type": "cstr", "required": true}
     ],
@@ -170,12 +165,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Create a directory on a Linux C agent",
-    "help": "Create a directory and its missing parents. Requires coffloader_linux.",
+    "help": "Create a directory and its missing parents.",
     "examples": ["fs_mkdir_linux --dst /tmp/new/dir"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "dst", "description": "Directory to create", "default": "", "type": "cstr", "required": true}
     ],
@@ -204,12 +198,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Copy a path on a Linux C agent",
-    "help": "Copy a file or directory recursively. Requires coffloader_linux.",
+    "help": "Copy a file or directory recursively.",
     "examples": ["fs_cp_linux --src /tmp/a --dst /tmp/b"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
       {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
@@ -240,12 +233,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Move a path on a Linux C agent",
-    "help": "Move a file or directory by copying it and removing the source. Requires coffloader_linux.",
+    "help": "Move a file or directory by copying it and removing the source.",
     "examples": ["fs_mv_linux --src /tmp/a --dst /tmp/b"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "src", "description": "Source path", "default": "", "type": "cstr", "required": true},
       {"name": "dst", "description": "Destination path", "default": "", "type": "cstr", "required": true}
@@ -276,12 +268,11 @@
     "author": "jm33-m0",
     "date": "2026-12-04",
     "comment": "Report util.FileStat CBOR for a Linux path",
-    "help": "Return name, permission and size as util.FileStat CBOR for the C2 file-transfer path. Requires coffloader_linux.",
+    "help": "Return name, permission and size as util.FileStat CBOR for the C2 file-transfer path.",
     "examples": ["fs_stat_linux --path /etc/hosts"],
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": ["coffloader_linux"],
     "parameters": [
       {"name": "path", "description": "Target path", "default": "", "type": "cstr", "required": true}
     ],

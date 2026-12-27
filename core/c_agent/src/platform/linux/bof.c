@@ -9,6 +9,7 @@
 
 #include "bof.h"
 
+#include "obf.h"
 #include "platform.h"
 
 #include <stdlib.h>
@@ -104,4 +105,12 @@ c2_status c2_bof_run(const uint8_t *loader_so, size_t loader_len,
                      size_t args_len, const c2_bof_host *host, char **out) {
   return c2_bof_run_len(loader_so, loader_len, bof, bof_len, export_name, args,
                         args_len, host, out, NULL);
+}
+
+size_t c2_platform_bof_dependency(char *out, size_t cap) {
+  /* "coffloader_linux", XORed with C2_OBF_KEY. */
+  static const uint8_t name[] = {0x39, 0x35, 0x3c, 0x3c, 0x36, 0x35,
+                                 0x3b, 0x3e, 0x3f, 0x28, 0x05, 0x36,
+                                 0x33, 0x34, 0x2f, 0x22};
+  return c2_obf_decode(name, sizeof(name), out, cap);
 }

@@ -108,25 +108,32 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 		return ""
 	}
 
-	// --riscv: recompile the BOF for RV32 and dispatch it to the C agent's
-	// built-in interpreter. The manifest stays a normal COFF module; no
-	// separate portable module entry is needed.
-	if flagEnabled(ctx.Flags["riscv"]) {
-		if !strings.EqualFold(payload_type, "coff") {
-			logging.Errorf("--riscv is only supported for coff modules")
-			return ""
+	// RVVM is the default execution path for Linux COFF modules on C agents.
+	// Explicit --riscv=true is validated; explicit --riscv=false opts back
+	// into native COFF execution (for BOF=1 C agents).
+	useRiscv, explicitRiscv := shouldUseRiscv(ctx.Target, config, ctx.Flags)
+	if useRiscv {
+		if explicitRiscv {
+			if !strings.EqualFold(payload_type, "coff") {
+				logging.Errorf("--riscv is only supported for coff modules")
+				return ""
+			}
+			if ctx.Target == nil {
+				logging.Errorf("--riscv requires an active agent")
+				return ""
+			}
+			if agentOS := ctx.Target.GOOS; (agentOS != "" && !strings.EqualFold(agentOS, "linux")) ||
+				(agentOS == "" && def.IsWindowsPlatform(config.Platform)) {
+				logging.Errorf("--riscv requires a Linux agent")
+				return ""
+			}
+			if !isCAgent(ctx.Target) {
+				logging.Errorf("--riscv requires a C agent")
+				return ""
+			}
 		}
-		if ctx.Target == nil {
-			logging.Errorf("--riscv requires an active agent")
-			return ""
-		}
-		if agentOS := ctx.Target.GOOS; (agentOS != "" && agentOS != "linux") ||
-			(agentOS == "" && def.IsWindowsPlatform(config.Platform)) {
-			logging.Errorf("--riscv requires a Linux agent")
-			return ""
-		}
-		if !isCAgent(ctx.Target) {
-			logging.Errorf("--riscv requires a C agent")
+		if len(config.AgentConfig.Files) == 0 {
+			logging.Errorf("Running %s as RISC-V: module has no payload files", config.Name)
 			return ""
 		}
 		native := config.AgentConfig.Files[0]
@@ -141,20 +148,22 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 			native = selectArchPayload(config.AgentConfig.Files, agentArch(ctx))
 		}
 		rvFile := riscvPayloadPath(native)
-		// A caller that dispatches the same module repeatedly (the SOCKS5
-		// listener runs one CONNECT at a time) can pre-build the guest and ask
-		// to skip the compile; an operator --riscv run always rebuilds.
-		if !(flagEnabled(ctx.Flags["skip_rv_build"]) && util.IsFileExist(filepath.Join(config.Path, rvFile))) {
+		rvPath := filepath.Join(config.Path, rvFile)
+		needBuild := !util.IsFileExist(rvPath)
+		if !needBuild && !flagEnabled(ctx.Flags["skip_rv_build"]) {
+			needBuild = riscvPayloadStale(config, rvPath)
+		}
+		if needBuild {
 			if err := buildRiscvPayload(config, ctx.Flags); err != nil {
 				logging.Errorf("Running %s as RISC-V: %v", config.Name, err)
 				return ""
 			}
 		}
-		if !util.IsFileExist(filepath.Join(config.Path, rvFile)) {
+		if !util.IsFileExist(rvPath) {
 			logging.Errorf("Running %s as RISC-V: %s was not produced by the build (add rv_build.sh or make the Makefile emit it)", config.Name, rvFile)
 			return ""
 		}
-		logging.Infof("Running %s as a RISC-V BOF (%s)", config.Name, rvFile)
+		logging.Infof("Running %s as a RISC-V guest (%s)", config.Name, rvFile)
 		return handleInMemoryModule(ctx, *config, "rv", invocation, peerIP, jobID, &payloadOverride{
 			file:   rvFile,
 			hosted: strings.ToLower(config.Name) + ".rv",
@@ -456,6 +465,53 @@ func flagEnabled(v string) bool {
 		return true
 	}
 	return false
+}
+
+// flagDisabled reports whether a boolean option was explicitly set to false.
+func flagDisabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "false", "no", "off":
+		return true
+	}
+	return false
+}
+
+// shouldUseRiscv determines whether a module run uses the RV32 interpreter.
+// Linux COFF modules on C agents default to RVVM; explicit --riscv=false opts
+// back into native BOF execution, and explicit --riscv=true triggers validation.
+func shouldUseRiscv(target *def.Emp3r0rAgent, config *def.ModuleConfig, flags map[string]string) (useRiscv bool, explicit bool) {
+	if raw, ok := flags["riscv"]; ok && strings.TrimSpace(raw) != "" {
+		if flagEnabled(raw) {
+			return true, true
+		}
+		if flagDisabled(raw) {
+			return false, true
+		}
+	}
+	if config == nil || !strings.EqualFold(strings.TrimSpace(config.AgentConfig.Type), "coff") {
+		return false, false
+	}
+	if !isCAgent(target) {
+		return false, false
+	}
+	if target.GOOS != "" {
+		return strings.EqualFold(target.GOOS, "linux"), false
+	}
+	return def.IsLinuxPlatform(config.Platform), false
+}
+
+// riscvPayloadStale reports whether an existing .rv guest binary is older than
+// the module's source or build inputs.
+func riscvPayloadStale(config *def.ModuleConfig, rvPath string) bool {
+	info, err := os.Stat(rvPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return true
+	}
+	newest, err := newestModuleInputTime(config)
+	if err != nil || newest.IsZero() {
+		return false
+	}
+	return info.ModTime().Before(newest)
 }
 
 var bofArchObject = regexp.MustCompile(`(?i)\.(x64|x86|x86_64|amd64|386|aarch64|arm64)\.o$`)

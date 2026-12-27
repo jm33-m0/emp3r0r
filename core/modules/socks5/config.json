@@ -9,9 +9,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "token",

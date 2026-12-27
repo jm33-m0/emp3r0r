@@ -198,10 +198,6 @@ static void test_clock_random_and_wipe(void) {
   CHECK(strcmp(c2_platform_goos(), "linux") == 0);
   CHECK(strcmp(c2_platform_goarch(), "unknown") != 0);
   CHECK(strcmp(c2_platform_module_ext(), "so") == 0);
-  char dependency[32];
-  CHECK(c2_platform_bof_dependency(dependency, sizeof(dependency)) ==
-        strlen("coffloader_linux"));
-  CHECK(strcmp(dependency, "coffloader_linux") == 0);
 
   uint8_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

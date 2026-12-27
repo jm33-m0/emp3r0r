@@ -23,9 +23,9 @@ The Go agent implements `ls`, `cat`, `cd`, `pwd`, `rm`, `mkdir`, `cp`, `mv` and 
 
 ## Platforms and architectures
 
-Each command builds for Linux `amd64`/`386` (glibc 2.17 ABI) and Windows `amd64`/`386` (COFF). Every Linux object also has an RV32 counterpart; a C agent on any other Linux architecture runs the same source through the built-in RV32 interpreter, exactly like the `exec` BOF.
+Each command builds for Linux `amd64`/`386` (glibc 2.17 ABI), RV32 (`riscv32-linux-musl`), and Windows `amd64`/`386` (COFF). All Linux C agent architectures (`amd64`, `386`, `arm`, `arm64`, `riscv64`) run the `fs` collection as RV32 guests through the built-in interpreter by default, with no `coffloader_linux` dependency and no host-libc ABI coupling.
 
-The C2 selects the native object by the agent's `GOARCH`, so a 386 agent never receives an amd64 object. `make_all.sh` builds the whole collection when the C2 first needs it.
+On Windows, the C2 selects the native COFF object by the agent's `GOARCH`, so a 386 agent never receives an amd64 object. `make_all.sh` builds the whole collection when the C2 first needs it.
 
 ## Host primitives and memfs
 

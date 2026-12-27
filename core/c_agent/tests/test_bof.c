@@ -8,6 +8,7 @@
  */
 
 #include "bof.h"
+#include "platform.h"
 
 #include "test.h"
 
@@ -94,6 +95,11 @@ static void test_pack_args(void) {
 
 int main(void) {
   test_pack_args();
+
+  char dependency[32];
+  CHECK(c2_platform_bof_dependency(dependency, sizeof(dependency)) ==
+        strlen("coffloader_linux"));
+  CHECK(strcmp(dependency, "coffloader_linux") == 0);
 
   if (BOF_LOADER_PATH[0] == '\0' || BOF_OBJ_PATH[0] == '\0') {
     printf("%s: loader/object not provided, skipped runtime part\n", __FILE__);

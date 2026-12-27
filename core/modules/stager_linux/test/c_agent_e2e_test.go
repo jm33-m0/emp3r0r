@@ -323,12 +323,21 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 		t.Fatalf("marshal invocation: %v", err)
 	}
 	invB64 := base64.StdEncoding.EncodeToString(invBytes)
-	checksum := crypto.SHA256SumFile(filepath.Join(paths.WWWRoot, "hello_linux.amd64.gz"))
+	checksum := crypto.SHA256SumFile(filepath.Join(paths.WWWRoot, "hello_linux_rv.gz"))
 	customCmd := fmt.Sprintf(
-		"!custom_module --mod_name hello_linux --type coff --file_to_download hello_linux.amd64.gz --checksum %s --invocation %s",
+		"!custom_module --mod_name hello_linux --type rv --file_to_download hello_linux_rv.gz --checksum %s --invocation %s",
 		checksum, strconv.Quote(invB64))
 	if got := runC2Command(t, agent, doneChan, &agentOut, customCmd); !strings.Contains(got, "Hello BOF Tester!") {
 		t.Fatalf("custom_module output = %q\nAgent output:\n%s", got, agentOut.String())
+	}
+
+	// Default Linux C agents build with BOF=0, RVVM=1, so native --type coff
+	// dispatch must be rejected cleanly.
+	rejectedCoffCmd := fmt.Sprintf(
+		"!custom_module --mod_name hello_linux --type coff --file_to_download hello_linux_rv.gz --checksum %s --invocation %s",
+		checksum, strconv.Quote(invB64))
+	if got := runC2Command(t, agent, doneChan, &agentOut, rejectedCoffCmd); !strings.Contains(got, "unsupported module type") {
+		t.Fatalf("BOF=0 coff rejection output = %q, want unsupported module type\nAgent output:\n%s", got, agentOut.String())
 	}
 
 	// --- SOCKS5 pivot: real C2 listener, real relay ---
@@ -350,8 +359,9 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 		runFileTransferChecks(t, agent, doneChan, &agentOut, true)
 	}
 
-	// A portable BOF: the same SA_linux pwd source compiled as an RV32 object
-	// and linked into a static guest executable.
+	// Regression: SA_linux BOFs with no parameters marshal a nil Args slice as
+	// CBOR null, and their BeaconDataParse callers expect the packed buffer to
+	// start with a body-length prefix. RVVM runs the same guest on glibc and musl.
 	rvBofInv := def.ResolvedInvocation{Coff: &def.ResolvedCoffInvocation{Export: "go"}}
 	rvBofBytes, err := cbor.Marshal(rvBofInv)
 	if err != nil {
@@ -366,44 +376,25 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 		t.Fatalf("rv BOF custom_module output = %q\nAgent output:\n%s", got, agentOut.String())
 	}
 
-	// Regression: SA_linux BOFs with no parameters marshal a nil Args slice as
-	// CBOR null, and their BeaconDataParse callers expect the packed buffer to
-	// start with a body-length prefix. Both used to break C-agent execution.
-	if cAgentTestLibc() != "musl" {
-		saInv := def.ResolvedInvocation{Coff: &def.ResolvedCoffInvocation{Export: "go"}}
-		saBytes, err := cbor.Marshal(saInv)
-		if err != nil {
-			t.Fatalf("marshal SA invocation: %v", err)
-		}
-		saB64 := base64.StdEncoding.EncodeToString(saBytes)
-		saChecksum := crypto.SHA256SumFile(filepath.Join(paths.WWWRoot, "sa_linux_pwd.amd64.gz"))
-		saCmd := fmt.Sprintf(
-			"!custom_module --mod_name sa_linux_pwd --type coff --file_to_download sa_linux_pwd.amd64.gz --checksum %s --invocation %s",
-			saChecksum, strconv.Quote(saB64))
-		if got := runC2Command(t, agent, doneChan, &agentOut, saCmd); !strings.Contains(got, "/tmp") {
-			t.Fatalf("SA custom_module output = %q\nAgent output:\n%s", got, agentOut.String())
-		}
-
-		catFile := filepath.Join(tmpDir, "sa-linux-cat.txt")
-		if err := os.WriteFile(catFile, []byte("sa-linux-cat-ok"), 0o600); err != nil {
-			t.Fatalf("write SA cat input: %v", err)
-		}
-		catInv := def.ResolvedInvocation{Coff: &def.ResolvedCoffInvocation{
-			Export: "go",
-			Args:   []def.ResolvedCoffArg{{WireType: "z", Value: catFile}},
-		}}
-		catBytes, err := cbor.Marshal(catInv)
-		if err != nil {
-			t.Fatalf("marshal SA cat invocation: %v", err)
-		}
-		catB64 := base64.StdEncoding.EncodeToString(catBytes)
-		catChecksum := crypto.SHA256SumFile(filepath.Join(paths.WWWRoot, "sa_linux_cat.amd64.gz"))
-		catCmd := fmt.Sprintf(
-			"!custom_module --mod_name sa_linux_cat --type coff --file_to_download sa_linux_cat.amd64.gz --checksum %s --invocation %s",
-			catChecksum, strconv.Quote(catB64))
-		if got := runC2Command(t, agent, doneChan, &agentOut, catCmd); !strings.Contains(got, "sa-linux-cat-ok") {
-			t.Fatalf("SA cat custom_module output = %q\nAgent output:\n%s", got, agentOut.String())
-		}
+	catFile := filepath.Join(tmpDir, "sa-linux-cat.txt")
+	if err := os.WriteFile(catFile, []byte("sa-linux-cat-ok"), 0o600); err != nil {
+		t.Fatalf("write SA cat input: %v", err)
+	}
+	catInv := def.ResolvedInvocation{Coff: &def.ResolvedCoffInvocation{
+		Export: "go",
+		Args:   []def.ResolvedCoffArg{{WireType: "z", Value: catFile}},
+	}}
+	catBytes, err := cbor.Marshal(catInv)
+	if err != nil {
+		t.Fatalf("marshal SA cat invocation: %v", err)
+	}
+	catB64 := base64.StdEncoding.EncodeToString(catBytes)
+	catChecksum := crypto.SHA256SumFile(filepath.Join(paths.WWWRoot, "sa_linux_cat_rv.gz"))
+	catCmd := fmt.Sprintf(
+		"!custom_module --mod_name sa_linux_cat_rv --type rv --file_to_download sa_linux_cat_rv.gz --checksum %s --invocation %s",
+		catChecksum, strconv.Quote(catB64))
+	if got := runC2Command(t, agent, doneChan, &agentOut, catCmd); !strings.Contains(got, "sa-linux-cat-ok") {
+		t.Fatalf("SA cat rv custom_module output = %q\nAgent output:\n%s", got, agentOut.String())
 	}
 
 	// A masked agent must not check in on every wake-up. The C2 keeps it
@@ -608,44 +599,31 @@ func hostBOFModules(t *testing.T, agent *def.Emp3r0rAgent) {
 		network.WWWDownloads.Store(network.LocalWWWDownloadKey(hosted), dl)
 		network.WWWDownloads.Store(network.WWWDownloadKey(agent.UUID, hosted), dl)
 	}
-	host := func(moduleDir, src, hosted string, extraArgs ...string) {
-		buildModule(moduleDir, extraArgs...)
-		publish(filepath.Join(coreDir, moduleDir, src), hosted)
-	}
-	// The C agent maps these modules in-process, so they must match its libc.
-	coffArgs := []string{}
-	helloArgs := []string{}
-	if cAgentTestLibc() == "musl" {
-		coffArgs = append(coffArgs, "ZIG_TARGET=x86_64-linux-musl")
-		helloArgs = append(helloArgs, "CC=zig cc -target x86_64-linux-musl")
-	}
-	host("modules/coffloader_linux", "coffloader_linux.so", "coffloader_linux.amd64.gz", coffArgs...)
-	host("modules/hello_linux", "hello_linux.o", "hello_linux.amd64.gz", helloArgs...)
-	// The RV32 interpreter is compiled into the C agent. The guest payloads
-	// are architecture-independent; link the RV32 object with the guest entry
-	// shim exactly as the C2 does.
-	saArgs := []string{}
-	if cAgentTestLibc() == "musl" {
-		saArgs = append(saArgs, "ZIG_TARGET=x86_64-linux-musl")
-	}
-	buildModule("modules/SA_linux", saArgs...)
+	// The RV32 interpreter is compiled into the default Linux C agent (BOF=0,
+	// RVVM=1). Guest payloads are architecture- and libc-independent; link each
+	// RV32 object with the guest entry shim exactly as the C2 does, with zero
+	// coffloader_linux dependency.
+	buildModule("modules/hello_linux")
+	buildModule("modules/SA_linux")
 	shimDir := filepath.Join(coreDir, "internal", "cc", "modules", "rvguest")
-	rvGuest := filepath.Join(t.TempDir(), "pwd.rv")
-	link := exec.Command("zig", "build-exe",
-		"-target", "riscv32-linux-musl", "-mcpu=generic_rv32+a",
-		"-static", "-O", "ReleaseSmall", "-fno-entry", "-fstrip", "-lc",
-		"-T", filepath.Join(shimDir, "guest.ld"),
-		filepath.Join(shimDir, "main.c"),
-		filepath.Join(coreDir, "modules", "SA_linux", "SA", "src", "pwd.rv.o"),
-		"-femit-bin="+rvGuest)
-	if out, lerr := link.CombinedOutput(); lerr != nil {
-		t.Skipf("link RV32 guest: %v\n%s", lerr, out)
+	linkAndPublishRV := func(objPath, binName, hosted string) {
+		t.Helper()
+		rvGuest := filepath.Join(t.TempDir(), binName)
+		link := exec.Command("zig", "build-exe",
+			"-target", "riscv32-linux-musl", "-mcpu=generic_rv32+a",
+			"-static", "-O", "ReleaseSmall", "-fno-entry", "-fstrip", "-lc",
+			"-T", filepath.Join(shimDir, "guest.ld"),
+			filepath.Join(shimDir, "main.c"),
+			objPath,
+			"-femit-bin="+rvGuest)
+		if out, lerr := link.CombinedOutput(); lerr != nil {
+			t.Skipf("link RV32 guest %s: %v\n%s", binName, lerr, out)
+		}
+		publish(rvGuest, hosted)
 	}
-	publish(rvGuest, "sa_linux_pwd_rv.gz")
-	if cAgentTestLibc() != "musl" {
-		host("modules/SA_linux", "SA/src/pwd.o", "sa_linux_pwd.amd64.gz")
-		host("modules/SA_linux", "SA/src/cat.o", "sa_linux_cat.amd64.gz")
-	}
+	linkAndPublishRV(filepath.Join(coreDir, "modules", "hello_linux", "hello_linux.rv.o"), "hello_linux.rv", "hello_linux_rv.gz")
+	linkAndPublishRV(filepath.Join(coreDir, "modules", "SA_linux", "SA", "src", "pwd.rv.o"), "pwd.rv", "sa_linux_pwd_rv.gz")
+	linkAndPublishRV(filepath.Join(coreDir, "modules", "SA_linux", "SA", "src", "cat.rv.o"), "cat.rv", "sa_linux_cat_rv.gz")
 }
 
 // freeLoopbackPort reserves and releases a loopback port so the operator

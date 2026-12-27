@@ -20,7 +20,6 @@ BOF_MODULE_DIR = ../modules/coffloader_linux
 BOF_HELLO_DIR = ../modules/hello_linux
 XFER_BOF_DIR = ../modules/file_transfer_bof
 SOCKS5_BOF_DIR = ../modules/socks5
-EXEC_BOF_DIR = ../modules/exec
 CIFS_BOF_DIR = ../modules/cifs
 ifneq ($(wildcard $(BOF_MODULE_DIR)/loader_linux.c),)
   BOF_TEST = $(BUILD)/test_bof $(BUILD)/test_elfload
@@ -31,9 +30,6 @@ ifneq ($(wildcard $(XFER_BOF_DIR)/file_transfer_bof.c),)
 endif
 ifneq ($(wildcard $(SOCKS5_BOF_DIR)/socks5.c),)
   SOCKS5_BOF_TEST = $(BUILD)/test_socks5_bof
-endif
-ifneq ($(wildcard $(EXEC_BOF_DIR)/exec.c),)
-  EXEC_BOF_TEST = $(BUILD)/test_exec_bof
 endif
 ifneq ($(wildcard $(CIFS_BOF_DIR)/cifs_url.h),)
   CIFS_URL_TEST = $(BUILD)/test_cifs_url
@@ -85,7 +81,7 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_win_bof $(BUILD)/test_coff_unique $(PICO_CONTAINER_TEST) \
       $(CIFS_URL_TEST) \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
-      $(EXEC_BOF_TEST) $(RVVM_TEST) $(BUILD)/test_crypto_openssl
+      $(RVVM_TEST) $(BUILD)/test_crypto_openssl
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
 
 # Host-built mbedTLS archives for native host unit tests (test_doh_live and
@@ -486,20 +482,6 @@ $(BUILD)/test_file_transfer_bof: tests/test_file_transfer_bof.c src/platform/lin
 	  tests/test_file_transfer_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c \
 	  $(RVVM_CORE_SRC) $(RVVM_API_SRC) \
 	  src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
-
-$(BUILD)/exec.o: $(EXEC_BOF_DIR)/exec.c | $(BUILD)
-	$(MAKE) -C $(EXEC_BOF_DIR) exec.o >/dev/null
-	cp $(EXEC_BOF_DIR)/exec.o $@
-	$(MAKE) -C $(EXEC_BOF_DIR) clean >/dev/null
-
-$(BUILD)/test_exec_bof: tests/test_exec_bof.c src/platform/linux/bof.c \
-                         src/core/bof_args.c src/platform/linux/image.c \
-                         src/platform/linux/dynload.c src/platform/linux/elfload.c \
-                         $(BUILD)/coffloader_linux.so $(BUILD)/exec.o tests/test.h | $(BUILD)
-	$(HOSTCC) $(TEST_CFLAGS) \
-	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
-	  -DEXEC_BOF_PATH='"$(BUILD)/exec.o"' \
-	  tests/test_exec_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
 $(BUILD)/socks5.o: $(SOCKS5_BOF_DIR)/socks5.c | $(BUILD)
 	$(MAKE) -C $(SOCKS5_BOF_DIR) socks5.o >/dev/null

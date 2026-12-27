@@ -113,23 +113,14 @@ func DownloadGetFile(target *def.Emp3r0rAgent, path, filter string, recursive bo
 	return downloadGetFileTransfer(target, path, flags)
 }
 
-// canRunGetFileModule reports whether the target can execute the get_file BOF.
-// The module ships an x86-64 object, so other agents keep the legacy `get`
-// command path instead of failing on an incompatible object.
+// canRunGetFileModule reports whether the target can execute the get_file
+// module. Linux C agents run get_file in the built-in RV32 interpreter across
+// every supported Linux architecture; Go agents keep their built-in get command.
 func canRunGetFileModule(target *def.Emp3r0rAgent) bool {
 	if target == nil || !strings.EqualFold(target.GOOS, "linux") {
 		return false
 	}
-	// Only the C agent installs the BOF host bridge; the Go agent keeps using
-	// its built-in get command.
-	if !isCAgent(target) {
-		return false
-	}
-	arch := target.GOArch
-	if arch == "" {
-		arch = target.Arch
-	}
-	return normalizeAgentArch(arch) == "amd64"
+	return isCAgent(target)
 }
 
 // downloadGetFileListing asks the module for a directory listing and, when

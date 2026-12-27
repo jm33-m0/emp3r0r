@@ -80,7 +80,10 @@ func TestCanRunGetFileModule(t *testing.T) {
 	}{
 		{"c agent amd64", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "amd64", AgentImpl: "c"}, true},
 		{"c agent x86_64 kernel arch", &def.Emp3r0rAgent{GOOS: "linux", Arch: "x86_64", AgentImpl: "C"}, true},
-		{"c agent arm64", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "arm64", AgentImpl: "c"}, false},
+		{"c agent 386", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "386", AgentImpl: "c"}, true},
+		{"c agent arm", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "arm", AgentImpl: "c"}, true},
+		{"c agent arm64", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "arm64", AgentImpl: "c"}, true},
+		{"c agent riscv64", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "riscv64", AgentImpl: "c"}, true},
 		{"go agent amd64", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "amd64", AgentImpl: "go"}, false},
 		{"old agent without impl", &def.Emp3r0rAgent{GOOS: "linux", GOArch: "amd64"}, false},
 		{"windows c agent", &def.Emp3r0rAgent{GOOS: "windows", GOArch: "amd64", AgentImpl: "c"}, false},

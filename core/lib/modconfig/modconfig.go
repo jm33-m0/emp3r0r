@@ -343,17 +343,11 @@ func ReadConfigs(file string) (configs []*def.ModuleConfig, err error) {
 			}
 		}
 
-		// BOF modules map their loader as an in-memory dependency: the
-		// COFFLoader DLL on Windows, the coffloader_linux shared object on
-		// Linux. Add the right one automatically; appendDependency keeps any
-		// dependency the manifest already declares rather than duplicating it.
-		if isCOFF {
-			switch {
-			case def.IsWindowsPlatform(raw.Platform):
-				appendDependency(&config, "coffloader")
-			case def.IsLinuxPlatform(raw.Platform):
-				appendDependency(&config, "coffloader_linux")
-			}
+		// Windows BOF modules map the COFFLoader DLL as an in-memory dependency.
+		// Linux BOFs run in the C agent's built-in RV32 interpreter by default;
+		// coffloader_linux is resolved on demand only for opt-in native BOF runs.
+		if isCOFF && def.IsWindowsPlatform(raw.Platform) {
+			appendDependency(&config, "coffloader")
 		}
 
 		configs = append(configs, &config)

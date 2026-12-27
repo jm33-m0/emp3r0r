@@ -48,6 +48,12 @@ func TestGenerateCAgentCmdHasFlags(t *testing.T) {
 	if got := cmd.Flags().Lookup("jitter").DefValue; got != "50" {
 		t.Errorf("--jitter default = %q, want 50", got)
 	}
+	if got := cmd.Flags().Lookup("bof").DefValue; got != "false" {
+		t.Errorf("--bof default = %q, want false (opt-in on Linux)", got)
+	}
+	if got := cmd.Flags().Lookup("rvvm").DefValue; got != "true" {
+		t.Errorf("--rvvm default = %q, want true", got)
+	}
 }
 
 func TestValidateCAgentPollTiming(t *testing.T) {

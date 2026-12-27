@@ -17,9 +17,7 @@ sends and, for a C agent, serves the BOF archive the operator hosted.
 ## Sequence
 
 1. The operator runs `socks_start <port>` on the target agent.
-2. The console hosts the relay BOF for that agent when it is a C agent: it makes
-   `socks5.<arch>.gz` and, on x86-64, the matching `coffloader_linux.<arch>.gz`
-   loader downloadable by that agent. Nothing about this reaches the operator.
+2. The console hosts the relay payload for that agent when it is a C agent: on Linux it builds and hosts the RV32 guest `socks5.rv` as `socks5.<arch>.gz` with no `coffloader_linux` dependency; on Windows it hosts `socks5.<arch>.gz` and `coffloader.<arch>.gz`. Nothing about this reaches the operator.
 3. The C2 starts its listener.
 4. Each `CONNECT` sends `!proxy_start --token <t> --target <host:port>` to the
    agent, with the proxy stream token as the job ID.
@@ -52,20 +50,14 @@ waits for its relay.
 | `token`  | C2 proxy stream token. |
 | `target` | Target `host:port`.    |
 
-## x86-64 and other architectures
+## Architectures
 
-A Linux x86-64 C agent runs the native object through `coffloader_linux`, so its
-socket calls resolve to the host libc. Every other Linux architecture runs the
-same source as an RV32 guest through the built-in interpreter; `socks_start` builds that
-guest if needed and hosts it under the same stable name, `socks5.<arch>.gz`.
+Every Linux C agent architecture (`amd64`, `386`, `arm`, `arm64`, `riscv64`) runs the `socks5` source as an RV32 guest through the built-in interpreter; `socks_start` builds `socks5.rv` if missing or stale and hosts it under the stable name `socks5.<arch>.gz` with zero `coffloader_linux` dependency. Windows C agents run the native Windows COFF object through `coffloader`.
 
 ## Prerequisites
 
-- The `socks5` module must be installed in the operator's module directory. If it
-  is missing, `socks_start` fails with that reason instead of starting a listener
-  whose connections a C agent could not serve.
-- The agent needs BOF support (`BOF=1`) and `coffloader_linux` on x86-64;
-  non-x86-64 agents additionally need `RVVM=1`.
+- The `socks5` module must be installed in the operator's module directory. If it is missing, `socks_start` fails with that reason instead of starting a listener whose connections a C agent could not serve.
+- Linux C agents need `RVVM=1` (the default on Linux); no `BOF=1` or `coffloader_linux` dependency is required. Windows C agents need `BOF=1` (the default on Windows) and `coffloader`.
 - The agent's transport must support a read deadline. The built-in `http_poll`
   transports (`libcurl`, `http_raw`, `libssl`, `winhttp` on Windows) and `tor`
   do; a custom transport without one refuses the relay with an unsupported

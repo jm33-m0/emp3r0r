@@ -19,26 +19,21 @@ environment, like a native BOF sees through `getEnviron()`. `main` then calls
 
 ## Prerequisites
 
-- A Linux C agent built with `RVVM=1` (the default). The interpreter is part of
-  the agent image; no dependency module is built, hosted or mapped at run time.
-  `RVVM=0` compiles the command support out.
-- The `zig` toolchain shipped with emp3r0r. It compiles the BOF for
-  `riscv32-linux-musl` and links the static guest executable.
+- A Linux C agent built with `RVVM=1` and `BOF=0` (the default on Linux). The interpreter is part of the agent image; no dependency module is built, hosted, or mapped at run time. `RVVM=0` compiles the interpreter out, and `BOF=1` opts into native BOF loading via `coffloader_linux`.
+- The `zig` toolchain shipped with emp3r0r. It compiles the BOF for `riscv32-linux-musl` and links the static guest executable.
 
 ## Running a BOF in the interpreter
 
-Every `coff` module gets a `--riscv` option. With it, the C2 recompiles the
-module's BOF sources for RV32, links each payload with musl, and dispatches the
-result to the interpreter:
+On Linux C agents, every `coff` module runs in the built-in RV32 interpreter by default. The C2 compiles the module's BOF sources for RV32, links each payload with musl, and dispatches the result as an `rv` guest with zero `coffloader_linux` dependency:
 
 ```text
-sa_linux_pwd --riscv
-whoami --riscv
+sa_linux_pwd
+sa_linux_whoami
 ```
 
-The `--riscv` flag selects the RISC-V build for that invocation; without it the
-same module still builds and runs as a native BOF. With the flag, the C2 puts
-the module toolchain in RV32 mode before running the build:
+Every `coff` module also exposes a `--riscv` switch. On Linux C agents it defaults to enabled; pass `--riscv=false` to opt back into native BOF execution through `coffloader_linux` when targeting a Linux C agent built with `BOF=1`. On Linux Go agents, `--riscv` defaults to disabled and native BOF loading via `coffloader_linux` is used.
+
+When building an RV32 guest, the C2 puts the module toolchain in RV32 mode before running the build:
 
 - `CC`/`CXX` shims target `riscv32-linux-musl`
 - `ZIG_TARGET=riscv32-linux-musl`
@@ -107,7 +102,7 @@ The C agent additionally installs private host-call syscalls for storage, C2 ses
 ## Constraints
 
 - RV32IMA only; no compressed instructions, no floating point, no MMU.
-- Single thread, no guest `fork` or `clone`.
+- Single thread, zero process creation: the syscall gate implements no `fork`, `clone`, or `execve`, and the `exec` command is disabled on C agents by design.
 - 64 MiB guest address space, laid out like a normal process (image, brk heap,
   51 MiB mmap arena, stack, argument block). The guest executable, its libc, TLS,
   heap, stack, and program headers all live in it.

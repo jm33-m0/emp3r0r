@@ -32,19 +32,14 @@ an OS backend in `src/platform/<name>` implements that contract:
 
 | Contract                | Linux backend                                    | Windows backend                         |
 | ----------------------- | ------------------------------------------------ | --------------------------------------- |
-| Dependency resolver     | `libload.c` + `elfload.c` (ELF, memmod)           | `dynload.c` + `ndll.c` + `image.c` (PE, memmod) |
-| BOF runner              | `bof.c` (`coffloader_linux` shared object)       | `bof.c` (COFFLoader DLL, `LoadAndRun`)  |
-| RV32 BOF runner         | `rvvm.c` (built-in core + syscall gate)          | not built (syscall gate is Linux-only)  |
+| Dependency resolver     | `libload.c` + `elfload.c` (only linked for `CRYPTO=openssl`, `TRANSPORT=libcurl`/`libssl`, or `BOF=1`) | `dynload.c` + `ndll.c` + `image.c` (PE, memmod) |
+| BOF runner              | `bof.c` (`coffloader_linux` shared object; opt-in `BOF=1`) | `bof.c` (COFFLoader DLL, `LoadAndRun`; default `BOF=1`) |
+| RV32 BOF runner         | `rvvm.c` (built-in core + syscall gate; default `RVVM=1`) | not built (syscall gate is Linux-only)  |
 | Socket relay            | `relay.c` (libc `pthread` resolved at runtime)   | `relay.c` (`CreateThread`, Winsock)     |
 | Host facts              | `sysinfo.c` (hostname, user, cwd)                | `sysinfo.c` (Win32 hostname, user, cwd) |
 | Stager identity handoff | `stager_iface.c`, `agent_identity.c`             | capability absent, explicit no-op       |
 
-The beacon does not create processes or files at startup. It collects only
-hostname, user, cwd, version and transport; process, interface and group
-enumeration is deliberately absent. The BOF loader maps images in memory, and
-`ExecCmd` is not a host primitive: the exec BOF performs its own process
-creation when an operator explicitly dispatches it. Only explicit file uploads
-write to disk; everything else stays in memfs.
+The beacon does not create processes or files at startup, and enforces zero process creation by design (`exec` is disabled on C agents). It collects only hostname, user, cwd, version, and transport; process, interface, and group enumeration is deliberately absent. Only explicit file uploads write to disk; everything else stays in memfs.
 
 Only the backend changes when a platform is added; `src/core` is shared byte for
 byte. The dependency resolver is deliberately the thickest part of the boundary:
@@ -101,22 +96,10 @@ for the last one to leave the image before entering the mask.
 
 Two in-memory runners execute module payloads:
 
-- **BOF** (`BOF=1`, default): a relocatable object is mapped and run by the
-  platform loader dependency (`coffloader_linux` on Linux, the COFFLoader DLL on
-  Windows), cached in memfs as `memfs:///<loader>.<so|dll>`. Console command:
-  `bof`.
-- **RV32IMA BOFs** (`RVVM=1`, default, Linux only): an RV32 static musl BOF
-  executable is interpreted by the interpreter compiled into the agent
-  (`src/rvvm/` core plus `src/platform/linux/rvvm.c` syscall gate). The
-  interpreter starts musl, runs the BOF, and forwards Linux syscalls through one
-  gate; nothing is mapped or given executable memory at run time. There is no
-  standalone `rv` command: an `rv` payload is always a BOF dispatched through
-  `!custom_module`. See [`docs/rvvm.md`](../../docs/rvvm.md).
+- **RV32IMA BOFs** (`RVVM=1` default on Linux, `0` on Windows): an RV32 static musl BOF executable is interpreted by the interpreter compiled into the agent (`src/rvvm/` core plus `src/platform/linux/rvvm.c` syscall gate). The interpreter starts musl, runs the BOF, and forwards Linux syscalls through one gate; nothing is mapped or given executable memory at run time. Dispatched through `!custom_module --type rv` (default for Linux COFF modules on C agents). See [`docs/rvvm.md`](../../docs/rvvm.md).
+- **Native BOF** (`BOF=0` default on Linux, opt-in `BOF=1`; `BOF=1` default on Windows): a relocatable object is mapped and run by the platform loader dependency (`coffloader_linux` on Linux, the COFFLoader DLL on Windows), cached in memfs as `memfs:///<loader>.<so|dll>`. Dispatched through `!custom_module --type coff` (default on Windows; `--riscv=false` on `BOF=1` Linux C agents).
 
-Both are reached by the C2's `!custom_module --type <coff|rv> ...` dispatch.
-The invocation decoder (`src/core/module.c`) and argument packing
-(`src/core/bof_args.c`) are shared; the loader itself is the platform backend.
-Set `BOF=0`/`RVVM=0` to compile either out.
+Both are reached by the C2's `!custom_module --type <coff|rv> ...` dispatch. The invocation decoder (`src/core/module.c`), argument packing (`src/core/bof_args.c`), module cache (`src/core/module_cache.c`), and host bridge (`src/core/bof_host.c`) are shared and omitted when both `BOF=0` and `RVVM=0`. On Linux, default builds (`BOF=0`, `RVVM=1`, `CRYPTO=mbedtls`, `TRANSPORT=mbedtls`) omit `bof.c`, `image.c`, `elfload.c`, and `libload.c` completely.
 
 Module payloads are content-addressed in memfs by the C2 archive SHA-256
 (`memfs:///modules/<sha256>.bin`). A repeat run skips the www download and

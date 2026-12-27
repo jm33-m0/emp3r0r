@@ -144,10 +144,17 @@ func TestNewCBuildSpecDefaults(t *testing.T) {
 		Transport: builder.CAgentTransportProviders[0], Resolver: builder.CAgentResolverProviders[0],
 		Dynload: "auto", Glibc: builder.CAgentGlibcVersions[0],
 		Libc: builder.CAgentLibcs[0], Arch: builder.CAgentArches[0],
-		Format: builder.CAgentFormats[0], Bof: "1", Rvvm: "1",
+		Format: builder.CAgentFormats[0], Bof: "0", Rvvm: "1",
 	}
 	if spec.Providers != want {
 		t.Fatalf("providers = %+v, want %+v", spec.Providers, want)
+	}
+	bofOptIn, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Bof: new(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bofOptIn.Providers.Bof != "1" || bofOptIn.Providers.Rvvm != "1" {
+		t.Fatalf("linux opt-in bof providers = %+v, want Bof=1 Rvvm=1", bofOptIn.Providers)
 	}
 	if spec.ChannelMode != "http_poll" {
 		t.Fatalf("channel = %q", spec.ChannelMode)
@@ -177,7 +184,8 @@ func TestNewCBuildSpecWindows(t *testing.T) {
 	}
 	p := spec.Providers
 	if p.Platform != "windows" || p.Format != "exe" || p.Arch != "amd64" ||
-		p.Crypto != "mbedtls" || p.Libc != "" || p.Dynload != "" || p.Glibc != "" || p.Rvvm != "0" {
+		p.Crypto != "mbedtls" || p.Libc != "" || p.Dynload != "" || p.Glibc != "" ||
+		p.Bof != "1" || p.Rvvm != "0" {
 		t.Fatalf("windows providers = %+v", p)
 	}
 	dllSpec, err := newCBuildSpec(cGenerateArgs{CC: new("c2.example.com"), Type: "windows_gnu", Format: "dll"})

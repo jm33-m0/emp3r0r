@@ -118,8 +118,8 @@ func (a *Actions) generateTools() map[string]Tool {
 						"transport":     StringProp("Transport provider: mbedtls (default, TLS+HTTP), http_raw, libcurl, libssl, tor, winhttp, or a custom transport_<name>.c provider. Windows supports mbedtls (AFD), http_raw, and winhttp; libcurl, libssl, and tor are Linux-only."),
 						"spec":          StringProp("Custom Crystal Palace PICO spec file path, resolved relative to the operator working directory. Only valid with type=windows_gnu and format=pico. Relative paths inside the spec resolve against the generated build/pico directory."),
 						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Linux oldest glibc ABI. Default 2.17. Ignored for musl and Windows."},
-						"bof":           BooleanProp("Include COFF/BOF support. Default true."),
-						"rvvm":          BooleanProp("Include the built-in RISC-V BOF interpreter. Linux only. Default true."),
+						"bof":           BooleanProp("Include native COFF/BOF loader support. Default false on Linux (opt-in), true on Windows."),
+						"rvvm":          BooleanProp("Include the built-in RISC-V interpreter. Linux only. Default true."),
 						"interval":      IntegerProp("Beacon interval in seconds. Default 60."),
 						"jitter":        IntegerProp("Beacon jitter percentage, 0-100. Default 50."),
 						"poll_window":   IntegerProp("Seconds to wait for commands after hello before masked sleep. Default 5."),
@@ -489,15 +489,13 @@ func newCBuildSpecWithCC(args cGenerateArgs, defaultCC string) (*cBuildSpec, err
 	if len(spec) > maxAgentPathBytes {
 		return nil, fmt.Errorf("spec path is too long")
 	}
-	bof := true
+	bof := windows
 	if args.Bof != nil {
 		bof = *args.Bof
 	}
-	rvvm := true
+	rvvm := !windows
 	if args.Rvvm != nil {
 		rvvm = *args.Rvvm
-	} else if windows {
-		rvvm = false
 	}
 
 	providers := builder.CAgentProviders{

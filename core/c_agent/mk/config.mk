@@ -297,19 +297,20 @@ MINIZ_DEFS = -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ARCHIVE_WRITING_APIS \
              -DMINIZ_NO_STDIO -DMINIZ_NO_ZLIB_APIS \
              -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
 
-# In-memory module runners. BOF maps the platform loader dependency
-# (coffloader_linux on Linux, the COFFLoader DLL on Windows); RVVM embeds the
-# RV32IMA interpreter in the agent (src/rvvm core plus the platform syscall
-# gate). Either can be compiled out.
+# In-memory module runners. RVVM embeds the RV32IMA interpreter in Linux C
+# agents (src/rvvm core plus the Linux syscall gate) and is enabled by default
+# on Linux. BOF maps a native relocatable-object loader dependency
+# (coffloader_linux on Linux, the COFFLoader DLL on Windows); it is disabled by
+# default on Linux (opt-in with BOF=1) and enabled by default on Windows.
 #
-# BOF=0/RVVM=0 also drops the `bof`/`rv` console commands and the matching
-# `!custom_module` type; unsupported requests fall through to the normal
-# "unsupported command" reply. RVVM is always off on Windows: its syscall gate
-# is Linux-only.
-BOF ?= 1
+# BOF=0/RVVM=0 drops the corresponding `!custom_module` type; unsupported
+# requests fall through to the normal "unsupported command" reply. RVVM is
+# always off on Windows: its syscall gate is Linux-only.
 ifeq ($(PLATFORM),linux)
+  BOF ?= 0
   RVVM ?= 1
 else
+  BOF ?= 1
   RVVM ?= 0
 endif
 ifeq ($(PLATFORM),windows)
@@ -326,11 +327,19 @@ RVVM_HDRS = include/rvvm.h include/rvvm_abi.h src/rvvm/rvvm_internal.h \
             src/platform/linux/rvvm_linux.h \
             vendor/mini-rv32ima/mini-rv32ima.h
 RVVM_SRC =
+MODULE_SRC =
 ifeq ($(BOF),1)
   BOF_SRC = $(PLATFORM_DIR)/bof.c
+  ifeq ($(PLATFORM),linux)
+    BOF_SRC += $(PLATFORM_DIR)/image.c
+  endif
 endif
 ifeq ($(RVVM),1)
   RVVM_SRC = $(RVVM_CORE_SRC) $(RVVM_API_SRC)
+endif
+ifneq ($(filter 1,$(BOF) $(RVVM)),)
+  MODULE_SRC = src/core/module_cache.c src/core/bof_host.c \
+               src/core/bof_args.c src/core/module.c
 endif
 
 # DoH and TRANSPORT=mbedtls share one vendored-mbedTLS HTTPS implementation.
@@ -356,20 +365,35 @@ ifneq ($(TLS_HTTP_SRC),)
   endif
 endif
 
-# OS backends. Every platform provides the same files; Linux additionally
-# carries the ELF/loader pair.
-PLATFORM_SRC = $(PLATFORM_DIR)/os.c $(PLATFORM_DIR)/image.c \
+# OS backends. On Linux, libload.c and elfload.c are only linked when a runtime
+# shared-library provider (openssl/libcurl/libssl/custom) or native BOF=1 needs
+# them; default Linux builds (mbedtls + BOF=0 + RVVM=1) omit both.
+PLATFORM_SRC = $(PLATFORM_DIR)/os.c \
                $(PLATFORM_DIR)/relay.c $(PLATFORM_DIR)/thread.c \
                $(PLATFORM_DIR)/sysinfo.c \
                $(PLATFORM_DIR)/stager_iface.c $(PLATFORM_DIR)/agent_identity.c \
                $(PLATFORM_DIR)/dynload.c
 ifeq ($(PLATFORM),linux)
-  PLATFORM_SRC += $(PLATFORM_DIR)/libload.c $(PLATFORM_DIR)/elfload.c \
-                  $(PLATFORM_DIR)/dynload_hosted.c $(PLATFORM_DIR)/parsers.c \
+  LINUX_NEEDS_LIBLOAD =
+  ifeq ($(CRYPTO),openssl)
+    LINUX_NEEDS_LIBLOAD = 1
+  endif
+  ifeq ($(filter mbedtls http_raw tor,$(TRANSPORT)),)
+    LINUX_NEEDS_LIBLOAD = 1
+  endif
+  LINUX_NEEDS_ELFLOAD = $(if $(filter 1,$(BOF) $(LINUX_NEEDS_LIBLOAD)),1)
+  ifeq ($(LINUX_NEEDS_LIBLOAD),1)
+    PLATFORM_SRC += $(PLATFORM_DIR)/libload.c
+  endif
+  ifeq ($(LINUX_NEEDS_ELFLOAD),1)
+    PLATFORM_SRC += $(PLATFORM_DIR)/elfload.c
+  endif
+  PLATFORM_SRC += $(PLATFORM_DIR)/dynload_hosted.c $(PLATFORM_DIR)/parsers.c \
                   src/freestanding/maps.c
 endif
 ifeq ($(PLATFORM),windows)
-  PLATFORM_SRC += $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
+  PLATFORM_SRC += $(PLATFORM_DIR)/image.c \
+                  $(PLATFORM_DIR)/ndll.c $(PLATFORM_DIR)/pe_export.c \
                   $(PLATFORM_DIR)/api.c $(PLATFORM_DIR)/crt.c $(PLATFORM_DIR)/crt_format.c \
                   $(PLATFORM_DIR)/bcrypt_shim.c $(PLATFORM_DIR)/syscall.c \
                   $(PLATFORM_DIR)/token.c $(PLATFORM_DIR)/afd.c
@@ -460,11 +484,11 @@ TINYCBOR_MIN_SRC = vendor/tinycbor/cborencoder.c vendor/tinycbor/cborparser.c
 # PLATFORM_SRC/BOF_SRC below, so this list is identical for every platform.
 # Freestanding stager helpers under src/freestanding are never part of the
 # hosted agent.
-CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/module_cache.c src/core/crypto.c \
+CORE_SRC = src/core/common.c src/core/fs.c src/core/fs_cmds.c src/core/crypto.c \
            src/core/messages.c src/core/agent_info.c src/core/config.c \
            src/core/secureconn.c src/core/session.c src/core/memfile.c \
-           src/core/bof_host.c src/core/fetch.c src/core/bof_args.c \
-           src/core/module.c src/core/agent_args.c src/core/sysinfo.c
+           src/core/fetch.c src/core/agent_args.c src/core/sysinfo.c \
+           $(MODULE_SRC)
 
 PORTABLE_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) \
                $(RESOLVER_SRC) $(SPCDNS_SRC) \

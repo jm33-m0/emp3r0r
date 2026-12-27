@@ -68,11 +68,11 @@ Examples:
 
 	cmd.Flags().String("crypto", builder.CAgentCryptoProviders[0], fmt.Sprintf("Crypto provider, available: %v (Windows: mbedtls)", builder.CAgentCryptoProviders))
 	cmd.Flags().String("gzip", builder.CAgentGzipProviders[0], fmt.Sprintf("Compression provider, available: %v", builder.CAgentGzipProviders))
-	cmd.Flags().Bool("bof", true, "Include COFF/BOF support (--bof=false compiles it out)")
+	cmd.Flags().Bool("bof", false, "Include native COFF/BOF loader support (default false on Linux, true on Windows; --bof=true enables opt-in native BOF on Linux)")
 	cmd.Flags().String("spec", "", "Custom Crystal Palace PICO spec file (Windows --format pico only; default pico/agent.spec)")
 
 	cmd.Flags().String("glibc-version", builder.CAgentGlibcVersions[0], fmt.Sprintf("Linux oldest glibc ABI to link against, available: %v", builder.CAgentGlibcVersions))
-	cmd.Flags().Bool("rvvm", true, "Include the built-in RISC-V BOF interpreter (Linux only; --rvvm=false compiles it out)")
+	cmd.Flags().Bool("rvvm", true, "Include the built-in RISC-V interpreter (Linux only, default true; --rvvm=false compiles it out)")
 
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
 	cmd.Flags().String("cc-http-port", live.RuntimeConfig.CCHTTPPort, "Port for HTTP polling/beaconing")
@@ -138,6 +138,7 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 	format := flagString(cmd, "format")
 	arch := flagString(cmd, "arch")
 	glibcVersion := flagString(cmd, "glibc-version")
+	bof := flagBool(cmd, "bof")
 	rvvm := flagBool(cmd, "rvvm")
 	dynload := builder.CAgentDynloadForLibc(libc, builder.CAgentDynloadModes[0], false)
 	if platform == "windows" {
@@ -155,6 +156,9 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		}
 		if !cmd.Flags().Changed("arch") {
 			arch = "amd64"
+		}
+		if !cmd.Flags().Changed("bof") {
+			bof = true
 		}
 		if !cmd.Flags().Changed("rvvm") {
 			rvvm = false
@@ -210,7 +214,7 @@ func CmdGenerateCAgent(cmd *cobra.Command, _ []string) {
 		Libc:      libc,
 		Arch:      arch,
 		Format:    format,
-		Bof:       builder.BoolProvider(flagBool(cmd, "bof")),
+		Bof:       builder.BoolProvider(bof),
 		Rvvm:      builder.BoolProvider(rvvm),
 		Spec:      flagString(cmd, "spec"),
 	}

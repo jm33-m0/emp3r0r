@@ -11,7 +11,6 @@ dials it, and hands the connected socket to the agent's `RelaySocket` primitive,
 which pumps it through the C2 stream. The C2 keeps the listener and the
 operator-facing relay, so the SOCKS5 wire protocol is unchanged.
 
-Linux x86-64 C agents run the native object; every other Linux C architecture
-runs the RV32 guest build through the built-in interpreter.
+Every Linux C agent architecture (`amd64`, `386`, `arm`, `arm64`, `riscv64`) runs the RV32 guest build (`socks5.rv`, hosted as `socks5.<arch>.gz`) through the built-in interpreter with zero `coffloader_linux` dependency. Windows C agents run the native Windows COFF object through `coffloader`.
 
 See [`docs/socks5_bof.md`](../../../docs/socks5_bof.md).

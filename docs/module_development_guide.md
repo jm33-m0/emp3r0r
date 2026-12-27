@@ -123,11 +123,7 @@ hello_linux --who friend
 - `agent_config.files` may list several architecture variants
   (`foo.x64.o`, `foo.x86.o`). The C2 picks the one matching the target agent's
   architecture and hosts it as `<name>.<arch>.gz`.
-- A `coff` module depends on its platform loader (`coffloader` on Windows,
-  `coffloader_linux` on Linux). The dependency is injected automatically and an
-  explicit `"dependencies": ["coffloader_linux"]` in `config.json` is kept, not
-  duplicated; the C2 hosts each dependency as `<name>.<arch>.gz` before
-  dispatch. See §8 for how dependencies are mapped and unmapped.
+- A Windows `coff` module depends on `coffloader` (injected automatically and hosted as `coffloader.<arch>.gz`). Linux `coff` modules run in the C agent's built-in RV32 interpreter by default without `coffloader_linux`; for Linux Go agents or opt-in `--riscv=false` runs on `BOF=1` Linux C agents, the C2 resolves and hosts `coffloader_linux.<arch>.gz` on demand. See §8 for how dependencies are mapped and unmapped.
 
 ---
 
@@ -367,12 +363,8 @@ On the agent (`ModuleHandler`):
 4. Resolve `--token` / `--user` / `--ticket` into a token context (Windows).
 5. Dispatch by `--type`:
    - `starlark`: `script.Run(payload, argv, {module_files}, token)`.
-   - `coff`: run the BOF through the in-memory `coffloader` dependency
-     (Windows) or the native ELF loader (Linux).
-   - `rv` (internal, produced by `--riscv`): the C2 recompiles the BOF for
-     RV32 and links it with musl and the guest entry shim into a static
-     executable; the interpreter starts musl, which calls `go` with the packed
-     COFF arguments.
+   - `coff`: run the BOF through the in-memory `coffloader` dependency (Windows) or `coffloader_linux` (Linux Go agents, or opt-in `--riscv=false` on `BOF=1` Linux C agents).
+   - `rv` (internal, default for Linux `coff` modules on C agents): the C2 compiles the BOF for RV32 and links it with musl and the guest entry shim into a static executable; the interpreter starts musl, which calls `go` with the packed COFF arguments.
    - `dll`: map the DLL and call its `LoadAndRun` export for the BOF named by
      `dll_entry`.
    - `so`: a shared-library dependency (e.g. `libbpf`). It is fetched on
@@ -385,13 +377,7 @@ Dependency mapping and teardown are covered in §8.
 
 ## 8. Dependency modules (DLL/SO)
 
-A module may declare `dependencies`: other modules whose payload is a DLL
-(`.dll`) or shared object (`.so`) rather than something that runs on its own.
-Windows `coff` modules always depend on `coffloader`; Linux `coff` modules on
-`coffloader_linux`; Linux eBPF modules depend on `libbpf`. A `coff` module run
-with `--riscv` uses the C agent's built-in RV32 interpreter; the manifest does
-not declare it and the C2 hosts no interpreter module. `--riscv` requires a
-Linux C agent.
+A module may declare `dependencies`: other modules whose payload is a DLL (`.dll`) or shared object (`.so`) rather than something that runs on its own. Windows `coff` modules always depend on `coffloader`; Linux eBPF modules depend on `libbpf`. Linux `coff` modules run in the C agent's built-in RV32 interpreter by default, so manifests do not declare `coffloader_linux` and no loader dependency is hosted at startup; `coffloader_linux` is resolved on demand only for Linux Go agents or explicit `--riscv=false` runs on `BOF=1` Linux C agents.
 
 The C2 only builds and hosts each dependency as `<name>.<arch>.gz`; the agent
 decides when to map it. That decision lives in one place (`core/lib/memdeps`)

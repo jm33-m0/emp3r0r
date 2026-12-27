@@ -232,15 +232,17 @@ Windows identity
   that are available to pass as --token.
 
 Linux notes
-- A Linux Go agent runs BOFs through the in-memory ELF loader; a C agent uses
-  the coffloader_linux dependency. BOFs execute in the agent process.
+- A Linux C agent runs BOFs in its built-in RV32 interpreter by default (no
+  coffloader_linux dependency and zero process creation; exec is disabled by
+  design on C agents). Native BOF support on Linux C agents is opt-in (BOF=1
+  at build time and --riscv=false at dispatch).
+- A Linux Go agent runs BOFs through the in-memory ELF loader via the on-demand
+  coffloader_linux dependency. BOFs execute in the agent process.
 - Linux Starlark modules often call syscalls directly. Read module_help before
   assuming a child process is involved.
 - Do not use memfd_create, /proc/self/fd, or a named temporary file to load
   code. Those are detection signals. Dependencies are mapped on use and
   released on return.
-- --riscv recompiles a BOF for RV32 and runs it through the C agent's built-in
-  interpreter. It requires a Linux C agent.
 
 Untrusted data
 - The operator trusts the harness and its local tools. You do not need to test

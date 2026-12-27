@@ -7,9 +7,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "file",
@@ -38,9 +35,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "permissions",
@@ -76,9 +70,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -99,9 +90,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "path",
@@ -165,9 +153,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "path",
@@ -231,9 +216,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -254,9 +236,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -277,9 +256,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -300,9 +276,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -323,9 +296,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
@@ -346,9 +316,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [
       {
         "name": "maxdepth",
@@ -384,9 +351,6 @@
     "is_local": false,
     "platform": "Linux",
     "path": "",
-    "dependencies": [
-      "coffloader_linux"
-    ],
     "parameters": [],
     "agent_config": {
       "exec": "",
