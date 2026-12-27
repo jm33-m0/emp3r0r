@@ -248,7 +248,7 @@ static void rv_set_err_hex(const char *prefix, uint32_t value) {
 static int rv_ram_map(void) {
   if (rv_ram != NULL)
     return 0;
-  rv_ram = (uint8_t *)calloc(RV_RAM_SIZE, 1);
+  rv_ram = rvvm_platform_ram_alloc(RV_RAM_SIZE);
   if (rv_ram == NULL) {
     rvvm_set_err("out of memory");
     return -1;
@@ -257,8 +257,10 @@ static int rv_ram_map(void) {
 }
 
 static void rv_ram_unmap(void) {
-  free(rv_ram);
-  rv_ram = NULL;
+  if (rv_ram != NULL) {
+    rvvm_platform_ram_free(rv_ram, RV_RAM_SIZE);
+    rv_ram = NULL;
+  }
 }
 
 /* ---- guest memory bus ---------------------------------------------------- */
@@ -324,15 +326,27 @@ static void rv_wr32(uint32_t off, uint32_t v) {
   rv_ram[off + 3] = (uint8_t)(v >> 24);
 }
 
+int64_t rvvm_le64(const uint8_t *p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++)
+    v |= (uint64_t)p[i] << (8 * i);
+  return (int64_t)v;
+}
+
 /* A guest timespec (time64 layout) is two little-endian 64-bit words. */
 int64_t rvvm_guest_rd64(uint32_t addr) {
   const uint8_t *p = rvvm_guest_ptr(addr, 8);
   if (p == NULL)
     return -1;
-  uint64_t v = 0;
-  for (int i = 0; i < 8; i++)
-    v |= (uint64_t)p[i] << (8 * i);
-  return (int64_t)v;
+  return rvvm_le64(p);
+}
+
+void rvvm_guest_wr16(uint32_t addr, uint16_t v) {
+  if (addr < RV_RAM_BASE) {
+    rv_bad_bus = 1;
+    return;
+  }
+  rv_wr16(addr - RV_RAM_BASE, v);
 }
 
 void rvvm_guest_wr32(uint32_t addr, uint32_t v) {
@@ -341,6 +355,11 @@ void rvvm_guest_wr32(uint32_t addr, uint32_t v) {
     return;
   }
   rv_wr32(addr - RV_RAM_BASE, v);
+}
+
+void rvvm_guest_wr64(uint32_t addr, uint64_t v) {
+  rvvm_guest_wr32(addr, (uint32_t)v);
+  rvvm_guest_wr32(addr + 4u, (uint32_t)(v >> 32));
 }
 
 void rvvm_stop(int status) {
@@ -436,29 +455,65 @@ int rvvm_guest_path(uint32_t addr, char *out, size_t cap) {
   return -1;
 }
 
-uint32_t rvvm_guest_mmap(uint32_t len) {
-  if (len == 0 || len > RV_MAP_SIZE)
-    return 0;
-  if (len > UINT32_MAX - (RV_PAGE_SIZE - 1u))
-    return 0;
-  size_t pages = ((size_t)len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
+/* Reserve `pages` contiguous free pages in the mmap arena and return the first
+ * page index, or RV_MAP_PAGES when full. */
+static size_t rv_map_find_free(size_t pages) {
   for (size_t i = 0; i + pages <= RV_MAP_PAGES; i++) {
     if (rv_map_used[i])
       continue;
     size_t j = i;
     while (j < i + pages && !rv_map_used[j])
       j++;
-    if (j != i + pages) {
-      i = j;
-      continue;
-    }
-    for (j = i; j < i + pages; j++)
-      rv_map_used[j] = 1;
-    uint32_t addr = RV_MAP_BASE + (uint32_t)i * RV_PAGE_SIZE;
-    rvvm_memzero(rv_ram + (addr - RV_RAM_BASE), pages * RV_PAGE_SIZE);
-    return addr;
+    if (j == i + pages)
+      return i;
+    i = j;
   }
-  return 0;
+  return RV_MAP_PAGES;
+}
+
+uint32_t rvvm_guest_mmap(uint32_t len) {
+  if (len == 0 || len > RV_MAP_SIZE)
+    return 0;
+  if (len > UINT32_MAX - (RV_PAGE_SIZE - 1u))
+    return 0;
+  size_t pages = ((size_t)len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
+  size_t i = rv_map_find_free(pages);
+  if (i == RV_MAP_PAGES)
+    return 0;
+  for (size_t j = 0; j < pages; j++)
+    rv_map_used[i + j] = 1;
+  uint32_t addr = RV_MAP_BASE + (uint32_t)i * RV_PAGE_SIZE;
+  rvvm_memzero(rv_ram + (addr - RV_RAM_BASE), pages * RV_PAGE_SIZE);
+  return addr;
+}
+
+uint32_t rvvm_guest_mmap_fd(uint32_t len, int prot, int flags, int host_fd,
+                            uint64_t off, int *err_out) {
+  if (err_out != NULL)
+    *err_out = -RVVM_EINVAL;
+  if (len == 0 || len > RV_MAP_SIZE || len > UINT32_MAX - (RV_PAGE_SIZE - 1u))
+    return 0;
+  size_t pages = ((size_t)len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
+  size_t i = rv_map_find_free(pages);
+  if (i == RV_MAP_PAGES) {
+    if (err_out != NULL)
+      *err_out = -RVVM_ENOMEM;
+    return 0;
+  }
+  uint32_t addr = RV_MAP_BASE + (uint32_t)i * RV_PAGE_SIZE;
+  int rc =
+      rvvm_platform_ram_map_fd(rv_ram + (addr - RV_RAM_BASE),
+                               pages * RV_PAGE_SIZE, prot, flags, host_fd, off);
+  if (rc != 0) {
+    if (err_out != NULL)
+      *err_out = rc;
+    return 0;
+  }
+  for (size_t j = 0; j < pages; j++)
+    rv_map_used[i + j] = 2;
+  if (err_out != NULL)
+    *err_out = 0;
+  return addr;
 }
 
 void rvvm_guest_munmap(uint32_t addr, uint32_t len) {
@@ -471,8 +526,91 @@ void rvvm_guest_munmap(uint32_t addr, uint32_t len) {
   size_t pages = ((size_t)len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
   if (first + pages > RV_MAP_PAGES)
     pages = RV_MAP_PAGES - first;
-  for (size_t i = 0; i < pages; i++)
+  size_t i = 0;
+  while (i < pages) {
+    if (rv_map_used[first + i] == 2) {
+      size_t run = i;
+      while (run < pages && rv_map_used[first + run] == 2)
+        run++;
+      uint32_t raddr = RV_MAP_BASE + (uint32_t)(first + i) * RV_PAGE_SIZE;
+      rvvm_platform_ram_reset_range(rv_ram + (raddr - RV_RAM_BASE),
+                                    (run - i) * RV_PAGE_SIZE);
+      for (size_t k = i; k < run; k++)
+        rv_map_used[first + k] = 0;
+      i = run;
+    } else {
+      rv_map_used[first + i] = 0;
+      i++;
+    }
+  }
+}
+
+uint32_t rvvm_guest_mremap(uint32_t old_addr, uint32_t old_len,
+                           uint32_t new_len, uint32_t flags, int *err_out) {
+  if (err_out != NULL)
+    *err_out = -RVVM_EINVAL;
+  /* MREMAP_FIXED (2) and MREMAP_DONTUNMAP (4) are not supported. */
+  if ((flags & ~1u) != 0 || old_len == 0 || new_len == 0 ||
+      new_len > RV_MAP_SIZE || (old_addr & (RV_PAGE_SIZE - 1u)) != 0 ||
+      old_addr < RV_MAP_BASE || old_addr - RV_MAP_BASE >= RV_MAP_SIZE)
+    return 0;
+  if (old_len > RV_MAP_SIZE - (old_addr - RV_MAP_BASE) ||
+      old_len > UINT32_MAX - (RV_PAGE_SIZE - 1u) ||
+      new_len > UINT32_MAX - (RV_PAGE_SIZE - 1u))
+    return 0;
+  size_t first = (old_addr - RV_MAP_BASE) / RV_PAGE_SIZE;
+  size_t old_pages = ((size_t)old_len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
+  size_t new_pages = ((size_t)new_len + RV_PAGE_SIZE - 1u) / RV_PAGE_SIZE;
+  if (first + old_pages > RV_MAP_PAGES)
+    return 0;
+  for (size_t i = 0; i < old_pages; i++) {
+    if (rv_map_used[first + i] != 1)
+      return 0; /* only anonymous mappings may be remapped */
+  }
+  if (new_pages <= old_pages) {
+    for (size_t i = new_pages; i < old_pages; i++)
+      rv_map_used[first + i] = 0;
+    if (err_out != NULL)
+      *err_out = 0;
+    return old_addr;
+  }
+  /* Try growing in place if the trailing pages are free. */
+  if (first + new_pages <= RV_MAP_PAGES) {
+    size_t ok = 1;
+    for (size_t i = old_pages; i < new_pages; i++) {
+      if (rv_map_used[first + i] != 0) {
+        ok = 0;
+        break;
+      }
+    }
+    if (ok) {
+      for (size_t i = old_pages; i < new_pages; i++)
+        rv_map_used[first + i] = 1;
+      rvvm_memzero(rv_ram + (old_addr - RV_RAM_BASE) + old_pages * RV_PAGE_SIZE,
+                   (new_pages - old_pages) * RV_PAGE_SIZE);
+      if (err_out != NULL)
+        *err_out = 0;
+      return old_addr;
+    }
+  }
+  if ((flags & 1u /* MREMAP_MAYMOVE */) == 0) {
+    if (err_out != NULL)
+      *err_out = -RVVM_ENOMEM;
+    return 0;
+  }
+  uint32_t moved = rvvm_guest_mmap(new_len);
+  if (moved == 0) {
+    if (err_out != NULL)
+      *err_out = -RVVM_ENOMEM;
+    return 0;
+  }
+  rvvm_memcpy(rv_ram + (moved - RV_RAM_BASE), rv_ram + (old_addr - RV_RAM_BASE),
+              old_pages * RV_PAGE_SIZE);
+  for (size_t i = 0; i < old_pages; i++)
     rv_map_used[first + i] = 0;
+  if (err_out != NULL)
+    *err_out = 0;
+  return moved;
 }
 
 /* Host file transfer: every path and buffer crosses the guest boundary here,

@@ -39,13 +39,20 @@ int rvvm_guest_path(uint32_t addr, char *out, size_t cap);
 
 /* Little-endian guest word accessors; invalid addresses latch a bus fault. */
 uint32_t rvvm_le32(const uint8_t *p);
+int64_t rvvm_le64(const uint8_t *p);
+void rvvm_guest_wr16(uint32_t addr, uint16_t v);
 void rvvm_guest_wr32(uint32_t addr, uint32_t v);
+void rvvm_guest_wr64(uint32_t addr, uint64_t v);
 int64_t rvvm_guest_rd64(uint32_t addr);
 
 /* Guest heap and mmap arena. */
 uint32_t rvvm_guest_brk(uint32_t want);
 uint32_t rvvm_guest_mmap(uint32_t len);
+uint32_t rvvm_guest_mmap_fd(uint32_t len, int prot, int flags, int host_fd,
+                            uint64_t off, int *err_out);
 void rvvm_guest_munmap(uint32_t addr, uint32_t len);
+uint32_t rvvm_guest_mremap(uint32_t old_addr, uint32_t old_len,
+                           uint32_t new_len, uint32_t flags, int *err_out);
 
 /* Output capture, error latch and guest exit. */
 void rvvm_memzero(void *dst, size_t n);
@@ -67,6 +74,14 @@ int64_t rvvm_host_relay_from_guest(const char *token, int fd,
                                    uint32_t idle_seconds);
 
 /* ---- platform gate ------------------------------------------------------ */
+
+/* Platform guest RAM backing (non-executable RW arena, plus optional FD-backed
+ * MAP_FIXED mappings into guest mmap slots). */
+uint8_t *rvvm_platform_ram_alloc(size_t size);
+void rvvm_platform_ram_free(uint8_t *ram, size_t size);
+int rvvm_platform_ram_map_fd(void *dst, size_t len, int prot, int flags,
+                             int host_fd, uint64_t off);
+void rvvm_platform_ram_reset_range(void *dst, size_t len);
 
 /* Fill `len` bytes from the host CSPRNG. Returns 0, or -1 on failure. */
 int rvvm_platform_random(void *dst, size_t len);

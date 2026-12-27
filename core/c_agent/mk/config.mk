@@ -319,9 +319,11 @@ ifeq ($(PLATFORM),windows)
 endif
 PLATFORM_DIR = src/platform/$(PLATFORM)
 BOF_SRC =
-RVVM_CORE_SRC = src/rvvm/rvvm.c $(PLATFORM_DIR)/rvvm.c
+RVVM_CORE_SRC = src/rvvm/rvvm.c $(PLATFORM_DIR)/rvvm.c \
+                $(if $(filter linux,$(PLATFORM)),$(PLATFORM_DIR)/rvvm_bpf.c)
 RVVM_API_SRC = src/rvvm/rvvm_api.c
 RVVM_HDRS = include/rvvm.h include/rvvm_abi.h src/rvvm/rvvm_internal.h \
+            src/platform/linux/rvvm_linux.h \
             vendor/mini-rv32ima/mini-rv32ima.h
 RVVM_SRC =
 ifeq ($(BOF),1)

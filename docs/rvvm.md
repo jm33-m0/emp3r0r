@@ -91,32 +91,18 @@ run time.
 
 ## Syscall gate
 
-Guest `ecall` instructions enter one Linux syscall gate. The gate implements
-the RV32 Linux ABI for the calls used by musl and common BOFs:
+Guest `ecall` instructions enter one Linux syscall gate backed by direct host syscalls. The gate implements the single-threaded RV32 Linux ABI needed by `riscv32-linux-musl` user-space programs, common BOFs, and eBPF tooling:
 
-- process and identity: `exit`, `exit_group`, `getpid`, `getppid`, `getuid`,
-  `geteuid`, `getgid`, `getegid`, `getgroups`, `uname`, `sched_getaffinity`
-- files and directories: `openat`, `close`, `read`, `readv`, `write`,
-  `writev`, `lseek`, `getdents64`, `readlinkat`, `fchmodat`, `statx`,
-  `mkdirat`, `unlinkat`, `chdir`, `fchdir`
-- memory and runtime: `brk`, `mmap`, `munmap`, `mprotect`, `set_tid_address`,
-  `set_robust_list`, `rseq`, `prlimit64`, `getrandom`, `clock_gettime64`
-- network: `socket`, `bind`, `connect`, `getsockopt`, `sendto`, `recvfrom`,
-  `setsockopt`, `recvmsg`
-- waiting: `ppoll`, `ppoll_time64` (a signal mask is not supported),
-  `clock_nanosleep_time64` (clamped to one second)
-- startup: `getcwd`, `fcntl`
+- process, identity, and runtime: `exit`, `exit_group`, `getpid`, `getppid`, `gettid`, `getpgid`, `getsid`, `getuid`, `geteuid`, `getgid`, `getegid`, `getgroups`, `umask`, `uname`, `sysinfo`, `capget`, `sched_getaffinity`, `sched_yield`, `getrandom`, `set_tid_address`, `set_robust_list`, `rseq`, `prlimit64`, `membarrier`, `riscv_flush_icache`, `futex_time64`, `rt_sigaction`, `rt_sigprocmask`
+- files, directories, and xattrs: `openat`, `close`, `dup`, `dup3`, `fcntl`, `ioctl`, `pipe2`, `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64`, `preadv`, `pwritev`, `preadv2`, `pwritev2`, `_llseek`, `copy_file_range`, `splice`, `tee`, `sendfile64`, `getdents64`, `getcwd`, `chdir`, `fchdir`, `mkdirat`, `mknodat`, `unlinkat`, `renameat2`, `symlinkat`, `linkat`, `readlinkat`, `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `truncate64`, `ftruncate64`, `utimensat_time64`, `sync`, `fsync`, `fdatasync`, `syncfs`, `fadvise64_64`, `statx`, `statfs64`, `fstatfs64`, `setxattr`, `lsetxattr`, `fsetxattr`, `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`, `removexattr`, `lremovexattr`, `fremovexattr`
+- memory: `brk`, `mmap`/`mmap2` (anonymous and non-executable `PROT_READ|PROT_WRITE` FD-backed mappings into the guest arena), `munmap`, `mremap`, `mprotect`, `msync`, `madvise`
+- networking: `socket`, `socketpair`, `bind`, `listen`, `accept`, `accept4`, `connect`, `getsockname`, `getpeername`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg_time64`
+- polling, timers, and notifications: `ppoll`, `ppoll_time64`, `pselect6_time64`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `eventfd2`, `timerfd_create`, `timerfd_gettime64`, `timerfd_settime64`, `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `clock_gettime64`, `clock_getres_time64`, `nanosleep`, `clock_nanosleep_time64` (clamped to one second)
+- eBPF and perf events: `bpf` (maps, batches, program load with `LD_IMM64` map-FD relocation, links, BTF, queries, test runs, pinning), `perf_event_open`, and `PERF_EVENT_IOC_*` ioctls
 
-Unsupported calls return `-ENOSYS`. Adding a capability normally means adding
-a library or a syscall case, not a BOF-specific proxy.
+Unsupported calls return `-ENOSYS`. Adding a capability normally means linking a library or adding a syscall entry, not a BOF-specific proxy.
 
-The C agent additionally installs private host-call syscalls for storage, C2
-session primitives and relaying: `ReadFile`, `WriteFile`, `UploadFile`,
-`Sha256Hex` and `RelaySocket` (`0x40000006`). `ReadFile`, `UploadFile` and
-`Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`. When the
-interpreter is run without the host bridge they return `-ENOSYS`. The portable
-interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate is
-`core/c_agent/src/platform/linux/rvvm.c`.
+The C agent additionally installs private host-call syscalls for storage, C2 session primitives and relaying: `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex` and `RelaySocket` (`0x40000006`). `ReadFile`, `UploadFile` and `Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`. When the interpreter is run without the host bridge they return `-ENOSYS`. The portable interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate lives in `core/c_agent/src/platform/linux/rvvm.c` and `core/c_agent/src/platform/linux/rvvm_bpf.c`.
 
 ## Constraints
 
@@ -137,8 +123,7 @@ interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate is
   reject an untranslatable address with `EFAULT`; malformed other arguments use
   `EINVAL`. `sched_getaffinity` accepts only the guest process, because the
   guest has one thread.
-- File and socket descriptors opened through the gate are close-on-exec, so a
-  BOF that spawns a process cannot leak them.
+- File and socket descriptors opened through the gate live in a private 256-slot table starting at descriptor 1024 and are marked close-on-exec, so a guest cannot address the agent's own descriptors or leak them across exec. FD-backed `mmap` never grants `PROT_EXEC`.
 - `AT_RANDOM` and `getrandom` are filled from the kernel RNG (with
   `/dev/urandom` as a seccomp fallback). A run fails rather than returning
   predictable bytes when neither source is available.
