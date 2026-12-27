@@ -298,26 +298,37 @@ MINIZ_DEFS = -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_ARCHIVE_WRITING_APIS \
              -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
 
 # In-memory module runners. BOF maps the platform loader dependency
-# (coffloader_linux on Linux, the COFFLoader DLL on Windows); RVVM runs RV32IMA
-# guests through the Linux rvvm_linux dependency. Either can be compiled out.
+# (coffloader_linux on Linux, the COFFLoader DLL on Windows); RVVM embeds the
+# RV32IMA interpreter in the agent (src/rvvm core plus the platform syscall
+# gate). Either can be compiled out.
 #
 # BOF=0/RVVM=0 also drops the `bof`/`rv` console commands and the matching
 # `!custom_module` type; unsupported requests fall through to the normal
 # "unsupported command" reply. RVVM is always off on Windows: its syscall gate
 # is Linux-only.
 BOF ?= 1
-RVVM ?= 1
+ifeq ($(PLATFORM),linux)
+  RVVM ?= 1
+else
+  RVVM ?= 0
+endif
 ifeq ($(PLATFORM),windows)
-  RVVM = 0
+  ifneq ($(RVVM),0)
+    $(error RVVM is Linux-only; set RVVM=0 for PLATFORM=windows)
+  endif
 endif
 PLATFORM_DIR = src/platform/$(PLATFORM)
 BOF_SRC =
+RVVM_CORE_SRC = src/rvvm/rvvm.c $(PLATFORM_DIR)/rvvm.c
+RVVM_API_SRC = src/rvvm/rvvm_api.c
+RVVM_HDRS = include/rvvm.h include/rvvm_abi.h src/rvvm/rvvm_internal.h \
+            vendor/mini-rv32ima/mini-rv32ima.h
 RVVM_SRC =
 ifeq ($(BOF),1)
   BOF_SRC = $(PLATFORM_DIR)/bof.c
 endif
 ifeq ($(RVVM),1)
-  RVVM_SRC = $(PLATFORM_DIR)/rvvm.c
+  RVVM_SRC = $(RVVM_CORE_SRC) $(RVVM_API_SRC)
 endif
 
 # DoH and TRANSPORT=mbedtls share one vendored-mbedTLS HTTPS implementation.
@@ -427,8 +438,9 @@ endif
 # addressed as "<name>.h" or "util/<name>.h", so a bare <strings.h> from
 # glibc can never be intercepted. Vendor headers keep -I so both "cbor.h" and
 # <cbor.h> work.
-INCLUDES = -iquote include -iquote src/transport -iquote src/resolver \
-           -iquote vendor/spcdns -Ivendor/tinycbor -Ivendor/miniz \
+INCLUDES = -iquote include -iquote src/rvvm -iquote src/transport \
+           -iquote src/resolver -iquote vendor/spcdns \
+           -Ivendor/tinycbor -Ivendor/miniz -Ivendor/mini-rv32ima \
            $(MINIZ_DEFS) $(EXTRA_INCLUDES)
 
 # Vendored tinycbor (MIT). See vendor/tinycbor/README.md.
@@ -466,4 +478,4 @@ BUILD = build
 PE_IDENTITY_DIR ?= src/pe_identity
 PE_IDENTITY ?= $(BUILD)/pe_identity
 
-.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean e2e-windows
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean e2e-windows rvvmrun

@@ -389,10 +389,9 @@ A module may declare `dependencies`: other modules whose payload is a DLL
 (`.dll`) or shared object (`.so`) rather than something that runs on its own.
 Windows `coff` modules always depend on `coffloader`; Linux `coff` modules on
 `coffloader_linux`; Linux eBPF modules depend on `libbpf`. A `coff` module run
-with `--riscv` makes the C2 host the `rvvm_linux` interpreter dependency on
-demand; the manifest does not declare it. `rvvm_linux` links libc dynamically
-to implement the guest syscall gate, so a statically linked agent cannot map
-it. `--riscv` requires a Linux agent.
+with `--riscv` uses the C agent's built-in RV32 interpreter; the manifest does
+not declare it and the C2 hosts no interpreter module. `--riscv` requires a
+Linux C agent.
 
 The C2 only builds and hosts each dependency as `<name>.<arch>.gz`; the agent
 decides when to map it. That decision lives in one place (`core/lib/memdeps`)
@@ -440,7 +439,6 @@ Every dependency consumer goes through this layer:
 | Windows `coff` modules             | `coffloader.RunCOFFDependency` → `memdeps.Use("coffloader", …)` |
 | `dll` modules / explicit DLL bytes | `coffloader.RunWindowsCOFFViaDLL` → `memdeps.Run(dllData, …)`   |
 | Linux eBPF builtins                | `libbpf.WithLibrary` → `memdeps.Use("libbpf", …)`               |
-| `--riscv` BOFs (Linux agents)      | `rvvm.RunRiscvBof` → `memdeps.Use("rvvm_linux", …)` |
 
 Scripts that map a library themselves with `mem_load_library` are covered too:
 their handles live in a per-run registry (`runModules` in
@@ -451,13 +449,13 @@ before returning, freeing anything the script did not `mem_free`. See
 The point of the indirection is that no caller can hold a mapping it might
 cache; a dependency image exists only while its user is executing.
 
-The C agent has no `memdeps` layer: its in-memory module runners resolve
-their dependency themselves (`src/agent.c`'s `ensure_dependency`), pulling
+The C agent has no `memdeps` layer: its BOF loader dependency is resolved
+itself (`src/core/agent.c`'s `ensure_dependency`), pulling
 `<module>.<arch>.gz` into memfs on first use and mapping it in memory with
-`src/util/elfload.c` (anonymous mmap + dynamic relocations, the C counterpart
-of the Go agent's `memmod`) for the duration of a single run. The BOF loader
-(`core/modules/coffloader_linux`) exports `Run`; the RISC-V interpreter
-(`core/modules/rvvm`) exports `Run`.
+`src/platform/linux/elfload.c` (anonymous mmap + dynamic relocations, the C
+counterpart of the Go agent's `memmod`) for the duration of a single run. The
+BOF loader (`core/modules/coffloader_linux`) exports `Run`; the RISC-V
+interpreter is compiled into the C agent and is not a dependency module.
 
 ---
 

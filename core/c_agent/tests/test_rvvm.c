@@ -1,24 +1,20 @@
 /*
- * test_rvvm.c — RV32 guest execution through the rvvm module.
+ * test_rvvm.c — RV32 guest execution through the built-in interpreter.
  *
- * The Makefile builds the real interpreter and RV32 static musl executables
- * with the shipped zig, and passes their paths in, so this exercises the
- * runtime path: in-memory mapping of the interpreter, segment loading, the
- * guest entry shim, the syscall gate, and the run limits.
+ * The Makefile builds the interpreter core and RV32 static musl executables
+ * with the shipped zig, and passes the guest paths in, so this exercises the
+ * runtime path: segment loading, the guest entry shim, the syscall gate, and
+ * the run limits.
  */
 
 #include "test.h"
 
-#include "platform/linux/elfload.h"
+#include "rvvm.h"
 #include "rvvm_abi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef RVVM_MODULE_PATH
-#define RVVM_MODULE_PATH ""
-#endif
 #ifndef RVVM_BOF_EXEC_PATH
 #define RVVM_BOF_EXEC_PATH ""
 #endif
@@ -46,17 +42,6 @@
 #ifndef RVVM_BOF_FS_EXEC_PATH
 #define RVVM_BOF_FS_EXEC_PATH ""
 #endif
-
-typedef char *(*rv_run_fn)(const uint8_t *image, size_t image_len,
-                           const struct rv_bof_args *args);
-typedef const char *(*rv_last_fn)(void);
-typedef int (*rv_code_fn)(void);
-typedef void (*rv_free_fn)(char *);
-
-static rv_run_fn g_run;
-static rv_last_fn g_last;
-static rv_code_fn g_code;
-static rv_free_fn g_release;
 
 static uint8_t *slurp(const char *path, size_t *len) {
   FILE *f = fopen(path, "rb");
@@ -98,31 +83,6 @@ static void wr32(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t)(v >> 24);
 }
 
-static int open_module(void) {
-  size_t len = 0;
-  uint8_t *img = slurp(RVVM_MODULE_PATH, &len);
-  if (img == NULL) {
-    fprintf(stderr, "cannot read %s\n", RVVM_MODULE_PATH);
-    return -1;
-  }
-  char err[160];
-  elfload_module *mod = elfload_map(img, len, err, sizeof(err));
-  free(img);
-  if (mod == NULL) {
-    fprintf(stderr, "map %s: %s\n", RVVM_MODULE_PATH, err);
-    return -1;
-  }
-  g_run = (rv_run_fn)elfload_sym(mod, "Run");
-  g_last = (rv_last_fn)elfload_sym(mod, "LastError");
-  g_code = (rv_code_fn)elfload_sym(mod, "ExitCode");
-  g_release = (rv_free_fn)elfload_sym(mod, "Free");
-  if (g_run == NULL || g_last == NULL || g_code == NULL || g_release == NULL) {
-    fprintf(stderr, "module is missing its exports\n");
-    return -1;
-  }
-  return 0;
-}
-
 static char *bof_run(const uint8_t *img, size_t len, const uint8_t *args,
                      size_t args_len) {
   static const uint8_t env[] = "PATH=/usr/bin:/bin";
@@ -131,13 +91,10 @@ static char *bof_run(const uint8_t *img, size_t len, const uint8_t *args,
   a.len = args_len;
   a.env = env;
   a.env_len = sizeof(env);
-  return g_run(img, len, &a);
+  return rvvm_run(img, len, &a);
 }
 
 int main(void) {
-  if (open_module() != 0)
-    return 1;
-
   /* Packed arguments: u32 body length | u32 string length | "alpha\0". */
   static const uint8_t packed[] = {0x0a, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00,
                                    0x00, 'a',  'l',  'p',  'h',  'a',  0x00};
@@ -150,14 +107,14 @@ int main(void) {
   char *out = bof_run(exec_img, exec_len, packed, sizeof(packed));
   CHECK(out != NULL);
   CHECK(out != NULL && strcmp(out, "bof alpha (6)\n") == 0);
-  CHECK_EQ_LONG(g_code(), 0);
-  g_release(out);
+  CHECK_EQ_LONG(rvvm_exit_code(), 0);
+  rvvm_free(out);
 
   /* No arguments: the guest still runs and sees an empty parser. */
   out = bof_run(exec_img, exec_len, NULL, 0);
   CHECK(out != NULL);
   CHECK(out != NULL && strcmp(out, "bof none\n") == 0);
-  g_release(out);
+  rvvm_free(out);
 
   /* Unterminated environment blocks must not read past env_len. */
   {
@@ -166,11 +123,11 @@ int main(void) {
     if (one != NULL) {
       one[0] = '\n';
       struct rv_bof_args a = {NULL, 0, one, 1};
-      out = g_run(exec_img, exec_len, &a);
+      out = rvvm_run(exec_img, exec_len, &a);
       CHECK(out != NULL);
       CHECK(out != NULL && strcmp(out, "bof none\n") == 0);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(one);
     }
 
@@ -181,11 +138,11 @@ int main(void) {
     if (multi != NULL) {
       memcpy(multi, multi_src, multi_len);
       struct rv_bof_args a = {NULL, 0, multi, multi_len};
-      out = g_run(exec_img, exec_len, &a);
+      out = rvvm_run(exec_img, exec_len, &a);
       CHECK(out != NULL);
       CHECK(out != NULL && strcmp(out, "bof none\n") == 0);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(multi);
     }
   }
@@ -202,12 +159,12 @@ int main(void) {
   do {                                                                         \
     out = bof_run((buf), (n), NULL, 0);                                        \
     CHECK(out == NULL);                                                        \
-    CHECK(strstr(g_last(), (needle)) != NULL);                                 \
+    CHECK(strstr(rvvm_last_error(), (needle)) != NULL);                        \
   } while (0)
 
     out = bof_run(NULL, 0, NULL, 0);
     CHECK(out == NULL);
-    CHECK(strstr(g_last(), "empty image") != NULL);
+    CHECK(strstr(rvvm_last_error(), "empty image") != NULL);
 
     BAD_COPY();
     EXPECT_ERR(bad, 8, "image too small");
@@ -262,7 +219,7 @@ int main(void) {
       memset(big, 0, big_len);
       out = bof_run(exec_img, exec_len, big, big_len);
       CHECK(out == NULL);
-      CHECK(strstr(g_last(), "bad argument block") != NULL);
+      CHECK(strstr(rvvm_last_error(), "bad argument block") != NULL);
       free(big);
     }
   }
@@ -275,8 +232,8 @@ int main(void) {
     if (time_img != NULL) {
       out = bof_run(time_img, time_len, NULL, 0);
       CHECK(out != NULL);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(time_img);
     }
   }
@@ -289,8 +246,8 @@ int main(void) {
     if (net_img != NULL) {
       out = bof_run(net_img, net_len, NULL, 0);
       CHECK(out != NULL);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(net_img);
     }
   }
@@ -303,8 +260,8 @@ int main(void) {
     if (lock_img != NULL) {
       out = bof_run(lock_img, lock_len, NULL, 0);
       CHECK(out != NULL);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(lock_img);
     }
   }
@@ -319,8 +276,8 @@ int main(void) {
       out = bof_run(iov_img, iov_len, NULL, 0);
       CHECK(out != NULL);
       CHECK(out != NULL && strcmp(out, "iov") == 0);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(iov_img);
     }
   }
@@ -334,8 +291,8 @@ int main(void) {
     if (bounds_img != NULL) {
       out = bof_run(bounds_img, bounds_len, NULL, 0);
       CHECK(out != NULL);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(bounds_img);
     }
   }
@@ -350,8 +307,8 @@ int main(void) {
     if (fs_img != NULL) {
       out = bof_run(fs_img, fs_len, NULL, 0);
       CHECK(out != NULL);
-      CHECK_EQ_LONG(g_code(), 0);
-      g_release(out);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
       free(fs_img);
     }
   }
@@ -370,13 +327,13 @@ int main(void) {
         CHECK(saved != NULL);
         if (saved != NULL)
           memcpy(saved, first, n + 1);
-        g_release(first);
+        rvvm_free(first);
         out = bof_run(random_img, random_len, NULL, 0);
         CHECK(out != NULL);
         CHECK(saved != NULL && out != NULL && strcmp(saved, out) != 0);
-        CHECK_EQ_LONG(g_code(), 0);
+        CHECK_EQ_LONG(rvvm_exit_code(), 0);
         free(saved);
-        g_release(out);
+        rvvm_free(out);
       }
       free(random_img);
     }
@@ -390,7 +347,7 @@ int main(void) {
     if (spam != NULL) {
       out = bof_run(spam, spam_len, NULL, 0);
       CHECK(out == NULL);
-      CHECK(strstr(g_last(), "output limit reached") != NULL);
+      CHECK(strstr(rvvm_last_error(), "output limit reached") != NULL);
       free(spam);
     }
   }

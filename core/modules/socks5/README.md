@@ -12,6 +12,6 @@ which pumps it through the C2 stream. The C2 keeps the listener and the
 operator-facing relay, so the SOCKS5 wire protocol is unchanged.
 
 Linux x86-64 C agents run the native object; every other Linux C architecture
-runs the RV32 guest build through `rvvm_linux`.
+runs the RV32 guest build through the built-in interpreter.
 
 See [`docs/socks5_bof.md`](../../../docs/socks5_bof.md).

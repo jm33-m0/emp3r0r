@@ -12,9 +12,9 @@ executables.
 
 `make` builds `SA/src/*.rv.o` from the same sources; the C2 links them with
 RV32 musl into `SA/src/*.rv` executables. Any `sa_linux_*` command can run in
-the `rvvm_linux` interpreter with `--riscv`; the C2 recompiles, hosts and
-dispatches it automatically. The payloads are architecture-independent, so one
-build runs on every Linux agent architecture.
+the C agent's built-in RV32 interpreter with `--riscv`; the C2 recompiles,
+hosts and dispatches it automatically. The payloads are architecture-independent,
+so one build runs on every Linux C agent architecture.
 
 See [`docs/rvvm.md`](../../../docs/rvvm.md) for the build flags and the
 supported runtime surface.

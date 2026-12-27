@@ -26,9 +26,6 @@
 #ifndef BOF_GET_PATH
 #define BOF_GET_PATH ""
 #endif
-#ifndef RVVM_LOADER_PATH
-#define RVVM_LOADER_PATH ""
-#endif
 #ifndef RV_GET_PATH
 #define RV_GET_PATH ""
 #endif
@@ -177,9 +174,8 @@ static char *run_entry(const uint8_t *loader, size_t loader_len,
   size_t packed_len = 0;
   CHECK_EQ_LONG(
       c2_bof_pack_args(args, argc, packed, sizeof(packed), &packed_len), C2_OK);
-  c2_bof_host host = {fake,        fake_read,   fake_write,
-                      fake_upload, fake_sha256, NULL,
-                      NULL,        NULL};
+  c2_bof_host host = {fake,        fake_read, fake_write, fake_upload,
+                      fake_sha256, NULL,      NULL,       NULL};
   char *out = NULL;
   c2_status st = c2_bof_run(loader, loader_len, bof, bof_len, entry, packed,
                             packed_len, &host, &out);
@@ -189,19 +185,16 @@ static char *run_entry(const uint8_t *loader, size_t loader_len,
   return out;
 }
 
-static char *run_rv_entry(const uint8_t *loader, size_t loader_len,
-                          const uint8_t *image, size_t image_len, c2_str *args,
+static char *run_rv_entry(const uint8_t *image, size_t image_len, c2_str *args,
                           size_t argc, fake_host *fake) {
   uint8_t packed[1024];
   size_t packed_len = 0;
   CHECK_EQ_LONG(
       c2_bof_pack_args(args, argc, packed, sizeof(packed), &packed_len), C2_OK);
-  c2_bof_host host = {fake,        fake_read,   fake_write,
-                      fake_upload, fake_sha256, NULL,
-                      NULL,        NULL};
+  c2_bof_host host = {fake,        fake_read, fake_write, fake_upload,
+                      fake_sha256, NULL,      NULL,       NULL};
   char *out = NULL;
-  CHECK_EQ_LONG(c2_rv_run(loader, loader_len, image, image_len, packed,
-                          packed_len, &host, &out),
+  CHECK_EQ_LONG(c2_rv_run(image, image_len, packed, packed_len, &host, &out),
                 C2_OK);
   return out;
 }
@@ -339,40 +332,37 @@ int main(void) {
   free(out);
 
   /* The same object runs as an RV32 guest through the syscall bridge. */
-  if (RVVM_LOADER_PATH[0] != '\0' && RV_GET_PATH[0] != '\0') {
-    size_t rv_loader_len = 0, rv_get_len = 0;
-    unsigned char *rv_loader = slurp(RVVM_LOADER_PATH, &rv_loader_len);
+  if (RV_GET_PATH[0] != '\0') {
+    size_t rv_get_len = 0;
     unsigned char *rv_get = slurp(RV_GET_PATH, &rv_get_len);
-    CHECK(rv_loader != NULL && rv_get != NULL);
+    CHECK(rv_get != NULL && rv_get_len > 0);
 
-    fake_host rv_fake;
-    memset(&rv_fake, 0, sizeof(rv_fake));
-    fake_file *rv_src = add_file(&rv_fake, "/tmp/rv-source.bin");
-    CHECK(rv_src != NULL);
-    memcpy(rv_src->data, "abcdef", 6);
-    rv_src->len = 6;
+    if (rv_get != NULL) {
+      fake_host rv_fake;
+      memset(&rv_fake, 0, sizeof(rv_fake));
+      fake_file *rv_src = add_file(&rv_fake, "/tmp/rv-source.bin");
+      CHECK(rv_src != NULL);
+      memcpy(rv_src->data, "abcdef", 6);
+      rv_src->len = 6;
 
-    c2_str rv_args[4] = {c2_str_lit("z/tmp/rv-source.bin"), c2_str_lit("i3"),
-                         c2_str_lit("ztok"), c2_str_lit("z")};
-    out = run_rv_entry(rv_loader, rv_loader_len, rv_get, rv_get_len, rv_args, 4,
-                       &rv_fake);
-    CHECK(strcmp(rv_fake.upload_token, "tok") == 0);
-    CHECK_EQ_LONG(rv_fake.uploaded_len, 3);
-    CHECK(memcmp(rv_fake.uploaded, "def", 3) == 0);
-    CHECK(out != NULL && strstr(out, "rv-source.bin sent") != NULL);
-    free(out);
+      c2_str rv_args[4] = {c2_str_lit("z/tmp/rv-source.bin"), c2_str_lit("i3"),
+                           c2_str_lit("ztok"), c2_str_lit("z")};
+      out = run_rv_entry(rv_get, rv_get_len, rv_args, 4, &rv_fake);
+      CHECK(strcmp(rv_fake.upload_token, "tok") == 0);
+      CHECK_EQ_LONG(rv_fake.uploaded_len, 3);
+      CHECK(memcmp(rv_fake.uploaded, "def", 3) == 0);
+      CHECK(out != NULL && strstr(out, "rv-source.bin sent") != NULL);
+      free(out);
 
-    /* The guest walks the same directory without a host syscall. */
-    rv_fake.upload_calls = 0;
-    out = run_rv_entry(rv_loader, rv_loader_len, rv_get, rv_get_len, dir_args,
-                       4, &rv_fake);
-    CHECK(out != NULL && strstr(out, path_a) != NULL);
-    CHECK(out != NULL && strstr(out, path_c) != NULL);
-    CHECK(out == NULL || strstr(out, path_b) == NULL);
-    CHECK_EQ_LONG(rv_fake.upload_calls, 0);
-    free(out);
-
-    free(rv_loader);
+      /* The guest walks the same directory without a host syscall. */
+      rv_fake.upload_calls = 0;
+      out = run_rv_entry(rv_get, rv_get_len, dir_args, 4, &rv_fake);
+      CHECK(out != NULL && strstr(out, path_a) != NULL);
+      CHECK(out != NULL && strstr(out, path_c) != NULL);
+      CHECK(out == NULL || strstr(out, path_b) == NULL);
+      CHECK_EQ_LONG(rv_fake.upload_calls, 0);
+      free(out);
+    }
     free(rv_get);
   }
 

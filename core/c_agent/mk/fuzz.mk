@@ -156,13 +156,12 @@ $(BUILD)/fuzz_coff_unique: fuzz/fuzz_coff_unique.c $(FUZZ_DRIVER) \
 	$(HOSTCC) $(FUZZ_CFLAGS) -DCOFF_UNIQUE_NO_MAIN -Itools $< \
 		$(FUZZ_DRIVER) tools/coff_unique.c -o $@
 
-$(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c \
-                    $(BUILD)/rv_bof_exec fuzz/fuzz_common.h include/rvvm_abi.h \
-                    | $(BUILD)
+$(BUILD)/fuzz_rvvm: fuzz/fuzz_rvvm.c $(FUZZ_DRIVER) $(RVVM_CORE_SRC) $(RVVM_HDRS) \
+                    $(BUILD)/rv_bof_exec fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) \
 	  -DRV_MAX_INSNS=100000 \
 	  -DRVVM_SEED='"$(BUILD)/rv_bof_exec"' \
-	  $< $(FUZZ_DRIVER) $(RVVM_MODULE_DIR)/rvvm.c -o $@
+	  $< $(FUZZ_DRIVER) $(RVVM_CORE_SRC) -o $@
 
 $(BUILD)/fuzz_dynload: fuzz/fuzz_dynload.c $(FUZZ_DRIVER) src/platform/linux/dynload.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) $< $(FUZZ_DRIVER) src/platform/linux/dynload.c -o $@

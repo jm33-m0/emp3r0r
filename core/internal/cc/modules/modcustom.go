@@ -108,9 +108,9 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 		return ""
 	}
 
-	// --riscv: recompile the BOF for RV32 and dispatch it to the interpreter
-	// dependency. The manifest stays a normal COFF module; no separate
-	// portable module entry is needed.
+	// --riscv: recompile the BOF for RV32 and dispatch it to the C agent's
+	// built-in interpreter. The manifest stays a normal COFF module; no
+	// separate portable module entry is needed.
 	if flagEnabled(ctx.Flags["riscv"]) {
 		if !strings.EqualFold(payload_type, "coff") {
 			logging.Errorf("--riscv is only supported for coff modules")
@@ -125,9 +125,8 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 			logging.Errorf("--riscv requires a Linux agent")
 			return ""
 		}
-		dep, err := ensureModuleDependencyHosted(ctx, "rvvm_linux")
-		if err != nil {
-			logging.Errorf("Running %s as RISC-V on %s: %v", config.Name, ctx.Target.Tag, err)
+		if !isCAgent(ctx.Target) {
+			logging.Errorf("--riscv requires a C agent")
 			return ""
 		}
 		native := config.AgentConfig.Files[0]
@@ -160,7 +159,7 @@ func moduleCustomWithJobID(ctx *c2context.C2Context, jobID string) string {
 			file:   rvFile,
 			hosted: strings.ToLower(config.Name) + ".rv",
 			typ:    "rv",
-		}, &dep)
+		}, nil)
 	}
 
 	// A previous --riscv run compiled this module's sources for RV32 in place.

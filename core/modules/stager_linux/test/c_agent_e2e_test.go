@@ -621,17 +621,14 @@ func hostBOFModules(t *testing.T, agent *def.Emp3r0rAgent) {
 	}
 	host("modules/coffloader_linux", "coffloader_linux.so", "coffloader_linux.amd64.gz", coffArgs...)
 	host("modules/hello_linux", "hello_linux.o", "hello_linux.amd64.gz", helloArgs...)
-	// The RV32 interpreter serves host calls from libc, so it follows the
-	// agent's libc like coffloader_linux. The guest payloads are
-	// architecture-independent.
-	rvvmArgs := []string{}
+	// The RV32 interpreter is compiled into the C agent. The guest payloads
+	// are architecture-independent; link the RV32 object with the guest entry
+	// shim exactly as the C2 does.
+	saArgs := []string{}
 	if cAgentTestLibc() == "musl" {
-		rvvmArgs = append(rvvmArgs, "ZIG_TARGET=x86_64-linux-musl")
+		saArgs = append(saArgs, "ZIG_TARGET=x86_64-linux-musl")
 	}
-	host("modules/rvvm", "rvvm_linux.so", "rvvm_linux.amd64.gz", rvvmArgs...)
-	// The rv payload is a static guest executable: link the RV32 object with
-	// the guest entry shim exactly as the C2 does.
-	buildModule("modules/SA_linux", rvvmArgs...)
+	buildModule("modules/SA_linux", saArgs...)
 	shimDir := filepath.Join(coreDir, "internal", "cc", "modules", "rvguest")
 	rvGuest := filepath.Join(t.TempDir(), "pwd.rv")
 	link := exec.Command("zig", "build-exe",

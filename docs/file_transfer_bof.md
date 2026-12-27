@@ -83,7 +83,7 @@ get_file --riscv --path /etc/hosts
 
 - `get` and `get_file` need a Linux agent built from `core/c_agent` with BOF
   support, and the `coffloader_linux` dependency (hosted automatically).
-  `--riscv` uses `rvvm_linux`, also hosted automatically.
+  `--riscv` uses the agent's built-in RV32 interpreter (`RVVM=1`).
 
 ## Sleep mask
 

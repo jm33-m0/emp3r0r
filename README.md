@@ -53,7 +53,7 @@ BOF, ELF, RV32, and PICO modules run in the agent process:
 
 - Windows COFF/BOF objects with typed argument packing.
 - Linux ELF relocatable objects loaded from memory by the [in-memory loader](#in-memory-library-loader).
-- Portable [RISC-V BOFs](./docs/rvvm.md) (`--riscv`): the C2 compiles BOF sources for `riscv32-linux-musl`, links them with musl and any static `riscv_libraries` into a self-contained guest executable, and runs them inside the on-demand `rvvm_linux` RV32IMA interpreter on any Linux agent architecture.
+- Portable [RISC-V BOFs](./docs/rvvm.md) (`--riscv`): the C2 compiles BOF sources for `riscv32-linux-musl`, links them with musl and any static `riscv_libraries` into a self-contained guest executable, and runs them inside the RV32IMA interpreter built into any Linux C agent.
 - Crystal-Kit PICO modules with SilentMoonwalk call stack spoofing.
 
 The repository ships Kerbeus-BOF, Remote-OPs, and a Situational Awareness suite for Windows and Linux. On Windows, modules can run under a borrowed [access token](#windows-tokens-and-kerberos).
@@ -112,7 +112,7 @@ The agent's sleep mask lives in the stager. While it sleeps, the stager flips th
 
 #### C agent
 
-The [C agent](./core/c_agent/) is deliberately thin: a C2 beacon with no built-in features. It implements only file I/O, network I/O, and `dynload` helpers that resolve code already present on the host. Everything else arrives as [BOF modules](#compiled-modules), and both the native BOF loader (`coffloader_linux`) and the [RV32IMA interpreter](./docs/rvvm.md) (`rvvm_linux`) are dependency modules mapped from memory at run time instead of being linked in. On Windows it also builds as a modular [Crystal Palace PICO](./core/c_agent/pico/agent.spec) payload with editable provider specs.
+The [C agent](./core/c_agent/) is deliberately thin: a C2 beacon with no built-in features. It implements only file I/O, network I/O, and `dynload` helpers that resolve code already present on the host. Everything else arrives as [BOF modules](#compiled-modules). The native BOF loader (`coffloader_linux`) is a dependency module mapped from memory at run time, while the [RV32IMA interpreter](./docs/rvvm.md) is compiled into the agent (`RVVM=1`, the default on Linux; `RVVM=0` compiles it out). On Windows it also builds as a modular [Crystal Palace PICO](./core/c_agent/pico/agent.spec) payload with editable provider specs.
 
 Operators generate it with `generate_c`:
 

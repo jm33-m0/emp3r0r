@@ -294,7 +294,7 @@ func TestFetchDependencyUsesVerifiedCache(t *testing.T) {
 		downloadDependency = origDownload
 	})
 
-	hosted := "rvvm_linux." + runtime.GOARCH + ".gz"
+	hosted := "coffloader_linux." + runtime.GOARCH + ".gz"
 	cacheKey := c2transport.MemFSKey(hosted)
 	_ = util.RemoveFileAgent(cacheKey)
 	_ = util.RemoveFileAgent(hosted)
@@ -331,7 +331,7 @@ func TestFetchDependencyUsesVerifiedCache(t *testing.T) {
 	}
 
 	wantCurrent := crypto.SHA256SumRaw([]byte("current"))
-	got, err := fetchDependency("rvvm_linux", wantCurrent)
+	got, err := fetchDependency("coffloader_linux", wantCurrent)
 	if err != nil {
 		t.Fatalf("first fetch: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestFetchDependencyUsesVerifiedCache(t *testing.T) {
 
 	// The refreshed archive is now the cache entry, so the same checksum must
 	// be a pure cache hit.
-	got, err = fetchDependency("rvvm_linux", wantCurrent)
+	got, err = fetchDependency("coffloader_linux", wantCurrent)
 	if err != nil {
 		t.Fatalf("cached fetch: %v", err)
 	}
@@ -360,7 +360,7 @@ func TestFetchDependencyUsesVerifiedCache(t *testing.T) {
 
 	// A new C2 image invalidates the cache and is fetched exactly once.
 	nextDownload = newer
-	got, err = fetchDependency("rvvm_linux", crypto.SHA256SumRaw([]byte("newer")))
+	got, err = fetchDependency("coffloader_linux", crypto.SHA256SumRaw([]byte("newer")))
 	if err != nil {
 		t.Fatalf("updated fetch: %v", err)
 	}

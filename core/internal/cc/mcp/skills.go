@@ -239,8 +239,8 @@ Linux notes
 - Do not use memfd_create, /proc/self/fd, or a named temporary file to load
   code. Those are detection signals. Dependencies are mapped on use and
   released on return.
-- --riscv recompiles a BOF for RV32 and runs it through the rvvm_linux
-  interpreter dependency. It requires a dynamically linked Linux agent.
+- --riscv recompiles a BOF for RV32 and runs it through the C agent's built-in
+  interpreter. It requires a Linux C agent.
 
 Untrusted data
 - The operator trusts the harness and its local tools. You do not need to test

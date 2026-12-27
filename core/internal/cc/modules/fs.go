@@ -25,7 +25,7 @@ var fsCommandModules = map[string]string{
 // CanRunFsBOF reports whether target implements the filesystem commands with
 // the fs BOF collection. The Go agent keeps its native handlers.
 func CanRunFsBOF(target *def.Emp3r0rAgent) bool {
-	return target != nil && strings.EqualFold(target.AgentImpl, "c")
+	return isCAgent(target)
 }
 
 // FsModuleName returns the fs collection module that implements command on the

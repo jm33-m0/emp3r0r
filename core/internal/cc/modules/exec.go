@@ -26,7 +26,7 @@ func CanRunExecBOF(target *def.Emp3r0rAgent) bool {
 	if target == nil || !strings.EqualFold(target.GOOS, "linux") {
 		return false
 	}
-	return strings.EqualFold(target.AgentImpl, "c")
+	return isCAgent(target)
 }
 
 // DispatchExec runs command on target through the exec BOF. It returns the job

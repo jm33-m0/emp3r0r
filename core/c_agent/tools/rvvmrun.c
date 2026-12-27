@@ -1,12 +1,13 @@
 /*
- * rvvmrun — run an RV32 BOF guest through rvvm.c as a normal process.
+ * rvvmrun — run an RV32 BOF guest through the agent interpreter as a normal
+ * process.
  *
- * The interpreter is linked in directly instead of being mapped as the
- * rvvm_linux module, so a debugger sees the loader, the guest memory bus and
- * the syscall gate in one address space:
+ * The agent's interpreter core and Linux syscall gate are linked in directly,
+ * so a debugger sees the loader, the guest memory bus and the syscall gate in
+ * one address space:
  *
  *   gdb --args rvvmrun guest.rv
- *   (gdb) break rv_guest_syscall
+ *   (gdb) break rvvm_platform_syscall
  *   (gdb) break rv_run_state
  *
  * A guest image is a static RV32 musl executable: a BOF object linked with the
@@ -38,16 +39,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "rvvm.h"
 #include "rvvm_abi.h"
-
-extern char *Run(const uint8_t *image, size_t len,
-                 const struct rv_bof_args *args);
-extern const char *LastError(void);
-extern int ExitCode(void);
-extern void Free(char *out);
-#ifdef RV_TRACE
-extern void SetTrace(FILE *out);
-#endif
 
 /* The interpreter rejects a larger argument block and the agent never sends
  * one; stopping here keeps a stray argument list from allocating without
@@ -712,15 +705,15 @@ static int cmd_run(int argc, char **argv) {
 
 #ifdef RV_TRACE
   if (trace)
-    SetTrace(stderr);
+    rvvm_set_trace(stderr);
 #else
   if (trace)
     fprintf(stderr, "rvvmrun: built without RV_TRACE, no syscall trace\n");
 #endif
 
-  char *guest_out = Run(image, image_len, &args);
+  char *guest_out = rvvm_run(image, image_len, &args);
   if (guest_out == NULL) {
-    const char *err = LastError();
+    const char *err = rvvm_last_error();
     fprintf(stderr, "rvvmrun: %s\n", err[0] != '\0' ? err : "guest run failed");
     /* Report the trap PC as a function when one is named in the error. */
     const char *at = strstr(err, " at 0x");
@@ -733,12 +726,12 @@ static int cmd_run(int argc, char **argv) {
   size_t out_len = strlen(guest_out);
   if (out_len != 0 && fwrite(guest_out, 1, out_len, stdout) != out_len) {
     fprintf(stderr, "rvvmrun: writing guest output: %s\n", strerror(errno));
-    Free(guest_out);
+    rvvm_free(guest_out);
     status = 1;
     goto out;
   }
-  int guest_status = ExitCode();
-  Free(guest_out);
+  int guest_status = rvvm_exit_code();
+  rvvm_free(guest_out);
   if (verbose)
     fprintf(stderr, "rvvmrun: %zu output bytes, guest exit status %d\n",
             out_len, guest_status);

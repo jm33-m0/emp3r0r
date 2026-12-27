@@ -13,7 +13,7 @@ extern char **environ;
 int go(char *args, int len);
 
 /* The interpreter writes this section before the guest starts. Keep the field
- * order in sync with rv_exec_hdr() in core/modules/rvvm/rvvm.c. */
+ * order in sync with rv_exec_hdr() in core/c_agent/src/rvvm/rvvm.c. */
 struct rv_hdr {
   char *args;
   int len;

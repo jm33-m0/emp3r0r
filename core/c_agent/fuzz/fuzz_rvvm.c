@@ -1,4 +1,5 @@
 #include "fuzz_common.h"
+#include "rvvm.h"
 #include "rvvm_abi.h"
 
 #include <stdint.h>
@@ -25,10 +26,6 @@
 #ifndef RVVM_SEED
 #define RVVM_SEED ""
 #endif
-
-extern char *Run(const uint8_t *image, size_t len,
-                 const struct rv_bof_args *args);
-extern void Free(char *out);
 
 static uint8_t *g_seed = NULL;
 static size_t g_seed_len = 0;
@@ -76,14 +73,14 @@ static char *run(const uint8_t *image, size_t len, const uint8_t *args,
   /* Fuzz the environment-block parser as well as the argument parser. */
   a.env = args;
   a.env_len = args_len;
-  return Run(image, len, &a);
+  return rvvm_run(image, len, &a);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   load_seed();
 
   char *out = run(data, size, NULL, 0);
-  Free(out);
+  rvvm_free(out);
 
   if (g_seed != NULL && g_seed_len > 0x1100 && size > 0) {
     memcpy(g_img, g_seed, g_seed_len);
@@ -95,7 +92,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       n = 4096;
     memcpy(g_img + off, data, n);
     out = run(g_img, g_seed_len, data, size < 4096 ? size : 4096);
-    Free(out);
+    rvvm_free(out);
   }
   return 0;
 }

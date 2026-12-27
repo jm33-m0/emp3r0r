@@ -27,9 +27,6 @@
 #ifndef BOF_SOCKS5_PATH
 #define BOF_SOCKS5_PATH ""
 #endif
-#ifndef RVVM_LOADER_PATH
-#define RVVM_LOADER_PATH ""
-#endif
 #ifndef RV_SOCKS5_PATH
 #define RV_SOCKS5_PATH ""
 #endif
@@ -120,8 +117,7 @@ static char *run_entry(const uint8_t *loader, size_t loader_len,
   return out;
 }
 
-static char *run_rv_entry(const uint8_t *loader, size_t loader_len,
-                          const uint8_t *image, size_t image_len, c2_str *args,
+static char *run_rv_entry(const uint8_t *image, size_t image_len, c2_str *args,
                           size_t argc, fake_host *fake) {
   uint8_t packed[1024];
   size_t packed_len = 0;
@@ -129,8 +125,7 @@ static char *run_rv_entry(const uint8_t *loader, size_t loader_len,
       c2_bof_pack_args(args, argc, packed, sizeof(packed), &packed_len), C2_OK);
   c2_bof_host host = {fake, NULL, NULL, NULL, NULL, fake_relay, NULL, NULL};
   char *out = NULL;
-  c2_status st = c2_rv_run(loader, loader_len, image, image_len, packed,
-                           packed_len, &host, &out);
+  c2_status st = c2_rv_run(image, image_len, packed, packed_len, &host, &out);
   if (st != C2_OK && out != NULL)
     fprintf(stderr, "  rv failed: %s\n", out);
   CHECK_EQ_LONG(st, C2_OK);
@@ -266,13 +261,11 @@ int main(void) {
 
   /* The same object dials and relays as an RV32 guest: resolution, connect,
    * poll and getsockopt all cross the syscall gate. */
-  if (RVVM_LOADER_PATH[0] != '\0' && RV_SOCKS5_PATH[0] != '\0') {
-    size_t rv_loader_len = 0, rv_socks5_len = 0;
-    unsigned char *rv_loader = slurp(RVVM_LOADER_PATH, &rv_loader_len);
+  if (RV_SOCKS5_PATH[0] != '\0') {
+    size_t rv_socks5_len = 0;
     unsigned char *rv_socks5 = slurp(RV_SOCKS5_PATH, &rv_socks5_len);
-    CHECK(rv_loader != NULL && rv_loader_len > 0);
     CHECK(rv_socks5 != NULL && rv_socks5_len > 0);
-    if (rv_loader != NULL && rv_socks5 != NULL) {
+    if (rv_socks5 != NULL) {
       int rv_listener = -1;
       unsigned short rv_port = listen_loopback(&rv_listener);
       CHECK(rv_port != 0);
@@ -284,8 +277,7 @@ int main(void) {
       memset(&rv_fake, 0, sizeof(rv_fake));
       c2_str rv_args[2] = {c2_str_lit("zproxy-token-rv"),
                            c2_str_of(rv_target, strlen(rv_target))};
-      out = run_rv_entry(rv_loader, rv_loader_len, rv_socks5, rv_socks5_len,
-                         rv_args, 2, &rv_fake);
+      out = run_rv_entry(rv_socks5, rv_socks5_len, rv_args, 2, &rv_fake);
       CHECK_EQ_LONG(rv_fake.calls, 1);
       CHECK(strcmp(rv_fake.token, "proxy-token-rv") == 0);
       CHECK_EQ_LONG(rv_fake.peer_port, (long)rv_port);
@@ -297,15 +289,13 @@ int main(void) {
       rv_fake.fail = 0;
       memset(&rv_fake, 0, sizeof(rv_fake));
       c2_str rv_closed[2] = {c2_str_lit("ztok"), c2_str_lit("z127.0.0.1:1")};
-      out = run_rv_entry(rv_loader, rv_loader_len, rv_socks5, rv_socks5_len,
-                         rv_closed, 2, &rv_fake);
+      out = run_rv_entry(rv_socks5, rv_socks5_len, rv_closed, 2, &rv_fake);
       CHECK_EQ_LONG(rv_fake.calls, 0);
       CHECK(out != NULL && strstr(out, "cannot connect to") != NULL);
       free(out);
 
       close(rv_listener);
     }
-    free(rv_loader);
     free(rv_socks5);
   }
 

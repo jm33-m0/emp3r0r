@@ -34,7 +34,7 @@ an OS backend in `src/platform/<name>` implements that contract:
 | ----------------------- | ------------------------------------------------ | --------------------------------------- |
 | Dependency resolver     | `libload.c` + `elfload.c` (ELF, memmod)           | `dynload.c` + `ndll.c` + `image.c` (PE, memmod) |
 | BOF runner              | `bof.c` (`coffloader_linux` shared object)       | `bof.c` (COFFLoader DLL, `LoadAndRun`)  |
-| RV32 BOF runner         | `rvvm.c` (`rvvm_linux`)                          | not built (syscall gate is Linux-only)  |
+| RV32 BOF runner         | `rvvm.c` (built-in core + syscall gate)          | not built (syscall gate is Linux-only)  |
 | Socket relay            | `relay.c` (libc `pthread` resolved at runtime)   | `relay.c` (`CreateThread`, Winsock)     |
 | Host facts              | `sysinfo.c` (hostname, user, cwd)                | `sysinfo.c` (Win32 hostname, user, cwd) |
 | Stager identity handoff | `stager_iface.c`, `agent_identity.c`             | capability absent, explicit no-op       |
@@ -99,17 +99,18 @@ for the last one to leave the image before entering the mask.
 
 ### In-memory module runners
 
-Two dependency-backed runners execute module payloads in memory:
+Two in-memory runners execute module payloads:
 
 - **BOF** (`BOF=1`, default): a relocatable object is mapped and run by the
   platform loader dependency (`coffloader_linux` on Linux, the COFFLoader DLL on
   Windows), cached in memfs as `memfs:///<loader>.<so|dll>`. Console command:
   `bof`.
 - **RV32IMA BOFs** (`RVVM=1`, default, Linux only): an RV32 static musl BOF
-  executable is interpreted by the `rvvm_linux` dependency (`Run`), cached in
-  memfs as `memfs:///rvvm_linux.so`. The interpreter starts musl, runs the BOF,
-  and forwards Linux syscalls through one gate. There is no standalone `rv`
-  command: an `rv` payload is always a BOF dispatched through
+  executable is interpreted by the interpreter compiled into the agent
+  (`src/rvvm/` core plus `src/platform/linux/rvvm.c` syscall gate). The
+  interpreter starts musl, runs the BOF, and forwards Linux syscalls through one
+  gate; nothing is mapped or given executable memory at run time. There is no
+  standalone `rv` command: an `rv` payload is always a BOF dispatched through
   `!custom_module`. See [`docs/rvvm.md`](../../docs/rvvm.md).
 
 Both are reached by the C2's `!custom_module --type <coff|rv> ...` dispatch.
@@ -131,7 +132,7 @@ same primitives as `HostReadFile`, `HostWriteFile`, `HostUploadFile`,
 unprefixed `ReadFile` and `WriteFile` names collide with Kernel32 imports.
 `UploadFile` streams the named file through the FTP
 route in chunks, so the `get_file` BOF never holds the file in memory; the same
-BOF runs as an RV32 guest, with the primitives forwarded through the `rvvm_linux`
+BOF runs as an RV32 guest, with the primitives forwarded through the built-in
 syscall gate. `RelaySocket` is the one host primitive that outlives the BOF call: it takes an
 already-connected socket and pumps it through a C2 stream until either side ends
 or the relay goes idle. Everything up to that socket — argument handling, name
@@ -196,7 +197,7 @@ make -C core/c_agent coverage        # gcov coverage
 `ARCH` selects `amd64`, `386`, `arm`, `arm64`, or `riscv64`; `riscv64`
 requires `LIBC=musl`. `GLIBC_VERSION` and `DYNLOAD_MODE` tune the glibc build; the defaults are `2.17` and `auto`, which loads on both older and current glibc.
 
-`PLATFORM=windows` selects the Windows backend. Windows defaults to `TRANSPORT=mbedtls` (vendored TLS+HTTP over AFD) with `RESOLVER=doh`, and also supports `TRANSPORT=http_raw` and `TRANSPORT=winhttp`; `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`. On amd64 Windows the default `SLEEPMASK=sleepmask` provider encrypts the agent image regions, mapped PE module allocations, tracked CRT heap and the calling thread's committed stack during idle sleep with a timer-queue NtContinue chain (SystemFunction032 RC4), clearing RX before encryption and restoring each region's original protection before it wakes; the provider is linked separately from the agent core, and `SLEEPMASK=none` disables it.
+`PLATFORM=windows` selects the Windows backend. Windows defaults to `TRANSPORT=mbedtls` (vendored TLS+HTTP over AFD) with `RESOLVER=doh`, and also supports `TRANSPORT=http_raw` and `TRANSPORT=winhttp`; `libcurl`, `libssl` and `tor` are Linux-only. RVVM is not built for Windows (`RVVM=0`); the portable VM core stays platform-neutral and a Windows syscall gate can be added as `src/platform/windows/rvvm.c`. WinHTTP verifies an HTTPS peer against the CA embedded in the agent config, not the Windows certificate store, so a C2 with a self-signed CA works unchanged. The operator builds the executable with `generate_c --type windows_gnu --cc <host>`, the DLL with `generate_c --type windows_gnu --cc <host> --format dll`, or the direct PICO with `generate_c --type windows_gnu --cc <host> --format pico`. On amd64 Windows the default `SLEEPMASK=sleepmask` provider encrypts the agent image regions, mapped PE module allocations, tracked CRT heap and the calling thread's committed stack during idle sleep with a timer-queue NtContinue chain (SystemFunction032 RC4), clearing RX before encryption and restoring each region's original protection before it wakes; the provider is linked separately from the agent core, and `SLEEPMASK=none` disables it.
 
 ```sh
 make -C core/c_agent agent ARCH=arm64 LIBC=musl

@@ -624,38 +624,15 @@ static void execute_bof(c2_agent_session *s, c2_memfile *mem,
 #endif /* C2_AGENT_ENABLE_BOF */
 
 #if C2_AGENT_ENABLE_RVVM
-/* "rvvm_linux", XORed with C2_OBF_KEY. */
-static const uint8_t dep_rvvm_name[] = {0x28, 0x2c, 0x2c, 0x37, 0x05,
-                                        0x36, 0x33, 0x34, 0x2f, 0x22};
-
-/* Run one RV32 guest executable already in memory through the interpreter
- * dependency. `bof_args` is the packed COFF argument buffer. */
+/* Run one RV32 guest executable already in memory through the built-in
+ * interpreter. `bof_args` is the packed COFF argument buffer. */
 static void execute_rv(c2_agent_session *s, c2_memfile *mem,
                        const uint8_t *image, size_t image_len,
-                       const uint8_t *bof_args, size_t bof_len,
-                       const char *dep_checksum, obuf *out) {
-  char interpreter[32];
-  if (c2_obf_decode(dep_rvvm_name, sizeof(dep_rvvm_name), interpreter,
-                    sizeof(interpreter)) == 0) {
-    obuf_append_lit(out, "rv: interpreter unavailable\n");
-    return;
-  }
-  if (ensure_dependency(s, mem, interpreter, dep_checksum) != C2_OK) {
-    obuf_append_lit(out, "rv: interpreter unavailable\n");
-    return;
-  }
-  uint8_t *loader = NULL;
-  size_t loader_len = 0;
-  if (load_dependency(mem, interpreter, &loader, &loader_len) != C2_OK) {
-    obuf_append_lit(out, "rv: interpreter unavailable\n");
-    return;
-  }
-
+                       const uint8_t *bof_args, size_t bof_len, obuf *out) {
   char *result = NULL;
   c2_bof_host_ctx host_ctx = {s, mem};
   c2_bof_host host = agent_bof_host(&host_ctx);
-  c2_status st = c2_rv_run(loader, loader_len, image, image_len, bof_args,
-                           bof_len, &host, &result);
+  c2_status st = c2_rv_run(image, image_len, bof_args, bof_len, &host, &result);
   if (st == C2_OK && result != NULL) {
     obuf_append(out, result, strlen(result));
     free(result);
@@ -667,7 +644,6 @@ static void execute_rv(c2_agent_session *s, c2_memfile *mem,
   } else if (st != C2_OK) {
     obuf_append_lit(out, "rv: run failed\n");
   }
-  free(loader);
 }
 #endif /* C2_AGENT_ENABLE_RVVM */
 
@@ -912,7 +888,7 @@ static void run_proxy_start(c2_agent_session *s, c2_memfile *mem,
     obuf_append_lit(out, "proxy_start: out of memory\n");
     return;
   }
-  execute_rv(s, mem, bof, bof_len, packed, packed_len, NULL, out);
+  execute_rv(s, mem, bof, bof_len, packed, packed_len, out);
   free(packed);
 #else
   obuf_append_lit(out, "proxy_start: built without module support\n");
@@ -1130,7 +1106,7 @@ static void run_custom_module(c2_agent_session *s, c2_memfile *mem,
       return;
     }
 #endif
-    execute_rv(s, mem, obj, obj_len, packed, packed_len, dep_checksum, out);
+    execute_rv(s, mem, obj, obj_len, packed, packed_len, out);
 #if C2_PLATFORM_WINDOWS
     c2_win_token_context_end();
 #endif

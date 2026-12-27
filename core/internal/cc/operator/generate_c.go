@@ -72,7 +72,7 @@ Examples:
 	cmd.Flags().String("spec", "", "Custom Crystal Palace PICO spec file (Windows --format pico only; default pico/agent.spec)")
 
 	cmd.Flags().String("glibc-version", builder.CAgentGlibcVersions[0], fmt.Sprintf("Linux oldest glibc ABI to link against, available: %v", builder.CAgentGlibcVersions))
-	cmd.Flags().Bool("rvvm", true, "Include RISC-V BOF support (Linux only; --rvvm=false compiles it out)")
+	cmd.Flags().Bool("rvvm", true, "Include the built-in RISC-V BOF interpreter (Linux only; --rvvm=false compiles it out)")
 
 	cmd.Flags().String("cc", defaultC2Address(), "C2 hostname, or an explicit http(s) URL for TLS (Required)")
 	cmd.Flags().String("cc-http-port", live.RuntimeConfig.CCHTTPPort, "Port for HTTP polling/beaconing")

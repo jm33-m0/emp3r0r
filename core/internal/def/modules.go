@@ -269,9 +269,8 @@ type ModuleConfig struct {
 	// memfs (memfs:///) so multi-file starlark modules can read their companion
 	// files transparently via read_file().
 	ModuleFilesMemFS bool `cbor:"14,keyasint"`
-	// RiscvLibraries are companion RISC-V objects loaded into guest RAM by
-	// the interpreter when the module runs with --riscv. They are hosted and
-	// delivered through the normal module-files path (memfs only).
+	// RiscvLibraries are companion RISC-V objects or static archives linked
+	// into the guest executable when the module runs with --riscv.
 	RiscvLibraries []string `cbor:"15,keyasint"`
 
 	// Examples are ready-to-run console invocations. Optional metadata for
@@ -630,8 +629,9 @@ func tokenContextType(t string) bool {
 }
 
 // InjectRiscvOption adds the universal "riscv" option to COFF modules. When
-// set, the C2 recompiles the BOF for RV32 and runs it in the interpreter
-// dependency instead of the native loader. Module-declared options always win.
+// set, the C2 recompiles the BOF for RV32 and runs it in the Linux C agent's
+// built-in interpreter instead of the native loader. Module-declared options
+// always win.
 func InjectRiscvOption(mod *ModuleConfig) {
 	if mod == nil || mod.IsLocal || !moduleHasAgentType(mod, func(t string) bool {
 		return strings.EqualFold(strings.TrimSpace(t), "coff")

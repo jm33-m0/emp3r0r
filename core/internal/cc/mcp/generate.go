@@ -119,7 +119,7 @@ func (a *Actions) generateTools() map[string]Tool {
 						"spec":          StringProp("Custom Crystal Palace PICO spec file path, resolved relative to the operator working directory. Only valid with type=windows_gnu and format=pico. Relative paths inside the spec resolve against the generated build/pico directory."),
 						"glibc_version": map[string]any{"type": "string", "enum": builder.CAgentGlibcVersions, "description": "Linux oldest glibc ABI. Default 2.17. Ignored for musl and Windows."},
 						"bof":           BooleanProp("Include COFF/BOF support. Default true."),
-						"rvvm":          BooleanProp("Include RISC-V BOF support. Linux only. Default true."),
+						"rvvm":          BooleanProp("Include the built-in RISC-V BOF interpreter. Linux only. Default true."),
 						"interval":      IntegerProp("Beacon interval in seconds. Default 60."),
 						"jitter":        IntegerProp("Beacon jitter percentage, 0-100. Default 50."),
 						"poll_window":   IntegerProp("Seconds to wait for commands after hello before masked sleep. Default 5."),

@@ -93,10 +93,15 @@ func DispatchModule(target *def.Emp3r0rAgent, moduleName string, flags map[strin
 	return dispatchModuleJob(target, moduleName, moduleName, flags, false)
 }
 
+// isCAgent reports whether target is a C agent.
+func isCAgent(target *def.Emp3r0rAgent) bool {
+	return target != nil && strings.EqualFold(target.AgentImpl, "c")
+}
+
 // ValidateModuleTarget rejects payload modules the target implementation
 // cannot execute before a job is created.
 func ValidateModuleTarget(target *def.Emp3r0rAgent, mod *def.ModuleConfig) error {
-	if target == nil || mod == nil || !strings.EqualFold(target.AgentImpl, "c") {
+	if mod == nil || !isCAgent(target) {
 		return nil
 	}
 	effective := mod.ForAgent(target.AgentImpl)
@@ -130,6 +135,19 @@ func dispatchModuleJob(target *def.Emp3r0rAgent, moduleName, jobName string, fla
 	case "coff", "starlark", "dll":
 	default:
 		return "", fmt.Errorf("module %q is not a runnable payload module", moduleName)
+	}
+
+	if riscv || flagEnabled(flags["riscv"]) {
+		if !strings.EqualFold(strings.TrimSpace(mod.AgentConfig.Type), "coff") {
+			return "", fmt.Errorf("--riscv is only supported for coff modules")
+		}
+		if agentOS := target.GOOS; (agentOS != "" && !strings.EqualFold(agentOS, "linux")) ||
+			(agentOS == "" && def.IsWindowsPlatform(mod.Platform)) {
+			return "", fmt.Errorf("--riscv requires a Linux agent")
+		}
+		if !isCAgent(target) {
+			return "", fmt.Errorf("--riscv requires a C agent")
+		}
 	}
 
 	for name, value := range flags {

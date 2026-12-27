@@ -43,12 +43,11 @@ ifneq ($(wildcard $(PICO_WRAPPER_DIR)/pico_container.c),)
   PICO_CONTAINER_TEST = $(BUILD)/test_pico_container
 endif
 
-# RV32 interpreter test: build the real rvvm_linux module and the guest
-# fixtures with the shipped zig, then run the guests through the module ABI.
-# Skipped when the module sources are absent (standalone checkout).
-RVVM_MODULE_DIR = ../modules/rvvm
+# RV32 interpreter test: build guest fixtures with the shipped zig, then run
+# them through the built-in interpreter core and Linux syscall gate.
 # Guest fixtures: RV32 objects compiled from the same sources and linked with
 # the guest entry shim into static musl executables.
+RVVM_GUEST_SRC = tests/rvvm_guests
 RVVM_BOF_CFLAGS = -target riscv32-linux-musl -mcpu=generic_rv32 -O2 -g0 \
                   -fno-pic -mno-relax -msmall-data-limit=0 \
                   -fno-asynchronous-unwind-tables -fno-unwind-tables \
@@ -60,10 +59,14 @@ RVVM_BOF_GUESTS = $(BUILD)/rv_bof_exec $(BUILD)/rv_bof_spam_exec \
                   $(BUILD)/rv_bof_bounds_exec $(BUILD)/rv_bof_random_exec \
                   $(BUILD)/rv_bof_fs_exec
 RVVM_GUEST_DIR = ../internal/cc/modules/rvguest
-ifneq ($(wildcard $(RVVM_MODULE_DIR)/rvvm.c),)
+ifneq ($(wildcard $(RVVM_GUEST_DIR)/main.c),)
   RVVM_TEST = $(BUILD)/test_rvvm
   RVVM_FUZZ = $(BUILD)/fuzz_rvvm
 endif
+RVVMRUN_CFLAGS = -O0 -g3 -std=c11 -Wall -Wextra -Wno-sign-compare -DRV_TRACE \
+                 $(INCLUDES) \
+                 -DRV_GUEST_SHIM='"$(abspath $(RVVM_GUEST_DIR))/main.c"' \
+                 -DRV_GUEST_LD='"$(abspath $(RVVM_GUEST_DIR))/guest.ld"'
 
 test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_linux_parsers $(BUILD)/test_linux_threads \
@@ -387,14 +390,9 @@ $(BUILD)/coffloader_linux.so: $(BOF_MODULE_DIR)/loader_linux.c \
 	cp $(BOF_MODULE_DIR)/coffloader_linux.so $@
 	$(MAKE) -C $(BOF_MODULE_DIR) clean >/dev/null
 
-$(BUILD)/rvvm_linux.so: $(RVVM_MODULE_DIR)/rvvm.c $(RVVM_MODULE_DIR)/Makefile | $(BUILD)
-	$(MAKE) -C $(RVVM_MODULE_DIR) >/dev/null
-	cp $(RVVM_MODULE_DIR)/rvvm_linux.so $@
-	$(MAKE) -C $(RVVM_MODULE_DIR) clean >/dev/null
-
 # Guest fixtures: RV32 objects compiled from the same sources and linked with
 # the guest entry shim into static musl executables.
-$(BUILD)/rv_%.o: $(RVVM_MODULE_DIR)/tests/guests/%.c | $(BUILD)
+$(BUILD)/rv_%.o: $(RVVM_GUEST_SRC)/%.c | $(BUILD)
 	$(ZIG) cc $(RVVM_BOF_CFLAGS) -c -o $@ $<
 
 $(BUILD)/rv_%_exec: $(BUILD)/rv_%.o $(RVVM_GUEST_DIR)/main.c \
@@ -404,10 +402,9 @@ $(BUILD)/rv_%_exec: $(BUILD)/rv_%.o $(RVVM_GUEST_DIR)/main.c \
 	  -T $(RVVM_GUEST_DIR)/guest.ld $(RVVM_GUEST_DIR)/main.c \
 	  $< -femit-bin=$@
 
-$(BUILD)/test_rvvm: tests/test_rvvm.c $(BUILD)/rvvm_linux.so \
+$(BUILD)/test_rvvm: tests/test_rvvm.c $(RVVM_CORE_SRC) $(RVVM_HDRS) \
                       $(RVVM_BOF_GUESTS) tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
-	  -DRVVM_MODULE_PATH='"$(BUILD)/rvvm_linux.so"' \
 	  -DRVVM_BOF_EXEC_PATH='"$(BUILD)/rv_bof_exec"' \
 	  -DRVVM_BOF_SPAM_EXEC_PATH='"$(BUILD)/rv_bof_spam_exec"' \
 	  -DRVVM_BOF_TIME_EXEC_PATH='"$(BUILD)/rv_bof_time_exec"' \
@@ -417,8 +414,12 @@ $(BUILD)/test_rvvm: tests/test_rvvm.c $(BUILD)/rvvm_linux.so \
 	  -DRVVM_BOF_BOUNDS_EXEC_PATH='"$(BUILD)/rv_bof_bounds_exec"' \
 	  -DRVVM_BOF_RANDOM_EXEC_PATH='"$(BUILD)/rv_bof_random_exec"' \
 	  -DRVVM_BOF_FS_EXEC_PATH='"$(BUILD)/rv_bof_fs_exec"' \
-	  tests/test_rvvm.c src/platform/linux/elfload.c \
-	  src/platform/linux/dynload.c src/platform/linux/dynload_hosted.c -o $@
+	  tests/test_rvvm.c $(RVVM_CORE_SRC) -o $@
+
+$(BUILD)/rvvmrun: tools/rvvmrun.c $(RVVM_CORE_SRC) $(RVVM_HDRS) | $(BUILD)
+	$(HOSTCC) $(RVVMRUN_CFLAGS) tools/rvvmrun.c $(RVVM_CORE_SRC) -o $@
+
+rvvmrun: $(BUILD)/rvvmrun
 
 # A freestanding BOF fixture whose libc calls must reach the real symbols; see
 # tests/ifunc_bof.c. Built with the module BOF flags so it matches what the C2
@@ -474,16 +475,16 @@ $(BUILD)/get_file.rv: $(BUILD)/get_file.rv.o $(RVVM_GUEST_DIR)/main.c \
 	  $< -femit-bin=$@
 
 $(BUILD)/test_file_transfer_bof: tests/test_file_transfer_bof.c src/platform/linux/bof.c \
-                                 src/core/bof_args.c src/platform/linux/rvvm.c src/platform/linux/image.c src/platform/linux/dynload.c \
+                                 src/core/bof_args.c $(RVVM_CORE_SRC) $(RVVM_API_SRC) $(RVVM_HDRS) \
+                                 src/platform/linux/image.c src/platform/linux/dynload.c \
                                  src/platform/linux/elfload.c $(BUILD)/coffloader_linux.so \
-                                 $(BUILD)/rvvm_linux.so $(BUILD)/get_file.o \
-                                 $(BUILD)/get_file.rv tests/test.h | $(BUILD)
+                                 $(BUILD)/get_file.o $(BUILD)/get_file.rv tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
 	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
 	  -DBOF_GET_PATH='"$(BUILD)/get_file.o"' \
-	  -DRVVM_LOADER_PATH='"$(BUILD)/rvvm_linux.so"' \
 	  -DRV_GET_PATH='"$(BUILD)/get_file.rv"' \
-	  tests/test_file_transfer_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/rvvm.c \
+	  tests/test_file_transfer_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c \
+	  $(RVVM_CORE_SRC) $(RVVM_API_SRC) \
 	  src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
 $(BUILD)/exec.o: $(EXEC_BOF_DIR)/exec.c | $(BUILD)
@@ -518,16 +519,16 @@ $(BUILD)/socks5.rv: $(BUILD)/socks5.rv.o $(RVVM_GUEST_DIR)/main.c \
 	  $< -femit-bin=$@
 
 $(BUILD)/test_socks5_bof: tests/test_socks5_bof.c src/platform/linux/bof.c src/core/bof_args.c \
-                          src/platform/linux/image.c src/platform/linux/rvvm.c \
+                          src/platform/linux/image.c $(RVVM_CORE_SRC) $(RVVM_API_SRC) $(RVVM_HDRS) \
                           src/platform/linux/dynload.c src/platform/linux/elfload.c \
-                          $(BUILD)/coffloader_linux.so $(BUILD)/rvvm_linux.so \
+                          $(BUILD)/coffloader_linux.so \
                           $(BUILD)/socks5.o $(BUILD)/socks5.rv tests/test.h | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) \
 	  -DBOF_LOADER_PATH='"$(BUILD)/coffloader_linux.so"' \
 	  -DBOF_SOCKS5_PATH='"$(BUILD)/socks5.o"' \
-	  -DRVVM_LOADER_PATH='"$(BUILD)/rvvm_linux.so"' \
 	  -DRV_SOCKS5_PATH='"$(BUILD)/socks5.rv"' \
-	  tests/test_socks5_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c src/platform/linux/rvvm.c \
+	  tests/test_socks5_bof.c src/platform/linux/bof.c src/core/bof_args.c src/platform/linux/image.c \
+	  $(RVVM_CORE_SRC) $(RVVM_API_SRC) \
 	  src/platform/linux/dynload.c src/platform/linux/elfload.c -o $@
 
 

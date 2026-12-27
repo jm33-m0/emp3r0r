@@ -1552,3 +1552,32 @@ func TestHandleInMemoryModuleSendsDependencyChecksum(t *testing.T) {
 		t.Fatalf("command %q does not carry the dependency checksum", sent)
 	}
 }
+
+func TestDispatchModuleRejectsRiscvOnGoAgent(t *testing.T) {
+	mod := &def.ModuleConfig{
+		Name:     "riscv_go_reject_probe",
+		Platform: "Linux",
+		AgentConfig: def.AgentModuleConfig{
+			Type:  "coff",
+			Files: []string{"probe.o"},
+		},
+	}
+	def.InjectRiscvOption(mod)
+	def.Modules.Store(mod.Name, mod)
+	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+
+	goAgent := &def.Emp3r0rAgent{
+		UUID:      "88888888-8888-4888-8888-888888888888",
+		Tag:       "go-linux-target",
+		GOOS:      "linux",
+		GOArch:    "amd64",
+		AgentImpl: "go",
+	}
+	jobID, err := DispatchModule(goAgent, mod.Name, map[string]string{"riscv": "1"})
+	if err == nil || !strings.Contains(err.Error(), "--riscv requires a C agent") {
+		t.Fatalf("DispatchModule(--riscv on Go agent) = (%q, %v), want --riscv requires a C agent", jobID, err)
+	}
+	if jobID != "" {
+		t.Fatalf("rejected dispatch returned non-empty job ID %q", jobID)
+	}
+}

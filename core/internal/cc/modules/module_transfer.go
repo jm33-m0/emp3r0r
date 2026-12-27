@@ -122,7 +122,7 @@ func canRunGetFileModule(target *def.Emp3r0rAgent) bool {
 	}
 	// Only the C agent installs the BOF host bridge; the Go agent keeps using
 	// its built-in get command.
-	if !strings.EqualFold(target.AgentImpl, "c") {
+	if !isCAgent(target) {
 		return false
 	}
 	arch := target.GOArch

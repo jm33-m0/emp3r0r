@@ -2,13 +2,13 @@
 #define C2_RVVM_ABI_H
 
 /*
- * rvvm_abi.h — argument layout between an RV32 guest image and the rvvm_linux
- * interpreter.
+ * rvvm_abi.h — argument block shared by the RV32 interpreter, the guest entry
+ * shim, the tests and the rvvmrun debugger.
  *
- * The interpreter module (core/modules/rvvm/rvvm.c), both in-memory loaders
- * (core/c_agent/src/platform/linux/rvvm.c and the Go runner), the module tests, the fuzzer
- * and the rvvmrun tool all pass this block across the module boundary. The Go
- * mirror is bofArgs in core/lib/rvvm/rvvm.go.
+ * The C agent compiles the interpreter into its own image; this header is the
+ * only structure the RV32 guest image and its host runner pass across the
+ * boundary. The guest entry shim reads .rvhdr, which the interpreter fills
+ * from this block.
  */
 
 #include <stddef.h>

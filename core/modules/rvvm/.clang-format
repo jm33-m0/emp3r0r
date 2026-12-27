@@ -1,4 +1,0 @@
-BasedOnStyle: LLVM
-IncludeBlocks: Preserve
-ReflowComments: false
-AllowShortFunctionsOnASingleLine: None

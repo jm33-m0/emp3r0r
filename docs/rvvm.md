@@ -1,9 +1,9 @@
 # RISC-V BOF modules
 
-`rv` modules run a **BOF object** inside a tiny RV32IMA interpreter on the
-agent. The payload is architecture-independent: the same RV32 executable runs
-on every supported Linux agent architecture, because only the interpreter is
-host code.
+`rv` modules run a **BOF object** inside a tiny RV32IMA interpreter compiled
+into the C agent. The payload is architecture-independent: the same RV32
+executable runs on every supported Linux C agent architecture, because only the
+interpreter is host code. Go agents do not support `rv` modules.
 
 `rv` is BOF-only. A module build produces an RV32 static executable containing:
 
@@ -19,11 +19,9 @@ environment, like a native BOF sees through `getEnviron()`. `main` then calls
 
 ## Prerequisites
 
-- The `rvvm_linux` dependency module. The C2 hosts it automatically for
-  `--riscv` runs. `rv` modules run on Linux agents only.
-- The agent must be able to map the interpreter: `memmod` on the Go agent
-  (386/amd64/arm/arm64 on Linux) and `elfload` on the C agent
-  (x86_64/aarch64/riscv64).
+- A Linux C agent built with `RVVM=1` (the default). The interpreter is part of
+  the agent image; no dependency module is built, hosted or mapped at run time.
+  `RVVM=0` compiles the command support out.
 - The `zig` toolchain shipped with emp3r0r. It compiles the BOF for
   `riscv32-linux-musl` and links the static guest executable.
 
@@ -116,7 +114,9 @@ The C agent additionally installs private host-call syscalls for storage, C2
 session primitives and relaying: `ReadFile`, `WriteFile`, `UploadFile`,
 `Sha256Hex` and `RelaySocket` (`0x40000006`). `ReadFile`, `UploadFile` and
 `Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`. When the
-interpreter is run without the host bridge they return `-ENOSYS`.
+interpreter is run without the host bridge they return `-ENOSYS`. The portable
+interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate is
+`core/c_agent/src/platform/linux/rvvm.c`.
 
 ## Constraints
 
@@ -130,8 +130,8 @@ interpreter is run without the host bridge they return `-ENOSYS`.
   `tasklist` legitimately run for hundreds of millions of guest instructions.
   An illegal instruction, a misaligned jump, an out-of-range load/store, a bad
   ELF image or a budget overrun reports an error; it never crashes the agent.
-- The interpreter is mapped only for the run and unmapped immediately
-  afterwards. `RVVM=0` compiles the C agent support out.
+- The interpreter is compiled into the C agent and allocates no executable
+  memory. `RVVM=0` compiles the support out.
 - The gate checks every guest pointer before it reaches the host. Calls that
   hand the kernel a raw buffer (`recvmsg`, `sched_getaffinity`, `getrandom`)
   reject an untranslatable address with `EFAULT`; malformed other arguments use
@@ -147,15 +147,15 @@ interpreter is run without the host bridge they return `-ENOSYS`.
 
 ## Debugging a guest locally
 
-`core/modules/rvvm/tools/rvvmrun` runs a guest in the interpreter as an
-ordinary host process. It links `rvvm.c` directly instead of mapping
-`rvvm_linux.so`, so a debugger stops in the loader, the guest memory bus and
-the syscall gate with full symbols:
+`core/c_agent/tools/rvvmrun` runs a guest in the agent's interpreter as an
+ordinary host process. It links the interpreter core and Linux syscall gate
+directly, so a debugger stops in the loader, the guest memory bus and the
+syscall gate with full symbols:
 
 ```sh
-make -C core/modules/rvvm/tools
-gdb --args core/modules/rvvm/tools/rvvmrun /tmp/pwd.rv
-(gdb) break rv_guest_syscall
+make -C core/c_agent rvvmrun
+gdb --args core/c_agent/build/rvvmrun /tmp/pwd.rv
+(gdb) break rvvm_platform_syscall
 ```
 
 The runner takes a guest image produced by the C2 (`<name>.rv`) unchanged, or
@@ -163,10 +163,10 @@ links one from the same objects the C2 links:
 
 ```sh
 make -C core/modules/SA_linux
-core/modules/rvvm/tools/rvvmrun build -o /tmp/pwd.rv \
+core/c_agent/build/rvvmrun build -o /tmp/pwd.rv \
   core/modules/SA_linux/SA/src/pwd.rv.o
-core/modules/rvvm/tools/rvvmrun /tmp/pwd.rv
-core/modules/rvvm/tools/rvvmrun /tmp/cat.rv /etc/hostname
+core/c_agent/build/rvvmrun /tmp/pwd.rv
+core/c_agent/build/rvvmrun /tmp/cat.rv /etc/hostname
 ```
 
 `build` uses the guest entry shim and linker script the C2 embeds and keeps
@@ -184,7 +184,7 @@ Options:
   size and the guest exit status. Diagnostics go to stderr; guest output goes
   to stdout.
 - `-t` traces every syscall the gate handles, with arguments and result, to
-  stderr. Only this debug build compiles the trace in; the module does not.
+  stderr. Only this debug build compiles the trace in; the agent does not.
 - `-E KEY=VALUE` sets or replaces one guest environment entry. The guest
   otherwise sees the runner's environment, like a native BOF sees the agent's.
 

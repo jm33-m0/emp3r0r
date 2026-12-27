@@ -19,7 +19,7 @@ const ModSocks5 = "socks5"
 // CanRunSocks5BOF reports whether target serves the pivot by running the socks5
 // BOF. The Go agent has the relay built in; the C agent runs the BOF.
 func CanRunSocks5BOF(target *def.Emp3r0rAgent) bool {
-	if target == nil || !strings.EqualFold(target.AgentImpl, "c") {
+	if !isCAgent(target) {
 		return false
 	}
 	return strings.EqualFold(target.GOOS, "linux") ||
@@ -104,9 +104,6 @@ func HostSocks5Relay(target *def.Emp3r0rAgent) error {
 		return nil
 	}
 
-	if _, err := ensureModuleDependencyHosted(ctx, "rvvm_linux"); err != nil {
-		return fmt.Errorf("host the RV32 interpreter: %w", err)
-	}
 	config, ok := def.GetModule(ModSocks5)
 	if !ok || config == nil || len(config.AgentConfig.Files) == 0 || config.Path == "" {
 		return fmt.Errorf("module %s is not installed", ModSocks5)
@@ -129,6 +126,6 @@ func HostSocks5Relay(target *def.Emp3r0rAgent) error {
 	if err := ftp.RegisterWWWDownload(filepath.Base(hosted), target.UUID, 0, checksum, false); err != nil {
 		return fmt.Errorf("register the RV32 relay: %w", err)
 	}
-	logging.Infof("%s: hosted the RV32 relay and its interpreter for agent %s", ModSocks5, util.AgentRef(target.UUID))
+	logging.Infof("%s: hosted the RV32 relay for agent %s", ModSocks5, util.AgentRef(target.UUID))
 	return nil
 }
