@@ -1,11 +1,13 @@
 package rounds
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,29 +66,112 @@ func isDebugTargetExecution(execution string) bool {
 // OfflineDebugTargets selects candidates the candidate debugger can inspect:
 // a replicate built an artifact and produced no verified check-in. A blocked
 // sibling replicate must not hide an offline replicate in the same candidate.
+// Promising clean runs are preferred. When a round has no promising clean
+// offline target and no verified or accepted candidate, eligible high-detected
+// offline runs (prioritizing the baseline) still get a debugger pass so dynamic
+// telemetry findings recorded before check-in do not starve crash diagnosis.
 func OfflineDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
+	if targets := collectPromisingDebugTargets(result); len(targets) > 0 {
+		return targets
+	}
+	return collectFallbackDebugTargets(result)
+}
+
+func roundHasVerifiedOrAccepted(result model.RoundResult) bool {
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.State == model.CandidateStateInvalid {
+			continue
+		}
+		if candidate.Verified || candidate.Execution == evolvecore.ExecutionVerified || candidate.Verdict == model.CandidateVerdictAccepted {
+			return true
+		}
+	}
+	return false
+}
+
+func makeDebugTarget(candidate model.CandidateResult, run model.CandidateReplicate) evolvecore.DebugTarget {
+	return evolvecore.DebugTarget{
+		CandidateID:        candidate.Candidate.ID,
+		Name:               candidate.Candidate.Name,
+		Traits:             append([]string(nil), candidate.Candidate.TraitNames...),
+		BaseCommit:         candidate.Candidate.BaseCommit,
+		CompositionCommits: append([]string(nil), candidate.Candidate.CompositionCommits...),
+		Execution:          run.Execution,
+		Verdict:            string(candidate.Verdict),
+		TracePK:            run.TracePK,
+		Artifact:           run.Artifact,
+		ArtifactSHA:        run.ArtifactSHA,
+		PayloadKey:         run.PayloadKey,
+	}
+}
+
+func collectPromisingDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
 	targets := make([]evolvecore.DebugTarget, 0, maxDebugTargets)
 	for _, candidate := range result.Candidates {
 		if len(targets) >= maxDebugTargets {
 			break
 		}
+		if candidate.Candidate.State == model.CandidateStateInvalid {
+			continue
+		}
 		run, ok := promisingOfflineReplicate(candidate, result.Champion, result.Band)
 		if !ok {
 			continue
 		}
-		targets = append(targets, evolvecore.DebugTarget{
-			CandidateID:        candidate.Candidate.ID,
-			Name:               candidate.Candidate.Name,
-			Traits:             append([]string(nil), candidate.Candidate.TraitNames...),
-			BaseCommit:         candidate.Candidate.BaseCommit,
-			CompositionCommits: append([]string(nil), candidate.Candidate.CompositionCommits...),
-			Execution:          run.Execution,
-			Verdict:            string(candidate.Verdict),
-			TracePK:            run.TracePK,
-			Artifact:           run.Artifact,
-			ArtifactSHA:        run.ArtifactSHA,
-			PayloadKey:         run.PayloadKey,
+		targets = append(targets, makeDebugTarget(candidate, run))
+	}
+	return targets
+}
+
+type fallbackDebugCandidate struct {
+	candidate model.CandidateResult
+	run       model.CandidateReplicate
+	baseline  bool
+}
+
+func collectFallbackDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
+	if roundHasVerifiedOrAccepted(result) {
+		return nil
+	}
+	allowNonBaseline := result.Champion.Execution != evolvecore.ExecutionVerified &&
+		(!result.Champion.Measured || result.Champion.High)
+	var picked []fallbackDebugCandidate
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.State == model.CandidateStateInvalid {
+			continue
+		}
+		baseline := model.IsBaselineCandidate(candidate.Candidate)
+		if !baseline && !allowNonBaseline {
+			continue
+		}
+		run, ok := fallbackOfflineReplicate(candidate, result.Champion, result.Band, baseline)
+		if !ok {
+			continue
+		}
+		picked = append(picked, fallbackDebugCandidate{
+			candidate: candidate,
+			run:       run,
+			baseline:  baseline,
 		})
+	}
+	if len(picked) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(picked, func(a, b fallbackDebugCandidate) int {
+		if a.baseline != b.baseline {
+			if a.baseline {
+				return -1
+			}
+			return 1
+		}
+		return compareDebugReplicate(a.run, b.run)
+	})
+	if len(picked) > maxDebugTargets {
+		picked = picked[:maxDebugTargets]
+	}
+	targets := make([]evolvecore.DebugTarget, 0, len(picked))
+	for _, item := range picked {
+		targets = append(targets, makeDebugTarget(item.candidate, item.run))
 	}
 	return targets
 }
@@ -111,18 +196,56 @@ func debugReplicateWorthRepair(run model.CandidateReplicate, champion model.Cham
 	return run.Score+band < champion.Score
 }
 
-func betterDebugReplicate(a, b model.CandidateReplicate) bool {
-	at, bt := model.ScoreTier(a.Model), model.ScoreTier(b.Model)
-	if at != bt {
-		return at < bt
+func debugReplicateScoreTier(run model.CandidateReplicate) int {
+	if run.DetectionHigh && strings.TrimSpace(run.Model) == "" {
+		return 4
 	}
-	if a.Score != b.Score {
-		return a.Score < b.Score
-	}
-	return a.TracePK > b.TracePK
+	return model.ScoreTier(run.Model)
 }
 
-func promisingOfflineReplicate(candidate model.CandidateResult, champion model.ChampionState, band float64) (model.CandidateReplicate, bool) {
+func compareDebugReplicate(a, b model.CandidateReplicate) int {
+	if a.DetectionHigh != b.DetectionHigh {
+		if !a.DetectionHigh {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(debugReplicateScoreTier(a), debugReplicateScoreTier(b)); c != 0 {
+		return c
+	}
+	if aNaN, bNaN := math.IsNaN(a.Score), math.IsNaN(b.Score); aNaN != bNaN {
+		if bNaN {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(a.Score, b.Score); c != 0 {
+		return c
+	}
+	return cmp.Compare(b.TracePK, a.TracePK)
+}
+
+func betterDebugReplicate(a, b model.CandidateReplicate) bool {
+	return compareDebugReplicate(a, b) < 0
+}
+
+func fallbackReplicateWorthRepair(run model.CandidateReplicate, champion model.ChampionState, band float64) bool {
+	if !champion.Measured {
+		return true
+	}
+	if !champion.High {
+		return false
+	}
+	if run.Model != "" && champion.ScoreModel != "" && run.Model != champion.ScoreModel {
+		return model.ScoreTier(run.Model) <= model.ScoreTier(champion.ScoreModel)
+	}
+	if (run.Model == "" && run.Score == 0) || (champion.ScoreModel == "" && champion.Score == 0) {
+		return true
+	}
+	return run.Score <= champion.Score+band
+}
+
+func bestOfflineReplicate(candidate model.CandidateResult, accept func(model.CandidateReplicate) bool) (model.CandidateReplicate, bool) {
 	if len(candidate.Replicates) > 0 {
 		var best model.CandidateReplicate
 		found := false
@@ -130,7 +253,7 @@ func promisingOfflineReplicate(candidate model.CandidateResult, champion model.C
 			if !isDebugTargetExecution(run.Execution) || strings.TrimSpace(run.Artifact) == "" {
 				continue
 			}
-			if !debugReplicateWorthRepair(run, champion, band) {
+			if accept != nil && !accept(run) {
 				continue
 			}
 			if !found || betterDebugReplicate(run, best) {
@@ -148,10 +271,25 @@ func promisingOfflineReplicate(candidate model.CandidateResult, champion model.C
 		ArtifactSHA: candidate.ArtifactSHA, TracePK: candidate.TracePK, PayloadKey: candidate.PayloadKey,
 		Model: candidate.ScoreModel, Score: candidate.Summary.Median, DetectionHigh: candidate.DetectionHigh,
 	}
-	if !debugReplicateWorthRepair(run, champion, band) {
+	if accept != nil && !accept(run) {
 		return model.CandidateReplicate{}, false
 	}
 	return run, true
+}
+
+func promisingOfflineReplicate(candidate model.CandidateResult, champion model.ChampionState, band float64) (model.CandidateReplicate, bool) {
+	return bestOfflineReplicate(candidate, func(run model.CandidateReplicate) bool {
+		return debugReplicateWorthRepair(run, champion, band)
+	})
+}
+
+func fallbackOfflineReplicate(candidate model.CandidateResult, champion model.ChampionState, band float64, baseline bool) (model.CandidateReplicate, bool) {
+	if baseline {
+		return bestOfflineReplicate(candidate, nil)
+	}
+	return bestOfflineReplicate(candidate, func(run model.CandidateReplicate) bool {
+		return fallbackReplicateWorthRepair(run, champion, band)
+	})
 }
 
 type CandidateIdentity = evolvecore.CandidateIdentity

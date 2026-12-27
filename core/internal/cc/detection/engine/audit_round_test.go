@@ -59,6 +59,262 @@ func TestOfflineDebugTargetsSelectOnlyUnmeasuredRuns(t *testing.T) {
 	}
 }
 
+func TestOfflineDebugTargetsFallsBackToHighDetectedOfflineRun(t *testing.T) {
+	result := RoundResult{
+		Champion: ChampionState{Measured: true, Score: 25.5, ScoreModel: "endpointpe-v4-model", High: true},
+		Band:     1.0,
+		Candidates: []CandidateResult{{
+			Candidate: Candidate{ID: 3, Name: "champion"}, Execution: executionOffline,
+			DetectionHigh: true, Artifact: "/tmp/champion.exe", TracePK: 5,
+			Replicates: []CandidateReplicate{
+				{Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/champion.exe", TracePK: 5},
+				{Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/champion-rep1.exe", TracePK: 6},
+			},
+		}},
+	}
+	targets := offlineDebugTargets(result)
+	if len(targets) != 1 || targets[0].CandidateID != 3 || targets[0].TracePK != 6 ||
+		targets[0].Artifact != "/tmp/champion-rep1.exe" || targets[0].Execution != executionOffline {
+		t.Fatalf("targets = %+v, want the high-detected offline replicate", targets)
+	}
+}
+
+func TestOfflineDebugTargetsFallbackSkipsWhenRoundHasVerifiedOrAccepted(t *testing.T) {
+	tests := []struct {
+		name   string
+		winner CandidateResult
+	}{
+		{
+			name: "verified sibling",
+			winner: CandidateResult{
+				Candidate: Candidate{ID: 1, Name: "ok", TraitNames: []string{"ok"}},
+				Execution: executionVerified, Verified: true, Artifact: "/tmp/ok.exe",
+			},
+		},
+		{
+			name: "accepted sibling",
+			winner: CandidateResult{
+				Candidate: Candidate{ID: 2, Name: "win", TraitNames: []string{"win"}},
+				Execution: executionStatic, Verdict: CandidateVerdictAccepted, Artifact: "/tmp/win.exe",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result := RoundResult{
+				Champion: ChampionState{Measured: true, Score: 25.5, ScoreModel: "endpointpe-v4-model", High: true},
+				Band:     1.0,
+				Candidates: []CandidateResult{
+					tc.winner,
+					{
+						Candidate: Candidate{ID: 3, Name: "champion"},
+						Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/champion.exe", TracePK: 5,
+					},
+					{
+						Candidate: Candidate{ID: 4, Name: "bad", TraitNames: []string{"bad"}},
+						Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/bad.exe", TracePK: 6,
+					},
+				},
+			}
+			if targets := offlineDebugTargets(result); len(targets) != 0 {
+				t.Fatalf("targets = %+v, want empty when round already has %s", targets, tc.name)
+			}
+		})
+	}
+}
+
+func TestOfflineDebugTargetsFallbackProtectsCleanAndVerifiedChampion(t *testing.T) {
+	tests := []struct {
+		name       string
+		champion   ChampionState
+		band       float64
+		candidates []CandidateResult
+		wantIDs    []int64
+	}{
+		{
+			name:     "clean verified champion rejects high-detected trait",
+			champion: ChampionState{Measured: true, Score: 0.1, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionVerified},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 1, Name: "bad", TraitNames: []string{"bad"}},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/bad.exe", TracePK: 1,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.9},
+			}},
+		},
+		{
+			name:     "clean measured champion keeps score gate for worse clean offline trait",
+			champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionBlocked},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 2, Name: "worse", TraitNames: []string{"worse"}},
+				Execution: executionOffline, DetectionHigh: false, Artifact: "/tmp/worse.exe", TracePK: 2,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.8},
+			}},
+		},
+		{
+			name:     "verified high champion rejects high-detected crashing trait",
+			champion: ChampionState{Measured: true, Score: 0.8, ScoreModel: "endpointpe-v4-model", High: true, Execution: executionVerified},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 3, Name: "still-high", TraitNames: []string{"still-high"}},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/still-high.exe", TracePK: 3,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.4},
+			}},
+		},
+		{
+			name:     "blocked high champion rejects score-regressed high trait",
+			champion: ChampionState{Measured: true, Score: 0.8, ScoreModel: "endpointpe-v4-model", High: true, Execution: executionBlocked},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 4, Name: "regressed", TraitNames: []string{"regressed"}},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/regressed.exe", TracePK: 4,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.95},
+			}},
+		},
+		{
+			name:     "blocked high champion rejects tier-regressed high trait",
+			champion: ChampionState{Measured: true, Score: 4.0, ScoreModel: scoreModelFindingsDetection, High: true, Execution: executionBlocked},
+			band:     0.5,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 5, Name: "tier-regressed", TraitNames: []string{"tier-regressed"}},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/tier.exe", TracePK: 5,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.2},
+			}},
+		},
+		{
+			name:     "blocked high champion accepts non-regressing high offline trait",
+			champion: ChampionState{Measured: true, Score: 0.8, ScoreModel: "endpointpe-v4-model", High: true, Execution: executionBlocked},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 6, Name: "better", TraitNames: []string{"better"}},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/better.exe", TracePK: 6,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.5},
+			}},
+			wantIDs: []int64{6},
+		},
+		{
+			name:     "clean measured champion still diagnoses offline baseline",
+			champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionBlocked},
+			band:     0.02,
+			candidates: []CandidateResult{
+				{
+					Candidate: Candidate{ID: 7, Name: "bad-trait", TraitNames: []string{"bad-trait"}},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/bad.exe", TracePK: 7,
+				},
+				{
+					Candidate: Candidate{ID: 8, Name: baselineCandidateName},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/base.exe", TracePK: 8,
+				},
+			},
+			wantIDs: []int64{8},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := offlineDebugTargets(RoundResult{
+				Champion:   tc.champion,
+				Band:       tc.band,
+				Candidates: tc.candidates,
+			})
+			var gotIDs []int64
+			for _, target := range targets {
+				gotIDs = append(gotIDs, target.CandidateID)
+			}
+			if !reflect.DeepEqual(gotIDs, tc.wantIDs) {
+				t.Fatalf("target candidate IDs = %v, want %v (targets=%+v)", gotIDs, tc.wantIDs, targets)
+			}
+		})
+	}
+}
+
+func TestOfflineDebugTargetsFallbackRanksCleanReplicateAndBaselineFirst(t *testing.T) {
+	t.Run("prefers clean replicate over unscored high replicate", func(t *testing.T) {
+		result := RoundResult{
+			Champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionBlocked},
+			Band:     0.02,
+			Candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 1, Name: baselineCandidateName},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/base.exe", TracePK: 11,
+				Replicates: []CandidateReplicate{
+					{Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/high-unscored.exe", TracePK: 12},
+					{Execution: executionOffline, DetectionHigh: false, Model: "endpointpe-v4-model", Score: 0.5, Artifact: "/tmp/clean-scored.exe", TracePK: 10},
+				},
+			}},
+		}
+		targets := offlineDebugTargets(result)
+		if len(targets) != 1 || targets[0].TracePK != 10 || targets[0].Artifact != "/tmp/clean-scored.exe" {
+			t.Fatalf("targets = %+v, want clean replicate (TracePK 10) over unscored high replicate", targets)
+		}
+	})
+
+	t.Run("prefers scored high replicate over unscored high replicate", func(t *testing.T) {
+		result := RoundResult{
+			Champion: ChampionState{Measured: true, Score: 25.5, ScoreModel: "endpointpe-v4-model", High: true},
+			Band:     1.0,
+			Candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 2, Name: baselineCandidateName},
+				Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/base.exe", TracePK: 20,
+				Replicates: []CandidateReplicate{
+					{Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/unscored.exe", TracePK: 22},
+					{Execution: executionOffline, DetectionHigh: true, Model: "endpointpe-v4-model", Score: 20.0, Artifact: "/tmp/scored.exe", TracePK: 21},
+				},
+			}},
+		}
+		targets := offlineDebugTargets(result)
+		if len(targets) != 1 || targets[0].TracePK != 21 || targets[0].Artifact != "/tmp/scored.exe" {
+			t.Fatalf("targets = %+v, want scored high replicate (TracePK 21) over unscored high replicate", targets)
+		}
+	})
+
+	t.Run("ranks baseline first before cap and skips invalid candidates", func(t *testing.T) {
+		result := RoundResult{
+			Champion: ChampionState{Measured: true, Score: 1.0, ScoreModel: "endpointpe-v4-model", High: true, Execution: executionBlocked},
+			Band:     0.05,
+			Candidates: []CandidateResult{
+				{
+					Candidate: Candidate{ID: 10, Name: "invalid", TraitNames: []string{"inv"}, State: CandidateStateInvalid},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/inv.exe", TracePK: 10,
+					ScoreModel: scoreModelFindingsHygiene, Summary: replicateSummary{Median: 0.1},
+				},
+				{
+					Candidate: Candidate{ID: 11, Name: "t1", TraitNames: []string{"t1"}},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/t1.exe", TracePK: 11,
+					ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.9},
+				},
+				{
+					Candidate: Candidate{ID: 12, Name: "t2", TraitNames: []string{"t2"}},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/t2.exe", TracePK: 12,
+					ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.8},
+				},
+				{
+					Candidate: Candidate{ID: 13, Name: "t3", TraitNames: []string{"t3"}},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/t3.exe", TracePK: 13,
+					ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.7},
+				},
+				{
+					Candidate: Candidate{ID: 14, Name: "t4", TraitNames: []string{"t4"}},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/t4.exe", TracePK: 14,
+					ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.6},
+				},
+				{
+					Candidate: Candidate{ID: 15, Name: baselineCandidateName},
+					Execution: executionOffline, DetectionHigh: true, Artifact: "/tmp/base.exe", TracePK: 15,
+					ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.95},
+				},
+			},
+		}
+		targets := offlineDebugTargets(result)
+		wantIDs := []int64{15, 14, 13, 12}
+		var gotIDs []int64
+		for _, target := range targets {
+			gotIDs = append(gotIDs, target.CandidateID)
+		}
+		if !reflect.DeepEqual(gotIDs, wantIDs) {
+			t.Fatalf("ranked fallback candidate IDs = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+}
+
 func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
 	if err != nil {
