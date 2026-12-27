@@ -12,6 +12,16 @@
 #define CAT_TEXT_CHECK 512
 #define CAT_HEX_LINE 16
 
+/* Byte classification matching Go's unicode.IsPrint/IsSpace on rune(b), so the
+ * C agent and the Go agent agree on what is text. */
+static int byte_is_nonprint(unsigned char b) {
+  if (b <= 8 || (b >= 14 && b <= 31))
+    return 1;
+  if (b == 127 || (b >= 128 && b <= 132) || (b >= 134 && b <= 159) || b == 173)
+    return 1;
+  return 0;
+}
+
 static int looks_text(const unsigned char *data, size_t len) {
   size_t limit = len < CAT_TEXT_CHECK ? len : CAT_TEXT_CHECK;
   if (limit == 0)
@@ -20,9 +30,7 @@ static int looks_text(const unsigned char *data, size_t len) {
     return 0;
   size_t non_print = 0;
   for (size_t i = 0; i < limit; i++) {
-    unsigned char b = data[i];
-    if (b == 0 || (b < 32 && b != '\n' && b != '\r' && b != '\t' && b != '\v' &&
-                   b != '\f'))
+    if (byte_is_nonprint(data[i]))
       non_print++;
   }
   return non_print * 10 <= limit;

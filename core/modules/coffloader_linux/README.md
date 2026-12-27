@@ -68,8 +68,8 @@ The loader implements the Beacon compatibility API that BOFs commonly use:
 
 ### Host primitives
 
-An agent can install storage, session and relay primitives with
-`SetHostBridge(ctx, read, write, upload, sha256, relay)`. BOFs resolve the
+An agent can install storage, session, relay and listing primitives with
+`SetHostBridge(ctx, read, write, upload, sha256, relay, list)`. BOFs resolve the
 wrappers below through the same symbol table:
 
 ```c
@@ -83,6 +83,12 @@ int Sha256Hex(const unsigned char *data, unsigned long len, char *hex,
               unsigned long hex_cap, char *err, int err_cap);
 int RelaySocket(const char *token, int fd, int idle_seconds, char *err,
                 int err_cap);
+typedef int (*host_list_cb)(void *cbctx, const char *name, uint64_t size,
+                            int is_dir);
+int HostListDir(const char *path, host_list_cb cb, void *cbctx, char *err,
+                int err_cap);
+```
+
 Each returns `0` on success and a negative status otherwise. Without installed
 callbacks they return `-9` (unsupported). `UploadFile` streams the named file
 through the registered FTP route from `offset`, so a BOF sends a file without

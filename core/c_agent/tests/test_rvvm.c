@@ -42,6 +42,9 @@
 #ifndef RVVM_BOF_FS_EXEC_PATH
 #define RVVM_BOF_FS_EXEC_PATH ""
 #endif
+#ifndef RVVM_BOF_LIST_EXEC_PATH
+#define RVVM_BOF_LIST_EXEC_PATH ""
+#endif
 
 static uint8_t *slurp(const char *path, size_t *len) {
   FILE *f = fopen(path, "rb");
@@ -92,6 +95,41 @@ static char *bof_run(const uint8_t *img, size_t len, const uint8_t *args,
   a.env = env;
   a.env_len = sizeof(env);
   return rvvm_run(img, len, &a);
+}
+
+typedef struct {
+  const char *name;
+  uint64_t size;
+  int is_dir;
+} list_fixture;
+
+static int fake_list(void *vctx, const char *path, c2_bof_list_cb cb,
+                     void *cbctx, char *err, int err_cap) {
+  (void)vctx;
+  (void)err;
+  (void)err_cap;
+  if (strcmp(path, "memfs:///") != 0)
+    return -1;
+  static const list_fixture entries[] = {{"memfs:///a.txt", 5, 0},
+                                         {"memfs:///b.bin", 1234, 0}};
+  for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+    if (cb(cbctx, entries[i].name, entries[i].size, entries[i].is_dir) != 0)
+      break;
+  }
+  return 0;
+}
+
+static char *bof_run_list(const uint8_t *img, size_t len) {
+  static const uint8_t env[] = "PATH=/usr/bin:/bin";
+  struct rv_bof_args a;
+  a.buf = NULL;
+  a.len = 0;
+  a.env = env;
+  a.env_len = sizeof(env);
+  rvvm_set_host_bridge(NULL, NULL, NULL, NULL, NULL, NULL, fake_list);
+  char *out = rvvm_run(img, len, &a);
+  rvvm_set_host_bridge(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+  return out;
 }
 
 int main(void) {
@@ -221,6 +259,22 @@ int main(void) {
       CHECK(out == NULL);
       CHECK(strstr(rvvm_last_error(), "bad argument block") != NULL);
       free(big);
+    }
+  }
+
+  /* HostListDir is reachable from the guest and carries name/size/is_dir. */
+  {
+    size_t list_len = 0;
+    uint8_t *list_img = slurp(RVVM_BOF_LIST_EXEC_PATH, &list_len);
+    CHECK(list_img != NULL);
+    if (list_img != NULL) {
+      out = bof_run_list(list_img, list_len);
+      CHECK(out != NULL);
+      CHECK(out != NULL && strcmp(out, "memfs:///a.txt|5|0\n"
+                                       "memfs:///b.bin|1234|0\n") == 0);
+      CHECK_EQ_LONG(rvvm_exit_code(), 0);
+      rvvm_free(out);
+      free(list_img);
     }
   }
 

@@ -12,6 +12,9 @@ ifeq ($(GZIP),miniz)
   GZIP_TEST = $(BUILD)/test_gzip $(BUILD)/test_memfile
   GZIP_FUZZ = $(BUILD)/fuzz_gzip $(BUILD)/fuzz_memfile
 endif
+ifneq ($(GZIP),none)
+  GZIP_TEST += $(BUILD)/test_fetch_empty
+endif
 
 # BOF execution test: build the real coffloader_linux loader and the real
 # hello_linux BOF from the module tree, then run the BOF through the agent's
@@ -53,7 +56,7 @@ RVVM_BOF_GUESTS = $(BUILD)/rv_bof_exec $(BUILD)/rv_bof_spam_exec \
                   $(BUILD)/rv_bof_time_exec $(BUILD)/rv_bof_net_exec \
                   $(BUILD)/rv_bof_lock_exec $(BUILD)/rv_bof_iov_exec \
                   $(BUILD)/rv_bof_bounds_exec $(BUILD)/rv_bof_random_exec \
-                  $(BUILD)/rv_bof_fs_exec
+                  $(BUILD)/rv_bof_fs_exec $(BUILD)/rv_bof_list_exec
 RVVM_GUEST_DIR = ../internal/cc/modules/rvguest
 ifneq ($(wildcard $(RVVM_GUEST_DIR)/main.c),)
   RVVM_TEST = $(BUILD)/test_rvvm
@@ -74,7 +77,8 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_agent_info $(BUILD)/test_config $(BUILD)/test_doh \
       $(BUILD)/test_resolver_cache $(BUILD)/test_doh_live \
       $(BUILD)/test_sysinfo $(BUILD)/test_module $(BUILD)/test_platform \
-      $(BUILD)/test_fs_cmds $(BUILD)/test_fs_bof $(BUILD)/test_module_cache \
+      $(BUILD)/test_fs_cmds $(BUILD)/test_fs_bof $(BUILD)/test_fs_cat \
+      $(BUILD)/test_module_cache \
       $(BUILD)/test_secureconn $(BUILD)/test_identity \
       $(BUILD)/test_stager_iface $(BUILD)/test_crt_format $(BUILD)/test_pe_export \
       $(BUILD)/test_sleepmask_layout \
@@ -340,6 +344,22 @@ $(BUILD)/test_fs_bof: tests/test_fs_bof.c tests/test.h ../modules/fs/fs_bof.h \
                       ../modules/fs/mv.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
 
+$(BUILD)/test_fs_cat: tests/test_fs_cat.c tests/test.h ../modules/fs/fs_bof.h \
+                      ../modules/fs/cat.c | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) $< -o $@
+
+$(BUILD)/test_fetch_empty: tests/test_fetch_empty.c $(C2_TEST_SRC) \
+                           src/core/fetch.c src/core/session.c \
+                           src/core/secureconn.c src/core/memfile.c \
+                           src/core/fs.c src/platform/linux/os.c \
+                           src/platform/linux/parsers.c \
+                           $(GZIP_SRC) $(EXTRA_SRC) $(STUB_SRC) tests/test.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) tests/test_fetch_empty.c $(C2_TEST_SRC) \
+		src/core/fetch.c src/core/session.c src/core/secureconn.c \
+		src/core/memfile.c src/core/fs.c src/platform/linux/os.c \
+		src/platform/linux/parsers.c \
+		$(GZIP_SRC) $(EXTRA_SRC) $(STUB_SRC) -o $@
+
 $(BUILD)/test_module: tests/test_module.c tests/test.h src/core/module.c \
                        src/core/common.c $(TINYCBOR_SRC) | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) tests/test_module.c src/core/module.c \
@@ -410,6 +430,7 @@ $(BUILD)/test_rvvm: tests/test_rvvm.c $(RVVM_CORE_SRC) $(RVVM_HDRS) \
 	  -DRVVM_BOF_BOUNDS_EXEC_PATH='"$(BUILD)/rv_bof_bounds_exec"' \
 	  -DRVVM_BOF_RANDOM_EXEC_PATH='"$(BUILD)/rv_bof_random_exec"' \
 	  -DRVVM_BOF_FS_EXEC_PATH='"$(BUILD)/rv_bof_fs_exec"' \
+	  -DRVVM_BOF_LIST_EXEC_PATH='"$(BUILD)/rv_bof_list_exec"' \
 	  tests/test_rvvm.c $(RVVM_CORE_SRC) -o $@
 
 $(BUILD)/rvvmrun: tools/rvvmrun.c $(RVVM_CORE_SRC) $(RVVM_HDRS) | $(BUILD)

@@ -78,8 +78,12 @@ static inline int fs_lstat_path(const char *path, fs_stat_t *st) {
 
 extern void BeaconOutput(int type, const char *data, int len);
 /* Host primitives from the agent's BOF bridge. */
+typedef int (*host_list_cb)(void *cbctx, const char *name, uint64_t size,
+                            int is_dir);
 extern int ReadFile(const char *path, unsigned char **out, unsigned long *len,
                     char *err, int err_cap);
+extern int HostListDir(const char *path, host_list_cb cb, void *cbctx,
+                       char *err, int err_cap);
 #endif
 
 typedef struct {

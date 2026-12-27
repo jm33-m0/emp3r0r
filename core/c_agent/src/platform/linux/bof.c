@@ -48,11 +48,11 @@ c2_status c2_bof_run_len(const uint8_t *loader_so, size_t loader_len,
   if (host != NULL) {
     typedef void (*set_host_fn)(void *, c2_bof_read_fn, c2_bof_write_fn,
                                 c2_bof_upload_fn, c2_bof_sha256_fn,
-                                c2_bof_relay_fn);
+                                c2_bof_relay_fn, c2_bof_list_fn);
     set_host_fn set_host = (set_host_fn)c2_module_sym(mod, "SetHostBridge");
     if (set_host != NULL)
       set_host(host->ctx, host->read, host->write, host->upload, host->sha256,
-               host->relay);
+               host->relay, host->list);
   }
 
   c2_bof_run_fn run = (c2_bof_run_fn)c2_module_sym(mod, "Run");

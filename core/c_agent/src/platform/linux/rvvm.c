@@ -179,6 +179,7 @@
 #define RV_SYS_XFER_UPLOAD 0x40000004u
 #define RV_SYS_XFER_SHA256 0x40000005u
 #define RV_SYS_XFER_RELAY 0x40000006u
+#define RV_SYS_XFER_LIST 0x40000007u
 
 /* Bounds and ABI constants. */
 #define RV_MS_PER_SEC 1000
@@ -1944,6 +1945,13 @@ static int64_t gate_xfer_relay(const uint32_t a[6]) {
   return rc;
 }
 
+static int64_t gate_xfer_list(const uint32_t a[6]) {
+  char path[RVVM_PATH_MAX];
+  if (rvvm_guest_path(a[0], path, sizeof(path)) != 0)
+    return -EINVAL;
+  return rvvm_host_list_to_guest(path, a[1], a[2]);
+}
+
 /* ---- Declarative syscall table ------------------------------------------- */
 
 typedef enum {
@@ -2186,6 +2194,7 @@ static const rv_sys_desc rv_sys_table[] = {
     SYSC_FN(RV_SYS_XFER_UPLOAD, "UploadFile", gate_xfer_upload),
     SYSC_FN(RV_SYS_XFER_SHA256, "Sha256Hex", gate_xfer_sha256),
     SYSC_FN(RV_SYS_XFER_RELAY, "RelaySocket", gate_xfer_relay),
+    SYSC_FN(RV_SYS_XFER_LIST, "HostListDir", gate_xfer_list),
 };
 
 static const rv_sys_desc *rv_sys_find(uint32_t nr) {

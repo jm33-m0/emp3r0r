@@ -53,14 +53,15 @@ c2_status c2_rv_run(const uint8_t *image, size_t image_len,
   rvvm_set_host_bridge(
       host != NULL ? host->ctx : NULL, host != NULL ? host->read : NULL,
       host != NULL ? host->write : NULL, host != NULL ? host->upload : NULL,
-      host != NULL ? host->sha256 : NULL, host != NULL ? host->relay : NULL);
+      host != NULL ? host->sha256 : NULL, host != NULL ? host->relay : NULL,
+      host != NULL ? host->list : NULL);
   struct rv_bof_args args;
   args.buf = bof_args;
   args.len = bof_len;
   args.env = env;
   args.env_len = env_len;
   char *o = rvvm_run(image, image_len, &args);
-  rvvm_set_host_bridge(NULL, NULL, NULL, NULL, NULL, NULL);
+  rvvm_set_host_bridge(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   free(env);
   if (o == NULL) {
     const char *e = rvvm_last_error();

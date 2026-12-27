@@ -29,7 +29,7 @@ On Windows, the C2 selects the native COFF object by the agent's `GOARCH`, so a 
 
 ## Host primitives and memfs
 
-The BOFs are self-contained and use libc on Linux or Kernel32 on Windows. On Windows, `cat` and `ls` route `memfs:///` paths through the host bridge; on Linux, `cat` uses the `ReadFile` host primitive. Other filesystem operations address the host filesystem; memfs is a flat in-memory cache, not a directory tree.
+The BOFs are self-contained and use libc on Linux or Kernel32 on Windows. `cat` and `ls` route `memfs:///` paths through the host bridge on both platforms: `cat` uses `ReadFile`, and `ls` uses `HostListDir`. Other filesystem operations address the host filesystem; memfs is a flat in-memory cache, not a directory tree.
 
 `stat` reports the `N/A` checksum placeholder. The file-transfer path already accepts an agent that cannot hash a file and verifies the transfer by size.
 

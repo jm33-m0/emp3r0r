@@ -45,7 +45,7 @@ void rvvm_free(char *out);
  * Passing all NULL callbacks disables the bridge. */
 void rvvm_set_host_bridge(void *ctx, c2_bof_read_fn read, c2_bof_write_fn write,
                           c2_bof_upload_fn upload, c2_bof_sha256_fn sha256,
-                          c2_bof_relay_fn relay);
+                          c2_bof_relay_fn relay, c2_bof_list_fn list);
 
 #ifdef RV_TRACE
 void rvvm_set_trace(FILE *out);

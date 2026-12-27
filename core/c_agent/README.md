@@ -108,28 +108,7 @@ exceeds the memfs budget leaves the object usable for the current run.
 
 A third entry point needs no dispatch: `!proxy_start --token <t> --target <host:port>` is the SOCKS5 pivot command the C2 sends to every agent. The agent fetches the `socks5` BOF by its stable hosted name (`socks5.<arch>.gz`, which the operator hosted when it ran `socks_start`), caches it in memfs, and runs its `go` entry with the token and target. See [`docs/socks5_bof.md`](../../docs/socks5_bof.md). While a pivot is bound, `!proxy_tune --mode on --interval <s> --window <s>` temporarily retunes the poll profile and `--mode off` restores it. The C2 DNS helper uses `!dns_query --token <t> --query <base64> [--server host[:port]]`, which forwards to the requested UDP server when present and otherwise resolves A/AAAA through the selected resolver module; both commands are implemented natively in `src/core/agent.c`.
 
-The BOF host bridge exposes `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`,
-`RelaySocket`, `ListDir`, and `Free`. On Windows the COFF loader exposes the
-same primitives as `HostReadFile`, `HostWriteFile`, `HostUploadFile`,
-`HostSha256Hex`, `HostRelaySocket`, `HostListDir`, and `HostFree` because the
-unprefixed `ReadFile` and `WriteFile` names collide with Kernel32 imports.
-`UploadFile` streams the named file through the FTP
-route in chunks, so the `get_file` BOF never holds the file in memory; the same
-BOF runs as an RV32 guest, with the primitives forwarded through the built-in
-syscall gate. `RelaySocket` is the one host primitive that outlives the BOF call: it takes an
-already-connected socket and pumps it through a C2 stream until either side ends
-or the relay goes idle. Everything up to that socket — argument handling, name
-resolution, the dial and its deadline, error reporting — belongs to the BOF, and
-the agent adds no module-specific code. A relay must run on an agent thread
-because the loader unmaps the BOF object when its entry point returns and the
-RV32 guest is single threaded. Relay managers and job workers are tracked: the
-Linux backend keeps them joinable in a shared registry, while Windows keeps
-their handles. `agent_sleep` refuses to mask while any worker is live and joins
-finished workers so no thread is still returning through the image when a mask
-is applied. Linux resolves `pthread` from the loaded libc at run time, so
-neither the shared-object nor the raw PIC build gains a `libpthread`
-dependency; Windows uses `CreateThread`. See
-[`docs/socks5_bof.md`](../../docs/socks5_bof.md).
+On Linux the BOF host bridge exposes `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`, `RelaySocket`, and `HostListDir` (on both the RV32 guest shim and `coffloader_linux`). On Windows the COFF loader exposes `HostReadFile`, `HostWriteFile`, `HostUploadFile`, `HostSha256Hex`, `HostRelaySocket`, `HostListDir`, and `HostFree` because the unprefixed `ReadFile` and `WriteFile` names collide with Kernel32 imports. `UploadFile` streams the named file through the FTP route in chunks, so the `get_file` BOF never holds the file in memory; the same BOF runs as an RV32 guest, with the primitives forwarded through the built-in syscall gate. `RelaySocket` is the one host primitive that outlives the BOF call: it takes an already-connected socket and pumps it through a C2 stream until either side ends or the relay goes idle. Everything up to that socket — argument handling, name resolution, the dial and its deadline, error reporting — belongs to the BOF, and the agent adds no module-specific code. A relay must run on an agent thread because the loader unmaps the BOF object when its entry point returns and the RV32 guest is single threaded. Relay managers and job workers are tracked: the Linux backend keeps them joinable in a shared registry, while Windows keeps their handles. `agent_sleep` refuses to mask while any worker is live and joins finished workers so no thread is still returning through the image when a mask is applied. Linux resolves `pthread` from the loaded libc at run time, so neither the shared-object nor the raw PIC build gains a `libpthread` dependency; Windows uses `CreateThread`. See [`docs/socks5_bof.md`](../../docs/socks5_bof.md).
 
 Operator uploads (`put`) need no BOF, and no code of their own: the agent
 handles `put` with the same fetch every module payload and dependency image

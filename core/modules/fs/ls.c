@@ -47,9 +47,9 @@ static int ls_cmp_entry(const void *a, const void *b) {
                 eb->name != NULL ? eb->name : "");
 }
 
-#ifndef _WIN32
-static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
-                     const char *name, const fs_stat_t *st) {
+static int ls_append_raw(ls_entry **entries, size_t *count, size_t *cap,
+                         const char *name, int is_dir, int is_mem, int64_t size,
+                         int64_t mtime, long nsec, uint32_t mode) {
   if (name == NULL)
     return -1;
   if (*count == *cap) {
@@ -67,13 +67,53 @@ static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
   e->name = ls_name_dup(name);
   if (e->name == NULL)
     return -1;
-  e->is_dir = S_ISDIR(st->st_mode) ? 1 : 0;
-  e->size = (int64_t)st->st_size;
-  e->mtime = (int64_t)st->st_mtim.tv_sec;
-  e->nsec = (long)st->st_mtim.tv_nsec;
-  e->mode = fs_go_mode_from_stat(st);
+  e->is_dir = is_dir;
+  e->is_mem = is_mem;
+  e->size = size;
+  e->mtime = mtime;
+  e->nsec = nsec;
+  e->mode = mode;
   (*count)++;
   return 0;
+}
+
+typedef struct {
+  ls_entry *entries;
+  size_t count;
+  size_t cap;
+  int failed;
+} ls_mem_ctx;
+
+static int ls_mem_cb(void *vctx, const char *name, uint64_t size, int is_dir) {
+  ls_mem_ctx *ctx = (ls_mem_ctx *)vctx;
+  int64_t plain_size = size > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)size;
+  if (ls_append_raw(&ctx->entries, &ctx->count, &ctx->cap, name, is_dir, 1,
+                    plain_size, 0, 0, 0600) != 0) {
+    ctx->failed = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int ls_collect_mem(const char *dir, ls_entry **entries, size_t *count) {
+  ls_mem_ctx ctx = {0};
+  char err[160] = {0};
+  if (HostListDir(dir, ls_mem_cb, &ctx, err, (int)sizeof(err)) != 0 ||
+      ctx.failed) {
+    ls_clear(ctx.entries, ctx.count);
+    return -1;
+  }
+  *entries = ctx.entries;
+  *count = ctx.count;
+  return 0;
+}
+
+#ifndef _WIN32
+static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
+                     const char *name, const fs_stat_t *st) {
+  return ls_append_raw(entries, count, cap, name, S_ISDIR(st->st_mode) ? 1 : 0,
+                       0, (int64_t)st->st_size, (int64_t)st->st_mtim.tv_sec,
+                       (long)st->st_mtim.tv_nsec, fs_go_mode_from_stat(st));
 }
 
 static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
@@ -81,6 +121,8 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   *count = 0;
   if (dir == NULL)
     return -1;
+  if (fs_is_mem_path(dir))
+    return ls_collect_mem(dir, entries, count);
   fs_stat_t st;
   if (fs_stat_path(dir, &st) != 0)
     return -1;
@@ -124,67 +166,6 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   return 0;
 }
 #else
-static int ls_append(ls_entry **entries, size_t *count, size_t *cap,
-                     const char *name, int is_dir, int is_mem, int64_t size,
-                     int64_t mtime, long nsec, uint32_t mode) {
-  if (name == NULL)
-    return -1;
-  if (*count == *cap) {
-    size_t next = *cap == 0 ? 32 : *cap * 2;
-    if (next < *cap || next > SIZE_MAX / sizeof(**entries))
-      return -1;
-    ls_entry *p = (ls_entry *)realloc(*entries, next * sizeof(**entries));
-    if (p == NULL)
-      return -1;
-    *entries = p;
-    *cap = next;
-  }
-  ls_entry *e = &(*entries)[*count];
-  memset(e, 0, sizeof(*e));
-  e->name = ls_name_dup(name);
-  if (e->name == NULL)
-    return -1;
-  e->is_dir = is_dir;
-  e->is_mem = is_mem;
-  e->size = size;
-  e->mtime = mtime;
-  e->nsec = nsec;
-  e->mode = mode;
-  (*count)++;
-  return 0;
-}
-
-typedef struct {
-  ls_entry *entries;
-  size_t count;
-  size_t cap;
-  int failed;
-} ls_mem_ctx;
-
-static int ls_mem_cb(void *vctx, const char *name, uint64_t size, int is_dir) {
-  ls_mem_ctx *ctx = (ls_mem_ctx *)vctx;
-  int64_t plain_size = size > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)size;
-  if (ls_append(&ctx->entries, &ctx->count, &ctx->cap, name, is_dir, 1,
-                plain_size, 0, 0, 0600) != 0) {
-    ctx->failed = 1;
-    return 1;
-  }
-  return 0;
-}
-
-static int ls_collect_mem(const char *dir, ls_entry **entries, size_t *count) {
-  ls_mem_ctx ctx = {0};
-  char err[160] = {0};
-  if (HostListDir(dir, ls_mem_cb, &ctx, err, (int)sizeof(err)) != 0 ||
-      ctx.failed) {
-    ls_clear(ctx.entries, ctx.count);
-    return -1;
-  }
-  *entries = ctx.entries;
-  *count = ctx.count;
-  return 0;
-}
-
 static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
   *entries = NULL;
   *count = 0;
@@ -205,8 +186,8 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
     long nsec = 0;
     fs_filetime_to_unix_time(data.ftLastWriteTime, &mtime, &nsec);
     uint32_t mode = (attr & FILE_ATTRIBUTE_READONLY) ? 0444u : 0666u;
-    return ls_append(entries, count, &cap, fs_base_name(dir), 0, 0, size, mtime,
-                     nsec, mode);
+    return ls_append_raw(entries, count, &cap, fs_base_name(dir), 0, 0, size,
+                         mtime, nsec, mode);
   }
 
   char pattern[FS_PATH_MAX];
@@ -233,8 +214,8 @@ static int ls_collect(const char *dir, ls_entry **entries, size_t *count) {
     int64_t mtime = 0;
     long nsec = 0;
     fs_filetime_to_unix_time(fd.ftLastWriteTime, &mtime, &nsec);
-    if (ls_append(entries, count, &cap, fd.cFileName, is_dir, 0, size, mtime,
-                  nsec, mode) != 0) {
+    if (ls_append_raw(entries, count, &cap, fd.cFileName, is_dir, 0, size,
+                      mtime, nsec, mode) != 0) {
       rc = -1;
       break;
     }

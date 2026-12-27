@@ -636,7 +636,8 @@ func handleInMemoryModule(ctx *c2context.C2Context, config def.ModuleConfig, pay
 				logging.Errorf("Hosting companion file %s: %v", file, err)
 				return ""
 			}
-			if err := ftp.RegisterWWWDownload(companion.Name, ctx.Target.UUID, 0, companion.Checksum, true); err != nil {
+			companionSize := util.FileSize(filepath.Join(paths.WWWRoot, companion.Name))
+			if err := ftp.RegisterWWWDownload(companion.Name, ctx.Target.UUID, companionSize, companion.Checksum, true); err != nil {
 				logging.Errorf("Module %s: companion %s: %v", config.Name, file, err)
 				return ""
 			}
@@ -949,7 +950,7 @@ func ensureModuleDependencyHosted(ctx *c2context.C2Context, depName string) (hos
 	}
 	// The agent derives this name from the dependency module, so register exactly
 	// it for the target agent.
-	if err := ftp.RegisterWWWDownload(filepath.Base(hostedPath), ctx.Target.UUID, 0, checksum, false); err != nil {
+	if err := ftp.RegisterWWWDownload(filepath.Base(hostedPath), ctx.Target.UUID, util.FileSize(hostedPath), checksum, false); err != nil {
 		return hostedDependency{}, err
 	}
 	return hostedDependency{Checksum: checksum}, nil

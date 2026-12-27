@@ -72,6 +72,8 @@ int64_t rvvm_host_sha256_to_guest(uint32_t src_addr, uint32_t len,
                                   uint32_t hex_addr, uint32_t hex_cap);
 int64_t rvvm_host_relay_from_guest(const char *token, int fd,
                                    uint32_t idle_seconds);
+int64_t rvvm_host_list_to_guest(const char *path, uint32_t out_addr,
+                                uint32_t cap);
 
 /* ---- platform gate ------------------------------------------------------ */
 

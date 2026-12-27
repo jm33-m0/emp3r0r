@@ -43,11 +43,14 @@ c2_status c2_fetch_payload(c2_agent_session *s, c2_str name,
  * because memfs is memory.
  *
  * `checksum` (hex, may be empty) and the computed digest in `got_hex`
- * (optional) compare case-insensitively. `err` receives the failure reason.
+ * (optional) compare case-insensitively. `expected_size` enforces an exact
+ * byte count when >= 0 (including 0 for a verified empty file); pass < 0 when
+ * the caller did not specify a size. `err` receives the failure reason.
  */
 c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
-                          const char *dest, const char *checksum, char *got_hex,
-                          size_t got_cap, char *err, int err_cap);
+                          const char *dest, const char *checksum,
+                          int64_t expected_size, char *got_hex, size_t got_cap,
+                          char *err, int err_cap);
 
 #ifdef __cplusplus
 }

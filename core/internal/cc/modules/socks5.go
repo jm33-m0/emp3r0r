@@ -63,7 +63,7 @@ func hostWindowsSocks5Relay(ctx *c2context.C2Context, target *def.Emp3r0rAgent, 
 	if checksum == "" {
 		return fmt.Errorf("cannot hash %s", payloadPath)
 	}
-	if err := ftp.RegisterWWWDownload(filepath.Base(hosted), target.UUID, 0, checksum, false); err != nil {
+	if err := ftp.RegisterWWWDownload(filepath.Base(hosted), target.UUID, util.FileSize(hosted), checksum, false); err != nil {
 		return fmt.Errorf("register the Windows relay: %w", err)
 	}
 	logging.Infof("%s: hosted the Windows relay and its loader for agent %s", ModSocks5, util.AgentRef(target.UUID))
@@ -113,7 +113,7 @@ func HostSocks5Relay(target *def.Emp3r0rAgent) error {
 		return fmt.Errorf("cannot hash %s", rvFile)
 	}
 	// The agent derives this name from the module and its own arch.
-	if err := ftp.RegisterWWWDownload(filepath.Base(hosted), target.UUID, 0, checksum, false); err != nil {
+	if err := ftp.RegisterWWWDownload(filepath.Base(hosted), target.UUID, util.FileSize(hosted), checksum, false); err != nil {
 		return fmt.Errorf("register the RV32 relay: %w", err)
 	}
 	logging.Infof("%s: hosted the RV32 relay for agent %s", ModSocks5, util.AgentRef(target.UUID))

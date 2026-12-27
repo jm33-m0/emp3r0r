@@ -286,6 +286,22 @@ static int cmd_eq(c2_str a, const char *b) {
  * <dest> --checksum <sha256>` is the same fetch with a destination and a digest
  * to verify. Module payloads and dependency images go through the same helper,
  * so every byte the C2 sends the agent arrives one way. */
+static int parse_nonneg_i64(const char *s, int64_t *out) {
+  if (s == NULL || *s == '\0')
+    return -1;
+  uint64_t v = 0;
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9')
+      return -1;
+    uint64_t d = (uint64_t)(*p - '0');
+    if (v > ((uint64_t)INT64_MAX - d) / 10u)
+      return -1;
+    v = v * 10u + d;
+  }
+  *out = (int64_t)v;
+  return 0;
+}
+
 static void run_download(c2_agent_session *s, c2_memfile *mem,
                          const c2_str_list *cmd, obuf *out) {
   char file[512] = "";
@@ -313,10 +329,22 @@ static void run_download(c2_agent_session *s, c2_memfile *mem,
   char checksum[128] = "";
   c2_cmd_pick_flag(cmd, "--checksum", checksum, sizeof(checksum));
 
+  /* The C2 sends the file size; -1 means an older caller did not. */
+  char size_text[32] = "";
+  int64_t expected_size = -1;
+  c2_cmd_pick_flag(cmd, "--size", size_text, sizeof(size_text));
+  if (size_text[0] != '\0' &&
+      parse_nonneg_i64(size_text, &expected_size) != 0) {
+    obuf_printf(out, "%s failed: %s: invalid --size\n",
+                memfs_dest ? "download" : "upload", dest);
+    return;
+  }
+
   char got[C2_SHA256_BYTES * 2 + 1] = {0};
   char err[192] = {0};
-  c2_status st = c2_deliver_file(s, mem, c2_str_of(file, strlen(file)), dest,
-                                 checksum, got, sizeof(got), err, sizeof(err));
+  c2_status st =
+      c2_deliver_file(s, mem, c2_str_of(file, strlen(file)), dest, checksum,
+                      expected_size, got, sizeof(got), err, sizeof(err));
   if (st != C2_OK) {
     obuf_printf(out, "%s failed: %s: %s\n", memfs_dest ? "download" : "upload",
                 dest, err[0] != '\0' ? err : c2_status_str(st));
@@ -560,9 +588,9 @@ static c2_bof_host agent_bof_host(c2_bof_host_ctx *host_ctx) {
   return (c2_bof_host) {
     .ctx = host_ctx, .read = c2_bof_host_read, .write = c2_bof_host_write,
     .upload = c2_bof_host_upload, .sha256 = c2_bof_host_sha256,
-    .relay = c2_bof_host_relay,
+    .relay = c2_bof_host_relay, .list = c2_bof_host_list,
 #if C2_AGENT_ENABLE_BOF
-    .list = c2_bof_host_list, .release = c2_bof_host_release,
+    .release = c2_bof_host_release,
 #endif
   };
 }

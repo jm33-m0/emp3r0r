@@ -97,7 +97,7 @@ Guest `ecall` instructions enter one Linux syscall gate backed by direct host sy
 
 Unsupported calls return `-ENOSYS`. Adding a capability normally means linking a library or adding a syscall entry, not a BOF-specific proxy.
 
-The C agent additionally installs private host-call syscalls for storage, C2 session primitives and relaying: `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex` and `RelaySocket` (`0x40000006`). `ReadFile`, `UploadFile` and `Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`. When the interpreter is run without the host bridge they return `-ENOSYS`. The portable interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate lives in `core/c_agent/src/platform/linux/rvvm.c` and `core/c_agent/src/platform/linux/rvvm_bpf.c`.
+The C agent additionally installs private host-call syscalls for storage, C2 session primitives, relaying and memfs listing: `ReadFile`, `WriteFile`, `UploadFile`, `Sha256Hex`, `RelaySocket` (`0x40000006`) and `HostListDir` (`0x40000007`). `ReadFile`, `UploadFile` and `Sha256Hex` are used by `get_file`; `RelaySocket` is used by `socks5`; `HostListDir` is used by `fs ls` for `memfs:///` paths. When the interpreter is run without the host bridge they return `-ENOSYS`. The portable interpreter core lives in `core/c_agent/src/rvvm/`; the Linux syscall gate lives in `core/c_agent/src/platform/linux/rvvm.c` and `core/c_agent/src/platform/linux/rvvm_bpf.c`.
 
 ## Constraints
 

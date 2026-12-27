@@ -52,6 +52,7 @@ char **getEnviron(void) {
 #define RV_SYS_XFER_UPLOAD 0x40000004u
 #define RV_SYS_XFER_SHA256 0x40000005u
 #define RV_SYS_XFER_RELAY 0x40000006u
+#define RV_SYS_XFER_LIST 0x40000007u
 
 /* 32-byte SHA-256 digest written as hex, NUL terminated (the guest has no
  * access to the agent's common.h constants). */
@@ -113,6 +114,63 @@ int RelaySocket(const char *token, int fd, int idle_seconds, char *err,
                 int err_cap) {
   guest_clear_err(err, err_cap);
   return (int)syscall(RV_SYS_XFER_RELAY, token, fd, idle_seconds);
+}
+
+typedef int (*host_list_cb)(void *cbctx, const char *name, uint64_t size,
+                            int is_dir);
+
+#define RV_LIST_MAX (4L << 20)
+
+/* The host encodes each entry as u32 name_len, u32 is_dir, u64 size, name. */
+int HostListDir(const char *path, host_list_cb cb, void *cbctx, char *err,
+                int err_cap) {
+  guest_clear_err(err, err_cap);
+  if (path == NULL || cb == NULL)
+    return -22;
+  long need = syscall(RV_SYS_XFER_LIST, path, NULL, 0);
+  if (need < 0)
+    return (int)need;
+  if (need == 0)
+    return 0;
+  if (need > RV_LIST_MAX)
+    return -12;
+  unsigned char *buf = malloc((size_t)need);
+  if (buf == NULL)
+    return -12;
+  long got = syscall(RV_SYS_XFER_LIST, path, buf, (unsigned long)need);
+  if (got != need) {
+    free(buf);
+    return got < 0 ? (int)got : -5;
+  }
+  size_t off = 0;
+  int rc = 0;
+  int stopped = 0;
+  while (off + 16 <= (size_t)got) {
+    uint32_t name_len = 0, is_dir = 0;
+    uint64_t size = 0;
+    memcpy(&name_len, buf + off, 4);
+    memcpy(&is_dir, buf + off + 4, 4);
+    memcpy(&size, buf + off + 8, 8);
+    off += 16;
+    if (name_len > (size_t)got - off || name_len > 4096) {
+      rc = -5;
+      break;
+    }
+    char name[4097];
+    memcpy(name, buf + off, name_len);
+    name[name_len] = '\0';
+    off += name_len;
+    int cb_rc = cb(cbctx, name, size, (int)is_dir);
+    if (cb_rc != 0) {
+      rc = cb_rc < 0 ? cb_rc : -3;
+      stopped = 1;
+      break;
+    }
+  }
+  if (rc == 0 && !stopped && off != (size_t)got)
+    rc = -5;
+  free(buf);
+  return rc;
 }
 
 /* glibc-era BOFs call the versioned stat entry point directly. musl exposes

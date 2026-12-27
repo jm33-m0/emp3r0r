@@ -142,8 +142,9 @@ static c2_status fetch_sink_write(void *vctx, const uint8_t *data, size_t len) {
 }
 
 c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
-                          const char *dest, const char *checksum, char *got_hex,
-                          size_t got_cap, char *err, int err_cap) {
+                          const char *dest, const char *checksum,
+                          int64_t expected_size, char *got_hex, size_t got_cap,
+                          char *err, int err_cap) {
   if (s == NULL || name.ptr == NULL || name.len == 0 || dest == NULL ||
       dest[0] == '\0') {
     c2_err_set(err, err_cap, "invalid argument");
@@ -228,9 +229,24 @@ c2_status c2_deliver_file(c2_agent_session *s, c2_memfile *mem, c2_str name,
     got[sizeof(digest) * 2] = '\0';
   }
 
-  if (st == C2_OK && sink.len == 0) {
+  /* An empty file is valid only when the C2 explicitly declared size 0 or
+   * supplied the SHA-256 of the empty string; any other zero-byte transfer is
+   * reported as "the C2 served no data" (or a size mismatch when size > 0). */
+  static const char empty_sha256[] =
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  int verified_empty =
+      expected_size == 0 || (expected_size < 0 && checksum[0] != '\0' &&
+                             c2_str_eq_ci(checksum, empty_sha256));
+  if (st == C2_OK && sink.len == 0 && !verified_empty) {
     st = C2_ERR_PROTO;
-    c2_err_set(err, err_cap, "the C2 served no data");
+    c2_err_set(err, err_cap,
+               expected_size > 0 ? "transfer size mismatch"
+                                 : "the C2 served no data");
+  }
+  if (st == C2_OK && expected_size >= 0 &&
+      (uint64_t)sink.len != (uint64_t)expected_size) {
+    st = C2_ERR_PROTO;
+    c2_err_set(err, err_cap, "transfer size mismatch");
   }
   if (st == C2_OK && checksum[0] != '\0' &&
       (!have_digest || !c2_str_eq_ci(got, checksum))) {

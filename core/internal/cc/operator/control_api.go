@@ -7,9 +7,11 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/agents"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/wireguard"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/transport"
+	"github.com/jm33-m0/emp3r0r/core/lib/netutil"
 )
 
 // Socks5Pivot describes a running C2-side SOCKS5 listener.
@@ -18,6 +20,24 @@ type Socks5Pivot struct {
 	Bind    string `json:"bind"`
 	Agent   string `json:"agent"`
 	Warning string `json:"warning,omitempty"`
+}
+
+// socks5PivotDisplayAddr maps a requested or server-reported bind to the
+// address the operator can actually use. In local mode the WireGuard address
+// lives on the userspace stack, so a default/WireGuard bind is reachable on
+// loopback; the server always binds loopback on the host as well.
+func socks5PivotDisplayAddr(bind string) string {
+	bind = strings.TrimSpace(bind)
+	if bind == "" || bind == "0.0.0.0" {
+		return socks5ProxyHost()
+	}
+	if strings.EqualFold(bind, "localhost") {
+		return "127.0.0.1"
+	}
+	if wireguard.WgServerIP != "" && bind == wireguard.WgServerIP && netutil.IsLocalHost(ServerIP) {
+		return "127.0.0.1"
+	}
+	return bind
 }
 
 // StartSocks5Pivot starts a C2-side SOCKS5 listener that relays through the
@@ -39,10 +59,7 @@ func StartSocks5Pivot(port int, bind string) (Socks5Pivot, error) {
 	if err := client.StartSocks5Proxy(agent.Tag, port, bind); err != nil {
 		return Socks5Pivot{}, fmt.Errorf("start SOCKS5 pivot: %w", err)
 	}
-	pivot := Socks5Pivot{Port: port, Bind: socks5ProxyHost(), Agent: agent.Tag}
-	if bind != "" && bind != "0.0.0.0" {
-		pivot.Bind = bind
-	}
+	pivot := Socks5Pivot{Port: port, Bind: socks5PivotDisplayAddr(bind), Agent: agent.Tag}
 	if modules.CanRunSocks5BOF(agent) {
 		pivot.Warning = fmt.Sprintf("this C agent polls every %ds with a %ds window while the pivot runs and stays unmasked during relays; its profile is restored on stop", def.Socks5PivotPollInterval, def.Socks5PivotPollWindow)
 	}
@@ -65,13 +82,9 @@ func Socks5Pivots() ([]Socks5Pivot, error) {
 	}
 	out := make([]Socks5Pivot, 0, len(proxies))
 	for _, proxy := range proxies {
-		bind := proxy.BindAddr
-		if bind == "" || bind == "0.0.0.0" {
-			bind = socks5ProxyHost()
-		}
 		out = append(out, Socks5Pivot{
 			Port:  proxy.Port,
-			Bind:  bind,
+			Bind:  socks5PivotDisplayAddr(proxy.BindAddr),
 			Agent: proxy.AgentTag,
 		})
 	}

@@ -872,6 +872,10 @@ typedef int (*host_sha256_fn)(void *ctx, const unsigned char *data,
                               unsigned long hex_cap, char *err, int err_cap);
 typedef int (*host_relay_fn)(void *ctx, const char *token, int fd,
                              int idle_seconds, char *err, int err_cap);
+typedef int (*host_list_cb)(void *cbctx, const char *name, uint64_t size,
+                            int is_dir);
+typedef int (*host_list_fn)(void *ctx, const char *path, host_list_cb cb,
+                            void *cbctx, char *err, int err_cap);
 
 static void *host_ctx;
 static host_read_fn host_read;
@@ -879,6 +883,7 @@ static host_write_fn host_write;
 static host_upload_fn host_upload;
 static host_sha256_fn host_sha256;
 static host_relay_fn host_relay;
+static host_list_fn host_list;
 
 static void set_host_err(char *err, int err_cap, const char *msg) {
   if (err == NULL || err_cap <= 0)
@@ -888,14 +893,15 @@ static void set_host_err(char *err, int err_cap, const char *msg) {
 
 __attribute__((visibility("default"))) void
 SetHostBridge(void *ctx, host_read_fn read, host_write_fn write,
-              host_upload_fn upload, host_sha256_fn sha256,
-              host_relay_fn relay) {
+              host_upload_fn upload, host_sha256_fn sha256, host_relay_fn relay,
+              host_list_fn list) {
   host_ctx = ctx;
   host_read = read;
   host_write = write;
   host_upload = upload;
   host_sha256 = sha256;
   host_relay = relay;
+  host_list = list;
 }
 
 int ReadFile(const char *path, unsigned char **out, unsigned long *len,
@@ -946,6 +952,19 @@ int RelaySocket(const char *token, int fd, int idle_seconds, char *err,
   return host_relay(host_ctx, token, fd, idle_seconds, err, err_cap);
 }
 
+int HostListDir(const char *path, host_list_cb cb, void *cbctx, char *err,
+                int err_cap) {
+  if (host_list == NULL) {
+    set_host_err(err, err_cap, "ListDir unavailable");
+    return -9;
+  }
+  if (cb == NULL) {
+    set_host_err(err, err_cap, "invalid argument");
+    return -9;
+  }
+  return host_list(host_ctx, path, cb, cbctx, err, err_cap);
+}
+
 static const struct {
   const char *name;
   void *fn;
@@ -973,6 +992,7 @@ static const struct {
     {"UploadFile", (void *)UploadFile},
     {"Sha256Hex", (void *)Sha256Hex},
     {"RelaySocket", (void *)RelaySocket},
+    {"HostListDir", (void *)HostListDir},
 };
 
 void *beacon_api_lookup(const char *name) {

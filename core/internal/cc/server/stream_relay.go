@@ -18,6 +18,8 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
 )
 
+const emptyFileSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 type relayStream struct {
 	ownerSession string
 	conn         io.ReadWriteCloser
@@ -25,6 +27,22 @@ type relayStream struct {
 	done         chan struct{}
 	doneOnce     sync.Once
 	bytes        atomic.Int64 // bytes handed to the agent over this relay
+	failed       atomic.Bool  // true when the operator closed the relay with an error
+}
+
+// wwwRelayUnexpectedEmpty reports whether a zero-byte WWW relay indicates a
+// failure rather than an explicitly verified empty-file delivery.
+func wwwRelayUnexpectedEmpty(dl *network.WWWDownload, rs *relayStream) bool {
+	if rs == nil || rs.bytes.Load() != 0 {
+		return false
+	}
+	if rs.failed.Load() {
+		return true
+	}
+	if dl == nil || dl.ExpectedSize > 0 {
+		return true
+	}
+	return !strings.EqualFold(dl.Checksum, emptyFileSHA256)
 }
 
 func (rs *relayStream) signalDone() {
@@ -277,7 +295,7 @@ func handleWWWRelayStream(conn io.ReadWriteCloser, agentUUID, streamID, remoteAd
 	}
 	logging.Infof("www relay %q: delivered %d bytes to the agent (operator %s)",
 		streamID, rs.bytes.Load(), ownerSession)
-	if rs.bytes.Load() == 0 {
+	if wwwRelayUnexpectedEmpty(dl, rs) {
 		logging.Errorf("www relay %q: delivered nothing; check the operator's www root and the relay errors above", streamID)
 	}
 }
@@ -350,6 +368,7 @@ func handleOperatorRelayFrame(operatorSession string, msg *def.OperatorMsg) {
 			}
 			if err != nil {
 				logging.Errorf("www relay write failed for %q: %v", streamID, err)
+				rs.failed.Store(true)
 				wwwRelayStreams.Delete(streamID)
 				rs.signalDone()
 				_ = rs.conn.Close()
@@ -368,6 +387,7 @@ func handleOperatorRelayFrame(operatorSession string, msg *def.OperatorMsg) {
 		logging.Errorf("WWW relay failed for %q: %s", streamID, string(msg.Response))
 		if rs, ok := loadDeleteRelayStream(&wwwRelayStreams, streamID); ok {
 			if rs.ownerSession == operatorSession {
+				rs.failed.Store(true)
 				rs.signalDone()
 				_ = rs.conn.Close()
 			}

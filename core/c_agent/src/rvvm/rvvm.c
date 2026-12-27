@@ -105,6 +105,7 @@ static c2_bof_write_fn rv_host_write;
 static c2_bof_upload_fn rv_host_upload;
 static c2_bof_sha256_fn rv_host_sha256;
 static c2_bof_relay_fn rv_host_relay;
+static c2_bof_list_fn rv_host_list;
 
 struct MiniRV32IMAState;
 static void rv_host_postexec(struct MiniRV32IMAState *state, uint32_t *pc,
@@ -701,6 +702,106 @@ int64_t rvvm_host_relay_from_guest(const char *token, int fd,
                        (int)sizeof(err));
 }
 
+/* A directory entry is encoded as:
+ *   u32 name_len; u32 is_dir; u64 size; name bytes
+ * The guest asks for the required size first (out_addr == 0) and then fills a
+ * caller-owned buffer. */
+typedef struct {
+  uint8_t *buf;
+  size_t len;
+  size_t cap;
+  int failed;
+} rv_list_enc;
+
+static void rv_list_put32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+#define RV_LIST_MAX (4u << 20)
+
+static int rv_list_visit(void *vctx, const char *name, uint64_t size,
+                         int is_dir) {
+  rv_list_enc *enc = (rv_list_enc *)vctx;
+  if (enc == NULL || name == NULL) {
+    if (enc != NULL)
+      enc->failed = 1;
+    return 1;
+  }
+  size_t n = strlen(name);
+  if (n > RV_LIST_MAX - 16u) {
+    enc->failed = 1;
+    return 1;
+  }
+  size_t need = 16u + n;
+  if (enc->len > RV_LIST_MAX - need) {
+    enc->failed = 1;
+    return 1;
+  }
+  if (enc->len + need > enc->cap) {
+    size_t cap = enc->cap != 0 ? enc->cap : 4096u;
+    while (cap < enc->len + need) {
+      if (cap > RV_LIST_MAX / 2u) {
+        cap = RV_LIST_MAX;
+        break;
+      }
+      cap *= 2;
+    }
+    uint8_t *p = (uint8_t *)realloc(enc->buf, cap);
+    if (p == NULL) {
+      enc->failed = 1;
+      return 1;
+    }
+    enc->buf = p;
+    enc->cap = cap;
+  }
+  uint8_t *p = enc->buf + enc->len;
+  rv_list_put32(p, (uint32_t)n);
+  rv_list_put32(p + 4, is_dir ? 1u : 0u);
+  for (size_t i = 0; i < 8; i++)
+    p[8 + i] = (uint8_t)(size >> (8 * i));
+  if (n > 0)
+    rvvm_memcpy(p + 16, name, n);
+  enc->len += need;
+  return 0;
+}
+
+int64_t rvvm_host_list_to_guest(const char *path, uint32_t out_addr,
+                                uint32_t cap) {
+  if (path == NULL)
+    return -RVVM_EINVAL;
+  if (rv_host_list == NULL)
+    return -RVVM_ENOSYS;
+  rv_list_enc enc = {0};
+  char err[160] = {0};
+  int rc = rv_host_list(rv_host_ctx, path, rv_list_visit, &enc, err,
+                        (int)sizeof(err));
+  if (rc != 0 || enc.failed) {
+    free(enc.buf);
+    return enc.failed ? -RVVM_ENOMEM : rc;
+  }
+  if (out_addr == 0) {
+    free(enc.buf);
+    return (int64_t)enc.len;
+  }
+  if (enc.len > cap) {
+    free(enc.buf);
+    return -RVVM_ERANGE;
+  }
+  if (enc.len > 0) {
+    void *dst = rvvm_guest_ptr(out_addr, (uint32_t)enc.len);
+    if (dst == NULL) {
+      free(enc.buf);
+      return -RVVM_EFAULT;
+    }
+    rvvm_memcpy(dst, enc.buf, enc.len);
+  }
+  free(enc.buf);
+  return (int64_t)enc.len;
+}
+
 #ifdef RV_TRACE
 static void rv_trace_ecall(uint32_t nr, const uint32_t *a, int64_t result) {
   const char *name = rvvm_platform_syscall_name(nr);
@@ -1144,13 +1245,14 @@ void rvvm_set_trace(FILE *out) {
 
 void rvvm_set_host_bridge(void *ctx, c2_bof_read_fn read, c2_bof_write_fn write,
                           c2_bof_upload_fn upload, c2_bof_sha256_fn sha256,
-                          c2_bof_relay_fn relay) {
+                          c2_bof_relay_fn relay, c2_bof_list_fn list) {
   rv_host_ctx = ctx;
   rv_host_read = read;
   rv_host_write = write;
   rv_host_upload = upload;
   rv_host_sha256 = sha256;
   rv_host_relay = relay;
+  rv_host_list = list;
 }
 
 void rvvm_free(char *out) {
