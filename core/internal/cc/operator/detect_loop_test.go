@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -183,5 +184,133 @@ func TestDetectLoopRegistersPricingFlags(t *testing.T) {
 		if flag.Value.Type() != "float64" {
 			t.Fatalf("flag --%s type = %s, want float64", name, flag.Value.Type())
 		}
+	}
+}
+
+func writeBeaconTree(t *testing.T, files ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestResolveDetectLoopBeaconPrefersDirectPICOForCAgent(t *testing.T) {
+	cTree := writeBeaconTree(t, "Makefile")
+	goTree := writeBeaconTree(t, "go.mod", "build.py")
+	base := detectLoopOptions{Platform: "windows", Module: "loader_windows", AgentType: "auto", AgentRuntime: "auto"}
+
+	opts := base
+	opts.AgentSourceDir = cTree
+	plan, err := resolveDetectLoopBeacon(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "c" || plan.Kind != builder.BeaconKindPICO || plan.AgentType() != builder.PayloadTypeWindowsPICO {
+		t.Fatalf("C auto plan = %+v, want direct windows_pico", plan)
+	}
+
+	opts = base
+	opts.AgentSourceDir = goTree
+	plan, err = resolveDetectLoopBeacon(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "go" || plan.Kind != builder.BeaconKindDLL || plan.AgentType() != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("Go auto plan = %+v, want windows_dll", plan)
+	}
+
+	opts = base
+	opts.AgentSourceDir = cTree
+	opts.AgentType = builder.PayloadTypeWindowsDLL
+	plan, err = resolveDetectLoopBeacon(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != builder.BeaconKindDLL || plan.AgentType() != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("explicit DLL plan = %+v, want windows_dll", plan)
+	}
+
+	opts = base
+	opts.AgentSourceDir = cTree
+	opts.Producers = []string{"crystal_pack=/tmp/crystal_pack"}
+	plan, err = resolveDetectLoopBeacon(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != builder.BeaconKindDLL || plan.AgentType() != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("producer plan = %+v, want windows_dll", plan)
+	}
+
+	opts = base
+	opts.AgentSourceDir = cTree
+	opts.Shellcode = "/tmp/old-generated.bin"
+	opts.ShellcodeGenerated = true
+	plan, err = resolveDetectLoopBeacon(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != builder.BeaconKindPICO || plan.AgentType() != builder.PayloadTypeWindowsPICO {
+		t.Fatalf("resumed generated-shellcode plan = %+v, want windows_pico", plan)
+	}
+
+	opts = base
+	opts.AgentSourceDir = cTree
+	opts.AgentType = "windows_pic"
+	if _, err := resolveDetectLoopBeacon(opts); err == nil {
+		t.Fatal("typo --agent-type windows_pic was accepted")
+	}
+}
+
+func TestValidateDetectLoopBuildOptionsRejectsLoaderPICOFormat(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `[{"name":"loader_windows","is_local":true,"detection":true,"platform":"Windows","parameters":[` +
+		`{"name":"format","type":"string","choices":["exe","dll","service"],"default":"exe"},` +
+		`{"name":"inject","type":"string","choices":["self","apc","ct"],"default":"self"},` +
+		`{"name":"smw","type":"string","choices":["on","off"],"default":"on"},` +
+		`{"name":"process","type":"string","default":"dllhost.exe"}]}]`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := detectLoopOptions{Module: "loader_windows", ModuleDir: dir, Format: "pico"}
+	err := validateDetectLoopBuildOptions(opts, nil)
+	if err == nil || !strings.Contains(err.Error(), "windows_pico") {
+		t.Fatalf("--format pico error = %v, want guidance to --agent-type windows_pico", err)
+	}
+	if errors.Unwrap(err) == nil {
+		t.Fatalf("--format pico error %q does not wrap underlying validation error", err)
+	}
+	opts.Format = "service"
+	if err := validateDetectLoopBuildOptions(opts, nil); err != nil {
+		t.Fatalf("valid loader format rejected: %v", err)
+	}
+}
+
+func TestValidateDetectLoopBuildOptionsLinuxFormat(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `{"name":"stager_linux","is_local":true,"detection":true,"platform":"Linux","parameters":[` +
+		`{"name":"format","type":"cstr","choices":["so","executable","raw","packed"],"default":"raw"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changedAll := func(string) bool { return true }
+
+	for _, bad := range []string{"pico", "raw"} {
+		opts := detectLoopOptions{Platform: "linux", Module: "stager_linux", ModuleDir: dir, Format: bad}
+		err := validateDetectLoopBuildOptions(opts, changedAll)
+		if err == nil {
+			t.Fatalf("stager_linux --format %s was accepted", bad)
+		}
+		if strings.Contains(err.Error(), "windows_pico") {
+			t.Fatalf("stager_linux --format %s returned Windows hint: %v", bad, err)
+		}
+	}
+
+	opts := detectLoopOptions{Platform: "linux", Module: "stager_linux", ModuleDir: dir, Format: "executable"}
+	if err := validateDetectLoopBuildOptions(opts, changedAll); err != nil {
+		t.Fatalf("stager_linux --format executable rejected: %v", err)
 	}
 }

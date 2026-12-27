@@ -148,6 +148,7 @@ var (
 	ProducerShellcodeExt     = buildkit.ProducerShellcodeExt
 	RedactAnalysis           = engine.RedactAnalysis
 	ResolveBeacon            = buildkit.ResolveBeacon
+	ResolveLoopBeacon        = buildkit.ResolveLoopBeacon
 	RunEvolve                = engine.RunEvolve
 	SanitizeFeedback         = analysis.SanitizeFeedback
 	SanitizeRisk             = analysis.SanitizeRisk
@@ -156,6 +157,7 @@ var (
 	SyncElasticRules         = elastic.SyncElasticRules
 	SyncKnowledge            = knowledge.SyncKnowledge
 	SyncProtectionsArtifacts = elastic.SyncProtectionsArtifacts
+	ValidateModuleOptions    = evolvecore.ValidateModuleOptions
 	ValidateProducerInput    = engine.ValidateProducerInput
 	ValidateStages           = evolvecore.ValidateStages
 	WrapWithProducer         = buildkit.WrapWithProducer

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/opsec"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
@@ -331,5 +332,58 @@ func TestMCPVerifyRejectsAgentOutsideLoop(t *testing.T) {
 	}
 	if err := verify.ForgetAgent(context.Background(), uuid); err == nil {
 		t.Fatal("ForgetAgent accepted an agent outside the loop")
+	}
+}
+
+func TestDetectionLoopValidatesFormatAndBeaconType(t *testing.T) {
+	server, _ := fakeDetectionSandbox(t)
+	actions := detectionTestActions(t, server.URL)
+	root := t.TempDir()
+	modDir := filepath.Join(root, "modules", "loader_windows")
+	cDir := filepath.Join(root, "c_agent")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cDir, "Makefile"), []byte("all:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `[{"name":"loader_windows","build":"bash ./build.sh","is_local":true,"detection":true,"platform":"Windows","parameters":[` +
+		`{"name":"format","type":"string","choices":["exe","dll","service"],"default":"exe"},` +
+		`{"name":"smw","type":"string","choices":["on","off"],"default":"on"}]}]`
+	if err := os.WriteFile(filepath.Join(modDir, "config.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mod := &def.ModuleConfig{Name: "loader_windows", Path: modDir, Platform: "Windows", Detection: true, IsLocal: true}
+	def.Modules.Store(mod.Name, mod)
+	t.Cleanup(func() { def.Modules.Delete(mod.Name) })
+
+	// format=pico is rejected upfront with agent_type=windows_pico guidance.
+	raw, _ := json.Marshal(map[string]any{
+		"module": "loader_windows", "format": "pico", "approve_execution": true,
+	})
+	_, err := actions.detectionLoop(context.Background(), raw)
+	if err == nil || !strings.Contains(err.Error(), "agent_type=windows_pico") {
+		t.Fatalf("detection_loop format=pico = %v, want agent_type=windows_pico guidance", err)
+	}
+
+	// Unknown agent_type is rejected instead of falling back to auto.
+	raw, _ = json.Marshal(map[string]any{
+		"module": "loader_windows", "agent_runtime": "c", "agent_type": "windows_pic", "approve_execution": true,
+	})
+	_, err = actions.detectionLoop(context.Background(), raw)
+	if err == nil || !strings.Contains(err.Error(), "unknown beacon type") {
+		t.Fatalf("detection_loop unknown agent_type = %v, want unknown beacon type error", err)
+	}
+
+	// Auto agent_type with Windows C agent selects direct windows_pico.
+	plan, err := resolveDetectionBeacon(detectionArgs{AgentRuntime: "c", AgentType: "auto"}, modDir, "windows")
+	if err != nil {
+		t.Fatalf("resolveDetectionBeacon Windows C auto: %v", err)
+	}
+	if plan.Runtime != "c" || plan.Kind != builder.BeaconKindPICO || plan.AgentType() != builder.PayloadTypeWindowsPICO {
+		t.Fatalf("plan = %+v, want windows_pico", plan)
 	}
 }

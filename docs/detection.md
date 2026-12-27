@@ -101,17 +101,7 @@ indicators. Keep the module contract described in
 `loader_windows` (default) or `stager_linux`. The platform is derived from the
 module; `--module-dir` defaults to the installed module path.
 
-For `loader_windows` the loop builds a real Windows agent artifact and, when
-`--shellcode` is omitted, wraps it with one of the installed producer modules.
-`auto` builds a `windows_dll` agent and wraps it with `crystal_pack`
-(Crystal Palace PICO) when that module can link on this host, otherwise with
-`donut` (which also accepts a DLL). Pass `--agent-type windows_executable` to
-build an EXE; `crystal_pack` accepts only a DLL, so an EXE is wrapped with
-`donut`. Pass `--agent-type windows_pico` to build the C agent as a
-self-contained Crystal Palace PICO: the artifact is already position-independent
-shellcode, so no producer runs. An operator-supplied `--shellcode` also needs
-no producer. Agent generation and single-UUID verification use the console's
-existing C2 connection.
+For `loader_windows` the loop builds a real Windows agent artifact and, when `--shellcode` is omitted, wraps it with one of the installed producer modules. With `--agent-type auto`, a Go agent is built as a `windows_dll` and wrapped with `crystal_pack` (Crystal Palace PICO) when that module can link on this host, otherwise with `donut` (which also accepts a DLL). A C agent builds a self-contained Crystal Palace PICO directly (`windows_pico`) when no `--producer` or `--shellcode` pins the pipeline: the artifact is already position-independent shellcode, so no producer runs. Pass `--agent-type windows_executable` to build an EXE; `crystal_pack` accepts only a DLL, so an EXE is wrapped with `donut`. Pass `--agent-type windows_dll` (or `--producer`) to force the DLL and producer pipeline for a C agent. An operator-supplied `--shellcode` also needs no producer. `--format` selects the loader's host container (`exe`, `dll`, or `service`), not the agent format. Agent generation and single-UUID verification use the console's existing C2 connection.
 
 For `stager_linux` the loop builds a fresh C agent shared object from the
 editable `c_agent` tree (default: the sibling `core/c_agent`), wraps it with the

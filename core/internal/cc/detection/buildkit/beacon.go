@@ -89,7 +89,11 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 		return BeaconPlan{}, fmt.Errorf("beacon platform must be windows or linux, got %q", platform)
 	}
 	runtime = normalizeBeaconRuntime(runtime)
-	kind = BeaconKindFromType(kind)
+	rawKind := strings.TrimSpace(kind)
+	kind = BeaconKindFromType(rawKind)
+	if rawKind != "" && !strings.EqualFold(rawKind, "auto") && kind == "" {
+		return BeaconPlan{}, fmt.Errorf("unknown beacon type %q (use auto, windows_dll, windows_executable, windows_pico, or linux_so)", rawKind)
+	}
 	sourceDir = strings.TrimSpace(sourceDir)
 
 	detected := detectBeaconRuntime(sourceDir)
@@ -114,6 +118,23 @@ func ResolveBeacon(platform, runtime, kind, sourceDir, moduleDir string) (Beacon
 		Runtime: runtime, Platform: platform, Kind: kind,
 		Arch: "amd64", SourceDir: sourceDir,
 	}, nil
+}
+
+// ResolveLoopBeacon resolves the beacon stage for a detection loop. On Windows
+// the C agent builds a self-contained Crystal Palace PICO directly, so an auto
+// agent type selects windows_pico unless explicit producers or an
+// operator-supplied shellcode pin the pipeline to a DLL or EXE.
+func ResolveLoopBeacon(platform, runtime, agentType, sourceDir, moduleDir string, hasProducers, hasOperatorShellcode bool) (BeaconPlan, error) {
+	rawType := strings.TrimSpace(agentType)
+	plan, err := ResolveBeacon(platform, runtime, rawType, sourceDir, moduleDir)
+	if err != nil {
+		return plan, err
+	}
+	if BeaconKindFromType(rawType) != "" || plan.Platform != platformWindows ||
+		plan.Runtime != "c" || hasProducers || hasOperatorShellcode {
+		return plan, nil
+	}
+	return ResolveBeacon(plan.Platform, plan.Runtime, builder.BeaconKindPICO, plan.SourceDir, moduleDir)
 }
 
 func normalizeBeaconRuntime(runtime string) string {

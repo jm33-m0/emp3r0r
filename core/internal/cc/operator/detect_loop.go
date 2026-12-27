@@ -55,9 +55,9 @@ func detectLoopCmd() *cobra.Command {
 config.json declares "detection": true.
 
 The command generates a real agent when --shellcode is omitted, then starts the
-loop. For loader_windows it builds a Go Windows agent and wraps it with a
-shellcode producer, unless the agent type is windows_pico: a PICO is already the
-shellcode and needs no producer. For stager_linux it builds the C agent PIC from
+loop. For loader_windows it builds a Windows agent and wraps it with a shellcode
+producer; a Windows PICO agent (windows_pico, selected automatically for the C
+agent) is already the shellcode and needs no producer. For stager_linux it builds the C agent PIC from
 the editable c_agent tree and embeds it in an executable stager. The loop builds the module
 from --module-dir, detonates it in LitterBox (Windows) or PenguinBox (Linux), and
 runs three Norma workers: a planner that chooses one mechanism, its technique, and
@@ -81,14 +81,18 @@ not use the Windows guest-SSH debugger.
 
 --shellcode accepts any x64 position-independent shellcode for loader_windows,
 or the C agent PIC for stager_linux; a supplied shellcode needs no producer.
-Without it, the loop generates the matching agent. Windows builds a windows_dll
-agent by default and wraps it with crystal_pack when the Crystal Palace
-distribution, Java, and its build toolchain are installed, and with donut
-otherwise. Donut also wraps a DLL. Pass --agent-type windows_executable to build
-an EXE instead; crystal_pack accepts only a DLL, so an EXE uses donut. Pass
---agent-type windows_pico to build the C agent as a self-contained Crystal
-Palace PICO; it is already shellcode, so no producer runs. A Linux loop always
-uses --agent-type linux_so. Norma can change the loader, wrapper, injection
+Without it, the loop generates the matching agent. On Windows the default
+--agent-type auto builds a Go agent as a windows_dll and wraps it with
+crystal_pack when the Crystal Palace distribution, Java, and its build toolchain
+are installed, and with donut otherwise; with the C agent source it builds a
+self-contained Crystal Palace PICO directly and runs no producer unless
+--producer is set. Donut also wraps a DLL. Pass --agent-type windows_executable
+to build an EXE instead; crystal_pack accepts only a DLL, so an EXE uses donut.
+Pass --agent-type windows_dll to force the DLL and producer pipeline for a C
+agent, or --agent-type windows_pico to request the direct PICO explicitly.
+--format selects the loader host container (exe, dll, or service), not the agent
+format. A Linux loop always uses --agent-type linux_so. Norma can change the
+loader, wrapper, injection
 path, Windows shellcode producer, stager, or C agent when telemetry points at
 that design.
 
@@ -167,7 +171,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("module-dir", "", "Module source directory (default: the installed module path)")
 	cmd.Flags().String("agent-source-dir", "", "Editable agent source: c_agent for stager_linux and windows_pico, go_agent for Windows Go agents (default: the platform sibling)")
 	cmd.Flags().String("shellcode", "", "Windows x64 PIC shellcode or the Linux C agent PIC; generated when omitted")
-	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto (windows_dll), windows_dll, windows_executable, windows_pico, or linux_so")
+	cmd.Flags().String("agent-type", "auto", "Agent payload type: auto (windows_pico for the C agent, windows_dll otherwise), windows_dll, windows_executable, windows_pico, or linux_so")
 	cmd.Flags().String("agent-runtime", "auto", "Beacon runtime: auto, go, or c; auto reads the source tree")
 	cmd.Flags().String("arch", "amd64", "Agent architecture")
 	cmd.Flags().String("agent-glibc", "2.17", "Linux C agent oldest glibc ABI: 2.17 or 2.34")
@@ -179,7 +183,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("iterations", 3, "Maximum detection rounds across attempts")
 	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr; dynamic and edr are exclusive")
 	cmd.Flags().String("process", "", "Override the sacrificial process; empty uses the module default")
-	cmd.Flags().String("format", "exe", "Windows loader host format: exe, dll, or service; stager_linux always builds an executable")
+	cmd.Flags().String("format", "exe", "Windows loader host container: exe, dll, or service; stager_linux always builds an executable (the agent format is --agent-type)")
 	cmd.Flags().String("inject", "", "Override where the loader runs the payload: self (default), apc, or ct; empty uses the module default")
 	cmd.Flags().String("smw", "on", "SilentMoonwalk: on or off")
 	cmd.Flags().StringSlice("producer", nil, "Shellcode producer as name or name=path (donut, crystal_pack, name=/path); a bare name uses the installed module")
@@ -392,9 +396,16 @@ func detectLoopResumeCmd() *cobra.Command {
 				opts.Module = filepath.Base(filepath.Clean(opts.ModuleDir))
 			}
 			opts.Module = strings.ToLower(strings.TrimSpace(opts.Module))
+			if strings.TrimSpace(opts.ModuleDir) == "" {
+				logging.Errorf("detect_loop resume: the saved loop has no module directory")
+				return
+			}
+			if info, err := os.Stat(opts.ModuleDir); err != nil || !info.IsDir() {
+				logging.Errorf("detect_loop resume: module directory %q is not readable", opts.ModuleDir)
+				return
+			}
 			opts.Platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
-			plan, planErr := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
-				detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
+			plan, planErr := resolveDetectLoopBeacon(opts)
 			if planErr != nil {
 				logging.Errorf("detect_loop resume: %v", planErr)
 				return
@@ -407,13 +418,11 @@ func detectLoopResumeCmd() *cobra.Command {
 				logging.Errorf("detect_loop resume: load labs: %v", err)
 				return
 			}
-			if strings.TrimSpace(opts.ModuleDir) == "" {
-				logging.Errorf("detect_loop resume: the saved loop has no module directory")
-				return
-			}
-			if info, err := os.Stat(opts.ModuleDir); err != nil || !info.IsDir() {
-				logging.Errorf("detect_loop resume: module directory %q is not readable", opts.ModuleDir)
-				return
+			if opts.Platform == "windows" {
+				if err := validateDetectLoopBuildOptions(opts, nil); err != nil {
+					logging.Errorf("detect_loop resume: %v", err)
+					return
+				}
 			}
 			if !detection.ModelConfigured() {
 				logging.Errorf("detect_loop resume: no detection model configured; set EMP3R0R_DETECTION_MODEL and the provider API key")
@@ -711,6 +720,61 @@ func detectLoopWindowTitle(loopID string) string {
 	return "detect " + label
 }
 
+// resolveDetectLoopBeacon resolves the beacon stage for a loop start or
+// resume. On Windows the C agent builds a self-contained Crystal Palace PICO
+// directly, so an auto agent type selects windows_pico when no producer or
+// operator-supplied shellcode pins the pipeline to a DLL or EXE.
+func resolveDetectLoopBeacon(opts detectLoopOptions) (detection.BeaconPlan, error) {
+	hasOperatorShellcode := strings.TrimSpace(opts.Shellcode) != "" && !opts.ShellcodeGenerated
+	return detection.ResolveLoopBeacon(opts.Platform, opts.AgentRuntime, opts.AgentType,
+		opts.AgentSourceDir, opts.ModuleDir, len(opts.Producers) > 0, hasOperatorShellcode)
+}
+
+// validateDetectLoopBuildOptions rejects operator-supplied loader options the
+// payload manifest does not declare or allow. A nil changed function validates
+// every non-empty saved option for a resumed Windows loop.
+func validateDetectLoopBuildOptions(opts detectLoopOptions, changed func(string) bool) error {
+	values := map[string]string{}
+	for _, name := range []string{"format", "inject", "smw", "process"} {
+		if changed != nil && !changed(name) {
+			continue
+		}
+		var value string
+		switch name {
+		case "format":
+			value = opts.Format
+		case "inject":
+			value = opts.Inject
+		case "smw":
+			value = opts.SMW
+		case "process":
+			value = opts.Process
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			values[name] = value
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	platform := strings.ToLower(strings.TrimSpace(opts.Platform))
+	if platform == "" {
+		platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
+	}
+	if platform == "linux" {
+		if format, ok := values["format"]; ok && !strings.EqualFold(format, "executable") {
+			return fmt.Errorf("%s always builds format=executable; remove --format", opts.Module)
+		}
+	}
+	if err := detection.ValidateModuleOptions(opts.ModuleDir, opts.Module, values); err != nil {
+		if platform == "windows" && strings.EqualFold(values["format"], "pico") {
+			return fmt.Errorf("--format selects the loader host container, not the agent format; use --agent-type windows_pico for a direct PICO agent: %w", err)
+		}
+		return err
+	}
+	return nil
+}
+
 func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	// The console loads operator.env at startup, but a long-lived console
 	// must see guest SSH values added for a new loop. The loader never
@@ -839,8 +903,11 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		logging.Errorf("detect_loop: module directory %q is not readable", opts.ModuleDir)
 		return
 	}
-	plan, err := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
-		detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
+	if err := validateDetectLoopBuildOptions(opts, cmd.Flags().Changed); err != nil {
+		logging.Errorf("detect_loop: %v", err)
+		return
+	}
+	plan, err := resolveDetectLoopBeacon(opts)
 	if err != nil {
 		logging.Errorf("detect_loop: %v", err)
 		return
@@ -1002,8 +1069,7 @@ func parseGuestSSHEndpoint(value string) (user, host string, port int, err error
 }
 
 func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (shellcode, agentArtifact, producer, agentType, agentUUID string, err error) {
-	plan, err := detection.ResolveBeacon(opts.Platform, opts.AgentRuntime,
-		detection.BeaconKindFromType(opts.AgentType), opts.AgentSourceDir, opts.ModuleDir)
+	plan, err := resolveDetectLoopBeacon(opts)
 	if err != nil {
 		return "", "", "", "", "", err
 	}

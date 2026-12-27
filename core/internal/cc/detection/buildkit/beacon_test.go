@@ -120,3 +120,50 @@ func TestResolveBeaconRejectsPlatformKindMismatch(t *testing.T) {
 		t.Fatal("linux/dll was accepted")
 	}
 }
+
+func TestResolveBeaconRejectsUnknownAgentType(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	if _, err := ResolveBeacon("windows", "c", "windows_pic", cTree, ""); err == nil {
+		t.Fatal("unknown beacon type windows_pic was accepted")
+	}
+	if _, err := ResolveLoopBeacon("windows", "auto", "bogus", cTree, "", false, false); err == nil {
+		t.Fatal("unknown loop beacon type bogus was accepted")
+	}
+}
+
+func TestResolveLoopBeaconAutoPICOForWindowsCAgent(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	goTree := writeGoBeaconTree(t)
+
+	plan, err := ResolveLoopBeacon("windows", "auto", "auto", cTree, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "c" || plan.Kind != builder.BeaconKindPICO || plan.AgentType() != builder.PayloadTypeWindowsPICO {
+		t.Fatalf("C auto plan = %+v, want windows_pico", plan)
+	}
+
+	plan, err = ResolveLoopBeacon("windows", "auto", "auto", goTree, "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Runtime != "go" || plan.Kind != builder.BeaconKindDLL || plan.AgentType() != builder.PayloadTypeWindowsDLL {
+		t.Fatalf("Go auto plan = %+v, want windows_dll", plan)
+	}
+
+	plan, err = ResolveLoopBeacon("windows", "auto", "auto", cTree, "", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != builder.BeaconKindDLL {
+		t.Fatalf("C auto with producers = %+v, want dll", plan)
+	}
+
+	plan, err = ResolveLoopBeacon("windows", "auto", "auto", cTree, "", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Kind != builder.BeaconKindDLL {
+		t.Fatalf("C auto with operator shellcode = %+v, want dll", plan)
+	}
+}

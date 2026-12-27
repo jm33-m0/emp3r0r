@@ -58,6 +58,38 @@ func ModuleOptions(dir, name string) (def.ModOptions, error) {
 	return nil, fmt.Errorf("%s is not defined in %s/config.json", name, dir)
 }
 
+// ValidateModuleOptions checks operator-supplied values for declared module
+// options. Unknown and host-managed option names are always rejected; empty
+// values for declared non-internal options defer to the manifest default.
+func ValidateModuleOptions(dir, name string, values map[string]string) error {
+	declared, err := ModuleOptions(dir, name)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(values))
+	for key := range values {
+		names = append(names, key)
+	}
+	slices.Sort(names)
+	for _, key := range names {
+		opt, ok := declared[key]
+		if !ok || opt == nil {
+			return fmt.Errorf("%s has no build option %q", name, key)
+		}
+		if opt.Internal {
+			return fmt.Errorf("%s option %q is filled in by the host", name, key)
+		}
+		value := strings.TrimSpace(values[key])
+		if value == "" {
+			continue
+		}
+		if err := modconfig.ValidateOption(opt, value); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // ReadModuleConfig returns the named module from a source tree manifest.
 func ReadModuleConfig(dir, module string) (*def.ModuleConfig, error) {
 	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))

@@ -156,7 +156,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_src":            StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
 						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux. Omit for an agent-only module that declares no shellcode or agent-pic option."),
 						"agent_uuid":           StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
-						"agent_type":           StringProp("Beacon artefact kind for rotation: windows_dll (default), windows_executable, windows_pico, or linux_so."),
+						"agent_type":           StringProp("Beacon artefact kind for rotation: auto (windows_pico for a Windows C agent without producers or operator shellcode, windows_dll otherwise), windows_dll, windows_executable, windows_pico, or linux_so."),
 						"agent_runtime":        StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
 						"arch":                 StringProp("Agent architecture for rotation. Default amd64."),
 						"agent_glibc":          StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
@@ -178,7 +178,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"timeout_minutes":      IntegerProp("Overall loop timeout in minutes. Default 720 (12 hours); at most 1440."),
 						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; exactly one of dynamic or edr is required."},
 						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
-						"format":               StringProp("Windows loader host format: exe, dll, or service. stager_linux always builds an executable."),
+						"format":               StringProp("Windows loader host container: exe, dll, or service (the agent format is agent_type). stager_linux always builds an executable."),
 						"inject":               StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),
 						"smw":                  StringProp("on or off."),
 						"producers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed shellcode producer names. The Linux producer is discovered from the module manifests and rejects this field."},
@@ -329,26 +329,65 @@ func sameSourcePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(ra), filepath.Clean(rb))
 }
 
+// resolveDetectionBeacon resolves the editable beacon plan and verifies any
+// requested agent_src path stays pinned to the default source tree.
+func resolveDetectionBeacon(args detectionArgs, moduleDir, platform string) (detection.BeaconPlan, error) {
+	requested := strings.TrimSpace(args.AgentSrc)
+	plan, err := detection.ResolveLoopBeacon(platform, args.AgentRuntime,
+		args.AgentType, "", moduleDir, len(args.Producers) > 0, strings.TrimSpace(args.Shellcode) != "")
+	if err != nil {
+		return detection.BeaconPlan{}, err
+	}
+	if requested != "" {
+		if len(requested) > maxDetectionArtifactPath {
+			return detection.BeaconPlan{}, fmt.Errorf("agent_src is too long")
+		}
+		requested = detection.ExpandHomePath(requested)
+		if !sameSourcePath(requested, plan.SourceDir) {
+			return detection.BeaconPlan{}, fmt.Errorf("agent_src must be the default %s beacon source", platform)
+		}
+	}
+	return plan, nil
+}
+
 // resolveDetectionAgentSourceDir selects the editable beacon source tree. The
 // runtime comes from the source tree (or an explicit operator setting); the
 // platform no longer picks it.
 func resolveDetectionAgentSourceDir(args detectionArgs, moduleDir, platform string) (string, error) {
-	requested := strings.TrimSpace(args.AgentSrc)
-	plan, err := detection.ResolveBeacon(platform, args.AgentRuntime,
-		detection.BeaconKindFromType(args.AgentType), "", moduleDir)
+	plan, err := resolveDetectionBeacon(args, moduleDir, platform)
 	if err != nil {
 		return "", err
 	}
-	if requested != "" {
-		if len(requested) > maxDetectionArtifactPath {
-			return "", fmt.Errorf("agent_src is too long")
-		}
-		requested = detection.ExpandHomePath(requested)
-		if !sameSourcePath(requested, plan.SourceDir) {
-			return "", fmt.Errorf("agent_src must be the default %s beacon source", platform)
+	return plan.SourceDir, nil
+}
+
+func validateMCPDetectionBuildOptions(args detectionArgs, moduleDir, module, platform string) error {
+	values := map[string]string{}
+	for name, raw := range map[string]string{
+		"format":  args.Format,
+		"inject":  args.Inject,
+		"smw":     args.SMW,
+		"process": args.Process,
+	} {
+		if value := strings.TrimSpace(raw); value != "" {
+			values[name] = value
 		}
 	}
-	return plan.SourceDir, nil
+	if len(values) == 0 {
+		return nil
+	}
+	if platform == "linux" {
+		if format, ok := values["format"]; ok && !strings.EqualFold(format, "executable") {
+			return fmt.Errorf("%s always builds format=executable; omit format", module)
+		}
+	}
+	if err := detection.ValidateModuleOptions(moduleDir, module, values); err != nil {
+		if platform == "windows" && strings.EqualFold(values["format"], "pico") {
+			return fmt.Errorf("format selects the loader host container, not the agent format; use agent_type=windows_pico for a direct PICO agent: %w", err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (a *Actions) detectionPlan(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1020,10 +1059,14 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		shellcode = resolvedShellcode
 	}
-	agentSourceDir, err := resolveDetectionAgentSourceDir(args, moduleDir, platform)
+	if err := validateMCPDetectionBuildOptions(args, moduleDir, module, platform); err != nil {
+		return nil, err
+	}
+	beaconPlan, err := resolveDetectionBeacon(args, moduleDir, platform)
 	if err != nil {
 		return nil, err
 	}
+	agentSourceDir := beaconPlan.SourceDir
 	command := "detection_loop " + sanitize.SanitizeOneLine(module)
 	if shellcode != "" {
 		command += " " + sanitize.SanitizeOneLine(shellcode)
@@ -1071,7 +1114,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		// A raw shellcode or PICO artifact is already the payload; do not add
 		// producer defaults that the loop would never run.
 		if len(producers) == 0 && requiresShellcode && strings.TrimSpace(args.Shellcode) == "" &&
-			detection.BeaconKindFromType(args.AgentType) != builder.BeaconKindPICO {
+			beaconPlan.Kind != builder.BeaconKindPICO {
 			producers = detection.DefaultProducerDirs(platform)
 		}
 	}
@@ -1090,14 +1133,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		verify = mcpVerifyOps{allowed: a.loopOwnsAgent}
 	}
-	agentType := strings.TrimSpace(args.AgentType)
-	if agentType == "" {
-		if platform == "linux" {
-			agentType = "linux_so"
-		} else {
-			agentType = "windows_dll"
-		}
-	}
+	agentType := beaconPlan.AgentType()
 	arch := strings.TrimSpace(args.Arch)
 	if arch == "" {
 		arch = "amd64"
@@ -1122,8 +1158,8 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		ProducerDirs: producers, ReadRoots: readRoots,
 		Stages: args.Stages, Iterations: args.Iterations, Turns: args.Turns,
 		ExpectedAgentUUID: strings.TrimSpace(args.AgentUUID),
-		AgentType:         agentType, AgentRuntime: strings.TrimSpace(args.AgentRuntime),
-		AgentKind: detection.BeaconKindFromType(agentType),
+		AgentType:         agentType, AgentRuntime: beaconPlan.Runtime,
+		AgentKind: beaconPlan.Kind,
 		AgentArch: arch, AgentCC: strings.TrimSpace(a.DefaultCC),
 		AgentGlibc: args.AgentGlibc, AgentDynload: args.AgentDynload, AgentLibc: args.AgentLibc,
 		AgentTags: agentTags,
