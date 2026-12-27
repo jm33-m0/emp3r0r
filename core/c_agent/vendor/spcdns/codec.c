@@ -107,8 +107,15 @@ static int c2_spcdns_hexval(unsigned char c) {
 ; see the comment align_memory() for more details
 ;-----------------------------------------------------------------------------*/
 
-#define MEM_ALIGN       sizeof(dns_decoded_t)
-#define MEM_MASK        ~(sizeof(dns_decoded_t) - 1uL)
+typedef union {
+  dns_decoded_t  raw;
+  dns_query_t    query;
+  dns_question_t question;
+  dns_answer_t   answer;
+  edns0_opt_t    opt;
+} spcdns_align_u;
+
+#define MEM_ALIGN       _Alignof(spcdns_align_u)
 
 /*---------------------------------------------------------------------------
 ; This is the maximum number of domain labels to encode.  The domain
@@ -987,22 +994,20 @@ dns_rcode_t dns_encode(dns_packet_t *dest,size_t *plen,dns_query_t const *query)
 
 static bool align_memory(block__s *pool)
 {
-  size_t newsize;
+  size_t rem;
   size_t delta;
   
-  assert(pblock_okay(pool));
+  assert(pool != NULL);
+  assert(block_okay(*pool));
   
-  if (pool->size < MEM_ALIGN)
-    return false;
-    
-  newsize = pool->size & MEM_MASK;
-  if (newsize == pool->size)
+  rem = (uintptr_t)pool->ptr & (MEM_ALIGN - 1u);
+  if (rem == 0)
     return true;
     
-  assert(newsize < pool->size);
-  delta = (newsize + MEM_ALIGN) - pool->size;
-  assert(delta < pool->size);
-  
+  delta = MEM_ALIGN - rem;
+  if (pool->size < delta)
+    return false;
+    
   pool->ptr  += delta;
   pool->size -= delta;
   
@@ -1015,8 +1020,10 @@ static void *alloc_struct(block__s *pool,size_t size)
 {
   uint8_t *ptr;
   
-  assert(pblock_okay(pool));
+  assert(pool != NULL);
+  assert(block_okay(*pool));
   
+  if (size == 0)            return NULL;
   if (pool->size == 0)      return NULL;
   if (!align_memory(pool))  return NULL;
   if (pool->size < size)    return NULL;

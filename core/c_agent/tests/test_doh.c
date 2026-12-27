@@ -3,10 +3,12 @@
 
 #include "resolver_internal.h"
 
+#include "dns.h"
 #include "test.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -158,6 +160,54 @@ static void test_spcdns_malformed_rrs(void) {
   CHECK(c2_resolver_dns_decode_addrs(non_in_a, sizeof(non_in_a), 0x1234, RR_A,
                                      &answers, &rcode) == 0);
   CHECK(answers.count == 0);
+
+  /* Exact 93-byte fuzz_doh reproducer that previously exhausted the 64 KiB
+   * decode arena and aborted in pblock_okay() inside align_memory(). */
+  static const uint8_t fuzz_crash_opt[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0xa7, 0x02, 0x00, 0x00, 0x01,
+      0x00, 0xf6, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+      0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+      0x29, 0x00, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00,
+      0x00, 0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x34, 0x01, 0x00, 0x00, 0x01,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0d, 0x0c, 0x0c, 0x0c, 0x0c,
+      0x0c, 0x0c, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14,
+  };
+  uint8_t reply[4096];
+  size_t reply_len = 0;
+  CHECK(c2_resolver_query(NULL, fuzz_crash_opt, sizeof(fuzz_crash_opt), reply,
+                          sizeof(reply), &reply_len) != 0);
+  CHECK(c2_resolver_dns_decode_addrs(fuzz_crash_opt, sizeof(fuzz_crash_opt),
+                                     0x1234, RR_A, &answers, &rcode) != 0);
+
+  /* Valid response with an odd-length QNAME followed by an OPT RR carrying
+   * both EDNS0RR_NSID and raw options: exercises align_memory() on an
+   * unaligned arena pointer before allocating edns0_opt_t entries. */
+  static const uint8_t opt_edns[] = {
+      0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x01, 0x01, 'a',  0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x29,
+      0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x03, 0x00,
+      0x04, '4',  '1',  '4',  '2',  0x00, 0x0a, 0x00, 0x02, 0xaa, 0xbb,
+  };
+  CHECK(c2_resolver_dns_decode_addrs(opt_edns, sizeof(opt_edns), 0x1234, RR_A,
+                                     &answers, &rcode) == 0);
+  CHECK(rcode == 0 && answers.count == 0);
+
+  /* Sweep decode arena sizes across exact exhaustion boundaries (dest.size == 0
+   * before alloc_struct / align_memory) so every boundary returns cleanly. */
+  uint8_t *arena = (uint8_t *)malloc(sizeof(dns_query_t) + 512u);
+  CHECK(arena != NULL);
+  if (arena != NULL) {
+    for (size_t cap = sizeof(dns_query_t); cap <= sizeof(dns_query_t) + 512u;
+         cap++) {
+      size_t sz = cap;
+      dns_rcode_t rc =
+          dns_decode((dns_decoded_t *)arena, &sz,
+                     (dns_packet_t const *)opt_edns, sizeof(opt_edns));
+      CHECK(rc == RCODE_NO_MEMORY || rc == RCODE_OKAY);
+    }
+    free(arena);
+  }
 }
 
 int main(void) {
