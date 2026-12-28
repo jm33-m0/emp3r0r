@@ -1641,7 +1641,7 @@ func TestDebuggerJSONGuestOutputDirectRunRetryAndFinalVerification(t *testing.T)
 	if !strings.Contains(linuxDebuggerSystemPrompt, "debugger_evidence") {
 		t.Fatal("linuxDebuggerSystemPrompt omits debugger_evidence")
 	}
-	if msg := e.evolveRolesRequiredAnswer(roleDebugger, nil); !strings.Contains(msg, "debugger_evidence") {
+	if msg := e.evolveRolesRequiredAnswer(ctx, roleDebugger, nil); !strings.Contains(msg, "debugger_evidence") {
 		t.Fatalf("evolveRolesRequiredAnswer(roleDebugger) = %q, want debugger_evidence", msg)
 	}
 	if settle := coord.SettlementFor(roleDebugger); settle == nil || !strings.Contains(settle.Prompt, "debugger_evidence") {

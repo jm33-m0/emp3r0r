@@ -362,7 +362,7 @@ func (c *coordinator) RecordWorkerResult(ctx context.Context, role evolveRole, p
 func (c *coordinator) PlannerResume(reason string) string {
 	switch reason {
 	case "session":
-		return "The planner decision window expired. Return exactly one JSON plan now; do not call more tools."
+		return "The planner decision window expired. Return exactly one JSON plan now (call " + evolvecore.ToolRoundDecision + " first if a measured round is undecided); do not call read-only tools."
 	case "idle":
 		return "The previous planner turn made no tool call. Return one plan now, or action=stop with the final JSON."
 	case "empty":
@@ -380,6 +380,9 @@ func (c *coordinator) EditorResume(reason string) string {
 	case "session":
 		if e.sessionCycles.Load() >= 1 {
 			return "The editor window expired after a completed round. Return the result JSON now."
+		}
+		if e.sessionEvaluateBlocked.Load() {
+			return evolvecore.ToolRoundEvaluate + " is blocked by host state (an undecided round or exhausted round budget). Return the result JSON now."
 		}
 		return "The editor window expired. Apply the edit and declare the traits with RoundEvaluate now; do not read more files."
 	case "idle":

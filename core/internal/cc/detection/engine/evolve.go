@@ -363,6 +363,16 @@ type evolver struct {
 	// sessionCycles counts completed RoundEvaluate calls in the current
 	// editor session; one plan produces one detonation.
 	sessionCycles atomic.Int32
+	// sessionEvaluateBlocked marks an unrecoverable RoundEvaluate rejection
+	// (such as an undecided prior round or exhausted round budget) that the
+	// editor cannot resolve in its own session.
+	sessionEvaluateBlocked atomic.Bool
+	// sessionEvaluateLastErr holds the most recent fixable RoundEvaluate
+	// rejection text so the stop hook gives accurate repair guidance.
+	sessionEvaluateLastErr atomic.Pointer[string]
+	// sessionEvaluateStopNudges bounds stop-hook retries after a fixable
+	// RoundEvaluate rejection so an infeasible plan cannot loop forever.
+	sessionEvaluateStopNudges atomic.Int32
 	// workerBudgets preserves a worker role's call counters across provider
 	// and infrastructure retries of the same logical step.
 	workerBudgets sync.Map
@@ -375,6 +385,36 @@ type evolver struct {
 func (e *evolver) dynamicEnabled() bool {
 	stages, err := evolvecore.StageSet(e.cfg.Stages)
 	return err == nil && (stages[string(model.StageDynamic)] || stages["edr"])
+}
+
+func (e *evolver) setEvaluateRejection(reason string, blocked bool) {
+	if blocked {
+		e.sessionEvaluateBlocked.Store(true)
+	}
+	trimmed := analysis.Clip(sanitize.SanitizeOneLine(strings.TrimSpace(reason)), 300)
+	if trimmed != "" {
+		e.sessionEvaluateLastErr.Store(&trimmed)
+	}
+}
+
+func (e *evolver) clearEvaluateRejection() {
+	e.sessionEvaluateBlocked.Store(false)
+	e.sessionEvaluateLastErr.Store(nil)
+	e.sessionEvaluateStopNudges.Store(0)
+}
+
+func (e *evolver) lastEvaluateError() string {
+	if p := e.sessionEvaluateLastErr.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (e *evolver) hasUndecidedRound(ctx context.Context) (int, bool, error) {
+	if e == nil || e.db == nil {
+		return 0, false, nil
+	}
+	return e.db.UndecidedRound(ctx, e.roundLoopID())
 }
 
 func (e *evolver) activeShellcode() string {

@@ -412,9 +412,11 @@ func (e *evolver) evolveRolesLogToolResult(role evolveRole, event hook.Event) {
 	e.logClass(class, "%s %s %s: %s", role.Label(), event.ToolName, status, preview)
 }
 
+const maxEvaluateStopNudges = 2
+
 func (e *evolver) evolveRolesStopHook(role evolveRole) func(context.Context, hook.Event) hook.Result {
-	return func(_ context.Context, event hook.Event) hook.Result {
-		required := e.evolveRolesRequiredAnswer(role, event.Messages)
+	return func(ctx context.Context, event hook.Event) hook.Result {
+		required := e.evolveRolesRequiredAnswer(ctx, role, event.Messages)
 		promptContext := ""
 		if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 			promptContext = promptqueue.FormatOperatorPrompts(prompts)
@@ -431,19 +433,29 @@ func (e *evolver) evolveRolesStopHook(role evolveRole) func(context.Context, hoo
 	}
 }
 
-func (e *evolver) evolveRolesRequiredAnswer(role evolveRole, messages []llm.Message) string {
+func (e *evolver) evolveRolesRequiredAnswer(ctx context.Context, role evolveRole, messages []llm.Message) string {
 	text := lastAssistantText(messages)
 	var required string
 	switch role {
 	case roleEditor:
-		if e.sessionCycles.Load() == 0 {
-			required = "You have not called " + evolvecore.ToolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
-				"then call " + evolvecore.ToolRoundEvaluate + " exactly once. Do not end this session without it."
+		if e.sessionCycles.Load() == 0 && !e.sessionEvaluateBlocked.Load() {
+			if lastErr := e.lastEvaluateError(); lastErr != "" {
+				if e.sessionEvaluateStopNudges.Add(1) <= maxEvaluateStopNudges {
+					required = "Your previous " + evolvecore.ToolRoundEvaluate + " call was rejected: " + lastErr + ". " +
+						"Fix the issue and call " + evolvecore.ToolRoundEvaluate + " again."
+				}
+			} else {
+				required = "You have not called " + evolvecore.ToolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
+					"then call " + evolvecore.ToolRoundEvaluate + " exactly once. Do not end this session without it."
+			}
 		}
 	case rolePlanner:
-		if _, err := parsePlannerPlan(text); err != nil {
+		if round, ok, err := e.hasUndecidedRound(ctx); err == nil && ok {
+			required = fmt.Sprintf("Round %d was measured and is undecided. Call %s with champion, keep/drop traits, and rationale first, then return one planner JSON object.",
+				round, evolvecore.ToolRoundDecision)
+		} else if _, err := parsePlannerPlan(text); err != nil {
 			required = "Your answer is not the required planner JSON object (" + err.Error() + "). " +
-				"Return exactly one JSON object now: action=test or action=stop. Do not call tools."
+				"Return exactly one JSON object now: action=test or action=stop. Do not call read-only tools."
 		}
 	case roleDebugger:
 		if _, err := parseDebugDiagnosis(text); err != nil {

@@ -469,7 +469,7 @@ func (c *coordinator) SettlementFor(role evolveRole) *harness.Settlement {
 	switch role {
 	case rolePlanner:
 		return &harness.Settlement{
-			Prompt:   "The planner budget is exhausted. Return exactly one planner JSON object now: action=test or action=stop. Do not call tools.",
+			Prompt:   "The planner budget is exhausted. If a measured round is undecided, call " + evolvecore.ToolRoundDecision + " first, then return exactly one planner JSON object now: action=test or action=stop. Do not call read-only tools.",
 			MaxTurns: 2, DisabledTools: readOnlyToolNames(),
 		}
 	case roleEditor:

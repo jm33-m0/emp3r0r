@@ -977,6 +977,26 @@ func TestStopHooksEnforceWorkerContracts(t *testing.T) {
 	if prevent, blocking, _ := e.hooksFor(roleEditor).Stop(ctx, answer("done")); prevent || len(blocking) != 1 {
 		t.Fatalf("editor stop without a cycle: prevent=%v blocking=%v", prevent, blocking)
 	}
+	// An unrecoverable RoundEvaluate block (undecided prior round or exhausted
+	// budget) lets the editor exit immediately instead of looping.
+	e.setEvaluateRejection("round 1 was measured but never decided", true)
+	if _, blocking, _ := e.hooksFor(roleEditor).Stop(ctx, answer("done")); len(blocking) != 0 {
+		t.Fatalf("editor stop after blocked RoundEvaluate was blocked: %v", blocking)
+	}
+	e.clearEvaluateRejection()
+	// A fixable RoundEvaluate rejection nudges with the rejection reason up to
+	// maxEvaluateStopNudges times, then allows the editor to stop.
+	e.setEvaluateRejection("unassigned changed file: src/a.c", false)
+	for i := range maxEvaluateStopNudges {
+		_, blocking, _ := e.hooksFor(roleEditor).Stop(ctx, answer("done"))
+		if len(blocking) != 1 || !strings.Contains(blocking[0], "unassigned changed file") {
+			t.Fatalf("editor fixable rejection nudge %d = %v, want rejection reason", i+1, blocking)
+		}
+	}
+	if _, blocking, _ := e.hooksFor(roleEditor).Stop(ctx, answer("done")); len(blocking) != 0 {
+		t.Fatalf("editor stop after max fixable nudges was still blocked: %v", blocking)
+	}
+	e.clearEvaluateRejection()
 	e.sessionCycles.Store(1)
 	if prevent, blocking, _ := e.hooksFor(roleEditor).Stop(ctx, answer("done")); prevent || len(blocking) != 0 {
 		t.Fatalf("editor stop after a cycle: prevent=%v blocking=%v", prevent, blocking)
@@ -987,6 +1007,27 @@ func TestStopHooksEnforceWorkerContracts(t *testing.T) {
 	}
 	if _, blocking, _ := e.hooksFor(rolePlanner).Stop(ctx, answer(`{"action":"stop","final":{"summary":"x"}}`)); len(blocking) != 0 {
 		t.Fatalf("valid planner JSON was blocked: %v", blocking)
+	}
+
+	// Planner stop must also block while an undecided round exists in SQLite.
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "stop-undecided.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	e.cfg.LoopID = "loop-stop-undecided"
+	e.db = db
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: e.cfg.LoopID, Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
+		t.Fatal(err)
+	}
+	if _, blocking, _ := e.hooksFor(rolePlanner).Stop(ctx, answer(`{"action":"stop","final":{"summary":"x"}}`)); len(blocking) != 1 || !strings.Contains(blocking[0], "RoundDecision") {
+		t.Fatalf("planner stop with undecided round = %v, want RoundDecision block", blocking)
+	}
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: e.cfg.LoopID, Round: 1, Verdict: "accepted"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, blocking, _ := e.hooksFor(rolePlanner).Stop(ctx, answer(`{"action":"stop","final":{"summary":"x"}}`)); len(blocking) != 0 {
+		t.Fatalf("planner stop after round decided was blocked: %v", blocking)
 	}
 
 	if _, blocking, _ := e.hooksFor(roleDebugger).Stop(ctx, answer("not json")); len(blocking) != 1 {

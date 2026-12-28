@@ -298,13 +298,14 @@ func (c *coordinator) Plan(ctx context.Context) (plannerPlan, error) {
 			return plan, nil
 		}
 		e.logClass(logging.ClassWarning, "planner answer was rejected: %v", parseErr)
-		if attempt >= maxPlanRetries || (e.cfg.Iterations > 0 && e.usedRounds() >= e.cfg.Iterations) {
+		_, undecided, _ := e.hasUndecidedRound(ctx)
+		if attempt >= maxPlanRetries || (!undecided && e.cfg.Iterations > 0 && e.usedRounds() >= e.cfg.Iterations) {
 			return plannerPlan{Action: "stop", Final: c.PlanFailureFinal(result.text, parseErr), syntheticFinal: true}, nil
 		}
 		if !e.backoff(ctx, attempt, "invalid planner answer") {
 			return plannerPlan{}, ctx.Err()
 		}
-		prompt = "Your previous answer was rejected: " + parseErr.Error() + ". Return exactly one valid planner JSON object now; cite only rules observed in findings telemetry."
+		prompt = "Your previous answer was rejected: " + parseErr.Error() + ". If a decision tool is required, call it in this session first, then return exactly one valid planner JSON object now; cite only rules observed in findings telemetry."
 	}
 }
 
@@ -335,6 +336,19 @@ func (c *coordinator) AcceptStopOnDeepPlateau(ctx context.Context) bool {
 }
 
 func (c *coordinator) ValidatePlannerPlan(ctx context.Context, plan plannerPlan) error {
+	e := c.e
+	round, ok, err := e.hasUndecidedRound(ctx)
+	if err != nil {
+		return fmt.Errorf("check undecided round: %w", err)
+	}
+	if ok {
+		when := "before planning another round"
+		if plan.Action == "stop" {
+			when = "before stopping"
+		}
+		return fmt.Errorf("round %d was measured and is undecided; call %s with champion, keep/drop traits, and rationale %s",
+			round, evolvecore.ToolRoundDecision, when)
+	}
 	if plan.Action != "test" {
 		return nil
 	}
@@ -539,6 +553,7 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 	e.setRoundMechanism(plan.Mechanism)
 	c.RefreshKnowledge(ctx, plan.Mechanism)
 	e.sessionCycles.Store(0)
+	e.clearEvaluateRejection()
 	e.sessionPayloadUpdated.Store(false)
 	defer func() {
 		if e.sessionCycles.Load() == 0 {

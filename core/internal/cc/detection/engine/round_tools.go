@@ -173,12 +173,26 @@ func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *
 		return tool.Errorf("one RoundEvaluate per plan; return your result and let the planner decide"), nil
 	}
 	var args roundEvaluateArgs
-	_ = json.Unmarshal(raw, &args)
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			msg := fmt.Sprintf("invalid %s arguments: %v", evolvecore.ToolRoundEvaluate, err)
+			e.setEvaluateRejection(msg, false)
+			return tool.Errorf(msg), nil
+		}
+	}
 	args.Traits = e.normalizeTraitFiles(args.Traits)
 	if failure, ok := e.validateRoundEvaluate(ctx, args); !ok {
 		return failure, nil
 	}
-	return e.executeRoundEvaluate(ctx, args)
+	res, err := e.executeRoundEvaluate(ctx, args)
+	if err == nil && res.IsError {
+		_, undecided, _ := e.hasUndecidedRound(ctx)
+		blocked := undecided ||
+			(e.cfg.Iterations > 0 && e.usedRounds() >= e.cfg.Iterations) ||
+			strings.Contains(res.Flatten(), ErrRoundBudgetExhausted.Error())
+		e.setEvaluateRejection(res.Flatten(), blocked)
+	}
+	return res, err
 }
 
 // normalizeTraitFiles maps absolute file paths inside the payload module root
@@ -221,34 +235,48 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 		narrative.WriteString(trait.Note)
 	}
 	if err := e.validateNarrativeRuleClaims(ctx, narrative.String()); err != nil {
+		e.setEvaluateRejection(err.Error(), false)
 		return toolFailure(err), false
 	}
 	if len(args.Candidates) > model.MaxPlannedCandidates {
-		return tool.Errorf(fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), model.MaxPlannedCandidates)), false
+		msg := fmt.Sprintf("candidate list has %d entries; the maximum is %d", len(args.Candidates), model.MaxPlannedCandidates)
+		e.setEvaluateRejection(msg, false)
+		return tool.Errorf(msg), false
 	}
 
 	if len(args.Traits) == 0 {
 		for _, set := range args.Candidates {
 			if len(set) > 0 {
-				return tool.Errorf("no source traits were declared; omit candidates or pass empty candidate sets when measuring a build-option change"), false
+				msg := "no source traits were declared; omit candidates or pass empty candidate sets when measuring a build-option change"
+				e.setEvaluateRejection(msg, false)
+				return tool.Errorf(msg), false
 			}
 		}
 		if err := e.validateOptionOnlyRound(ctx); err != nil {
+			e.setEvaluateRejection(err.Error(), false)
 			return toolFailure(err), false
 		}
 	} else {
 		for _, set := range args.Candidates {
 			if err := model.ValidateTraitSet(set); err != nil {
+				e.setEvaluateRejection(err.Error(), false)
 				return toolFailure(err), false
 			}
 		}
 	}
-	pending, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID())
+	if e.cfg.Iterations > 0 && e.usedRounds() >= e.cfg.Iterations {
+		e.setEvaluateRejection(ErrRoundBudgetExhausted.Error(), true)
+		return toolFailure(ErrRoundBudgetExhausted), false
+	}
+	pending, ok, err := e.hasUndecidedRound(ctx)
 	if err != nil {
+		e.setEvaluateRejection(err.Error(), false)
 		return toolFailure(err), false
 	}
 	if ok {
-		return tool.Errorf(fmt.Sprintf("round %d was measured but never decided; call RoundDecision before measuring another round", pending)), false
+		msg := fmt.Sprintf("round %d was measured but never decided; return your result so the planner can call %s first", pending, evolvecore.ToolRoundDecision)
+		e.setEvaluateRejection(msg, true)
+		return tool.Errorf(msg), false
 	}
 	return tool.Result{}, true
 }
@@ -527,6 +555,7 @@ func (e *evolver) roundEvaluateResult(ctx context.Context, result model.RoundRes
 	}
 	e.iter.Add(1)
 	e.sessionCycles.Add(1)
+	e.clearEvaluateRejection()
 	view := roundViewOf(result)
 	data, err := json.Marshal(view)
 	if err != nil {

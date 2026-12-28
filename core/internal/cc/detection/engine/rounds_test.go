@@ -16,10 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
@@ -2624,6 +2626,121 @@ func TestRoundKeepsAChampionHighFromRejectingProgress(t *testing.T) {
 		if candidate.NewDetectionHigh {
 			t.Fatal("a candidate inherited the champion's high as a new high")
 		}
+	}
+}
+
+func TestValidatePlannerPlanRequiresDecisionForUndecidedRound(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	const loopID = "loop-undecided-plan"
+	e := &evolver{cfg: EvolveConfig{LoopID: loopID, Stages: []string{"dynamic"}}, db: db, logf: func(logging.Class, string, ...any) {}}
+	if err := db.SetChampion(ctx, ChampionState{LoopID: loopID, CommitSHA: "commit-base"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: loopID, Round: 1, Verdict: "evaluated"}); err != nil {
+		t.Fatal(err)
+	}
+	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
+	testPlan := plannerPlan{Action: "test", Mechanism: "build-options", Technique: "build-options-only", EditorBrief: "change verify-ms"}
+	if err := c.ValidatePlannerPlan(ctx, testPlan); err == nil || !strings.Contains(err.Error(), "RoundDecision") || !strings.Contains(err.Error(), "before planning another round") {
+		t.Fatalf("ValidatePlannerPlan(test) on undecided round = %v, want RoundDecision rejection", err)
+	}
+	stopPlan := plannerPlan{Action: "stop", Final: map[string]any{"summary": "done"}}
+	if err := c.ValidatePlannerPlan(ctx, stopPlan); err == nil || !strings.Contains(err.Error(), "RoundDecision") || !strings.Contains(err.Error(), "before stopping") {
+		t.Fatalf("ValidatePlannerPlan(stop) on undecided round = %v, want RoundDecision rejection before stopping", err)
+	}
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: loopID, Round: 1, Verdict: "accepted"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidatePlannerPlan(ctx, testPlan); err != nil {
+		t.Fatalf("ValidatePlannerPlan(test) after decision = %v, want acceptance", err)
+	}
+	if err := c.ValidatePlannerPlan(ctx, stopPlan); err != nil {
+		t.Fatalf("ValidatePlannerPlan(stop) after decision = %v, want acceptance", err)
+	}
+}
+
+func TestPlanRetriesUndecidedRoundEvenAtIterationLimit(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := t.TempDir()
+	moduleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(moduleDir, "a.c"), []byte("int x = 1;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenTelemetryDB(filepath.Join(storeRoot, "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	const loopID = "loop-final-undecided"
+	roots, err := newSourceRoots("mod", sourceRoot{Name: "mod", Dir: moduleDir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modRoot := model.SourceRoot{Name: "mod", Dir: moduleDir, Writable: true}
+	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot}, func(logging.Class, string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := rec.ResolveCommit(modRoot, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseSHA := baseHash.String()
+	if err := db.SetChampion(ctx, ChampionState{LoopID: loopID, Module: "mod", CommitSHA: baseSHA, Measured: true, Score: 0.5, ScoreModel: "ml"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: loopID, Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: loopID, Module: "mod", ModuleDir: moduleDir, StoreRoot: storeRoot,
+			Stages: []string{"dynamic"}, Iterations: 1, Turns: 12,
+			RetryBase: time.Millisecond, ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+		},
+		db: db, roots: roots, git: rec,
+		logf: func(logging.Class, string, ...any) {},
+	}
+	// Simulate the final measured round: usedRounds() == Iterations == 1.
+	e.iter.Store(1)
+
+	stopJSON := `{"action":"stop","reason":"budget exhausted","final":{"summary":"final round decided"}}`
+	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
+		"planner": {
+			// Turn 1: forgets RoundDecision; Stop hook blocks inside ws.run.
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(stopJSON)}},
+			// Turn 2: still forgets RoundDecision; ws.run ends, ValidatePlannerPlan rejects,
+			// and Plan() MUST retry even though usedRounds() == Iterations.
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(stopJSON)}},
+			// Turn 3 (retry attempt 1): calls RoundDecision to keep current champion.
+			toolUseMessage("decide-1", evolvecore.ToolRoundDecision, map[string]any{
+				"champion": 0, "rationale": "keep current champion on final round",
+			}),
+			// Turn 4: returns valid stop JSON.
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(stopJSON)}},
+		},
+	}}
+	c := newCoordinator(e, provider, "scripted", "")
+	plan, err := c.Plan(ctx)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if plan.syntheticFinal {
+		t.Fatalf("Plan aborted with syntheticFinal instead of retrying undecided final round: %+v", plan.Final)
+	}
+	if plan.Action != "stop" {
+		t.Fatalf("plan.Action = %q, want stop", plan.Action)
+	}
+	if round, ok, err := db.UndecidedRound(ctx, loopID); err != nil || ok {
+		t.Fatalf("UndecidedRound after Plan = (%d, %v, %v), want none", round, ok, err)
 	}
 }
 
