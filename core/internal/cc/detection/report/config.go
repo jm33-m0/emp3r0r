@@ -250,11 +250,15 @@ func normalizeEvolveTimeoutLimits(cfg *evolvecore.EvolveConfig) {
 	if cfg.EditorTimeout <= 0 {
 		cfg.EditorTimeout = evolvecore.DefaultEditorTimeout
 	}
+	if cfg.SandboxExecTimeout <= 0 {
+		cfg.SandboxExecTimeout = sandbox.DefaultAnalysisExecTimeout
+	}
 	cfg.PlannerTimeout = min(cfg.PlannerTimeout, evolvecore.MaxLoopTimeout)
 	cfg.EditorTimeout = min(cfg.EditorTimeout, evolvecore.MaxLoopTimeout)
 	cfg.DebuggerTimeout = min(max(cfg.DebuggerTimeout, 0), evolvecore.MaxLoopTimeout)
 	cfg.SessionTimeout = min(max(cfg.SessionTimeout, 0), evolvecore.MaxLoopTimeout)
 	cfg.ToolIdleTimeout = min(max(cfg.ToolIdleTimeout, 0), evolvecore.MaxLoopTimeout)
+	cfg.SandboxExecTimeout = min(cfg.SandboxExecTimeout, sandbox.MaxAnalysisExecTimeout)
 }
 
 func normalizeEvolveBudgetLimits(cfg *evolvecore.EvolveConfig) {

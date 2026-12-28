@@ -70,7 +70,7 @@ func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts evolvecore.Run
 		return l.Store.Save(run)
 	}
 
-	upload, err := client.Upload(ctx, plan.Artifact.Path)
+	upload, err := client.UploadWithTimeout(ctx, plan.Artifact.Path, opts.SandboxExecTimeout)
 	if err != nil {
 		return fail(fmt.Errorf("upload artifact: %w", err))
 	}
@@ -114,11 +114,27 @@ func runPlanNormalizeOptions(opts evolvecore.RunOptions) (evolvecore.RunOptions,
 	if opts.Dynamic && opts.EDR {
 		return evolvecore.RunOptions{}, evolvecore.ErrStageConflict
 	}
+	if opts.SandboxExecTimeout < 0 {
+		opts.SandboxExecTimeout = 0
+	}
+	if opts.SandboxExecTimeout > sandbox.MaxAnalysisExecTimeout {
+		opts.SandboxExecTimeout = sandbox.MaxAnalysisExecTimeout
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultStageTimeout
 	}
 	if opts.EDRTimeout <= 0 {
 		opts.EDRTimeout = defaultEDRTimeout
+	}
+	// Stage deadlines must outlast the requested sample execution window plus
+	// scanner teardown and EDR alert correlation.
+	if opts.SandboxExecTimeout > 0 {
+		if minStage := opts.SandboxExecTimeout + 5*time.Minute; opts.Timeout < minStage {
+			opts.Timeout = minStage
+		}
+		if minEDR := opts.SandboxExecTimeout + 9*time.Minute; opts.EDRTimeout < minEDR {
+			opts.EDRTimeout = minEDR
+		}
 	}
 	return opts, nil
 }
@@ -206,14 +222,14 @@ func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *sandbox
 	case model.StageDynamic:
 		if !c.dynamicDone {
 			stageCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-			c.dynamicRaw, c.dynamicErr = client.Analyze(stageCtx, md5, model.StageDynamic, true, opts.Args)
+			c.dynamicRaw, c.dynamicErr = client.AnalyzeWithTimeout(stageCtx, md5, model.StageDynamic, true, opts.Args, opts.SandboxExecTimeout)
 			cancel()
 			c.dynamicDone = true
 		}
 		return c.dynamicRaw, c.dynamicErr
 	case model.StageEDR:
 		stageCtx, cancel := context.WithTimeout(ctx, opts.EDRTimeout+30*time.Second)
-		raw, err := client.AnalyzeEDR(stageCtx, stage.Tool, md5, opts.EDRTimeout, opts.Args)
+		raw, err := client.AnalyzeEDRWithTimeout(stageCtx, stage.Tool, md5, opts.EDRTimeout, opts.Args, opts.SandboxExecTimeout)
 		cancel()
 		return raw, err
 	default:

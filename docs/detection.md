@@ -118,6 +118,8 @@ rebuilds and Windows Go agents are generated on demand. The workspace mirrors
 the ELF in a PenguinBox guest, and the loop imports Tracee syscall/LSM events and
 Falco alerts. The tests run on the operator host and never touch a target.
 
+`--sandbox-exec-timeout` sets the sample runtime window sent to LitterBox at upload and on per-analysis dynamic and EDR requests (default 60s, maximum 30m). It overrides the sandbox's configured execution window for that submission; raise it for slow modules or EDR profiles.
+
 The loop then runs:
 
 1. build the selected module from `--module-dir` as an executable payload;

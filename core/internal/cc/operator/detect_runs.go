@@ -492,6 +492,7 @@ func newEvolveConfig(
 		Shellcode: currentShellcode, InitialAgentArtifact: currentOpts.AgentArtifact,
 		InitialShellcodeGenerated: currentOpts.ShellcodeGenerated,
 		SandboxURL:                currentOpts.Sandbox,
+		SandboxExecTimeout:        currentOpts.SandboxExecTimeout,
 		StoreRoot:                 filepath.Join(live.EmpWorkSpace, "detection"),
 		Process:                   currentOpts.Process, Format: currentOpts.Format,
 		Inject: currentOpts.Inject, SMW: currentOpts.SMW,

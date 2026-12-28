@@ -1121,8 +1121,8 @@ func (c *genericCollector) walk(value any, severity, rule, tool string, depth in
 		}
 		for key, child := range v {
 			lower := strings.ToLower(key)
-			if lower == "timeline" || lower == "loaded_images" || lower == "modules" {
-				// Process/module timelines are context, not detections.
+			if lower == "timeline" || lower == "loaded_images" || lower == "modules" || lower == "per_process" {
+				// Process/module timelines and per-PID duplicates are context, not detections.
 				continue
 			}
 			if collectionKeys[lower] || indicatorKeys[lower] {

@@ -78,6 +78,7 @@ type EvolveConfig struct {
 	DebuggerTimeout           time.Duration
 	WorkerModels              map[string]string
 	Guest                     *sandbox.GuestSSHConfig
+	SandboxExecTimeout        time.Duration
 	DebuggerPolicy            string
 	Pricing                   usage.Pricing
 	GuestRunner               sandbox.GuestRunner
@@ -385,15 +386,16 @@ func (r EvolveRole) Label() string {
 
 // RunOptions selects stages and gates execution.
 type RunOptions struct {
-	Static           bool
-	Dynamic          bool
-	EDR              bool
-	EDRProfile       string
-	ApproveExecution bool
-	Timeout          time.Duration
-	EDRTimeout       time.Duration
-	ParentKey        string
-	Args             []string
+	Static             bool
+	Dynamic            bool
+	EDR                bool
+	EDRProfile         string
+	ApproveExecution   bool
+	Timeout            time.Duration
+	EDRTimeout         time.Duration
+	SandboxExecTimeout time.Duration
+	ParentKey          string
+	Args               []string
 }
 
 // PlannedCandidate is one candidate a planner proposes for a round.

@@ -62,6 +62,22 @@ func (e *evolver) createRunnablePlan(ctx context.Context, req sandbox.Request, s
 	return model.Plan{}, fmt.Errorf("%w: sandbox %s planned no runnable stage for configured stages", sandbox.ErrSandboxUnreachable, last.Sandbox.URL)
 }
 
+// observeRunTimeouts scales the dynamic, EDR, and outer detonation budgets to
+// outlast execTimeout plus teardown and alert correlation while preserving the
+// existing 10m/10m/16m defaults at the standard 60s execution window.
+func observeRunTimeouts(execTimeout time.Duration) (stageTimeout, edrTimeout, runBudget time.Duration) {
+	if execTimeout < 0 {
+		execTimeout = 0
+	}
+	if execTimeout > sandbox.MaxAnalysisExecTimeout {
+		execTimeout = sandbox.MaxAnalysisExecTimeout
+	}
+	stageTimeout = max(defaultStageTimeout, execTimeout+5*time.Minute)
+	edrTimeout = max(defaultEDRTimeout, execTimeout+9*time.Minute)
+	runBudget = max(16*time.Minute, max(stageTimeout, edrTimeout)+6*time.Minute)
+	return stageTimeout, edrTimeout, runBudget
+}
+
 // observeArtifact detonates one built artifact and classifies the result. The
 // cycle path and the round path share it, so a round candidate is measured
 // exactly like the payload the loop would have shipped.
@@ -95,10 +111,12 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 	// The run budget must outlast the EDR stage (EDRTimeout+30s) plus the
 	// static and dynamic stages; otherwise a slow analyzer fetch is cut by
 	// the outer context before the stage can report its own result.
-	runCtx, cancel := context.WithTimeout(ctx, 16*time.Minute)
+	stageTimeout, edrTimeout, runBudget := observeRunTimeouts(e.cfg.SandboxExecTimeout)
+	runCtx, cancel := context.WithTimeout(ctx, runBudget)
 	run, runErr := e.loop.RunPlan(runCtx, plan, evolvecore.RunOptions{
 		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
-		Timeout: 10 * time.Minute, ParentKey: parentKey,
+		Timeout: stageTimeout, EDRTimeout: edrTimeout,
+		SandboxExecTimeout: e.cfg.SandboxExecTimeout, ParentKey: parentKey,
 	})
 	cancel()
 	if watch != nil {

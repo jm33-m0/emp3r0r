@@ -211,6 +211,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("guest-ssh-fingerprint", "", "Pin the guest host key as SHA256:...")
 	cmd.Flags().Bool("guest-ssh-insecure", false, "Disable guest host-key verification (not recommended)")
 	cmd.Flags().Duration("guest-ssh-timeout", 60*time.Second, "Guest command timeout")
+	cmd.Flags().Duration("sandbox-exec-timeout", detection.DefaultAnalysisExecTimeout, "Sandbox payload runtime window sent at upload and per analysis; raise for slow modules or EDR profiles")
 	cmd.Flags().Duration("timeout", 0, "Loop deadline; 0 means no deadline")
 	cmd.Flags().Duration("session-timeout", 2*time.Hour, "Wall-clock deadline for one model session")
 	cmd.Flags().Duration("tool-idle-timeout", 30*time.Minute, "Continue a model session that makes no tool call for this long")
@@ -653,6 +654,7 @@ type detectLoopOptions struct {
 	GuestSSHFingerprint string
 	GuestSSHInsecure    bool
 	GuestSSHTimeout     time.Duration
+	SandboxExecTimeout  time.Duration
 	Timeout             time.Duration
 	SessionTimeout      time.Duration
 	ToolIdleTimeout     time.Duration
@@ -840,6 +842,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.GuestSSHFingerprint, _ = cmd.Flags().GetString("guest-ssh-fingerprint")
 	opts.GuestSSHInsecure, _ = cmd.Flags().GetBool("guest-ssh-insecure")
 	opts.GuestSSHTimeout, _ = cmd.Flags().GetDuration("guest-ssh-timeout")
+	opts.SandboxExecTimeout, _ = cmd.Flags().GetDuration("sandbox-exec-timeout")
 	opts.Timeout, _ = cmd.Flags().GetDuration("timeout")
 	opts.SessionTimeout, _ = cmd.Flags().GetDuration("session-timeout")
 	opts.ToolIdleTimeout, _ = cmd.Flags().GetDuration("tool-idle-timeout")
@@ -879,6 +882,10 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.AgentRuntime = strings.ToLower(strings.TrimSpace(opts.AgentRuntime))
 	if opts.AgentType = strings.ToLower(strings.TrimSpace(opts.AgentType)); opts.AgentType == "" {
 		opts.AgentType = "auto"
+	}
+	if opts.SandboxExecTimeout < 0 || opts.SandboxExecTimeout > detection.MaxAnalysisExecTimeout {
+		logging.Errorf("detect_loop: --sandbox-exec-timeout must be between 0 and %s", detection.MaxAnalysisExecTimeout)
+		return
 	}
 	if opts.Arch != "amd64" {
 		logging.Errorf("detect_loop: this payload is built for amd64; use --arch amd64")

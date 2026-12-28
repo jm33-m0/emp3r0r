@@ -21,6 +21,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -469,6 +470,176 @@ func TestAnalyzePassesDLLArgsToLitterBox(t *testing.T) {
 	defer mu.Unlock()
 	if !reflect.DeepEqual(gotArgs, []string{"Run"}) {
 		t.Fatalf("dynamic analysis args = %v, want [Run]", gotArgs)
+	}
+}
+
+func TestAnalyzeSendsPerRequestExecTimeout(t *testing.T) {
+	var mu sync.Mutex
+	var gotTimeout int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
+			var req struct {
+				Args        []string `json:"args"`
+				ExecTimeout int      `json:"exec_timeout"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotTimeout = req.ExecTimeout
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"status":"success"}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
+			_, _ = fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AnalyzeWithTimeout(context.Background(), "deadbeef", StageDynamic, true, nil, 90*time.Second); err != nil {
+		t.Fatalf("AnalyzeWithTimeout: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotTimeout != 90 {
+		t.Fatalf("exec_timeout = %d, want 90", gotTimeout)
+	}
+}
+
+func TestAnalyzeEDRSendsPerRequestExecTimeoutAndArgs(t *testing.T) {
+	var mu sync.Mutex
+	var gotArgs []string
+	var gotTimeout int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/edr/elastic/"):
+			var req struct {
+				Args        []string `json:"args"`
+				ExecTimeout int      `json:"exec_timeout"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotArgs = req.Args
+			gotTimeout = req.ExecTimeout
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"status":"polling_alerts"}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/edr/elastic/"):
+			_, _ = fmt.Fprint(w, `{"status":"completed","alerts":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sub-second remainder rounds up to whole seconds (1500ms -> 2s).
+	if _, err := client.AnalyzeEDRWithTimeout(context.Background(), "elastic", "deadbeef", time.Second, []string{dllRunEntry}, 1500*time.Millisecond); err != nil {
+		t.Fatalf("AnalyzeEDRWithTimeout: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotTimeout != 2 || len(gotArgs) != 1 || gotArgs[0] != dllRunEntry {
+		t.Fatalf("EDR request = (timeout=%d, args=%v), want (2, [%s])", gotTimeout, gotArgs, dllRunEntry)
+	}
+}
+
+func TestUploadSendsExecTimeoutAndCancelsCleanly(t *testing.T) {
+	var mu sync.Mutex
+	var gotTimeout string
+	var uploads int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/upload" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotTimeout = r.FormValue("exec_timeout")
+		uploads++
+		mu.Unlock()
+		_, _ = fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"","size":4,"original_name":"sample.bin"}}`)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "sample.bin")
+	if err := os.WriteFile(path, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.UploadWithTimeout(context.Background(), path, 90*time.Second); err != nil {
+		t.Fatalf("UploadWithTimeout: %v", err)
+	}
+	mu.Lock()
+	if gotTimeout != "90" {
+		mu.Unlock()
+		t.Fatalf("upload exec_timeout = %q, want 90", gotTimeout)
+	}
+	gotTimeout = ""
+	mu.Unlock()
+
+	if _, err := client.Upload(context.Background(), path); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	mu.Lock()
+	if uploads != 2 || gotTimeout != "" {
+		mu.Unlock()
+		t.Fatalf("plain Upload exec_timeout = %q after %d uploads, want empty", gotTimeout, uploads)
+	}
+	mu.Unlock()
+
+	// Pre-canceled context must exit without racing the multipart writer against file.Close().
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.UploadWithTimeout(cancelCtx, path, 90*time.Second); err == nil {
+		t.Fatal("UploadWithTimeout with canceled context unexpectedly succeeded")
+	}
+}
+
+func TestSandboxExecTimeoutScalesStageAndRunDeadlines(t *testing.T) {
+	// Default 60s keeps existing 10m/10m/16m deadlines.
+	stage, edr, budget := observeRunTimeouts(60 * time.Second)
+	if stage != 10*time.Minute || edr != 10*time.Minute || budget != 16*time.Minute {
+		t.Fatalf("observeRunTimeouts(60s) = (%v, %v, %v), want (10m, 10m, 16m)", stage, edr, budget)
+	}
+	// Raising SandboxExecTimeout to 20m scales stage, EDR, and outer budgets above 20m.
+	stage, edr, budget = observeRunTimeouts(20 * time.Minute)
+	if stage != 25*time.Minute || edr != 29*time.Minute || budget != 35*time.Minute {
+		t.Fatalf("observeRunTimeouts(20m) = (%v, %v, %v), want (25m, 29m, 35m)", stage, edr, budget)
+	}
+	// RunPlan normalization also scales stage and EDR deadlines above SandboxExecTimeout.
+	opts, err := runPlanNormalizeOptions(RunOptions{Dynamic: true, SandboxExecTimeout: 25 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.Timeout < 30*time.Minute || opts.EDRTimeout < 34*time.Minute {
+		t.Fatalf("runPlanNormalizeOptions(25m) = (Timeout=%v, EDRTimeout=%v), want >= (30m, 34m)", opts.Timeout, opts.EDRTimeout)
+	}
+	// Exceeding MaxAnalysisExecTimeout clamps cleanly to 30m.
+	clamped, err := runPlanNormalizeOptions(RunOptions{Dynamic: true, SandboxExecTimeout: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clamped.SandboxExecTimeout != sandbox.MaxAnalysisExecTimeout {
+		t.Fatalf("clamped SandboxExecTimeout = %v, want %v", clamped.SandboxExecTimeout, sandbox.MaxAnalysisExecTimeout)
 	}
 }
 

@@ -93,15 +93,17 @@ type (
 )
 
 const (
-	DefaultVerifyModule  = engine.DefaultVerifyModule
-	PayloadVerifyTimeout = engine.PayloadVerifyTimeout
-	RuntimeProbeTimeout  = engine.RuntimeProbeTimeout
-	VerifyKindBuiltin    = evolvecore.VerifyKindBuiltin
-	VerifyKindModule     = evolvecore.VerifyKindModule
-	StageDynamic         = model.StageDynamic
-	StageEDR             = model.StageEDR
-	StageStatic          = model.StageStatic
-	StageTelemetry       = model.StageTelemetry
+	DefaultAnalysisExecTimeout = sandbox.DefaultAnalysisExecTimeout
+	MaxAnalysisExecTimeout     = sandbox.MaxAnalysisExecTimeout
+	DefaultVerifyModule        = engine.DefaultVerifyModule
+	PayloadVerifyTimeout       = engine.PayloadVerifyTimeout
+	RuntimeProbeTimeout        = engine.RuntimeProbeTimeout
+	VerifyKindBuiltin          = evolvecore.VerifyKindBuiltin
+	VerifyKindModule           = evolvecore.VerifyKindModule
+	StageDynamic               = model.StageDynamic
+	StageEDR                   = model.StageEDR
+	StageStatic                = model.StageStatic
+	StageTelemetry             = model.StageTelemetry
 )
 
 var (

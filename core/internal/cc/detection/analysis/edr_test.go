@@ -233,3 +233,31 @@ func TestElasticHugeIntegersStillParse(t *testing.T) {
 		}
 	}
 }
+
+func TestParseGenericSkipsPerProcessDuplicates(t *testing.T) {
+	raw := json.RawMessage(`{
+		"findings": [
+			{"severity": "high", "rule": "top/rule", "message": "Top level suspicious injection"}
+		],
+		"per_process": {
+			"1234": {
+				"findings": [
+					{"severity": "high", "rule": "dup/rule", "message": "Per-PID duplicate injection"}
+				]
+			}
+		}
+	}`)
+	findings := parseGeneric(raw, StageDynamic)
+	sawTop := false
+	for _, f := range findings {
+		if strings.Contains(f.Indicator, "Per-PID duplicate injection") || strings.Contains(f.Rule, "dup/rule") || strings.Contains(f.Indicator, "dup/rule") {
+			t.Fatalf("parseGeneric leaked per_process duplicate: %+v", f)
+		}
+		if strings.Contains(f.Indicator, "Top level suspicious injection") {
+			sawTop = true
+		}
+	}
+	if !sawTop {
+		t.Fatalf("parseGeneric missed top-level finding: %+v", findings)
+	}
+}

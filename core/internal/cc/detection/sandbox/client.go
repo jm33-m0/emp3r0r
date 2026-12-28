@@ -139,7 +139,9 @@ func NewClient(baseURL string) (*Client, error) {
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return &Client{
 		baseURL: parsed.String(),
-		http:    &http.Client{Timeout: 15 * time.Minute},
+		// Rely on per-request context deadlines (with a fallback in doOnce) so
+		// long --sandbox-exec-timeout windows are not cut at 15 minutes.
+		http: &http.Client{Timeout: 0},
 	}, nil
 }
 
@@ -186,7 +188,14 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	return nil, 0, lastErr
 }
 
+const defaultClientRequestTimeout = 15 * time.Minute
+
 func (c *Client) doOnce(ctx context.Context, method, path, contentType string, body io.Reader) ([]byte, int, error, bool) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultClientRequestTimeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, 0, fmt.Errorf("sandbox request: %w", err), false
@@ -290,8 +299,15 @@ func (c *Client) Probe(ctx context.Context) Health {
 	return health
 }
 
-// Upload streams one artifact to the sandbox.
+// Upload streams one artifact to the sandbox without an execution window override.
 func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
+	return c.UploadWithTimeout(ctx, path, 0)
+}
+
+// UploadWithTimeout streams one artifact to the sandbox and records a default
+// execution window on the upload. A positive execTimeout is applied by
+// LitterBox to later analyses unless a per-analysis timeout overrides it.
+func (c *Client) UploadWithTimeout(ctx context.Context, path string, execTimeout time.Duration) (Upload, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return Upload{}, fmt.Errorf("open artifact: %w", err)
@@ -316,10 +332,19 @@ func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
 	}
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	done := make(chan struct{})
 	go func() {
-		part, partErr := mw.CreateFormFile("file", name)
+		defer close(done)
+		var partErr error
+		if seconds := analysisExecTimeoutSeconds(execTimeout); seconds > 0 {
+			partErr = mw.WriteField("exec_timeout", fmt.Sprintf("%d", seconds))
+		}
 		if partErr == nil {
-			_, partErr = io.Copy(part, file)
+			var part io.Writer
+			part, partErr = mw.CreateFormFile("file", name)
+			if partErr == nil {
+				_, partErr = io.Copy(part, file)
+			}
 		}
 		if closeErr := mw.Close(); partErr == nil {
 			partErr = closeErr
@@ -329,8 +354,10 @@ func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
 	data, _, err := c.do(ctx, http.MethodPost, "/upload", mw.FormDataContentType(), pr)
 	if err != nil {
 		pr.CloseWithError(err)
+		<-done
 		return Upload{}, err
 	}
+	<-done
 	var response struct {
 		FileInfo struct {
 			MD5      string `json:"md5"`
@@ -367,23 +394,60 @@ func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
 	return upload, nil
 }
 
-// analysisArgsBody encodes the sandbox analysis command-line arguments. DLL
-// payloads need the exported entry point as the first argument so LitterBox
-// and Whiskers can launch them through rundll32.
-func analysisArgsBody(args []string) (io.Reader, error) {
-	if len(args) == 0 {
+type analysisRequest struct {
+	Args        []string `json:"args,omitempty"`
+	ExecTimeout int      `json:"exec_timeout,omitempty"`
+}
+
+// analysisArgsBody encodes sandbox analysis arguments and an optional
+// per-request execution window. DLL payloads need the exported entry point as
+// the first argument so LitterBox and Whiskers can launch them through
+// rundll32.
+func analysisArgsBody(args []string, execTimeout time.Duration) (io.Reader, error) {
+	request := analysisRequest{Args: args, ExecTimeout: analysisExecTimeoutSeconds(execTimeout)}
+	if len(request.Args) == 0 && request.ExecTimeout == 0 {
 		return nil, nil
 	}
-	data, err := json.Marshal(map[string][]string{"args": args})
+	data, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("encode sandbox analysis arguments: %w", err)
+		return nil, fmt.Errorf("encode sandbox analysis request: %w", err)
 	}
 	return bytes.NewReader(data), nil
+}
+
+// DefaultAnalysisExecTimeout is the per-request sample runtime window the
+// detection loop sends to LitterBox. The sandbox allows 0..1800 seconds.
+const (
+	DefaultAnalysisExecTimeout = 60 * time.Second
+	MaxAnalysisExecTimeout     = 30 * time.Minute
+)
+
+func analysisExecTimeoutSeconds(execTimeout time.Duration) int {
+	if execTimeout <= 0 {
+		return 0
+	}
+	if execTimeout > MaxAnalysisExecTimeout {
+		execTimeout = MaxAnalysisExecTimeout
+	}
+	seconds := int((execTimeout + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	if max := int(MaxAnalysisExecTimeout / time.Second); seconds > max {
+		seconds = max
+	}
+	return seconds
 }
 
 // Analyze runs a passive (static) or active (dynamic) analysis and returns the
 // saved result block.
 func (c *Client) Analyze(ctx context.Context, md5 string, kind StageKind, wait bool, args []string) (json.RawMessage, error) {
+	return c.AnalyzeWithTimeout(ctx, md5, kind, wait, args, 0)
+}
+
+// AnalyzeWithTimeout runs an analysis with an explicit sandbox runtime window.
+// A positive execTimeout overrides LitterBox's profile/config execution window.
+func (c *Client) AnalyzeWithTimeout(ctx context.Context, md5 string, kind StageKind, wait bool, args []string, execTimeout time.Duration) (json.RawMessage, error) {
 	if kind != StageStatic && kind != StageDynamic {
 		return nil, fmt.Errorf("unsupported analysis kind %q", kind)
 	}
@@ -391,7 +455,7 @@ func (c *Client) Analyze(ctx context.Context, md5 string, kind StageKind, wait b
 	var body io.Reader
 	if kind == StageDynamic {
 		var err error
-		body, err = analysisArgsBody(args)
+		body, err = analysisArgsBody(args, execTimeout)
 		if err != nil {
 			return nil, err
 		}
@@ -545,14 +609,27 @@ func (c *Client) Info(ctx context.Context, md5 string) (json.RawMessage, error) 
 // correlation result. args carries the DLL entry point when the artifact is a
 // DLL; LitterBox forwards it to the Whiskers executable_args field.
 func (c *Client) AnalyzeEDR(ctx context.Context, profile, md5 string, timeout time.Duration, args []string) (json.RawMessage, error) {
+	return c.AnalyzeEDRWithTimeout(ctx, profile, md5, timeout, args, 0)
+}
+
+// AnalyzeEDRWithTimeout dispatches the artifact to one EDR profile with an
+// explicit sample runtime window and ensures the alert polling timeout outlasts
+// execTimeout.
+func (c *Client) AnalyzeEDRWithTimeout(ctx context.Context, profile, md5 string, timeout time.Duration, args []string, execTimeout time.Duration) (json.RawMessage, error) {
 	if strings.TrimSpace(profile) == "" {
 		return nil, errors.New("EDR profile is required")
 	}
 	if timeout <= 0 {
 		timeout = 3 * time.Minute
 	}
+	if seconds := analysisExecTimeoutSeconds(execTimeout); seconds > 0 {
+		minPoll := time.Duration(seconds)*time.Second + 3*time.Minute
+		if timeout < minPoll {
+			timeout = minPoll
+		}
+	}
 	path := fmt.Sprintf("/analyze/edr/%s/%s", url.PathEscape(profile), url.PathEscape(md5))
-	body, err := analysisArgsBody(args)
+	body, err := analysisArgsBody(args, execTimeout)
 	if err != nil {
 		return nil, err
 	}
