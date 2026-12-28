@@ -1,29 +1,48 @@
 package rounds
 
 import (
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
-// A findings score is a severity-weighted sum, not a probability: medium 1.5,
-// high 4.0, critical 10.0, so values above 1 are normal and have no upper
-// bound. It is never compared with a [0,1] endpoint classifier value; the gate
-// selects one model and compares only that model's samples.
+// A findings score is a normalized [0, 1) EDR-style detection confidence
+// derived from severity-anchored per-analyzer buckets combined across
+// independent sensors via Noisy-OR. It remains a separate score model from
+// endpoint ML classifiers; the gate selects one model and compares only that
+// model's samples.
 const (
-	// scoreModelFindingsDetection is the severity-weighted sum of active
-	// detection findings (EDR rules, Defender/CheckPlz, dynamic memory
-	// scanners, Tracee/Falco, YARA) when no endpoint ML probability fired.
+	// scoreModelFindingsDetection is the normalized [0, 1) confidence derived
+	// from active detection findings (EDR rules, Defender/CheckPlz, dynamic
+	// memory scanners, Tracee/Falco, YARA) when no endpoint ML verdict fired.
 	scoreModelFindingsDetection = "findings/detection"
-	// scoreModelFindingsHygiene is the severity-weighted sum of static hygiene
-	// findings (PE/ELF structural notes) once active detections are zero or in
-	// static-only mode.
+	// scoreModelFindingsHygiene is the normalized [0, 1) confidence derived
+	// from static hygiene findings (PE/ELF structural notes) once active
+	// detections are zero or in static-only mode.
 	scoreModelFindingsHygiene = "findings/hygiene"
-	// FindingsBandFloor is the minimum delta a weighted finding score must beat
-	// to count as progress (equivalent to removing at least a low/medium hit).
-	FindingsBandFloor = 1.0
+	// FindingsBandFloor is the minimum delta on [0, 1) a finding-derived
+	// confidence score must beat to count as progress. It sits strictly above a
+	// single medium finding's maximum impact (0.10), so one noisy medium alert
+	// cannot move the verdict on its own while removing two mediums or one high
+	// clears the floor.
+	FindingsBandFloor = 0.12
+	// FindingsExtraWeightScale controls diminishing returns for additional
+	// finding weight inside one analyzer bucket beyond its single highest-
+	// severity anchor finding.
+	FindingsExtraWeightScale = 6.0
+
+	severityAnchorLow       = 0.03
+	severityCeilingLow      = 0.10
+	severityAnchorMedium    = 0.10
+	severityCeilingMedium   = 0.45
+	severityAnchorHigh      = 0.55
+	severityCeilingHigh     = 0.80
+	severityAnchorCritical  = 0.85
+	severityCeilingCritical = 0.95
 )
 
 // IsFindingsScoreModel reports whether model is a finding-derived score whose
@@ -75,8 +94,20 @@ func ExtractRoundScore(stages []model.StageResult, findings []model.Finding) (st
 	return "", 0, 0
 }
 
+type scoredFindingEntry struct {
+	bucket string
+	weight float64
+}
+
+type scoreBucketAccum struct {
+	raw       float64
+	maxWeight float64
+}
+
 func weightedFindingScores(findings []model.Finding) (detection, hygiene float64) {
-	for _, f := range findings {
+	detDedup := map[string]scoredFindingEntry{}
+	hygDedup := map[string]scoredFindingEntry{}
+	for idx, f := range findings {
 		if strings.EqualFold(strings.TrimSpace(f.Rule), analysis.ElasticHarnessCleanupFinding) {
 			continue
 		}
@@ -84,14 +115,122 @@ func weightedFindingScores(findings []model.Finding) (detection, hygiene float64
 		if weight == 0 {
 			continue
 		}
+		bucket := scoreToolBucket(f)
 		switch analysis.ClassifyFinding(f) {
 		case analysis.FindingDetection:
-			detection += weight
+			key, resolvedBucket := scoreFindingKey(f, bucket, true, idx)
+			addScoredFinding(detDedup, key, resolvedBucket, weight)
 		case analysis.FindingHygiene:
-			hygiene += weight
+			key, resolvedBucket := scoreFindingKey(f, bucket, false, idx)
+			addScoredFinding(hygDedup, key, resolvedBucket, weight)
 		}
 	}
-	return detection, hygiene
+	return scoreBucketedConfidence(detDedup), scoreBucketedConfidence(hygDedup)
+}
+
+func addScoredFinding(dedup map[string]scoredFindingEntry, key, bucket string, weight float64) {
+	if existing, ok := dedup[key]; ok {
+		if weight > existing.weight {
+			existing.weight = weight
+			dedup[key] = existing
+		}
+		return
+	}
+	dedup[key] = scoredFindingEntry{bucket: bucket, weight: weight}
+}
+
+func normalizeAnalyzerBucketName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case "pe-sieve", "pe_sieve":
+		return "pe_sieve"
+	case "pe-info", "pe_info", "pe":
+		return "pe-info"
+	default:
+		return name
+	}
+}
+
+func scoreToolBucket(f model.Finding) string {
+	tool := normalizeAnalyzerBucketName(f.Tool)
+	if tool != "" && tool != "telemetry" {
+		return tool
+	}
+	if prefix, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(f.Rule)), "/"); ok {
+		prefix = normalizeAnalyzerBucketName(prefix)
+		if prefix != "" && prefix != "telemetry" {
+			return prefix
+		}
+	}
+	return "telemetry"
+}
+
+func scoreFindingKey(f model.Finding, bucket string, isDetection bool, idx int) (key, resolvedBucket string) {
+	if isDetection {
+		if region := analysis.NormalizeHexKey(f.RegionBase); region != "" {
+			return "region:" + region, "memory"
+		}
+	}
+	rule := strings.ToLower(strings.TrimSpace(f.Rule))
+	rule = strings.TrimPrefix(rule, "falco/")
+	indicator := strings.ToLower(strings.TrimSpace(f.Indicator))
+	if rule == "" && indicator == "" {
+		return fmt.Sprintf("anon:%d", idx), bucket
+	}
+	return bucket + "|" + rule + "|" + indicator, bucket
+}
+
+func scoreBucketedConfidence(dedup map[string]scoredFindingEntry) float64 {
+	if len(dedup) == 0 {
+		return 0
+	}
+	buckets := make(map[string]scoreBucketAccum)
+	for _, entry := range dedup {
+		acc := buckets[entry.bucket]
+		acc.raw += entry.weight
+		if entry.weight > acc.maxWeight {
+			acc.maxWeight = entry.weight
+		}
+		buckets[entry.bucket] = acc
+	}
+	keys := make([]string, 0, len(buckets))
+	for key := range buckets {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	survive := 1.0
+	for _, key := range keys {
+		acc := buckets[key]
+		survive *= 1 - bucketConfidence(acc.raw, acc.maxWeight)
+	}
+	return 1 - survive
+}
+
+func severityConfidenceBand(maxWeight float64) (anchor, ceiling float64) {
+	switch {
+	case maxWeight >= 10.0:
+		return severityAnchorCritical, severityCeilingCritical
+	case maxWeight >= 4.0:
+		return severityAnchorHigh, severityCeilingHigh
+	case maxWeight >= 1.5:
+		return severityAnchorMedium, severityCeilingMedium
+	case maxWeight > 0:
+		return severityAnchorLow, severityCeilingLow
+	default:
+		return 0, 0
+	}
+}
+
+func bucketConfidence(rawWeight, maxWeight float64) float64 {
+	anchor, ceiling := severityConfidenceBand(maxWeight)
+	if anchor <= 0 {
+		return 0
+	}
+	extra := rawWeight - maxWeight
+	if extra <= 0 {
+		return anchor
+	}
+	return anchor + (ceiling-anchor)*(1-math.Exp(-extra/FindingsExtraWeightScale))
 }
 
 func findingSeverityWeight(severity string) float64 {

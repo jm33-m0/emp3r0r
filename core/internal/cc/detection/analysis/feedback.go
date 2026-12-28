@@ -16,6 +16,8 @@ import (
 
 const (
 	maxFeedbackFindings    = 100
+	maxCollectedFindings   = 2000
+	maxFeedbackSourceEdits = 200
 	maxSourceFiles         = 5000
 	maxSourceFileBytes     = pathutil.MaxSourceFileBytes
 	maxSourceTotalBytes    = 16 << 20
@@ -111,6 +113,18 @@ type Feedback struct {
 	Analysis    json.RawMessage `json:"analysis,omitempty"`
 }
 
+// DisplayFindings returns a presentation-bounded slice of findings without
+// truncating fb.Findings used by scoring and comparisons.
+func (fb Feedback) DisplayFindings(limit int) []Finding {
+	if limit <= 0 {
+		limit = maxFeedbackFindings
+	}
+	if len(fb.Findings) <= limit {
+		return fb.Findings
+	}
+	return fb.Findings[:limit]
+}
+
 // BuildFeedback parses a run's sandbox output and maps every indicator back to
 // the module source.
 func BuildFeedback(run Run) Feedback {
@@ -119,14 +133,18 @@ func BuildFeedback(run Run) Feedback {
 	if dir := strings.TrimSpace(run.Plan.AgentSourceDir); dir != "" && dir != run.Plan.ModuleDir {
 		index.addRoot(filepath.Base(dir), dir)
 	}
-	locator := newLocator(index)
-
-	feedbackBuildTelemetryFindings(&fb, run, locator.locate)
-	for _, stage := range run.Stages {
-		feedbackBuildStageFindings(&fb, run, stage, locator.locate)
+	collector := &feedbackCollector{
+		fb:     &fb,
+		seen:   map[string]int{},
+		locate: newLocator(index).locate,
 	}
-	feedbackBuildInfoFindings(&fb, run, locator.locate)
-	feedbackBuildRiskFactorFindings(&fb, run, locator.locate)
+
+	feedbackBuildTelemetryFindings(collector, run)
+	for _, stage := range run.Stages {
+		feedbackBuildStageFindings(collector, run, stage)
+	}
+	feedbackBuildInfoFindings(collector, run)
+	feedbackBuildRiskFactorFindings(collector, run)
 	feedbackBuildFinalize(&fb, run)
 	return fb
 }
@@ -151,7 +169,7 @@ func feedbackBuildBase(run Run) Feedback {
 	return fb
 }
 
-func feedbackBuildTelemetryFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
+func feedbackBuildTelemetryFindings(collector *feedbackCollector, run Run) {
 	if run.Telemetry == nil {
 		return
 	}
@@ -167,18 +185,18 @@ func feedbackBuildTelemetryFindings(fb *Feedback, run Run, locate func(string) [
 		}
 		finding.Provenance = provenanceOf(finding, run)
 		finding.Executes = true
-		addFinding(fb, finding, locate)
+		collector.add(finding)
 	}
 }
 
-func feedbackBuildStageFindings(fb *Feedback, run Run, stage StageResult, locate func(string) []SourceLocation) {
+func feedbackBuildStageFindings(collector *feedbackCollector, run Run, stage StageResult) {
 	switch stage.Status {
 	case "skipped", "error":
 		reason := stage.Reason
 		if stage.Error != "" {
 			reason = stage.Error
 		}
-		fb.Pending = append(fb.Pending, PendingStage{Kind: stage.Kind, Tool: stage.Tool, Status: stage.Status, Reason: reason})
+		collector.fb.Pending = append(collector.fb.Pending, PendingStage{Kind: stage.Kind, Tool: stage.Tool, Status: stage.Status, Reason: reason})
 		return
 	case "completed":
 	default:
@@ -188,38 +206,38 @@ func feedbackBuildStageFindings(fb *Feedback, run Run, stage StageResult, locate
 	case StageStatic:
 		for _, finding := range parseStatic(stage.Raw) {
 			finding.Executes = stage.Executes
-			addFinding(fb, finding, locate)
+			collector.add(finding)
 		}
 	case StageDynamic:
 		for _, finding := range parseDynamicResults(stage.Raw) {
 			finding.Stage = StageDynamic
 			finding.Executes = true
 			finding.Provenance = provenanceOf(finding, run)
-			addFinding(fb, finding, locate)
+			collector.add(finding)
 		}
 	case StageEDR:
 		for _, finding := range parseEDRResults(stage.Tool, stage.Raw) {
 			finding.Tool = stage.Tool
 			finding.Executes = true
-			addFinding(fb, finding, locate)
+			collector.add(finding)
 		}
 	}
 }
 
-func feedbackBuildInfoFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
+func feedbackBuildInfoFindings(collector *feedbackCollector, run Run) {
 	for _, finding := range parseInfo(run.Info) {
-		addFinding(fb, finding, locate)
+		collector.add(finding)
 	}
 }
 
-func feedbackBuildRiskFactorFindings(fb *Feedback, run Run, locate func(string) []SourceLocation) {
+func feedbackBuildRiskFactorFindings(collector *feedbackCollector, run Run) {
 	for _, finding := range parseRiskFactors(run.Risk.Factors) {
 		// A real Defender event is stronger evidence than the aggregate risk
 		// factor; do not report the same detection twice.
-		if finding.Rule == "defender/verdict" && hasFindingRule(fb.Findings, "defender/verdict") {
+		if finding.Rule == "defender/verdict" && hasFindingRule(collector.fb.Findings, "defender/verdict") {
 			continue
 		}
-		addFinding(fb, finding, locate)
+		collector.add(finding)
 	}
 }
 
@@ -429,46 +447,64 @@ func telemetryFalcoSourceHint(indicator string) string {
 	return ""
 }
 
-func addFinding(fb *Feedback, finding Finding, locate func(string) []SourceLocation) {
-	if len(fb.Findings) >= maxFeedbackFindings {
-		return
-	}
+type feedbackCollector struct {
+	fb     *Feedback
+	seen   map[string]int
+	locate func(string) []SourceLocation
+}
+
+func (c *feedbackCollector) add(finding Finding) {
 	sanitizeFindingText(&finding)
 	finding.Indicator = clipUTF8(finding.Indicator, 300)
 	if finding.Indicator == "" {
 		return
 	}
-	for _, existing := range fb.Findings {
-		if existing.Indicator == finding.Indicator && existing.Rule == finding.Rule {
+	finding.Severity = normalizeSeverity(finding.Severity)
+	key := findingDedupeKey(finding)
+	if idx, ok := c.seen[key]; ok {
+		if !findingSupersedes(c.fb.Findings[idx], finding) {
 			return
 		}
+		c.enrich(&finding)
+		c.fb.Findings[idx] = finding
+		return
 	}
-	finding.Severity = normalizeSeverity(finding.Severity)
+	if len(c.fb.Findings) >= maxCollectedFindings {
+		return
+	}
+	c.enrich(&finding)
+	c.seen[key] = len(c.fb.Findings)
+	c.fb.Findings = append(c.fb.Findings, finding)
+}
+
+func (c *feedbackCollector) enrich(finding *Finding) {
 	if finding.SourceHint == "" {
-		finding.SourceHint = telemetrySourceHint(finding)
+		finding.SourceHint = telemetrySourceHint(*finding)
 	}
 	if len(finding.Sources) == 0 {
 		needle := finding.Indicator
 		if finding.SourceHint != "" {
 			needle = finding.SourceHint
 		}
-		finding.Sources = locate(needle)
+		finding.Sources = c.locate(needle)
 	}
 	if len(finding.Sources) == 0 {
-		fb.Unmatched++
-		if len(fb.Notes) < 10 {
-			fb.Notes = appendUnique(fb.Notes, fmt.Sprintf("%s: %q has no literal match in the module source", finding.Tool, clip(finding.Indicator, 80)))
+		c.fb.Unmatched++
+		if len(c.fb.Notes) < 10 {
+			c.fb.Notes = appendUnique(c.fb.Notes, fmt.Sprintf("%s: %q has no literal match in the module source", finding.Tool, clip(finding.Indicator, 80)))
 		}
 	}
-	fb.Findings = append(fb.Findings, finding)
 	for _, location := range finding.Sources {
-		fb.SourceEdits = append(fb.SourceEdits, SourceEdit{
+		if len(c.fb.SourceEdits) >= maxFeedbackSourceEdits {
+			break
+		}
+		c.fb.SourceEdits = append(c.fb.SourceEdits, SourceEdit{
 			File:    location.File,
 			Line:    location.Line,
 			Column:  location.Column,
 			Excerpt: location.Excerpt,
 			Reason:  fmt.Sprintf("%s %s hit: %s", finding.Tool, finding.Severity, clip(finding.Indicator, 120)),
-			Action:  suggestion(finding),
+			Action:  suggestion(*finding),
 		})
 	}
 }
@@ -1002,6 +1038,20 @@ func parseRiskFactors(factors []string) []Finding {
 	return findings
 }
 
+func findingDedupeKey(finding Finding) string {
+	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	rule = strings.TrimPrefix(rule, "falco/")
+	return rule + "|" + strings.ToLower(strings.TrimSpace(finding.Indicator))
+}
+
+func findingSupersedes(existing, incoming Finding) bool {
+	if severityRank(incoming.Severity) < severityRank(existing.Severity) {
+		return true
+	}
+	return severityRank(incoming.Severity) == severityRank(existing.Severity) &&
+		existing.Stage == StageTelemetry && incoming.Stage != StageTelemetry
+}
+
 // dedupeFindings collapses a sandbox-native Falco finding and the
 // telemetry-derived falco/<rule> finding for the same alert. The comparison
 // strips the source prefix; no rule name is special-cased.
@@ -1009,17 +1059,11 @@ func dedupeFindings(findings []Finding) []Finding {
 	seen := make(map[string]int, len(findings))
 	out := make([]Finding, 0, len(findings))
 	for _, finding := range findings {
-		rule := strings.ToLower(strings.TrimSpace(finding.Rule))
-		rule = strings.TrimPrefix(rule, "falco/")
-		key := rule + "|" + strings.ToLower(strings.TrimSpace(finding.Indicator))
+		key := findingDedupeKey(finding)
 		if index, ok := seen[key]; ok {
-			if severityRank(finding.Severity) < severityRank(out[index].Severity) {
-				out[index] = finding
-			} else if severityRank(finding.Severity) == severityRank(out[index].Severity) &&
-				out[index].Stage == StageTelemetry && finding.Stage != StageTelemetry {
-				// The telemetry store repeats an analyzer finding as a
-				// summary row. On equal severity the analyzer's own stage
-				// keeps its fuller evidence.
+			if findingSupersedes(out[index], finding) {
+				// Keep the stricter severity; on equal severity the analyzer's
+				// own stage keeps fuller evidence than a telemetry summary row.
 				out[index] = finding
 			}
 			continue

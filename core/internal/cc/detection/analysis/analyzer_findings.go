@@ -4,9 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+// maxAnalyzerFindings bounds any single structured dynamic analyzer adapter
+// after deduplication so a verbose scanner cannot flood the finding list.
+const maxAnalyzerFindings = 24
 
 // analyzerSkipBlocks are non-analyzer blocks: RedEdr is imported as its own
 // event stream; the others are run status, not analyzer output.
@@ -81,7 +86,52 @@ func analyzerFindingSeverity(level, fallbackSeverity string) (string, string) {
 }
 
 func trimHexPrefix(value string) string {
-	return strings.TrimPrefix(strings.ToLower(value), "0x")
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "0x")
+}
+
+// NormalizeHexKey parses a hex memory address (with or without 0x or leading
+// zeros) into a canonical lowercase hex string for deduplication and scoring.
+// Zero and invalid values return empty so non-region records never collide.
+func NormalizeHexKey(value string) string {
+	cleaned := trimHexPrefix(value)
+	if cleaned == "" {
+		return ""
+	}
+	parsed, err := strconv.ParseUint(cleaned, 16, 64)
+	if err != nil || parsed == 0 {
+		return ""
+	}
+	return strconv.FormatUint(parsed, 16)
+}
+
+func normalizedFindingKey(parts ...string) string {
+	normalized := make([]string, 0, len(parts))
+	for _, part := range parts {
+		cleaned := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(part)), " "))
+		normalized = append(normalized, cleaned)
+	}
+	return strings.Join(normalized, "|")
+}
+
+func upsertAnalyzerFinding(out *[]Finding, seen map[string]int, key string, finding Finding) {
+	if idx, ok := seen[key]; ok {
+		if severityRank(finding.Severity) < severityRank((*out)[idx].Severity) {
+			(*out)[idx] = finding
+		}
+		return
+	}
+	seen[key] = len(*out)
+	*out = append(*out, finding)
+}
+
+func capAnalyzerFindings(findings []Finding, limit int) []Finding {
+	if limit <= 0 || len(findings) <= limit {
+		return findings
+	}
+	sort.SliceStable(findings, func(i, j int) bool {
+		return severityRank(findings[i].Severity) < severityRank(findings[j].Severity)
+	})
+	return findings[:limit]
 }
 
 // analyzerLevelSeverity maps an analyzer's own level to a finding severity.
@@ -195,27 +245,27 @@ func parseHSBFindings(raw json.RawMessage, fallbackSeverity string) []Finding {
 	}
 	entries := hsbEntries(block)
 	var out []Finding
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for _, entry := range entries {
-		kind := firstNonEmpty(entry.Type, entry.Description)
-		indicator := firstNonEmpty(entry.Description, entry.RawMessage, entry.Type)
-		if indicator == "" {
+		entryType := strings.TrimSpace(entry.Type)
+		description := strings.TrimSpace(entry.Description)
+		rawMsg := strings.TrimSpace(entry.RawMessage)
+		kind := firstNonEmpty(entryType, description)
+		indicator := firstNonEmpty(description, rawMsg, entryType)
+		if !analyzerMeaningfulString(indicator) {
 			continue
 		}
-		key := strings.ToLower(kind + "|" + indicator)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
+		rule := analyzerRule("hsb", kind)
+		key := normalizedFindingKey(rule, indicator)
 		detail := hsbDetail(entry, kind)
 		severity, severitySource := analyzerFindingSeverity(entry.Severity, fallbackSeverity)
-		out = append(out, Finding{
+		upsertAnalyzerFinding(&out, seen, key, Finding{
 			Stage: StageDynamic, Tool: "hsb", Source: "litterbox", SeveritySource: severitySource,
-			Rule: analyzerRule("hsb", kind), Severity: severity,
+			Rule: rule, Severity: severity,
 			Indicator: indicator, Detail: detail, Executes: true,
 		})
 	}
-	return out
+	return capAnalyzerFindings(out, maxAnalyzerFindings)
 }
 
 type patriotBlock struct {
@@ -279,28 +329,31 @@ func parsePatriotFindings(raw json.RawMessage, fallbackSeverity string) []Findin
 		return nil
 	}
 	var out []Finding
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for _, entry := range block.Findings.Findings {
-		indicator := firstNonEmpty(entry.Details, entry.Type)
-		if indicator == "" {
+		entryType := strings.TrimSpace(entry.Type)
+		details := strings.TrimSpace(entry.Details)
+		indicator := firstNonEmpty(details, entryType)
+		if !analyzerMeaningfulString(indicator) {
 			continue
 		}
-		key := strings.ToLower(entry.Type + "|" + indicator)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
+		rule := analyzerRule("patriot", firstNonEmpty(entryType, details))
 		size := patriotEntrySize(entry)
+		normBase := NormalizeHexKey(entry.Parsed.Base)
+		key := normalizedFindingKey(rule, indicator)
+		if normBase != "" {
+			key = normalizedFindingKey(rule, normBase, strconv.FormatInt(size, 10))
+		}
 		severity, severitySource := analyzerFindingSeverity(entry.Level, fallbackSeverity)
-		out = append(out, Finding{
+		upsertAnalyzerFinding(&out, seen, key, Finding{
 			Stage: StageDynamic, Tool: "patriot", Source: "litterbox", SeveritySource: severitySource,
-			Rule: analyzerRule("patriot", firstNonEmpty(entry.Type, entry.Details)), Severity: severity,
+			Rule: rule, Severity: severity,
 			Indicator: indicator, Detail: patriotDetail(entry, indicator, size), Executes: true,
 			RegionBase: trimHexPrefix(entry.Parsed.Base),
 			RegionSize: size,
 		})
 	}
-	return out
+	return capAnalyzerFindings(out, maxAnalyzerFindings)
 }
 
 type monetaBlock struct {
@@ -312,14 +365,14 @@ type monetaBlock struct {
 
 type monetaCollector struct {
 	fallbackSeverity string
-	seen             map[string]bool
+	seen             map[string]int
 	out              []Finding
 }
 
 func newMonetaCollector(fallbackSeverity string) *monetaCollector {
 	return &monetaCollector{
 		fallbackSeverity: fallbackSeverity,
-		seen:             map[string]bool{},
+		seen:             map[string]int{},
 	}
 }
 
@@ -339,19 +392,21 @@ func (c *monetaCollector) add(base string, size int64, state, annotation, eviden
 	if !monetaAnnotationRelevant(annotation) {
 		return
 	}
-	key := strings.ToLower(base + "|" + annotation)
-	if c.seen[key] {
-		return
-	}
-	c.seen[key] = true
+	base = trimHexPrefix(base)
+	rule := analyzerRule("moneta", annotation)
 	indicator := fmt.Sprintf("0x%s:0x%x %s", base, size, annotation)
+	key := normalizedFindingKey(rule, indicator)
+	if normBase := NormalizeHexKey(base); normBase != "" {
+		key = normalizedFindingKey(rule, normBase)
+	}
 	detail := evidence
 	if state != "" {
 		detail += "; state=" + state
 	}
-	c.out = append(c.out, Finding{
-		Stage: StageDynamic, Tool: "moneta", Source: "litterbox", SeveritySource: "host",
-		Rule: analyzerRule("moneta", annotation), Severity: c.fallbackSeverity,
+	severity, severitySource := analyzerFindingSeverity("", c.fallbackSeverity)
+	upsertAnalyzerFinding(&c.out, c.seen, key, Finding{
+		Stage: StageDynamic, Tool: "moneta", Source: "litterbox", SeveritySource: severitySource,
+		Rule: rule, Severity: severity,
 		Indicator: indicator, Detail: detail, Executes: true,
 		RegionBase: base, RegionSize: size,
 	})
@@ -397,7 +452,7 @@ func parseMonetaFindings(raw json.RawMessage, fallbackSeverity string) []Finding
 			strings.TrimSpace(fmt.Sprintf("%v", region)))
 	}
 	parseMonetaRawOutput(collector, block.Findings.RawOutput)
-	return collector.out
+	return capAnalyzerFindings(collector.out, maxAnalyzerFindings)
 }
 
 // A region header covers every sub-range that follows it, which is how moneta
@@ -493,6 +548,7 @@ func parsePeSieveFindings(raw json.RawMessage, fallbackSeverity string) []Findin
 }
 
 func peSieveDumpedFindings(bases []string, summary, fallbackSeverity string) []Finding {
+	severity, severitySource := analyzerFindingSeverity("", fallbackSeverity)
 	out := make([]Finding, 0, len(bases))
 	for _, base := range bases {
 		detail := fmt.Sprintf("pe-sieve dumped an implanted region at 0x%s as VIRTUAL", base)
@@ -500,16 +556,17 @@ func peSieveDumpedFindings(bases []string, summary, fallbackSeverity string) []F
 			detail += "; " + summary
 		}
 		out = append(out, Finding{
-			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: "host",
-			Rule: analyzerRule("pe_sieve", "implanted-shc"), Severity: fallbackSeverity,
+			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: severitySource,
+			Rule: analyzerRule("pe_sieve", "implanted-shc"), Severity: severity,
 			Indicator: "implanted_shc at 0x" + base, Detail: detail, Executes: true,
 			RegionBase: base,
 		})
 	}
-	return out
+	return capAnalyzerFindings(out, maxAnalyzerFindings)
 }
 
 func peSieveCounterFindings(values map[string]any, summary, fallbackSeverity string) []Finding {
+	severity, severitySource := analyzerFindingSeverity("", fallbackSeverity)
 	for _, name := range peSieveCounterNames {
 		count := int64Field(values, name)
 		if count <= 0 {
@@ -520,8 +577,8 @@ func peSieveCounterFindings(values map[string]any, summary, fallbackSeverity str
 			detail += "; " + summary
 		}
 		return []Finding{{
-			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: "host",
-			Rule: analyzerRule("pe_sieve", name), Severity: fallbackSeverity,
+			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: severitySource,
+			Rule: analyzerRule("pe_sieve", name), Severity: severity,
 			Indicator: fmt.Sprintf("%s=%d", name, count), Detail: detail, Executes: true,
 		}}
 	}
@@ -530,10 +587,18 @@ func peSieveCounterFindings(values map[string]any, summary, fallbackSeverity str
 
 func peSieveDumpedRegions(raw string) []string {
 	var out []string
+	seen := map[string]bool{}
 	for _, line := range strings.Split(raw, "\n") {
-		if base := peSieveDumpedBase(line); base != "" {
-			out = append(out, base)
+		base := peSieveDumpedBase(line)
+		if base == "" {
+			continue
 		}
+		key := firstNonEmpty(NormalizeHexKey(base), strings.ToLower(base))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, base)
 	}
 	return out
 }
@@ -902,22 +967,18 @@ func elasticAlertSummary(alert elasticAlert) string {
 		alert.Details.EventCode, string(alert.Details.EventAction))
 }
 
-func elasticAlertFinding(alert elasticAlert, block elasticBlock, profile string, seen map[string]bool) (Finding, bool) {
+func elasticAlertFinding(alert elasticAlert, block elasticBlock, profile string) (Finding, string, bool) {
 	summary := elasticAlertSummary(alert)
 	title := summary
 	severity, severitySource := elasticSeverity(alert.Severity, alert.Details.RiskScore)
 	if title == "" && severity == "" {
-		return Finding{}, false
+		return Finding{}, "", false
 	}
 	if title == "" {
 		title = "alert"
 	}
 	indicator := firstNonEmpty(summary, "elastic alert")
-	key := strings.ToLower(title + "|" + indicator)
-	if seen[key] {
-		return Finding{}, false
-	}
-	seen[key] = true
+	key := normalizedFindingKey(title, indicator)
 	if severity == "" {
 		severity, severitySource = "medium", "host"
 	}
@@ -930,7 +991,7 @@ func elasticAlertFinding(alert elasticAlert, block elasticBlock, profile string,
 		SeveritySource: severitySource, Rule: analyzerRule(profile, title),
 		Severity: severity, Indicator: indicator, Signal: signal,
 		Detail: clipUTF8(sanitizeMultiline(elasticAlertDetail(alert, block)), 1000), Executes: true,
-	}, true
+	}, key, true
 }
 
 // parseElasticFindings reads the alerts Elastic Defend saved for one
@@ -943,10 +1004,10 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 	}
 	profile := blockProfile(block)
 	var out []Finding
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for _, alert := range block.Alerts {
-		if finding, ok := elasticAlertFinding(alert, block, profile, seen); ok {
-			out = append(out, finding)
+		if finding, key, ok := elasticAlertFinding(alert, block, profile); ok {
+			upsertAnalyzerFinding(&out, seen, key, finding)
 		}
 	}
 	if finding, ok := elasticExecStatusFinding(block, profile); ok {

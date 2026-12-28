@@ -23,7 +23,7 @@ type telemetryFindingsCollector struct {
 	payloadImage string
 	meta         map[string]any
 	findings     []Finding
-	seen         map[string]struct{}
+	seen         map[string]int
 }
 
 func newTelemetryFindingsCollector(t *TelemetryDB, ctx context.Context, traceID int64, meta map[string]any) *telemetryFindingsCollector {
@@ -35,23 +35,30 @@ func newTelemetryFindingsCollector(t *TelemetryDB, ctx context.Context, traceID 
 		payloadPID:   metaInt(meta, "payload_pid"),
 		payloadImage: metaString(meta, "payload_image"),
 		meta:         meta,
-		seen:         map[string]struct{}{},
+		seen:         map[string]int{},
 	}
 }
 
 func (c *telemetryFindingsCollector) addSignal(severity, rule, indicator, detail, signal string) *Finding {
+	sev := normalizeSeverity(severity)
+	key := strings.ToLower(strings.TrimSpace(rule)) + "|" + strings.ToLower(strings.TrimSpace(indicator))
+	if idx, ok := c.seen[key]; ok {
+		if severityRank(sev) < severityRank(c.findings[idx].Severity) {
+			c.findings[idx].Severity = sev
+			c.findings[idx].Detail = clipUTF8(sanitizeMultiline(detail), 500)
+			c.findings[idx].Signal = signal
+			return &c.findings[idx]
+		}
+		return nil
+	}
 	if len(c.findings) >= maxTraceFindings {
 		return nil
 	}
-	key := strings.ToLower(strings.TrimSpace(rule)) + "|" + strings.ToLower(strings.TrimSpace(indicator))
-	if _, ok := c.seen[key]; ok {
-		return nil
-	}
-	c.seen[key] = struct{}{}
+	c.seen[key] = len(c.findings)
 	c.findings = append(c.findings, Finding{
 		Stage:     StageTelemetry,
 		Tool:      "telemetry",
-		Severity:  normalizeSeverity(severity),
+		Severity:  sev,
 		Rule:      clipUTF8(sanitizeMultiline(rule), 200),
 		Indicator: clipUTF8(sanitizeMultiline(indicator), 300),
 		Signal:    signal,

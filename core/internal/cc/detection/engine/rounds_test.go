@@ -1360,8 +1360,8 @@ func TestFailedDriftedBaselineBandUsesRetainedModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Band >= 0.5 {
-		t.Fatalf("result.Band = %.3f, want ML band floor (~0.02), not findings band floor", result.Band)
+	if result.Band >= findingsBandFloor {
+		t.Fatalf("result.Band = %.3f, want ML band floor (~0.02), not findings band floor (%.2f)", result.Band, findingsBandFloor)
 	}
 	beta := findTestCandidate(t, result, "beta")
 	if beta.Verdict != CandidateVerdictAccepted {
@@ -3561,22 +3561,22 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 			switch candidate.Name {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
-					Model: scoreModelFindingsDetection, Score: 8.0,
+					Model: scoreModelFindingsDetection, Score: 0.60,
 					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "alpha":
 				return model.CandidateEvaluation{
-					Model: scoreModelFindingsDetection, Score: 4.0,
+					Model: scoreModelFindingsDetection, Score: 0.30,
 					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "beta":
 				return model.CandidateEvaluation{
-					Model: scoreModelFindingsDetection, Score: 7.5,
+					Model: scoreModelFindingsDetection, Score: 0.50,
 					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			default: // gamma: lower score only because falco failed
 				return model.CandidateEvaluation{
-					Model: scoreModelFindingsDetection, Score: 4.0,
+					Model: scoreModelFindingsDetection, Score: 0.30,
 					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
 				}, nil
 			}
@@ -3605,7 +3605,7 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 		t.Fatalf("alpha verdict = %q, want accepted", got)
 	}
 	if got := findTestCandidate(t, result, "beta").Verdict; got != model.CandidateVerdictNeutral {
-		t.Fatalf("beta verdict = %q, want neutral (delta 0.5 < findings band 1.0)", got)
+		t.Fatalf("beta verdict = %q, want neutral (delta 0.10 < findings band %.2f)", got, findingsBandFloor)
 	}
 	if got := findTestCandidate(t, result, "gamma").Verdict; got != model.CandidateVerdictNeutral {
 		t.Fatalf("gamma verdict = %q, want neutral (missing falco coverage)", got)
