@@ -842,7 +842,11 @@ func (c *coordinator) debuggerContinuationPrompt(validationErr error, budgetLimi
 	}
 	b.WriteString("Continue working inside this session until the expected agent UUID checks in (AgentStatus online) after a verified fix. If the payload process survives or exits without checking in, diagnose the C2 path before changing more loader source: from inside the guest resolve the C2 host with the guest OS resolver and test TCP/TLS to the C2 port.\n")
 	if strings.EqualFold(strings.TrimSpace(c.e.cfg.AgentRuntime), "c") {
-		b.WriteString("A C agent built with the default resolver uses public DoH (" + cAgentDefaultDoHServer + "); internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names cannot resolve through public DoH. If the guest OS resolver resolves the C2 host but the agent stays offline, delegate a resolver repair to the editor (call BuildBeacon with resolver=\"system\" or set RESOLVER=system in the C agent build config), rebuild the payload, call DebugRun, and confirm AgentStatus online.\n")
+		if c.e.activeAgentResolver() == "system" {
+			b.WriteString("The C agent is already built with the OS resolver (RESOLVER=system). Focus on guest OS DNS resolution, C2 TCP/TLS reachability, and runtime crash causes rather than switching the resolver.\n")
+		} else {
+			b.WriteString("A C agent built with the default resolver uses public DoH (" + cAgentDefaultDoHServer + "); internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names cannot resolve through public DoH. If the guest OS resolver resolves the C2 host but the agent stays offline, delegate a resolver repair to the editor (call BuildBeacon with resolver=\"system\" or set RESOLVER=system in the C agent build config), rebuild the payload, call DebugRun, and confirm AgentStatus online.\n")
+		}
 	}
 	b.WriteString("Do not return cause-only or offline-only JSON. Return the debugger JSON object only after the beacon checks in.")
 	return b.String()

@@ -171,6 +171,57 @@ func TestResolveLoopBeaconAutoPICOForWindowsCAgent(t *testing.T) {
 	}
 }
 
+func TestEffectiveAgentResolverUsesSystemForInternalC2Host(t *testing.T) {
+	tests := []struct {
+		cc      string
+		runtime string
+		request string
+		want    string
+	}{
+		{"host.containers.internal", "c", "", "system"},
+		{"https://host.containers.internal:32796", "c", "", "system"},
+		{"https://host.containers.internal:32796", "c", "doh", "doh"},
+		{"https://host.containers.internal:32796", "c", "SYSTEM", "system"},
+		{"c2.example.com", "c", "", ""},
+		{"c2.example.com", "c", "doh", "doh"},
+		{"c2.example.com", "c", "system", "system"},
+		{"c2.example.com", "go", "", ""},
+		{"10.0.0.5:8080", "c", "", "system"},
+		{"100.64.0.10:8443", "c", "", "system"},
+		{"fe80::1%eth0", "c", "", "system"},
+		{"[::1]:8443", "c", "", "system"},
+		{"2001:4860:4860::8888", "c", "", ""},
+		{"1.2.3.4:443", "c", "", ""},
+		{"c2", "c", "", "system"},
+		{":8080", "c", "", ""},
+		{"https://", "c", "", ""},
+	}
+	for _, tc := range tests {
+		got := EffectiveAgentResolver(tc.cc, tc.runtime, tc.request)
+		if got != tc.want {
+			t.Errorf("EffectiveAgentResolver(%q, %q, %q) = %q, want %q", tc.cc, tc.runtime, tc.request, got, tc.want)
+		}
+	}
+}
+
+func TestValidateAgentResolver(t *testing.T) {
+	if got, err := ValidateAgentResolver("", "go"); err != nil || got != "" {
+		t.Fatalf("empty on go = (%q, %v), want empty/nil", got, err)
+	}
+	if got, err := ValidateAgentResolver(" SYSTEM ", "c"); err != nil || got != "system" {
+		t.Fatalf("SYSTEM on c = (%q, %v), want system/nil", got, err)
+	}
+	if got, err := ValidateAgentResolver("doh", "c"); err != nil || got != "doh" {
+		t.Fatalf("doh on c = (%q, %v), want doh/nil", got, err)
+	}
+	if _, err := ValidateAgentResolver("system", "go"); err == nil {
+		t.Fatal("expected error for resolver on go runtime")
+	}
+	if _, err := ValidateAgentResolver("custom", "c"); err == nil {
+		t.Fatal("expected error for unknown resolver")
+	}
+}
+
 func TestBuildBeaconArtifactForwardsResolverToCAgentBuilder(t *testing.T) {
 	cTree := writeCBeaconTree(t)
 	_, err := BuildBeaconArtifact("127.0.0.1", AgentBuildOptions{

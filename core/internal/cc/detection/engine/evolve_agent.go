@@ -275,10 +275,13 @@ func (e *evolver) agentSpoofStale() bool {
 }
 
 func (e *evolver) activeAgentResolver() string {
-	if r := strings.TrimSpace(e.agentResolver); r != "" {
+	if r := strings.ToLower(strings.TrimSpace(e.agentResolver)); r != "" {
 		return r
 	}
-	return strings.TrimSpace(e.cfg.AgentResolver)
+	if r := strings.ToLower(strings.TrimSpace(e.cfg.AgentResolver)); r != "" {
+		return r
+	}
+	return buildkit.EffectiveAgentResolver(e.cfg.AgentCC, e.cfg.AgentRuntime, "")
 }
 
 func (e *evolver) rotateAgentBuild(agentType, arch string) (*buildkit.AgentBuildResult, error) {

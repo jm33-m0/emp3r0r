@@ -418,7 +418,7 @@ func analysisArgsBody(args []string, execTimeout time.Duration) (io.Reader, erro
 // DefaultAnalysisExecTimeout is the per-request sample runtime window the
 // detection loop sends to LitterBox. The sandbox allows 0..1800 seconds.
 const (
-	DefaultAnalysisExecTimeout = 60 * time.Second
+	DefaultAnalysisExecTimeout = 2 * time.Minute
 	MaxAnalysisExecTimeout     = 30 * time.Minute
 )
 

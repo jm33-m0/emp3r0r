@@ -118,7 +118,9 @@ rebuilds and Windows Go agents are generated on demand. The workspace mirrors
 the ELF in a PenguinBox guest, and the loop imports Tracee syscall/LSM events and
 Falco alerts. The tests run on the operator host and never touch a target.
 
-`--sandbox-exec-timeout` sets the extended sample runtime window sent to LitterBox for verified candidates and already-verified champion baselines (default 60s, maximum 30m). Unverified screening runs and static uploads omit `exec_timeout` so LitterBox uses its own defaults, and runtime validation is held off until a candidate checks in online and promotes to the extended window.
+`--sandbox-exec-timeout` sets the extended sample runtime window sent to LitterBox for verified candidates and already-verified champion baselines (default 2m, maximum 30m). Unverified screening runs and static uploads omit `exec_timeout` so LitterBox uses its own defaults, and runtime validation is held off until a candidate checks in online and promotes to the extended window.
+
+`--agent-resolver` selects the C agent DNS resolver: leaving it empty auto-selects `system` (OS resolver) when the C2 address is an internal, container, private, loopback, link-local, CGNAT, or single-label host and `doh` otherwise, while `doh` or `system` forces that provider.
 
 The loop then runs:
 

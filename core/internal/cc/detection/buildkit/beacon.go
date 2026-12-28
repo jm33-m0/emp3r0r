@@ -297,18 +297,6 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 	if dynload == "" {
 		dynload = "auto"
 	}
-	providers := builder.CAgentProviders{
-		Arch:     arch,
-		Spoof:    opts.Spoof,
-		Resolver: strings.TrimSpace(opts.Resolver),
-	}
-	if plan.Platform == platformLinux {
-		dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
-		providers.Libc = libc
-		providers.Glibc = glibc
-		providers.Dynload = dynload
-	}
-
 	// MakeConfig applies the build options to the process-wide runtime config
 	// before embedding it. The lab timing is per-build, so put the operator's
 	// profile back for every other generator in this process. Hold the lock
@@ -316,10 +304,14 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 	// before the unlock.
 	beaconBuildMu.Lock()
 	defer beaconBuildMu.Unlock()
+	effectiveCC := strings.TrimSpace(ccAddress)
 	prevInterval, prevJitter := 0, 0
 	haveLive := live.RuntimeConfig != nil
 	if haveLive {
 		prevInterval, prevJitter = live.RuntimeConfig.PollInterval, live.RuntimeConfig.Jitter
+		if effectiveCC == "" {
+			effectiveCC = strings.TrimSpace(live.RuntimeConfig.CCAddress)
+		}
 	}
 	defer func() {
 		if haveLive {
@@ -327,6 +319,18 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 			live.RuntimeConfig.Jitter = prevJitter
 		}
 	}()
+
+	providers := builder.CAgentProviders{
+		Arch:     arch,
+		Spoof:    opts.Spoof,
+		Resolver: EffectiveAgentResolver(effectiveCC, plan.Runtime, opts.Resolver),
+	}
+	if plan.Platform == platformLinux {
+		dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
+		providers.Libc = libc
+		providers.Glibc = glibc
+		providers.Dynload = dynload
+	}
 
 	result, err := builder.BuildBeacon(builder.BeaconBuildOptions{
 		Runtime: plan.Runtime, Platform: plan.Platform, Kind: plan.Kind,

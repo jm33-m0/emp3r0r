@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
@@ -421,7 +423,19 @@ func (c *coordinator) DebuggerBriefIntro(w *coordinatorBriefBuilder, req debugRe
 	w.printf("Expected agent UUID: %s\nAgent C2: %s\n", evolvecore.HeaderOrNone(e.expectedAgentUUID), evolvecore.HeaderOrNone(e.cfg.AgentCC))
 	w.printf("Module: %s\nActive shellcode: %s\nProducer: %s\n", e.cfg.Module, e.shellcode, evolvecore.HeaderOrNone(e.activeProducer))
 	if strings.EqualFold(strings.TrimSpace(e.cfg.AgentRuntime), "c") {
-		w.printf("Agent resolver: the C agent uses public DoH (%s) unless built with RESOLVER=system; public DoH cannot resolve internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names. Test guest OS DNS and C2 TCP/TLS before blaming loader source when the process survives without a check-in.\n", cAgentDefaultDoHServer)
+		if resolver := e.activeAgentResolver(); resolver == "system" {
+			if buildkit.IsInternalC2Host(e.cfg.AgentCC) {
+				w.write("Agent resolver: system (OS resolver). The C2 host is internal/container-only, so public DoH cannot resolve it; the build already uses the OS resolver.\n")
+			} else {
+				w.write("Agent resolver: system (OS resolver). The build already uses the OS resolver.\n")
+			}
+		} else {
+			active := resolver
+			if active == "" {
+				active = builder.CAgentResolverProviders[0]
+			}
+			w.printf("Agent resolver: %s (public DoH, %s). Public DoH cannot resolve internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names. Test guest OS DNS and C2 TCP/TLS before blaming loader source when the process survives without a check-in.\n", active, cAgentDefaultDoHServer)
+		}
 	}
 	if e.cfg.Guest != nil {
 		w.printf("Guest: %s port %d user %s; staging/exclusion: %s\n",

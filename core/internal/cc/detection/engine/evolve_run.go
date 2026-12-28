@@ -143,7 +143,7 @@ func newEvolverFromConfig(cfg EvolveConfig, loop *Loop) *evolver {
 		agentGlibc:                strings.TrimSpace(cfg.AgentGlibc),
 		agentDynload:              strings.TrimSpace(cfg.AgentDynload),
 		agentLibc:                 strings.TrimSpace(cfg.AgentLibc),
-		agentResolver:             strings.TrimSpace(cfg.AgentResolver),
+		agentResolver:             strings.ToLower(strings.TrimSpace(cfg.AgentResolver)),
 	}
 	if e.logf == nil {
 		e.logf = func(logging.Class, string, ...any) {}

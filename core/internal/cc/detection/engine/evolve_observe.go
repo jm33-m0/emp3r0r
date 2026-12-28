@@ -63,8 +63,7 @@ func (e *evolver) createRunnablePlan(ctx context.Context, req sandbox.Request, s
 }
 
 // observeRunTimeouts scales the dynamic, EDR, and outer detonation budgets to
-// outlast execTimeout plus teardown and alert correlation while preserving the
-// existing 10m/10m/16m defaults at the standard 60s execution window.
+// outlast execTimeout plus teardown and alert correlation.
 func observeRunTimeouts(execTimeout time.Duration) (stageTimeout, edrTimeout, runBudget time.Duration) {
 	if execTimeout < 0 {
 		execTimeout = 0

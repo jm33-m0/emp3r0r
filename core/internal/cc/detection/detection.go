@@ -108,6 +108,8 @@ const (
 
 var (
 	AgentSpoofProvider       = buildkit.AgentSpoofProvider
+	EffectiveAgentResolver   = buildkit.EffectiveAgentResolver
+	ValidateAgentResolver    = buildkit.ValidateAgentResolver
 	AgentSummary             = engine.AgentSummary
 	BackfillLoopMemory       = loopmem.BackfillLoopMemory
 	BeaconKindFromType       = buildkit.BeaconKindFromType

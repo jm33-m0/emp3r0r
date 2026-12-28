@@ -516,8 +516,9 @@ func newEvolveConfig(
 		AgentRuntime: currentOpts.AgentRuntime, AgentKind: currentOpts.AgentKind,
 		AgentArch: currentOpts.Arch, AgentCC: currentOpts.CC,
 		AgentGlibc: currentOpts.AgentGlibc, AgentDynload: currentOpts.AgentDynload, AgentLibc: currentOpts.AgentLibc,
-		AgentTags: currentOpts.AgentTags,
-		Prompts:   prompts,
+		AgentResolver: currentOpts.AgentResolver,
+		AgentTags:     currentOpts.AgentTags,
+		Prompts:       prompts,
 		BuildAgent: func(buildOpts detection.AgentBuildOptions) (*detection.AgentBuildResult, error) {
 			return backend.GenerateAgent(currentOpts.CC, buildOpts)
 		},

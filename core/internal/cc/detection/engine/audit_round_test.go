@@ -674,10 +674,37 @@ func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *test
 		t.Fatalf("pure budget checkpoint prompt claimed Diagnosis rejected: %q", goPrompt)
 	}
 
-	cCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c"}}}
+	cCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com"}}}
 	cPrompt := cCoord.debuggerContinuationPrompt(errDebuggerFixUnverified, false, false)
 	if !strings.Contains(cPrompt, `resolver="system"`) || !strings.Contains(cPrompt, "Diagnosis rejected:") {
 		t.Fatalf("C continuation prompt = %q, want resolver advice and rejection reason", cPrompt)
+	}
+
+	// Internal C2 auto-selects system resolver; continuation must not tell debugger to switch to system again.
+	sysCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c", AgentCC: "https://host.containers.internal:32796"}}}
+	sysPrompt := sysCoord.debuggerContinuationPrompt(errDebuggerFixUnverified, false, false)
+	if !strings.Contains(sysPrompt, "already built with the OS resolver") || strings.Contains(sysPrompt, `resolver="system"`) {
+		t.Fatalf("system-resolver continuation prompt = %q, want already-system guidance without switch advice", sysPrompt)
+	}
+
+	// DebuggerBriefIntro accurately distinguishes internal-host system, public-host system, and default doh.
+	renderBrief := func(cfg EvolveConfig) string {
+		c := &coordinator{e: &evolver{cfg: cfg, agentResolver: strings.ToLower(strings.TrimSpace(cfg.AgentResolver))}}
+		var w coordinatorBriefBuilder
+		c.DebuggerBriefIntro(&w, debugRequest{Trigger: "offline"})
+		return w.string()
+	}
+	internalBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://host.containers.internal:32796"})
+	if !strings.Contains(internalBrief, "Agent resolver: system (OS resolver). The C2 host is internal/container-only") {
+		t.Fatalf("internal brief = %q", internalBrief)
+	}
+	publicSysBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com", AgentResolver: "SYSTEM"})
+	if !strings.Contains(publicSysBrief, "Agent resolver: system (OS resolver). The build already uses the OS resolver.") || strings.Contains(publicSysBrief, "internal/container-only") {
+		t.Fatalf("public system brief = %q", publicSysBrief)
+	}
+	publicDoHBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com"})
+	if !strings.Contains(publicDoHBrief, "Agent resolver: doh (public DoH,") {
+		t.Fatalf("public DoH brief = %q, want explicit doh label (not none)", publicDoHBrief)
 	}
 }
 

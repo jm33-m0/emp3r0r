@@ -177,6 +177,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("agent-glibc", "2.17", "Linux C agent oldest glibc ABI: 2.17 or 2.34")
 	cmd.Flags().String("agent-dynload", "auto", "Linux C agent dynload mode: auto, libc_dl, or public")
 	cmd.Flags().String("agent-libc", "glibc", "Linux C agent libc: glibc or musl")
+	cmd.Flags().String("agent-resolver", "", "C agent DNS resolver: empty auto-selects system for internal/container C2 hostnames, otherwise doh; doh or system forces one")
 	cmd.Flags().StringSlice("agent-tags", nil, "Exact Windows Go agent feature-tag set; omit to derive from the operator transport, empty for the slim agent")
 	cmd.Flags().String("cc", "", "C2 address for the generated agent; defaults to the configured address and is used verbatim")
 	cmd.Flags().String("sandbox", "", "LitterBox-compatible lab URL; defaults to the platform entry in labs.json")
@@ -623,6 +624,7 @@ type detectLoopOptions struct {
 	AgentGlibc          string
 	AgentDynload        string
 	AgentLibc           string
+	AgentResolver       string
 	AgentTags           []string
 	CC                  string
 	Sandbox             string
@@ -796,6 +798,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.AgentGlibc, _ = cmd.Flags().GetString("agent-glibc")
 	opts.AgentDynload, _ = cmd.Flags().GetString("agent-dynload")
 	opts.AgentLibc, _ = cmd.Flags().GetString("agent-libc")
+	opts.AgentResolver, _ = cmd.Flags().GetString("agent-resolver")
 	if cmd.Flags().Changed("agent-tags") {
 		rawTags, _ := cmd.Flags().GetStringSlice("agent-tags")
 		tags, tagErr := builder.NormalizeAgentTags(rawTags)
@@ -925,6 +928,12 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.AgentSourceDir = plan.SourceDir
 	opts.AgentType = plan.AgentType()
 	opts.AgentKind = plan.Kind
+	resolver, resolverErr := detection.ValidateAgentResolver(opts.AgentResolver, opts.AgentRuntime)
+	if resolverErr != nil {
+		logging.Errorf("detect_loop: %v", resolverErr)
+		return
+	}
+	opts.AgentResolver = resolver
 
 	if opts.Platform == "linux" {
 		if len(opts.Producers) > 0 {
@@ -1089,8 +1098,8 @@ func generateAgentShellcode(opts detectLoopOptions, logf func(string, ...any)) (
 	result, err := detection.BuildBeaconArtifact(opts.CC, detection.AgentBuildOptions{
 		Type: plan.AgentType(), Runtime: plan.Runtime, Kind: plan.Kind,
 		Arch: opts.Arch, Platform: plan.Platform, SourceDir: plan.SourceDir,
-		BuildTags: opts.AgentTags,
-		Glibc:     opts.AgentGlibc, Dynload: opts.AgentDynload, Libc: opts.AgentLibc,
+		Resolver: opts.AgentResolver, BuildTags: opts.AgentTags,
+		Glibc: opts.AgentGlibc, Dynload: opts.AgentDynload, Libc: opts.AgentLibc,
 		Spoof: detection.AgentSpoofProvider(plan.Platform, opts.Arch, opts.SMW),
 	}, client.SignAgent)
 	generationMu.Unlock()

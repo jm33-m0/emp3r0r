@@ -162,6 +162,7 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"agent_glibc":         StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
 						"agent_dynload":       StringProp("Linux C agent dynload mode for rotation: auto (default), libc_dl, or public."),
 						"agent_libc":          StringProp("Linux C agent libc for rotation: glibc (default) or musl."),
+						"agent_resolver":      map[string]any{"type": "string", "enum": builder.CAgentResolverProviders, "description": "C agent DNS resolver override (doh or system); omit to auto-select system for internal/container C2 hostnames and doh otherwise."},
 						"agent_tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": builder.AllAgentTags()}, "description": "Exact Go agent feature-tag set for rotation. Omit to derive from the operator transport; [] builds the slim agent."},
 						"planner_timeout":     IntegerProp("Planner decision window in seconds. Default 600."),
 						"editor_timeout":      IntegerProp("Editor decision window in seconds. Default 900."),
@@ -259,6 +260,7 @@ type detectionArgs struct {
 	AgentGlibc        string    `json:"agent_glibc"`
 	AgentDynload      string    `json:"agent_dynload"`
 	AgentLibc         string    `json:"agent_libc"`
+	AgentResolver     string    `json:"agent_resolver"`
 	AgentTags         *[]string `json:"agent_tags"`
 	GuestSSH          string    `json:"guest_ssh"`
 	GuestSSHKey       string    `json:"guest_ssh_key"`
@@ -1147,6 +1149,10 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	if args.AgentTags != nil {
 		agentTags = *args.AgentTags
 	}
+	agentResolver, err := detection.ValidateAgentResolver(args.AgentResolver, beaconPlan.Runtime)
+	if err != nil {
+		return nil, err
+	}
 	cfg := detection.EvolveConfig{
 		Module: module, ModuleDir: moduleDir, Shellcode: shellcode,
 		InitialAgentArtifact: initialAgentArtifact,
@@ -1160,8 +1166,9 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 		AgentKind: beaconPlan.Kind,
 		AgentArch: arch, AgentCC: strings.TrimSpace(a.DefaultCC),
 		AgentGlibc: args.AgentGlibc, AgentDynload: args.AgentDynload, AgentLibc: args.AgentLibc,
-		AgentTags: agentTags,
-		Guest:     guest, Verify: verify, DebuggerPolicy: args.DebuggerPolicy,
+		AgentResolver: agentResolver,
+		AgentTags:     agentTags,
+		Guest:         guest, Verify: verify, DebuggerPolicy: args.DebuggerPolicy,
 		Pricing: detection.TokenPricing{
 			InputPerMillion: args.InputPrice, OutputPerMillion: args.OutputPrice,
 			CacheReadPerMillion: args.CacheReadPrice, CacheWritePerMillion: args.CacheWritePrice,

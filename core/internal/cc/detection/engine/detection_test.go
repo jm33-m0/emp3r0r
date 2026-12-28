@@ -616,10 +616,10 @@ func TestUploadSendsExecTimeoutAndCancelsCleanly(t *testing.T) {
 }
 
 func TestSandboxExecTimeoutScalesStageAndRunDeadlines(t *testing.T) {
-	// Default 60s keeps existing 10m/10m/16m deadlines.
-	stage, edr, budget := observeRunTimeouts(60 * time.Second)
-	if stage != 10*time.Minute || edr != 10*time.Minute || budget != 16*time.Minute {
-		t.Fatalf("observeRunTimeouts(60s) = (%v, %v, %v), want (10m, 10m, 16m)", stage, edr, budget)
+	// Default 2m gives a 10m stage, 11m EDR, and 17m outer budget.
+	stage, edr, budget := observeRunTimeouts(sandbox.DefaultAnalysisExecTimeout)
+	if stage != 10*time.Minute || edr != 11*time.Minute || budget != 17*time.Minute {
+		t.Fatalf("observeRunTimeouts(%v) = (%v, %v, %v), want (10m, 11m, 17m)", sandbox.DefaultAnalysisExecTimeout, stage, edr, budget)
 	}
 	// Raising SandboxExecTimeout to 20m scales stage, EDR, and outer budgets above 20m.
 	stage, edr, budget = observeRunTimeouts(20 * time.Minute)

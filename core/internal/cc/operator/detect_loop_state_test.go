@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
 )
 
@@ -326,5 +327,26 @@ func TestManifestStoresAbsolutePathsForResume(t *testing.T) {
 		if !filepath.IsAbs(path) {
 			t.Fatalf("%s path = %q, want absolute", name, path)
 		}
+	}
+}
+
+func TestDetectLoopAgentResolverFlagRegisteredAndValidated(t *testing.T) {
+	cmd := detectLoopCmd()
+	flag := cmd.Flags().Lookup("agent-resolver")
+	if flag == nil || flag.DefValue != "" {
+		t.Fatalf("agent-resolver flag = %v, want registered with empty default", flag)
+	}
+	timeoutFlag := cmd.Flags().Lookup("sandbox-exec-timeout")
+	if timeoutFlag == nil || timeoutFlag.DefValue != "2m0s" {
+		t.Fatalf("sandbox-exec-timeout flag = %v, want default 2m0s", timeoutFlag)
+	}
+	if got, err := detection.ValidateAgentResolver("SYSTEM", "c"); err != nil || got != "system" {
+		t.Fatalf("ValidateAgentResolver(SYSTEM, c) = (%q, %v)", got, err)
+	}
+	if _, err := detection.ValidateAgentResolver("system", "go"); err == nil {
+		t.Fatal("expected ValidateAgentResolver to reject Go runtime")
+	}
+	if _, err := detection.ValidateAgentResolver("bogus", "c"); err == nil {
+		t.Fatal("expected ValidateAgentResolver to reject unknown provider")
 	}
 }
