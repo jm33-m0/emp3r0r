@@ -265,6 +265,41 @@ func TestDetectLoopLogPathStaysInDetectionStore(t *testing.T) {
 	}
 }
 
+func TestDetectLoopReadRootsKeepsModulesAndExtraRoots(t *testing.T) {
+	root := t.TempDir()
+	modules := filepath.Join(root, "modules")
+	moduleDir := filepath.Join(modules, "loader_windows")
+	common := filepath.Join(modules, "common")
+	extra := filepath.Join(root, "c_agent")
+	dotDir := filepath.Join(root, "cwd")
+	for _, dir := range []string{moduleDir, common, extra, dotDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkModules := filepath.Join(root, "modules_link")
+	if err := os.Symlink(modules, linkModules); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dotDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	roots := detectLoopReadRoots(moduleDir+string(filepath.Separator), []string{extra, modules, linkModules, "."})
+	seen := map[string]int{}
+	for _, dir := range roots {
+		seen[dir]++
+	}
+	if len(roots) != 4 || seen[modules] != 1 || seen[common] != 1 || seen[extra] != 1 || seen[dotDir] != 1 {
+		t.Fatalf("read roots = %v, want modules, common, extra, and cwd once each", roots)
+	}
+}
+
 func TestFailedManifestIsResumable(t *testing.T) {
 	if !detectLoopResumable("failed") || !detectLoopResumable("interrupted") || detectLoopResumable("done") {
 		t.Fatal("resumable status classification is wrong")

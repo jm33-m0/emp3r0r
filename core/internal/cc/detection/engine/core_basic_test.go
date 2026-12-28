@@ -1461,3 +1461,53 @@ func TestPipelineToolReportsNextCall(t *testing.T) {
 		t.Fatalf("next = %v, want BuildShellcode", out.Next)
 	}
 }
+
+func TestSourceRootsSkipsReadRootMatchingWritableRoot(t *testing.T) {
+	root := t.TempDir()
+	modules := filepath.Join(root, "modules")
+	moduleDir := filepath.Join(modules, "loader_windows")
+	common := filepath.Join(modules, "common")
+	agentDir := filepath.Join(root, "c_agent")
+	for _, dir := range []string{moduleDir, common, agentDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agentLink := filepath.Join(root, "c_agent_link")
+	if err := os.Symlink(agentDir, agentLink); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			Module:         "loader_windows",
+			ModuleDir:      moduleDir,
+			AgentSourceDir: agentDir,
+			ReadRoots:      []string{modules, common, agentDir, agentLink},
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+	trees := e.sourceRoots()
+	if _, err := trees.Pick("c_agent2"); err == nil {
+		t.Fatalf("duplicate read root c_agent2 was registered: %v", trees.Names)
+	}
+	if _, err := trees.Pick("c_agent_link"); err == nil {
+		t.Fatalf("symlink duplicate read root c_agent_link was registered: %v", trees.Names)
+	}
+	for _, want := range []struct {
+		name     string
+		writable bool
+	}{
+		{name: "loader_windows", writable: true},
+		{name: "c_agent", writable: true},
+		{name: "modules", writable: false},
+		{name: "common", writable: false},
+	} {
+		got, err := trees.Pick(want.name)
+		if err != nil {
+			t.Fatalf("missing root %q in %v: %v", want.name, trees.Names, err)
+		}
+		if got.Writable != want.writable {
+			t.Fatalf("root %q writable = %v, want %v", want.name, got.Writable, want.writable)
+		}
+	}
+}

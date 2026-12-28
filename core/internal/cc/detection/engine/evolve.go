@@ -445,6 +445,16 @@ func (e *evolver) sourceRoots() *sourcetree.SourceRoots {
 		used[name] = true
 	}
 	for _, dir := range e.cfg.ReadRoots {
+		duplicate := false
+		for _, existing := range roots {
+			if sourcetree.SameSourceDir(existing.Dir, dir) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
 		name := dependencyRootName(filepath.Base(filepath.Clean(dir)), used)
 		used[name] = true
 		roots = append(roots, model.SourceRoot{Name: name, Dir: dir})

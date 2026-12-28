@@ -315,9 +315,7 @@ contain the active shellcode, and rejects a dynamic cycle the sandbox never
 executed. This prevents a loader that drops the agent payload just to reduce
 detections.
 
-`--read-root dir` adds a read-only source root (repeatable). By default the
-loader's shared build inputs (`modules/common`, `c_agent/*/util`) are exposed
-read-only, so the model can trace linked code without being able to edit it.
+`--read-root dir` adds a read-only source root (repeatable). The loop always exposes the complete `modules` directory and its `common` sibling as read-only roots (`modules`, `common`), plus `c_agent/*/util`; extra `--read-root` directories are appended without dropping these defaults. The model can trace linked module code without being able to edit it. `c_agent` and `go_agent` remain editable roots when selected through `--agent-source-dir` or the platform default.
 
 The Windows loop also exposes the editable Go agent tree as `go_agent`, next to
 `c_agent`. Use `SourceTree module=go_agent` to map it, then `EditSource`,

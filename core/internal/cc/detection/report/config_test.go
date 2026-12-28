@@ -41,3 +41,34 @@ func TestNormalizeEvolveInputsAllowsAgentOnlyModule(t *testing.T) {
 		t.Fatal("loader module without shellcode was accepted")
 	}
 }
+
+func TestNormalizeEvolveReadRootsExpandsHomeAndDeduplicates(t *testing.T) {
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	depsDir := filepath.Join(homeDir, "deps")
+	if err := os.MkdirAll(depsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "deps_link")
+	if err := os.Symlink(depsDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	cfg := &evolvecore.EvolveConfig{
+		ReadRoots: []string{"  ", "~/deps", linkDir, depsDir},
+	}
+	if err := normalizeEvolveReadRoots(cfg); err != nil {
+		t.Fatalf("normalizeEvolveReadRoots: %v", err)
+	}
+	if len(cfg.ReadRoots) != 1 || cfg.ReadRoots[0] != depsDir {
+		t.Fatalf("ReadRoots = %v, want [%s]", cfg.ReadRoots, depsDir)
+	}
+
+	badCfg := &evolvecore.EvolveConfig{
+		ReadRoots: []string{filepath.Join(root, "missing")},
+	}
+	if err := normalizeEvolveReadRoots(badCfg); err == nil {
+		t.Fatal("normalizeEvolveReadRoots accepted missing directory")
+	}
+}

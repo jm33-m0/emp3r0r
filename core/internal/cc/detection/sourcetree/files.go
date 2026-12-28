@@ -62,11 +62,17 @@ func AnalystPath(root, supplied string) (string, error) {
 
 // SameSourceDir reports whether two paths refer to the same directory.
 func SameSourceDir(a, b string) bool {
-	a, b = filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b))
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
 	if a == "" || b == "" {
 		return false
 	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
 	if a == b {
+		return true
+	}
+	absA, errAbsA := filepath.Abs(a)
+	absB, errAbsB := filepath.Abs(b)
+	if errAbsA == nil && errAbsB == nil && absA == absB {
 		return true
 	}
 	realA, errA := filepath.EvalSymlinks(a)

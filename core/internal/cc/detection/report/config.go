@@ -15,6 +15,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/usage"
 )
 
@@ -207,16 +208,9 @@ func normalizeEvolveLoopID(cfg *evolvecore.EvolveConfig) {
 }
 
 func normalizeEvolveReadRoots(cfg *evolvecore.EvolveConfig) error {
-	roots := make([]string, 0, len(cfg.ReadRoots))
-	for _, dir := range cfg.ReadRoots {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
-			continue
-		}
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			return fmt.Errorf("read root %q is not a directory", dir)
-		}
-		roots = append(roots, dir)
+	roots, err := sourcetree.ValidateReadRoots(cfg.ReadRoots)
+	if err != nil {
+		return err
 	}
 	cfg.ReadRoots = roots
 	return nil

@@ -116,6 +116,7 @@ var (
 	DefaultAgentSourceDir    = pathutil.DefaultAgentSourceDir
 	DefaultProducerDirs      = buildkit.DefaultProducerDirs
 	DefaultReadRoots         = sourcetree.DefaultReadRoots
+	MergeReadRoots           = sourcetree.MergeReadRoots
 	DefaultRunOptions        = engine.DefaultRunOptions
 	DetectionModules         = engine.DetectionModules
 	ElasticRulesPath         = elastic.ElasticRulesPath

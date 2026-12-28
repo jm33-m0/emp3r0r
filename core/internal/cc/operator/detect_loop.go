@@ -403,6 +403,7 @@ func detectLoopResumeCmd() *cobra.Command {
 				logging.Errorf("detect_loop resume: module directory %q is not readable", opts.ModuleDir)
 				return
 			}
+			opts.ReadRoots = detectLoopReadRoots(opts.ModuleDir, opts.ReadRoots)
 			opts.Platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
 			plan, planErr := resolveDetectLoopBeacon(opts)
 			if planErr != nil {
@@ -939,11 +940,9 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 			}
 		}
 	}
-	// The loader links shared sources outside its own directory; make them
-	// readable (not writable) so the model can trace those call paths.
-	if len(opts.ReadRoots) == 0 {
-		opts.ReadRoots = detection.DefaultReadRoots(opts.ModuleDir)
-	}
+	// The loader links shared sources outside its own directory; make the
+	// complete modules tree readable, plus any operator-supplied read roots.
+	opts.ReadRoots = detectLoopReadRoots(opts.ModuleDir, opts.ReadRoots)
 
 	logging.EnableColor()
 	if opts.RenderWidth > 0 {
@@ -1050,6 +1049,12 @@ func (opts detectLoopOptions) guestConfig() (*detection.GuestSSHConfig, error) {
 		ExcludePath:    exclude,
 		Timeout:        opts.GuestSSHTimeout,
 	}, nil
+}
+
+// detectLoopReadRoots keeps the default module and common read roots even when
+// the operator adds extra --read-root directories.
+func detectLoopReadRoots(moduleDir string, extra []string) []string {
+	return detection.MergeReadRoots(moduleDir, extra)
 }
 
 func envOr(value, key string) string {

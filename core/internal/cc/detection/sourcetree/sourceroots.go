@@ -18,6 +18,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 )
 
 // platformForSourceDir derives the platform a module source tree declares.
@@ -34,26 +35,119 @@ func platformForSourceDir(moduleDir string) string {
 }
 
 // DefaultReadRoots returns the shared build inputs a module links but does not
-// own. They are read-only source roots for the model. A Linux loop edits the
-// whole C agent tree as a writable root, so it does not list its subdirectories
-// here.
+// own. They are read-only source roots for the model: the complete modules
+// directory (when moduleDir lives under a modules parent) and its common
+// sibling, plus the C agent utility headers used by Windows loaders. A Linux
+// loop edits the whole C agent tree as a writable root, so it does not list
+// its subdirectories here.
 func DefaultReadRoots(moduleDir string) []string {
+	moduleDir, _, ok := normalizeReadRoot(moduleDir)
+	if !ok {
+		return nil
+	}
 	parent := filepath.Dir(moduleDir)
+	if parent == moduleDir || filepath.Dir(parent) == parent {
+		return nil
+	}
 	root := filepath.Dir(parent)
-	dirs := []string{filepath.Join(parent, "common")}
-	if platformForSourceDir(moduleDir) != model.PlatformLinux {
+	var dirs []string
+	// Expose the parent tree only when it is a modules container; arbitrary
+	// parents such as $HOME or /tmp would expose unrelated host files.
+	if strings.EqualFold(filepath.Base(parent), "modules") {
+		dirs = append(dirs, parent)
+	}
+	commonDir := filepath.Join(parent, "common")
+	if !SameSourceDir(commonDir, moduleDir) {
+		dirs = append(dirs, commonDir)
+	}
+	if platformForSourceDir(moduleDir) != model.PlatformLinux && root != parent {
 		dirs = append(dirs,
 			filepath.Join(root, "c_agent", "src", "util"),
 			filepath.Join(root, "c_agent", "include", "util"),
 		)
 	}
 	var roots []string
-	for _, dir := range dirs {
+	seen := make(map[string]bool, len(dirs))
+	for _, raw := range dirs {
+		dir, key, ok := normalizeReadRoot(raw)
+		if !ok || seen[key] {
+			continue
+		}
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			seen[key] = true
 			roots = append(roots, dir)
 		}
 	}
 	return roots
+}
+
+// MergeReadRoots preserves the default read roots for moduleDir and appends
+// operator-supplied extra roots, expanding home prefixes, resolving relative
+// paths, and deduplicating aliases by real directory target. Non-existent extra
+// entries are kept so config validation reports them instead of dropping typos.
+func MergeReadRoots(moduleDir string, extra []string) []string {
+	defaults := DefaultReadRoots(moduleDir)
+	seen := make(map[string]bool, len(defaults)+len(extra))
+	out := make([]string, 0, len(defaults)+len(extra))
+	add := func(raw string) {
+		dir, key, ok := normalizeReadRoot(raw)
+		if !ok || seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, dir)
+	}
+	for _, dir := range defaults {
+		add(dir)
+	}
+	for _, dir := range extra {
+		add(dir)
+	}
+	return out
+}
+
+// ValidateReadRoots expands home prefixes, verifies each read root is an
+// existing directory, and deduplicates aliases by real directory target.
+func ValidateReadRoots(dirs []string) ([]string, error) {
+	roots := make([]string, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, raw := range dirs {
+		dir, key, ok := normalizeReadRoot(raw)
+		if !ok {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("read root %q is not a directory", dir)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		roots = append(roots, dir)
+	}
+	return roots, nil
+}
+
+func normalizeReadRoot(raw string) (dir, key string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	dir = pathutil.ExpandHomePath(trimmed)
+	if !filepath.IsAbs(dir) {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		} else {
+			dir = filepath.Clean(dir)
+		}
+	} else {
+		dir = filepath.Clean(dir)
+	}
+	key = dir
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		key = real
+	}
+	return dir, key, true
 }
 
 type sourceRoot = model.SourceRoot
