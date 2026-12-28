@@ -24,25 +24,31 @@ const (
 	// from static hygiene findings (PE/ELF structural notes) once active
 	// detections are zero or in static-only mode.
 	scoreModelFindingsHygiene = "findings/hygiene"
-	// FindingsBandFloor is the minimum delta on [0, 1) a finding-derived
+	// FindingsBandFloor is the base minimum delta on [0, 1) a finding-derived
 	// confidence score must beat to count as progress. It sits strictly above a
-	// single medium finding's maximum impact (0.10), so one noisy medium alert
+	// single medium finding's maximum impact (0.051), so one noisy medium alert
 	// cannot move the verdict on its own while removing two mediums or one high
-	// clears the floor.
-	FindingsBandFloor = 0.12
+	// clears the floor. Near 1.0, FindingsBandFloorAt tapers smoothly down to
+	// model.TraitNoiseFloor (0.02) to match Noisy-OR ceiling compression and
+	// stay consistent with endpoint ML bands.
+	FindingsBandFloor = 0.06
 	// FindingsExtraWeightScale controls diminishing returns for additional
 	// finding weight inside one analyzer bucket beyond its single highest-
 	// severity anchor finding.
-	FindingsExtraWeightScale = 6.0
+	FindingsExtraWeightScale = 8.0
+	// findingsCeilingBandScale tapers the findings acceptance floor in the
+	// Noisy-OR ceiling-compression zone (above 0.76) while remaining >2.5x
+	// above a single medium alert's impact at every baseline score.
+	findingsCeilingBandScale = 0.25
 
-	severityAnchorLow       = 0.03
-	severityCeilingLow      = 0.10
-	severityAnchorMedium    = 0.10
-	severityCeilingMedium   = 0.45
-	severityAnchorHigh      = 0.55
-	severityCeilingHigh     = 0.80
-	severityAnchorCritical  = 0.85
-	severityCeilingCritical = 0.95
+	severityAnchorLow       = 0.02
+	severityCeilingLow      = 0.05
+	severityAnchorMedium    = 0.05
+	severityCeilingMedium   = 0.35
+	severityAnchorHigh      = 0.45
+	severityCeilingHigh     = 0.72
+	severityAnchorCritical  = 0.80
+	severityCeilingCritical = 0.92
 )
 
 // IsFindingsScoreModel reports whether model is a finding-derived score whose
@@ -51,18 +57,37 @@ func IsFindingsScoreModel(model string) bool {
 	return model == scoreModelFindingsDetection || model == scoreModelFindingsHygiene
 }
 
-// scoreMetricFloor returns the minimum acceptance band floor for model.
-func scoreMetricFloor(scoreModel string) float64 {
-	if IsFindingsScoreModel(scoreModel) {
+// FindingsBandFloorAt returns the minimum findings acceptance band at refScore.
+// Below 0.76 it stays at FindingsBandFloor (0.06); above 0.76 it tapers
+// smoothly down to model.TraitNoiseFloor (0.02) so high-confidence reductions
+// compressed by Noisy-OR are not discarded while single-medium noise stays
+// below the band everywhere on [0, 1).
+func FindingsBandFloorAt(refScore float64) float64 {
+	if math.IsNaN(refScore) || refScore <= 0 || refScore >= 1 {
 		return FindingsBandFloor
+	}
+	scaled := findingsCeilingBandScale * (1 - refScore)
+	return min(FindingsBandFloor, max(model.TraitNoiseFloor, scaled))
+}
+
+// scoreMetricFloor returns the minimum acceptance band floor for model at refScore.
+func scoreMetricFloor(scoreModel string, refScore float64) float64 {
+	if IsFindingsScoreModel(scoreModel) {
+		return FindingsBandFloorAt(refScore)
 	}
 	return model.TraitNoiseFloor
 }
 
 // AcceptanceBandForModel scales the replicate spread band using the metric's
-// minimum floor so [0, 1] ML probabilities and weighted finding scores each
-// use an appropriate noise floor.
+// base minimum floor.
 func AcceptanceBandForModel(sigma float64, k int, scoreModel string) float64 {
+	return AcceptanceBandForScore(sigma, k, scoreModel, 0)
+}
+
+// AcceptanceBandForScore scales the replicate spread band using the metric's
+// minimum floor at refScore. Endpoint ML models always use TraitNoiseFloor
+// (0.02); finding-derived models use FindingsBandFloorAt(refScore).
+func AcceptanceBandForScore(sigma float64, k int, scoreModel string, refScore float64) float64 {
 	if math.IsNaN(sigma) || sigma < 0 {
 		sigma = 0
 	}
@@ -70,7 +95,7 @@ func AcceptanceBandForModel(sigma float64, k int, scoreModel string) float64 {
 		k = 1
 	}
 	band := 2 * sigma / math.Sqrt(float64(k))
-	return max(band, scoreMetricFloor(scoreModel))
+	return max(band, scoreMetricFloor(scoreModel, refScore))
 }
 
 // ExtractRoundScore picks the primary numeric measurement for one detonation:

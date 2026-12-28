@@ -136,14 +136,48 @@ type roundClassification struct {
 	retained     roundRetainedReference
 }
 
+// estimateSigmaForModel computes replicate spread only over candidates measured
+// under scoreModel so a candidate that transitioned to another score model
+// (for example findings/detection inside an endpoint ML round) cannot inflate
+// the round's acceptance band.
+func estimateSigmaForModel(candidates []model.CandidateResult, scoreModel string) float64 {
+	scoreModel = strings.TrimSpace(scoreModel)
+	if scoreModel == "" {
+		return model.EstimateSigma(candidates)
+	}
+	matched := make([]model.CandidateResult, 0, len(candidates))
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.ScoreModel) == scoreModel {
+			matched = append(matched, candidate)
+		}
+	}
+	return model.EstimateSigma(matched)
+}
+
+func roundReferenceScore(class roundClassification, baseModel string) float64 {
+	refScore := class.base.Score
+	if !class.base.Measured {
+		if class.retained.measured {
+			return class.retained.score
+		}
+		return 0
+	}
+	sameRetainedModel := class.retained.model == "" || baseModel == "" || class.retained.model == baseModel
+	if class.retained.measured && sameRetainedModel && class.retained.score >= 0 && class.retained.score < refScore {
+		refScore = class.retained.score
+	}
+	return refScore
+}
+
 func (r *Engine) classifyRound(ctx context.Context, result *model.RoundResult, class roundClassification) error {
 	baseModel := class.base.ScoreModel
 	if baseModel == "" && class.retained.measured {
 		baseModel = class.retained.model
 	}
 	roundModel := roundScoreModel(result.Candidates, baseModel)
-	result.Sigma = model.EstimateSigma(result.Candidates)
-	result.Band = AcceptanceBandForModel(result.Sigma, r.Replicates, roundModel)
+	refScore := roundReferenceScore(class, baseModel)
+	result.Sigma = estimateSigmaForModel(result.Candidates, roundModel)
+	result.Band = AcceptanceBandForScore(result.Sigma, r.Replicates, roundModel, refScore)
 	class.band = result.Band
 	for i := range result.Candidates {
 		if err := r.classifyRoundCandidate(ctx, &result.Candidates[i], class); err != nil {

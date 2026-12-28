@@ -168,31 +168,48 @@ func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
 	if band := AcceptanceBandForModel(0, 2, scoreModelFindingsDetection); band != FindingsBandFloor {
 		t.Fatalf("AcceptanceBandForModel = %v, want FindingsBandFloor %v", band, FindingsBandFloor)
 	}
+	// Endpoint ML models keep TraitNoiseFloor (0.02) regardless of refScore.
+	for _, ref := range []float64{0, 0.50, 0.84, 0.94} {
+		if band := AcceptanceBandForScore(0, 2, "endpointpe-v4-model", ref); band != model.TraitNoiseFloor {
+			t.Fatalf("EDR ML AcceptanceBandForScore(ref=%.2f) = %v, want %v", ref, band, model.TraitNoiseFloor)
+		}
+	}
 	// Single medium from zero (worst-case delta) is strictly below FindingsBandFloor.
 	_, oneMed, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
 	})
-	if oneMed >= FindingsBandFloor {
-		t.Fatalf("single medium score = %.4f, must be strictly below FindingsBandFloor %.4f", oneMed, FindingsBandFloor)
+	if oneMed >= FindingsBandFloorAt(oneMed) {
+		t.Fatalf("single medium score = %.4f, must be strictly below floor %.4f", oneMed, FindingsBandFloorAt(oneMed))
 	}
-	// Removing 1 medium from 2 mediums (same tool or two tools) stays below FindingsBandFloor.
+	// Removing 1 medium from 2 mediums (same tool or two tools) stays below floor.
 	_, twoMedSame, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/b", Indicator: "b"},
 	})
-	if twoMedSame-oneMed >= FindingsBandFloor {
-		t.Fatalf("removing 1 of 2 mediums delta = %.4f, want < %.4f", twoMedSame-oneMed, FindingsBandFloor)
+	if twoMedSame-oneMed >= FindingsBandFloorAt(twoMedSame) {
+		t.Fatalf("removing 1 of 2 mediums delta = %.4f, want < %.4f", twoMedSame-oneMed, FindingsBandFloorAt(twoMedSame))
 	}
 	_, twoMedSplit, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
 		{Stage: model.StageDynamic, Tool: "hsb", Severity: "medium", Rule: "hsb/b", Indicator: "b"},
 	})
-	if twoMedSplit-oneMed >= FindingsBandFloor {
-		t.Fatalf("removing 1 medium across two tools delta = %.4f, want < %.4f", twoMedSplit-oneMed, FindingsBandFloor)
+	if twoMedSplit-oneMed >= FindingsBandFloorAt(twoMedSplit) {
+		t.Fatalf("removing 1 medium across two tools delta = %.4f, want < %.4f", twoMedSplit-oneMed, FindingsBandFloorAt(twoMedSplit))
 	}
-	// Removing 2 mediums, 1 high, or 1 of 2 highs clears FindingsBandFloor.
-	if twoMedSame < FindingsBandFloor {
-		t.Fatalf("removing 2 mediums delta = %.4f, want >= %.4f", twoMedSame, FindingsBandFloor)
+	// Removing 1 medium at high/critical confidence also stays below the tapered floor.
+	_, critOnly, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
+	})
+	_, critPlusMed, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
+		{Stage: model.StageTelemetry, Tool: "defender", Severity: "medium", Rule: "defender/m1", Indicator: "m1"},
+	})
+	if critPlusMed-critOnly >= FindingsBandFloorAt(critPlusMed) {
+		t.Fatalf("removing 1 medium from critical bucket delta = %.4f, want < %.4f", critPlusMed-critOnly, FindingsBandFloorAt(critPlusMed))
+	}
+	// Removing 2 mediums, 1 high, 1 of 2 highs, or 1 of 3 highs clears the floor.
+	if twoMedSame < FindingsBandFloorAt(twoMedSame) {
+		t.Fatalf("removing 2 mediums delta = %.4f, want >= %.4f", twoMedSame, FindingsBandFloorAt(twoMedSame))
 	}
 	_, oneHigh, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
@@ -201,8 +218,33 @@ func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/b", Indicator: "b"},
 	})
-	if oneHigh < FindingsBandFloor || twoHighs-oneHigh < FindingsBandFloor {
-		t.Fatalf("high removals did not clear floor: oneHigh=%.4f delta(2->1)=%.4f floor=%.4f", oneHigh, twoHighs-oneHigh, FindingsBandFloor)
+	_, threeHighs, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/b", Indicator: "b"},
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/c", Indicator: "c"},
+	})
+	if oneHigh < FindingsBandFloorAt(oneHigh) ||
+		twoHighs-oneHigh < FindingsBandFloorAt(twoHighs) ||
+		threeHighs-twoHighs < FindingsBandFloorAt(threeHighs) {
+		t.Fatalf("high removals did not clear floor: oneHigh=%.4f d(2->1)=%.4f d(3->2)=%.4f floor=%.4f",
+			oneHigh, twoHighs-oneHigh, threeHighs-twoHighs, FindingsBandFloor)
+	}
+	// High-confidence ceiling compression (0.94 -> 0.89 removing 1 high from 3-sensor run, and 0.94 -> 0.84) clears the tapered floor.
+	_, threeSensors, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
+		{Stage: model.StageDynamic, Tool: "tracee", Severity: "high", Rule: "tracee/b", Indicator: "b"},
+	})
+	_, twoSensors, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
+	})
+	if band := FindingsBandFloorAt(threeSensors); threeSensors-twoSensors <= band {
+		t.Fatalf("high-confidence sensor removal (%.4f -> %.4f, delta=%.4f) did not beat tapered floor %.4f",
+			threeSensors, twoSensors, threeSensors-twoSensors, band)
+	}
+	if band := FindingsBandFloorAt(0.94); 0.94-0.84 <= band || band != model.TraitNoiseFloor {
+		t.Fatalf("FindingsBandFloorAt(0.94) = %.4f, want %v so 0.94 -> 0.84 is accepted", band, model.TraitNoiseFloor)
 	}
 }
 

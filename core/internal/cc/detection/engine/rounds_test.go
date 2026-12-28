@@ -3571,7 +3571,7 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 				}, nil
 			case "beta":
 				return model.CandidateEvaluation{
-					Model: scoreModelFindingsDetection, Score: 0.50,
+					Model: scoreModelFindingsDetection, Score: 0.56,
 					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			default: // gamma: lower score only because falco failed
@@ -3605,10 +3605,117 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 		t.Fatalf("alpha verdict = %q, want accepted", got)
 	}
 	if got := findTestCandidate(t, result, "beta").Verdict; got != model.CandidateVerdictNeutral {
-		t.Fatalf("beta verdict = %q, want neutral (delta 0.10 < findings band %.2f)", got, findingsBandFloor)
+		t.Fatalf("beta verdict = %q, want neutral (delta 0.04 < findings band %.2f)", got, findingsBandFloor)
 	}
 	if got := findTestCandidate(t, result, "gamma").Verdict; got != model.CandidateVerdictNeutral {
 		t.Fatalf("gamma verdict = %q, want neutral (missing falco coverage)", got)
+	}
+}
+
+func TestRoundFindingsScoreAcceptsHighConfidenceImprovement(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-findings-high-conf"
+	cov := &model.TelemetryCoverage{
+		Delivered: []string{"defender", "telemetry", "moneta"},
+		Analyzers: map[string]string{"defender": "ok", "telemetry": "ok", "moneta": "ok"},
+	}
+	engine, db, rec, root := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			score := 0.94
+			switch candidate.Name {
+			case "alpha":
+				score = 0.84
+			case "beta":
+				score = 0.89
+			case "gamma":
+				score = 0.935
+			}
+			return model.CandidateEvaluation{
+				Model: scoreModelFindingsDetection, Score: score,
+				Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: cov,
+			}, nil
+		})
+	defer func() { _ = db.Close() }()
+	base := roundTestTraitBase(t, db, loopID)
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "gamma", "g.c", "g1\n")
+	champion := model.ChampionState{LoopID: loopID, CommitSHA: base}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}},
+		{Name: "beta", Traits: []string{"beta"}},
+		{Name: "gamma", Traits: []string{"gamma"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Band != model.TraitNoiseFloor {
+		t.Fatalf("band at 0.94 = %.4f, want %v", result.Band, model.TraitNoiseFloor)
+	}
+	if got := findTestCandidate(t, result, "alpha").Verdict; got != model.CandidateVerdictAccepted {
+		t.Fatalf("alpha (0.94 -> 0.84) verdict = %q, want accepted", got)
+	}
+	if got := findTestCandidate(t, result, "beta").Verdict; got != model.CandidateVerdictAccepted {
+		t.Fatalf("beta (0.94 -> 0.89) verdict = %q, want accepted", got)
+	}
+	if got := findTestCandidate(t, result, "gamma").Verdict; got != model.CandidateVerdictNeutral {
+		t.Fatalf("gamma (0.94 -> 0.935) verdict = %q, want neutral", got)
+	}
+}
+
+func TestRoundEDRSigmaNotPollutedByOtherScoreModel(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-edr-sigma-isolation"
+	calls := map[string]int{}
+	engine, db, rec, root := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			calls[candidate.Name]++
+			n := calls[candidate.Name]
+			switch candidate.Name {
+			case baselineCandidateName:
+				return model.CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.94,
+					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true,
+				}, nil
+			case "alpha":
+				return model.CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.84,
+					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true,
+				}, nil
+			default: // beta bypassed ML onto findings/detection with wide replicate jitter
+				score := 0.85
+				if n == 2 {
+					score = 0.45
+				}
+				return model.CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: score,
+					Execution: evolvecore.ExecutionVerified, Verified: true,
+				}, nil
+			}
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
+	champion := model.ChampionState{LoopID: loopID, CommitSHA: base}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}},
+		{Name: "beta", Traits: []string{"beta"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Band != model.TraitNoiseFloor {
+		t.Fatalf("EDR ML band = %.4f (sigma=%.4f), want %v unpolluted by findings/detection sibling",
+			result.Band, result.Sigma, model.TraitNoiseFloor)
+	}
+	if got := findTestCandidate(t, result, "alpha").Verdict; got != model.CandidateVerdictAccepted {
+		t.Fatalf("alpha (0.94 -> 0.84 EDR ML) verdict = %q, want accepted", got)
 	}
 }
 
