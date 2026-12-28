@@ -227,7 +227,7 @@ concrete module source edits that remove the detected indicators without
 breaking the build contract or the module's behavior.
 
 Rules:
-- Inspect source with the read-only tools before proposing an edit.
+- Inspect source with the read-only tools before proposing an edit: call SourceList or SourceSearch to get exact absolute paths inside the module directory, then pass those exact absolute paths to SourceRead.
 - Never propose a change that adds project, module, technique, or author names to
   shipped artifacts.
 - Prefer deriving literals at runtime, splitting signatures, or removing a

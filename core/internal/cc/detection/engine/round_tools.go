@@ -174,10 +174,40 @@ func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *
 	}
 	var args roundEvaluateArgs
 	_ = json.Unmarshal(raw, &args)
+	args.Traits = e.normalizeTraitFiles(args.Traits)
 	if failure, ok := e.validateRoundEvaluate(ctx, args); !ok {
 		return failure, nil
 	}
 	return e.executeRoundEvaluate(ctx, args)
+}
+
+// normalizeTraitFiles maps absolute file paths inside the payload module root
+// to canonical root-relative paths so editors using absolute paths in edit
+// tools can pass the same paths when declaring traits.
+func (e *evolver) normalizeTraitFiles(specs []rounds.TraitSpec) []rounds.TraitSpec {
+	if len(specs) == 0 || e.roots == nil {
+		return specs
+	}
+	primary, err := e.roots.Pick(e.cfg.Module)
+	if err != nil {
+		return specs
+	}
+	out := append([]rounds.TraitSpec(nil), specs...)
+	for i := range out {
+		files := append([]string(nil), out[i].Files...)
+		for j, raw := range files {
+			trimmed := strings.TrimSpace(raw)
+			if !filepath.IsAbs(trimmed) {
+				continue
+			}
+			root, rel, resErr := e.roots.ResolveWritableAbs(trimmed)
+			if resErr == nil && root.Name == primary.Name {
+				files[j] = rel
+			}
+		}
+		out[i].Files = files
+	}
+	return out
 }
 
 // validateRoundEvaluate rejects an unmeasurable request before the round starts.

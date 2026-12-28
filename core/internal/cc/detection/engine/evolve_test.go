@@ -20,6 +20,7 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
@@ -865,10 +866,13 @@ func TestSourceRootsKeepEditsInsideWritableRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := roots.Resolve("", "a.c"); err != nil {
+	if _, _, err := roots.Resolve("", filepath.Join(dirA, "a.c")); err != nil {
 		t.Fatalf("payload read: %v", err)
 	}
-	if _, _, err := roots.Resolve("deps", "../../etc/passwd"); err == nil {
+	if _, _, err := roots.Resolve("", "a.c"); err == nil {
+		t.Fatal("relative path was accepted")
+	}
+	if _, _, err := roots.Resolve("deps", filepath.Join(dirB, "..", "..", "etc", "passwd")); err == nil {
 		t.Fatal("escaped path was accepted")
 	}
 	dep, err := roots.Pick("deps")
@@ -1395,7 +1399,7 @@ func TestReadBoundedSourceAcceptsAnyTextFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, resolved, err := roots.Resolve("", "loader.spec")
+	_, resolved, err := roots.Resolve("", spec)
 	if err != nil {
 		t.Fatalf("text file with a build extension was rejected: %v", err)
 	}
@@ -1680,7 +1684,8 @@ func TestSourceReadListsDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(map[string]any{"path": "include"})
+	includeDir := filepath.Join(dir, "include")
+	raw, err := json.Marshal(map[string]any{"path": includeDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1688,8 +1693,16 @@ func TestSourceReadListsDirectory(t *testing.T) {
 	if err != nil || result.IsError {
 		t.Fatalf("directory read failed: %v %s", err, result.Flatten())
 	}
+	realInclude, err := filepath.EvalSymlinks(includeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out := result.Flatten()
-	for _, want := range []string{"directory include (2 entries)", "util.h", "util/"} {
+	for _, want := range []string{
+		"# " + realInclude + " (2 entries)",
+		filepath.Join(realInclude, "util.h"),
+		filepath.Join(realInclude, "util") + string(os.PathSeparator),
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("directory listing missing %q:\n%s", want, out)
 		}
@@ -1698,7 +1711,8 @@ func TestSourceReadListsDirectory(t *testing.T) {
 
 func TestSourceReadLineRangePastEOF(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.c"), []byte("one\ntwo\nthree"), 0o600); err != nil {
+	filePath := filepath.Join(dir, "a.c")
+	if err := os.WriteFile(filePath, []byte("one\ntwo\nthree"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	roots, err := newSourceRoots("module", sourceRoot{Name: "module", Dir: dir, Writable: true})
@@ -1712,17 +1726,17 @@ func TestSourceReadLineRangePastEOF(t *testing.T) {
 	}{
 		{
 			name: "range past EOF",
-			args: map[string]any{"path": "a.c", "start_line": 10, "end_line": 20},
+			args: map[string]any{"path": filePath, "start_line": 10, "end_line": 20},
 			want: "beyond end of file (3 lines)",
 		},
 		{
 			name: "open-ended start past EOF",
-			args: map[string]any{"path": "a.c", "start_line": 4},
+			args: map[string]any{"path": filePath, "start_line": 4},
 			want: "beyond end of file (3 lines)",
 		},
 		{
 			name: "end before start",
-			args: map[string]any{"path": "a.c", "start_line": 3, "end_line": 1},
+			args: map[string]any{"path": filePath, "start_line": 3, "end_line": 1},
 			want: "end_line is before start_line",
 		},
 	}
@@ -1759,7 +1773,7 @@ func TestSourceSearchScopesDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(map[string]any{"path": "include", "pattern": "needle"})
+	raw, err := json.Marshal(map[string]any{"path": filepath.Join(dir, "include"), "pattern": "needle"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2010,7 +2024,11 @@ func TestSourceTreeHidesVendorAndHonorsDepth(t *testing.T) {
 	if out := result.Flatten(); !strings.Contains(out, "dep/") {
 		t.Fatalf("include_vendor did not reveal vendor:\n%s", out)
 	}
-	result, err = sourceTreeTool(e.roots).Call(context.Background(), json.RawMessage(`{"path":"internal","depth":1}`), nil)
+	scopedRaw, err := json.Marshal(map[string]any{"path": filepath.Join(dir, "internal"), "depth": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = sourceTreeTool(e.roots).Call(context.Background(), scopedRaw, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2026,12 +2044,12 @@ func TestEditSourceReplaceAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := callTool(t, e, "EditSource", map[string]any{
-		"file": "a.go", "old_string": "foo", "new_string": "bar",
+		"file": path, "old_string": "foo", "new_string": "bar",
 	}); !got.isError {
 		t.Fatalf("non-unique edit without replace_all was accepted: %s", got.text)
 	}
 	if got := callTool(t, e, "EditSource", map[string]any{
-		"file": "a.go", "old_string": "foo", "new_string": "bar", "replace_all": true,
+		"file": path, "old_string": "foo", "new_string": "bar", "replace_all": true,
 	}); got.isError {
 		t.Fatalf("replace_all failed: %s", got.text)
 	}
@@ -2044,13 +2062,13 @@ func TestEditSourceReplaceAll(t *testing.T) {
 func TestSourceWriteCreatesDirsAndReverts(t *testing.T) {
 	e, dir := newSourceToolTestEvolver(t)
 	content := "package agent\n\nfunc Run() {}\n"
+	path := filepath.Join(dir, "internal/newpkg/agent.go")
 	got := callTool(t, e, "SourceWrite", map[string]any{
-		"file": "internal/newpkg/agent.go", "content": content, "reason": "new package",
+		"file": path, "content": content, "reason": "new package",
 	})
 	if got.isError {
 		t.Fatalf("SourceWrite failed: %s", got.text)
 	}
-	path := filepath.Join(dir, "internal/newpkg/agent.go")
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != content {
 		t.Fatalf("written file = %q err=%v", data, err)
@@ -2072,7 +2090,7 @@ func TestSourceWriteOverwritesAndReverts(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := callTool(t, e, "SourceWrite", map[string]any{
-		"file": "agent.go", "content": "new\n", "reason": "rewrite",
+		"file": path, "content": "new\n", "reason": "rewrite",
 	})
 	if got.isError {
 		t.Fatalf("overwrite failed: %s", got.text)
@@ -2101,7 +2119,7 @@ func TestSourceMultiEditIsAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := callTool(t, e, "SourceMultiEdit", map[string]any{
-		"file": "a.go",
+		"file": path,
 		"edits": []map[string]any{
 			{"old_string": "one", "new_string": "ONE"},
 			{"old_string": "missing", "new_string": "x"},
@@ -2114,7 +2132,7 @@ func TestSourceMultiEditIsAtomic(t *testing.T) {
 		t.Fatalf("failed multi-edit changed the file: %q", data)
 	}
 	got = callTool(t, e, "SourceMultiEdit", map[string]any{
-		"file": "a.go",
+		"file": path,
 		"edits": []map[string]any{
 			{"old_string": "one", "new_string": "ONE"},
 			{"old_string": "two", "new_string": "TWO"},
@@ -2135,7 +2153,7 @@ func TestSourceDeleteReverts(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got := callTool(t, e, "SourceDelete", map[string]any{"file": "obsolete.go", "reason": "removed"})
+	got := callTool(t, e, "SourceDelete", map[string]any{"file": path, "reason": "removed"})
 	if got.isError {
 		t.Fatalf("delete failed: %s", got.text)
 	}
@@ -2165,7 +2183,7 @@ func TestSourceMoveReverts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := callTool(t, e, "SourceMove", map[string]any{
-		"from": "old.go", "to": "pkg/new.go", "reason": "package split",
+		"from": from, "to": to, "reason": "package split",
 	}); got.isError {
 		t.Fatalf("move failed: %s", got.text)
 	}
@@ -2249,7 +2267,7 @@ func TestSourceMultiEditGuardsForbiddenSplitNoOpAndNonRegular(t *testing.T) {
 	}
 	// Splitting a forbidden token across two edits must be rejected.
 	got := callTool(t, e, "SourceMultiEdit", map[string]any{
-		"file": "loader.c",
+		"file": path,
 		"edits": []map[string]any{
 			{"old_string": "int x = 1;\n", "new_string": "memfd_"},
 			{"old_string": "int y = 2;", "new_string": "create(0, 0);"},
@@ -2260,7 +2278,7 @@ func TestSourceMultiEditGuardsForbiddenSplitNoOpAndNonRegular(t *testing.T) {
 	}
 	// Cancelling edits that leave content unchanged must be rejected.
 	got = callTool(t, e, "SourceMultiEdit", map[string]any{
-		"file": "loader.c",
+		"file": path,
 		"edits": []map[string]any{
 			{"old_string": "int x = 1;", "new_string": "int x = 9;"},
 			{"old_string": "int x = 9;", "new_string": "int x = 1;"},
@@ -2270,11 +2288,12 @@ func TestSourceMultiEditGuardsForbiddenSplitNoOpAndNonRegular(t *testing.T) {
 		t.Fatalf("cancelling no-op multi-edit was accepted: %s", got.text)
 	}
 	// Directory target must be rejected as not a regular file.
-	if err := os.MkdirAll(filepath.Join(dir, "subdir"), 0o755); err != nil {
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got = callTool(t, e, "SourceMultiEdit", map[string]any{
-		"file":  "subdir",
+		"file":  subDir,
 		"edits": []map[string]any{{"old_string": "a", "new_string": "b"}},
 	})
 	if !got.isError {
@@ -2291,12 +2310,13 @@ func TestSourceMovePreservesModeAndToolsBoundReadSize(t *testing.T) {
 	if err := os.Chmod(script, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	movedScript := filepath.Join(dir, "scripts", "build.sh")
 	if got := callTool(t, e, "SourceMove", map[string]any{
-		"from": "build.sh", "to": "scripts/build.sh", "reason": "move script",
+		"from": script, "to": movedScript, "reason": "move script",
 	}); got.isError {
 		t.Fatalf("SourceMove failed: %s", got.text)
 	}
-	info, err := os.Stat(filepath.Join(dir, "scripts", "build.sh"))
+	info, err := os.Stat(movedScript)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2312,15 +2332,62 @@ func TestSourceMovePreservesModeAndToolsBoundReadSize(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
-		{"SourceWrite", map[string]any{"file": "oversized.c", "content": "small\n"}},
-		{"SourceMultiEdit", map[string]any{"file": "oversized.c", "edits": []map[string]any{{"old_string": "a", "new_string": "b"}}}},
-		{"SourceDelete", map[string]any{"file": "oversized.c"}},
-		{"SourceMove", map[string]any{"from": "oversized.c", "to": "moved.c"}},
+		{"SourceWrite", map[string]any{"file": big, "content": "small\n"}},
+		{"SourceMultiEdit", map[string]any{"file": big, "edits": []map[string]any{{"old_string": "a", "new_string": "b"}}}},
+		{"SourceDelete", map[string]any{"file": big}},
+		{"SourceMove", map[string]any{"from": big, "to": filepath.Join(dir, "moved.c")}},
 	} {
 		got := callTool(t, e, tc.tool, tc.args)
 		if !got.isError {
 			t.Fatalf("%s accepted oversized file: %s", tc.tool, got.text)
 		}
+	}
+}
+
+func TestWriteToolsEnforceAbsolutePathsAndReadOnlyRoots(t *testing.T) {
+	e, dir := newSourceToolTestEvolver(t)
+	roDir := t.TempDir()
+	outsideDir := t.TempDir()
+	roFile := filepath.Join(roDir, "ro.c")
+	outsideFile := filepath.Join(outsideDir, "out.c")
+	for _, p := range []string{roFile, outsideFile} {
+		if err := os.WriteFile(p, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots, err := newSourceRoots("module",
+		sourceRoot{Name: "module", Dir: dir, Writable: true},
+		sourceRoot{Name: "common", Dir: roDir, Writable: false},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.roots = roots
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"EditSource", map[string]any{"file": "rel.c", "old_string": "", "new_string": "x"}},
+		{"EditSource", map[string]any{"file": roFile, "old_string": "x", "new_string": "y"}},
+		{"EditSource", map[string]any{"file": outsideFile, "old_string": "x", "new_string": "y"}},
+		{"SourceWrite", map[string]any{"file": roFile, "content": "y\n"}},
+		{"SourceWrite", map[string]any{"file": outsideFile, "content": "y\n"}},
+		{"SourceDelete", map[string]any{"file": roFile}},
+		{"SourceMove", map[string]any{"from": roFile, "to": filepath.Join(dir, "stolen.c")}},
+	} {
+		if got := callTool(t, e, tc.tool, tc.args); !got.isError {
+			t.Fatalf("%s(%+v) was accepted: %s", tc.tool, tc.args, got.text)
+		}
+	}
+
+	// normalizeTraitFiles maps absolute paths inside the payload module root to relative paths.
+	absInModule := filepath.Join(dir, "src", "main.c")
+	normalized := e.normalizeTraitFiles([]rounds.TraitSpec{{
+		Name:  "t1",
+		Files: []string{absInModule, roFile},
+	}})
+	if len(normalized) != 1 || normalized[0].Files[0] != "src/main.c" || normalized[0].Files[1] != roFile {
+		t.Fatalf("normalizeTraitFiles = %+v", normalized)
 	}
 }
 

@@ -19,7 +19,8 @@ func TestModuleSearchUsesResolvedOtherRoot(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(subDir, "helper.c"), []byte("int unique_needle_symbol(void) { return 42; }\n"), 0o600); err != nil {
+	helperPath := filepath.Join(subDir, "helper.c")
+	if err := os.WriteFile(helperPath, []byte("int unique_needle_symbol(void) { return 42; }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	trees, err := NewSourceRoots("module",
@@ -29,7 +30,11 @@ func TestModuleSearchUsesResolvedOtherRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := runModuleSearch(trees, []byte(`{"pattern":"unique_needle_symbol","path":"other/sub"}`))
+	raw, err := json.Marshal(map[string]any{"pattern": "unique_needle_symbol", "path": subDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := runModuleSearch(trees, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,12 +42,20 @@ func TestModuleSearchUsesResolvedOtherRoot(t *testing.T) {
 		t.Fatalf("runModuleSearch failed: %s", res.Flatten())
 	}
 	out := res.Flatten()
-	if !strings.Contains(out, "sub/helper.c:1:") {
-		t.Fatalf("search output = %q, want sub/helper.c:1:", out)
+	realHelper, err := filepath.EvalSymlinks(helperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, realHelper+":1:") {
+		t.Fatalf("search output = %q, want %s:1:", out, realHelper)
+	}
+	// Relative path must be rejected.
+	if bad, _ := runModuleSearch(trees, []byte(`{"pattern":"unique_needle_symbol","path":"other/sub"}`)); !bad.IsError {
+		t.Fatalf("relative search path was accepted: %s", bad.Flatten())
 	}
 }
 
-func TestSourceTreeAcceptsDotRootPath(t *testing.T) {
+func TestSourceTreeAcceptsAbsoluteRootPath(t *testing.T) {
 	mainDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(mainDir, "main.c"), []byte("int main(void) { return 0; }\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -51,15 +64,26 @@ func TestSourceTreeAcceptsDotRootPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := SourceTreeTool(trees).Call(context.Background(), json.RawMessage(`{"module":"module","path":".","depth":2}`), nil)
+	raw, err := json.Marshal(map[string]any{"path": mainDir, "depth": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := SourceTreeTool(trees).Call(context.Background(), raw, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.IsError {
-		t.Fatalf("SourceTree(path=.) failed: %s", res.Flatten())
+		t.Fatalf("SourceTree(abs path) failed: %s", res.Flatten())
 	}
-	if out := res.Flatten(); !strings.Contains(out, "main.c") {
-		t.Fatalf("SourceTree(path=.) output = %q, want main.c", out)
+	realMain, err := filepath.EvalSymlinks(mainDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := res.Flatten(); !strings.Contains(out, "# "+realMain) || !strings.Contains(out, "main.c") {
+		t.Fatalf("SourceTree(abs path) output = %q, want header %q and main.c", out, "# "+realMain)
+	}
+	if bad, _ := SourceTreeTool(trees).Call(context.Background(), json.RawMessage(`{"path":".","depth":2}`), nil); !bad.IsError {
+		t.Fatalf("SourceTree accepted relative path '.': %s", bad.Flatten())
 	}
 }
 
@@ -222,4 +246,176 @@ func TestSameSourceDirRejectsEmptyAndMatchesAbsSymlinks(t *testing.T) {
 	if !SameSourceDir("real", realDir) {
 		t.Fatalf("SameSourceDir(relative, abs) = false, want true")
 	}
+}
+
+func TestSourceListAndReadWorkflowWithStrictConfinement(t *testing.T) {
+	base := t.TempDir()
+	modules := filepath.Join(base, "modules")
+	loader := filepath.Join(modules, "loader_windows")
+	common := filepath.Join(modules, "common")
+	outside := filepath.Join(base, "outside")
+	for _, dir := range []string{loader, common, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loaderMain := filepath.Join(loader, "main.c")
+	commonHdr := filepath.Join(common, "ntsys.h")
+	outsideSecret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(loaderMain, []byte("line1\nline2\nline3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(commonHdr, []byte("#pragma once\nint nt_call(void);\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideSecret, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(loader, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(loader, "dangling")
+	if err := os.Symlink(filepath.Join(outside, "nonexistent.c"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	trees, err := NewSourceRoots("loader_windows",
+		sourceRoot{Name: "loader_windows", Dir: loader, Writable: true},
+		sourceRoot{Name: "modules", Dir: modules, Writable: false},
+		sourceRoot{Name: "common", Dir: common, Writable: false},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SourceList returns exact absolute paths that feed straight into SourceRead.
+	listRaw, _ := json.Marshal(map[string]any{"path": common})
+	listRes, err := ModuleListTool(trees).Call(context.Background(), listRaw, nil)
+	if err != nil || listRes.IsError {
+		t.Fatalf("SourceList(common) failed: err=%v out=%s", err, listRes.Flatten())
+	}
+	listedPath := strings.TrimSpace(listRes.Flatten())
+	if !filepath.IsAbs(listedPath) || filepath.Base(listedPath) != "ntsys.h" {
+		t.Fatalf("SourceList(common) = %q, want abs path to ntsys.h", listedPath)
+	}
+
+	var recordedModule, recordedRel string
+	readTool := ModuleReadTool(trees, func(module, rel string) {
+		recordedModule, recordedRel = module, rel
+	})
+	readRaw, _ := json.Marshal(map[string]any{"path": listedPath})
+	readRes, err := readTool.Call(context.Background(), readRaw, nil)
+	if err != nil || readRes.IsError {
+		t.Fatalf("SourceRead(%q) failed: err=%v out=%s", listedPath, err, readRes.Flatten())
+	}
+	if got := readRes.Flatten(); !strings.Contains(got, "# "+listedPath+" (lines 1-2 of 2)") || !strings.Contains(got, "2: int nt_call(void);") {
+		t.Fatalf("SourceRead output = %q", got)
+	}
+	if recordedModule != "common" || recordedRel != "ntsys.h" {
+		t.Fatalf("onRead = (%q, %q), want (common, ntsys.h)", recordedModule, recordedRel)
+	}
+
+	// Strict confinement: relative paths, out-of-root paths, .. escapes, and symlinks must fail.
+	for _, bad := range []string{
+		"main.c",
+		"common/ntsys.h",
+		outsideSecret,
+		filepath.Join(loader, "..", "..", "outside", "secret.txt"),
+		filepath.Join(escapeLink, "secret.txt"),
+		danglingLink,
+	} {
+		raw, _ := json.Marshal(map[string]any{"path": bad})
+		res, callErr := readTool.Call(context.Background(), raw, nil)
+		if callErr != nil || !res.IsError {
+			t.Fatalf("SourceRead(%q) was accepted: err=%v out=%s", bad, callErr, res.Flatten())
+		}
+	}
+
+	// ResolveWritableAbs allows writable loader_windows (including new subdirs) and blocks read-only/escaped targets.
+	root, rel, err := trees.ResolveWritableAbs(filepath.Join(loader, "sub", "new.c"))
+	if err != nil || root.Name != "loader_windows" || rel != "sub/new.c" {
+		t.Fatalf("ResolveWritableAbs(new.c) = (%+v, %q, %v)", root, rel, err)
+	}
+	for _, badWrite := range []string{
+		"main.c",
+		commonHdr,
+		filepath.Join(modules, "sibling", "x.c"),
+		outsideSecret,
+		filepath.Join(escapeLink, "new.c"),
+		danglingLink,
+		loader,
+	} {
+		if _, _, err := trees.ResolveWritableAbs(badWrite); err == nil {
+			t.Fatalf("ResolveWritableAbs(%q) was accepted", badWrite)
+		}
+	}
+}
+
+func TestSourceReadAliasesPaginationAndLargeFileStreaming(t *testing.T) {
+	dir := t.TempDir()
+	// Build a text file exceeding MaxSourceFileBytes (512 KiB).
+	var big strings.Builder
+	for i := 1; i <= 7000; i++ {
+		big.WriteString("/* padding line for large header streaming test 0123456789abcdef0123456789 */\n")
+	}
+	bigPath := filepath.Join(dir, "certenroll.h")
+	if err := os.WriteFile(bigPath, []byte(big.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(dir, "blob.bin")
+	if err := os.WriteFile(binPath, []byte{'M', 'Z', 0x00, 0x90}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trees, err := NewSourceRoots("module", sourceRoot{Name: "module", Dir: dir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTool := ModuleReadTool(trees, nil)
+
+	// Streaming slice of >512 KiB file with truncation footer.
+	raw, _ := json.Marshal(map[string]any{"path": bigPath, "start_line": 1, "end_line": 50})
+	res, err := readTool.Call(context.Background(), raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("large SourceRead failed: err=%v out=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, "(lines 1-50 of 7000)") || !strings.Contains(out, "start_line=51") {
+		t.Fatalf("large SourceRead missing range/footer:\n%s", out)
+	}
+
+	// File alias + offset/limit + stringified ints.
+	aliasRaw := `{"file":` + mustJSON(t, bigPath) + `,"offset":"100","limit":"5"}`
+	aliasRes, err := readTool.Call(context.Background(), json.RawMessage(aliasRaw), nil)
+	if err != nil || aliasRes.IsError {
+		t.Fatalf("alias SourceRead failed: err=%v out=%s", err, aliasRes.Flatten())
+	}
+	if got := aliasRes.Flatten(); !strings.Contains(got, "(lines 100-104 of 7000)") || !strings.Contains(got, "104: ") {
+		t.Fatalf("alias SourceRead output = %q", got)
+	}
+
+	// path:start-end suffix copied from SourceSearch / diagnostics.
+	suffixRaw, _ := json.Marshal(map[string]any{"path": bigPath + ":200-202"})
+	suffixRes, err := readTool.Call(context.Background(), suffixRaw, nil)
+	if err != nil || suffixRes.IsError {
+		t.Fatalf("suffix SourceRead failed: err=%v out=%s", err, suffixRes.Flatten())
+	}
+	if got := suffixRes.Flatten(); !strings.Contains(got, "(lines 200-202 of 7000)") {
+		t.Fatalf("suffix SourceRead output = %q", got)
+	}
+
+	// Binary files remain rejected.
+	binRaw, _ := json.Marshal(map[string]any{"path": binPath})
+	if binRes, _ := readTool.Call(context.Background(), binRaw, nil); !binRes.IsError || !strings.Contains(binRes.Flatten(), "binary") {
+		t.Fatalf("binary file was not rejected: %s", binRes.Flatten())
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

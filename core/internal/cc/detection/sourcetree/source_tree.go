@@ -29,15 +29,14 @@ const (
 func SourceTreeTool(trees *SourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceTree,
-		Description: "List one source directory as a bounded tree. Defaults to the payload module root, depth 2, and 200 entries. " +
+		Description: "List one source directory as a bounded tree anchored to its exact absolute directory path. Defaults to the payload module root, depth 2, and 200 entries. " +
 			"Dependency directories (vendor, node_modules, .git) are hidden unless include_vendor is true. " +
-			"Use path to descend and depth to control recursion; SourceRead reads a file and SourceSearch searches contents.",
-		Prompt: "Map a source root before reading files. Start with depth 2 and a path from the previous listing.",
+			"Pass path as an absolute directory path inside any configured source root to descend; SourceList emits flat absolute file paths, SourceRead reads a file, and SourceSearch searches contents.",
+		Prompt: "Map a source directory before reading files. Combine the header absolute path with listed entries, or call SourceList for flat absolute file paths.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module":         map[string]any{"type": "string", "description": "Source root name; default: the payload module."},
-				"path":           map[string]any{"type": "string", "description": "Directory relative to the root; default: the root."},
+				"path":           map[string]any{"type": "string", "description": "Optional absolute directory path inside a configured source root; default: the payload module root."},
 				"depth":          map[string]any{"type": "integer", "description": "Directory levels below path, 1-4. Default 2."},
 				"max_entries":    map[string]any{"type": "integer", "description": "Maximum output entries, 1-1000. Default 200."},
 				"include_vendor": map[string]any{"type": "boolean", "description": "Show vendor, node_modules, and VCS directories."},
@@ -50,22 +49,25 @@ func SourceTreeTool(trees *SourceRoots) tool.CoreTool {
 		},
 		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var args struct {
-				Module        string `json:"module"`
 				Path          string `json:"path"`
 				Depth         int    `json:"depth"`
 				MaxEntries    int    `json:"max_entries"`
 				IncludeVendor bool   `json:"include_vendor"`
 			}
-			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
+			if len(strings.TrimSpace(string(raw))) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+				}
 			}
-			root, err := trees.pick(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			dir := root.Dir
-			if strings.TrimSpace(args.Path) != "" {
-				_, resolved, err := trees.resolve(root.Name, args.Path)
+			var dir string
+			if strings.TrimSpace(args.Path) == "" {
+				root, err := trees.pick("")
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				dir = root.Dir
+			} else {
+				_, resolved, err := trees.ResolveAbs(args.Path)
 				if err != nil {
 					return tool.Errorf(fmt.Sprintf("%v", err)), nil
 				}
@@ -76,7 +78,7 @@ func SourceTreeTool(trees *SourceRoots) tool.CoreTool {
 				return tool.Errorf(fmt.Sprintf("list %s: %v", args.Path, err)), nil
 			}
 			if !info.IsDir() {
-				return tool.Errorf(fmt.Sprintf("%s is a file; use SourceRead", args.Path)), nil
+				return tool.Errorf(fmt.Sprintf("%s is a file; use SourceRead", dir)), nil
 			}
 			depth := args.Depth
 			if depth <= 0 {
@@ -92,22 +94,14 @@ func SourceTreeTool(trees *SourceRoots) tool.CoreTool {
 			if budget > maxSourceTreeEntries {
 				budget = maxSourceTreeEntries
 			}
-			rel, err := filepath.Rel(root.Dir, dir)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("resolve relative path: %v", err)), nil
-			}
-			rel = filepath.ToSlash(rel)
-			if rel == "." {
-				rel = "."
-			}
-			return tool.Text(listSourceTree(root, rel, dir, depth, budget, args.IncludeVendor)), nil
+			return tool.Text(listSourceTree(dir, depth, budget, args.IncludeVendor)), nil
 		},
 	})
 }
 
-func listSourceTree(root sourceRoot, rel, dir string, depth, budget int, includeVendor bool) string {
+func listSourceTree(dir string, depth, budget int, includeVendor bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s/%s\n", root.Name, rel)
+	fmt.Fprintf(&b, "# %s\n", dir)
 	lines := 0
 	var walk func(path, prefix string, level int)
 	walk = func(path, prefix string, level int) {

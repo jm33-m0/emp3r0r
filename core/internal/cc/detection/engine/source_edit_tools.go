@@ -30,15 +30,14 @@ const maxMultiEditText = 16 << 10
 func (e *evolver) sourceWriteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceWrite,
-		Description: "Write a complete source file, creating missing parent directories. Existing files are overwritten atomically; " +
-			"the previous content is recorded so a failed or offline cycle can restore it. Use EditSource for a small targeted change, " +
-			"SourceMultiEdit for several replacements in one file, and SourceDelete to remove a file.",
-		Prompt: "Write the whole file when creating it or replacing most of it.",
+		Description: "Write a complete source file inside a writable root, creating missing parent directories. Existing files are overwritten atomically; " +
+			"the previous content is recorded so a failed or offline cycle can restore it. file must be an exact absolute path inside a writable source root. " +
+			"Use EditSource for a small targeted change, SourceMultiEdit for several replacements in one file, and SourceDelete to remove a file.",
+		Prompt: "Write the whole file using its exact absolute path when creating it or replacing most of it.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module":  map[string]any{"type": "string", "description": "Writable source root; default: the payload module."},
-				"file":    map[string]any{"type": "string", "description": "Path relative to the root. Parent directories are created."},
+				"file":    map[string]any{"type": "string", "description": "Exact absolute file path inside a writable source root. Parent directories are created."},
 				"content": map[string]any{"type": "string", "description": "Complete new file content. Must not be empty when overwriting a non-empty file; use SourceDelete."},
 				"reason":  map[string]any{"type": "string", "description": "Why this write removes the finding."},
 			},
@@ -55,31 +54,35 @@ func (e *evolver) sourceWriteTool() tool.CoreTool {
 
 func (e *evolver) runSourceWrite(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 	var args struct {
-		Module  string `json:"module"`
 		File    string `json:"file"`
+		Path    string `json:"path"`
 		Content string `json:"content"`
 		Reason  string `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Errorf("invalid arguments"), nil
+		return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
-	if strings.TrimSpace(args.File) == "" {
+	target := strings.TrimSpace(args.File)
+	if target == "" {
+		target = strings.TrimSpace(args.Path)
+	}
+	if target == "" {
 		return tool.Errorf("file is required"), nil
 	}
 	if e.usedRounds() >= e.cfg.Iterations {
 		return tool.Errorf("iteration limit reached; the write could not be built or tested"), nil
 	}
-	root, err := e.writableSourceRoot(args.Module)
+	root, relFile, err := e.roots.ResolveWritableAbs(target)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+	if err := e.requireProducerContract(root.Name, relFile); err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
 	if len(args.Content) > sourcetree.MaxSourceFileBytes {
 		return tool.Errorf(fmt.Sprintf("content exceeds the %d byte source bound", sourcetree.MaxSourceFileBytes)), nil
 	}
-	result, err := e.applySourceWrite(ctx, root, args.File, args.Content, args.Reason)
+	result, err := e.applySourceWrite(ctx, root, relFile, args.Content, args.Reason)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
@@ -328,15 +331,15 @@ func validateSourceOverwrite(file, path, original, content string) error {
 func (e *evolver) sourceMultiEditTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceMultiEdit,
-		Description: "Apply several exact string replacements to one source file in one atomic operation. " +
+		Description: "Apply several exact string replacements to one source file inside a writable root in one atomic operation. " +
+			"file must be an exact absolute path inside a writable source root. " +
 			"Edits run in order against the in-memory content; if any old_string is missing or not unique without replace_all, nothing is written. " +
 			"Use this instead of several EditSource calls on the same file.",
-		Prompt: "Apply all replacements for one file in one call.",
+		Prompt: "Apply all replacements for one file in one call using its exact absolute path.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module": map[string]any{"type": "string", "description": "Writable source root; default: the payload module."},
-				"file":   map[string]any{"type": "string", "description": "Path relative to the root."},
+				"file": map[string]any{"type": "string", "description": "Exact absolute file path inside a writable source root."},
 				"edits": map[string]any{
 					"type":        "array",
 					"description": "Edits to apply in order.",
@@ -371,13 +374,13 @@ type sourceEdit struct {
 
 func (e *evolver) runSourceMultiEdit(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 	var args struct {
-		Module string       `json:"module"`
 		File   string       `json:"file"`
+		Path   string       `json:"path"`
 		Edits  []sourceEdit `json:"edits"`
 		Reason string       `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Errorf("invalid arguments"), nil
+		return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 	if len(args.Edits) == 0 {
 		return tool.Errorf("edits must contain at least one replacement"), nil
@@ -385,14 +388,18 @@ func (e *evolver) runSourceMultiEdit(ctx context.Context, raw json.RawMessage) (
 	if e.usedRounds() >= e.cfg.Iterations {
 		return tool.Errorf("iteration limit reached; the edits could not be built or tested"), nil
 	}
-	root, err := e.writableSourceRoot(args.Module)
+	target := strings.TrimSpace(args.File)
+	if target == "" {
+		target = strings.TrimSpace(args.Path)
+	}
+	root, relFile, err := e.roots.ResolveWritableAbs(target)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+	if err := e.requireProducerContract(root.Name, relFile); err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	result, err := e.applyMultiEdit(ctx, root, args.File, args.Edits, args.Reason)
+	result, err := e.applyMultiEdit(ctx, root, relFile, args.Edits, args.Reason)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
@@ -464,14 +471,14 @@ func validateMultiEditResult(file, path, original, content string) error {
 func (e *evolver) sourceDeleteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceDelete,
-		Description: "Delete one source file. The full previous content is recorded so a failed or offline cycle can restore it. " +
+		Description: "Delete one source file inside a writable root. file must be an exact absolute path inside a writable source root. " +
+			"The full previous content is recorded so a failed or offline cycle can restore it. " +
 			"An empty file cannot be deleted; there is nothing to restore.",
-		Prompt: "Delete a file that is no longer part of the design.",
+		Prompt: "Delete a file using its exact absolute path when it is no longer part of the design.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module": map[string]any{"type": "string", "description": "Writable source root; default: the payload module."},
-				"file":   map[string]any{"type": "string", "description": "Path relative to the root."},
+				"file":   map[string]any{"type": "string", "description": "Exact absolute file path inside a writable source root."},
 				"reason": map[string]any{"type": "string", "description": "Why removing this file removes the finding."},
 			},
 			"required": []string{"file"},
@@ -487,24 +494,28 @@ func (e *evolver) sourceDeleteTool() tool.CoreTool {
 
 func (e *evolver) runSourceDelete(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 	var args struct {
-		Module string `json:"module"`
 		File   string `json:"file"`
+		Path   string `json:"path"`
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Errorf("invalid arguments"), nil
+		return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 	if e.usedRounds() >= e.cfg.Iterations {
 		return tool.Errorf("iteration limit reached; the delete could not be built or tested"), nil
 	}
-	root, err := e.writableSourceRoot(args.Module)
+	target := strings.TrimSpace(args.File)
+	if target == "" {
+		target = strings.TrimSpace(args.Path)
+	}
+	root, relFile, err := e.roots.ResolveWritableAbs(target)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	if err := e.requireProducerContract(root.Name, args.File); err != nil {
+	if err := e.requireProducerContract(root.Name, relFile); err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	result, err := e.applySourceDelete(ctx, root, args.File, args.Reason)
+	result, err := e.applySourceDelete(ctx, root, relFile, args.Reason)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
@@ -599,8 +610,11 @@ func createSourceFileWithDirs(root model.SourceRoot, file, content string, perm 
 // through symlinks and checked against the root before MkdirAll runs.
 func newSourcePathWithDirs(root model.SourceRoot, file string) (string, error) {
 	file = sourcetree.SourceRelativeFile(root, file)
-	if file == "" || !sourcetree.AnalystSourcePath.MatchString(file) {
-		return "", fmt.Errorf("invalid source path")
+	if err := sourcetree.ValidateRelativePath(file); err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(file) {
+		return "", fmt.Errorf("source path escapes the module directory")
 	}
 	rootReal, err := filepath.EvalSymlinks(root.Dir)
 	if err != nil {
@@ -686,15 +700,15 @@ func ensureSourcePathInside(rootReal, path string) error {
 func (e *evolver) sourceMoveTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceMove,
-		Description: "Move or rename one source file. Parent directories for the destination are created; the old path must exist and the new path must not. " +
+		Description: "Move or rename one source file inside a writable root. Both from and to must be exact absolute paths inside the same writable source root. " +
+			"Parent directories for the destination are created; the old path must exist and the new path must not. " +
 			"The create and delete are recorded atomically for rollback. Empty files cannot be moved.",
-		Prompt: "Move a file when a rename or package split is the change.",
+		Prompt: "Move a file using exact absolute paths when a rename or package split is the change.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module": map[string]any{"type": "string", "description": "Writable source root; default: the payload module."},
-				"from":   map[string]any{"type": "string", "description": "Existing path relative to the root."},
-				"to":     map[string]any{"type": "string", "description": "New path relative to the root; must not exist."},
+				"from":   map[string]any{"type": "string", "description": "Existing exact absolute file path inside a writable source root."},
+				"to":     map[string]any{"type": "string", "description": "New exact absolute file path inside the same writable source root; must not exist."},
 				"reason": map[string]any{"type": "string", "description": "Why this move removes the finding."},
 			},
 			"required": []string{"from", "to"},
@@ -710,27 +724,33 @@ func (e *evolver) sourceMoveTool() tool.CoreTool {
 
 func (e *evolver) runSourceMove(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 	var args struct {
-		Module string `json:"module"`
 		From   string `json:"from"`
 		To     string `json:"to"`
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Errorf("invalid arguments"), nil
+		return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 	if e.usedRounds() >= e.cfg.Iterations {
 		return tool.Errorf("iteration limit reached; the move could not be built or tested"), nil
 	}
-	root, err := e.writableSourceRoot(args.Module)
+	fromRoot, fromRel, err := e.roots.ResolveWritableAbs(args.From)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	for _, file := range []string{args.From, args.To} {
-		if err := e.requireProducerContract(root.Name, file); err != nil {
+	toRoot, toRel, err := e.roots.ResolveWritableAbs(args.To)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	if fromRoot.Name != toRoot.Name {
+		return tool.Errorf(fmt.Sprintf("from (%s) and to (%s) must be inside the same writable source root", fromRoot.Name, toRoot.Name)), nil
+	}
+	for _, file := range []string{fromRel, toRel} {
+		if err := e.requireProducerContract(fromRoot.Name, file); err != nil {
 			return tool.Errorf(fmt.Sprintf("%v", err)), nil
 		}
 	}
-	result, err := e.applySourceMove(ctx, root, args.From, args.To, args.Reason)
+	result, err := e.applySourceMove(ctx, fromRoot, fromRel, toRel, args.Reason)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}

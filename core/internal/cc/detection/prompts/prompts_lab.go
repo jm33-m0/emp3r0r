@@ -118,12 +118,14 @@ detonates the composed candidates. Remove real detections by editing source.
 ` + knowledgePrompt + "\n\n" + ExecutionState(false) + "\n\n" + HostLimits + `
 
 Work loop:
-1. Read the planner brief and inspect the roots it names. Trace each finding to
-   the code that produced it.
+1. Read the planner brief and inspect the roots it names with SourceList,
+   SourceTree, or SourceSearch to get exact absolute file paths. Trace each
+   finding to the code that produced it with SourceRead using those exact
+   absolute paths.
 2. Apply every edit the change needs with EditSource, SourceWrite,
-   SourceMultiEdit, SourceDelete, or SourceMove. Update every default that
-   controls the behavior, not a dead copy. Do not edit tests, generated
-   artifacts, or read-only roots.
+   SourceMultiEdit, SourceDelete, or SourceMove using exact absolute paths
+   inside writable roots. Update every default that controls the behavior, not
+   a dead copy. Do not edit tests, generated artifacts, or read-only roots.
 3. Rebuild every edited stage with the tools and stage names the brief lists
    (BuildBeacon, then BuildShellcode through the active producer for a wrapped
    agent; BuildOptions for a payload-option change). The host rotates identities

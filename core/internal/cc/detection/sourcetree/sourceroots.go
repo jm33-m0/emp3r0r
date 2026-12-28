@@ -1,15 +1,18 @@
 package sourcetree
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/norma/permission"
@@ -237,37 +240,145 @@ func (s *SourceRoots) pick(name string) (sourceRoot, error) {
 	return root, nil
 }
 
-func (s *SourceRoots) resolve(name, supplied string) (sourceRoot, string, error) {
-	supplied = strings.TrimSpace(strings.ReplaceAll(supplied, "\\", "/"))
-	name = strings.ToLower(strings.TrimSpace(name))
-	name, supplied = s.splitRootPrefixedPath(name, supplied)
-	root, err := s.pick(name)
-	if err != nil {
-		return sourceRoot{}, "", err
-	}
-	path, err := AnalystPath(root.Dir, supplied)
-	if err != nil {
-		return sourceRoot{}, "", fmt.Errorf("%w; %s", err, s.rootHint(root))
-	}
-	return root, path, nil
+func (s *SourceRoots) resolve(_, supplied string) (sourceRoot, string, error) {
+	return s.ResolveAbs(supplied)
 }
 
-func (s *SourceRoots) splitRootPrefixedPath(name, supplied string) (string, string) {
-	prefix, rest, ok := strings.Cut(supplied, "/")
+// ResolveAbs validates that supplied is an absolute path inside one of the
+// configured source roots, resolving symlinks and selecting the most specific
+// containing root.
+func (s *SourceRoots) ResolveAbs(supplied string) (sourceRoot, string, error) {
+	if s == nil || len(s.Roots) == 0 {
+		return sourceRoot{}, "", fmt.Errorf("no source roots are configured")
+	}
+	cleaned, err := validateAbsSourcePath(supplied)
+	if err != nil {
+		return sourceRoot{}, "", fmt.Errorf("%w; %s", err, s.absRootHint())
+	}
+	real, exists, err := resolvePathThroughSymlinks(cleaned)
+	if err != nil {
+		return sourceRoot{}, "", fmt.Errorf("resolve %s: %w; %s", cleaned, err, s.absRootHint())
+	}
+	root, ok := s.matchContainingRoot(real)
 	if !ok {
-		return name, supplied
+		return sourceRoot{}, "", fmt.Errorf("path %q is outside configured source roots; %s", cleaned, s.absRootHint())
 	}
-	prefix = strings.ToLower(prefix)
-	if _, exists := s.Roots[prefix]; exists && (name == "" || name == prefix) {
-		return prefix, rest
+	if !exists {
+		return sourceRoot{}, "", fmt.Errorf("resolve %s: %w; %s", cleaned, os.ErrNotExist, s.absRootHint())
 	}
-	return name, supplied
+	return root, real, nil
 }
 
-// rootHint explains a path failure without dumping the root's contents.
-func (s *SourceRoots) rootHint(root sourceRoot) string {
-	return fmt.Sprintf("paths are relative to root %q; call SourceList to list files (roots: %s)",
-		root.Name, s.describe())
+// ResolveWritableAbs validates that supplied is an absolute path inside a
+// configured writable source root (allowing not-yet-created files and parent
+// directories while rejecting symlink escapes and read-only roots) and returns
+// the owning root plus the canonical root-relative slash path.
+func (s *SourceRoots) ResolveWritableAbs(supplied string) (sourceRoot, string, error) {
+	if s == nil || len(s.Roots) == 0 {
+		return sourceRoot{}, "", fmt.Errorf("no source roots are configured")
+	}
+	cleaned, err := validateAbsSourcePath(supplied)
+	if err != nil {
+		return sourceRoot{}, "", fmt.Errorf("%w; %s", err, s.absRootHint())
+	}
+	real, _, err := resolvePathThroughSymlinks(cleaned)
+	if err != nil {
+		return sourceRoot{}, "", fmt.Errorf("resolve %s: %w; %s", cleaned, err, s.absRootHint())
+	}
+	root, ok := s.matchContainingRoot(real)
+	if !ok {
+		return sourceRoot{}, "", fmt.Errorf("path %q is outside configured source roots; %s", cleaned, s.absRootHint())
+	}
+	if !root.Writable {
+		return sourceRoot{}, "", fmt.Errorf("source root %s (%s) is read-only", root.Name, root.Dir)
+	}
+	rel, err := filepath.Rel(root.Dir, real)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return sourceRoot{}, "", fmt.Errorf("path %q must name a file inside writable root %s", cleaned, root.Dir)
+	}
+	return root, filepath.ToSlash(rel), nil
+}
+
+func validateAbsSourcePath(supplied string) (string, error) {
+	trimmed := strings.TrimSpace(supplied)
+	if trimmed == "" {
+		return "", fmt.Errorf("absolute path is required")
+	}
+	if len(trimmed) > 1024 {
+		return "", fmt.Errorf("source path is too long")
+	}
+	for _, r := range trimmed {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("source path contains control characters")
+		}
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("path %q must be an absolute path inside a configured source root", trimmed)
+	}
+	return filepath.Clean(trimmed), nil
+}
+
+// resolvePathThroughSymlinks resolves symlinks on cleaned when it exists, or
+// on its deepest existing ancestor when creating a new file or directory. A
+// dangling symlink is rejected immediately rather than walking past it.
+func resolvePathThroughSymlinks(cleaned string) (real string, exists bool, err error) {
+	cur := cleaned
+	var tail []string
+	for {
+		info, statErr := os.Lstat(cur)
+		if statErr == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return "", false, fmt.Errorf("dangling symlink %s: %w", cur, evalErr)
+				}
+				return "", false, evalErr
+			}
+			if len(tail) == 0 {
+				return resolved, true, nil
+			}
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{resolved}, tail...)...), false, nil
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return "", false, statErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned, false, nil
+		}
+		base := filepath.Base(cur)
+		if base == "." || base == ".." {
+			return "", false, fmt.Errorf("invalid path segment %q", base)
+		}
+		tail = append(tail, base)
+		cur = parent
+	}
+}
+
+// matchContainingRoot returns the most specific configured root containing
+// real so nested roots (for example writable loader_windows inside read-only
+// modules) resolve to their tightest boundary.
+func (s *SourceRoots) matchContainingRoot(real string) (sourceRoot, bool) {
+	var best sourceRoot
+	matched := false
+	for _, name := range s.Names {
+		root := s.Roots[name]
+		rel, err := filepath.Rel(root.Dir, real)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		if !matched || len(root.Dir) > len(best.Dir) {
+			best = root
+			matched = true
+		}
+	}
+	return best, matched
+}
+
+// absRootHint explains a path failure by listing the configured root paths.
+func (s *SourceRoots) absRootHint() string {
+	return fmt.Sprintf("use an exact absolute path from SourceList, SourceTree, or SourceSearch (roots: %s)", s.describe())
 }
 
 // sourceSniffBytes is the prefix checked for NUL bytes before a file is
@@ -276,6 +387,14 @@ const sourceSniffBytes = 8 << 10
 
 // maxSourceDirEntries bounds a directory listing returned by SourceRead.
 const maxSourceDirEntries = 200
+
+// maxSourceReadScanBytes bounds total bytes scanned during a streaming
+// SourceRead slice so oversized text files cannot exhaust memory or time.
+const maxSourceReadScanBytes = 16 << 20
+
+// maxSourceReadLineBytes bounds bytes retained from a single line before
+// display clipping.
+const maxSourceReadLineBytes = 4 << 10
 
 // readBoundedSource reads one source file without loading more than the
 // per-file budget. Any text file under the root is readable; a binary prefix
@@ -313,31 +432,140 @@ func readBoundedSource(path string) ([]byte, error) {
 	return data, nil
 }
 
-// listSourceDirectory returns a bounded entry list for a SourceRead directory.
-// The model gets the names it can descend into without the tool failing on a
-// path it already discovered with SourceList or a rejected guess.
-func listSourceDirectory(rootDir, path string) (string, error) {
+type sourceLineSlice struct {
+	lines       []string
+	start       int
+	end         int
+	totalLines  int
+	totalCapped bool
+}
+
+// readSourceLines streams a bounded line slice from a text file so files larger
+// than MaxSourceFileBytes can still be inspected in 400-line pages without
+// loading the whole file into memory.
+func readSourceLines(path string, start, end int) (sourceLineSlice, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return sourceLineSlice{}, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return sourceLineSlice{}, err
+	}
+	if info.IsDir() {
+		return sourceLineSlice{}, fmt.Errorf("%s is a directory", filepath.Base(path))
+	}
+	head := make([]byte, sourceSniffBytes)
+	n, err := io.ReadFull(file, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return sourceLineSlice{}, err
+	}
+	head = head[:n]
+	if bytes.IndexByte(head, 0) >= 0 {
+		return sourceLineSlice{}, fmt.Errorf("%s is a binary file", filepath.Base(path))
+	}
+	if start <= 0 {
+		start = 1
+	}
+	if end > 0 && end < start {
+		return sourceLineSlice{}, fmt.Errorf("end_line is before start_line")
+	}
+	maxEnd := start + MaxAnalystReadLines - 1
+	if end <= 0 || end > maxEnd {
+		end = maxEnd
+	}
+	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(head), file), 64<<10)
+	var (
+		out         []string
+		lineNo      int
+		scanned     int64
+		totalCapped bool
+	)
+	for {
+		line, readBytes, lineErr := readNextBoundedLine(reader)
+		scanned += int64(readBytes)
+		if readBytes > 0 {
+			lineNo++
+			if lineNo >= start && lineNo <= end {
+				out = append(out, line)
+			}
+		}
+		if errors.Is(lineErr, io.EOF) {
+			break
+		}
+		if lineErr != nil {
+			return sourceLineSlice{}, lineErr
+		}
+		if scanned >= maxSourceReadScanBytes {
+			totalCapped = true
+			if lineNo >= end {
+				break
+			}
+			return sourceLineSlice{}, fmt.Errorf("%s exceeds the %d MiB scan limit before line %d", filepath.Base(path), maxSourceReadScanBytes>>20, start)
+		}
+	}
+	if lineNo == 0 {
+		if start > 1 {
+			return sourceLineSlice{}, fmt.Errorf("start_line %d is beyond end of file (0 lines)", start)
+		}
+		return sourceLineSlice{start: 0, end: 0, totalLines: 0}, nil
+	}
+	if start > lineNo {
+		return sourceLineSlice{}, fmt.Errorf("start_line %d is beyond end of file (%d lines)", start, lineNo)
+	}
+	actualEnd := start + len(out) - 1
+	return sourceLineSlice{
+		lines:       out,
+		start:       start,
+		end:         actualEnd,
+		totalLines:  lineNo,
+		totalCapped: totalCapped,
+	}, nil
+}
+
+func readNextBoundedLine(r *bufio.Reader) (string, int, error) {
+	var buf []byte
+	total := 0
+	for {
+		frag, err := r.ReadSlice('\n')
+		total += len(frag)
+		if len(buf) < maxSourceReadLineBytes {
+			rem := maxSourceReadLineBytes - len(buf)
+			if len(frag) > rem {
+				buf = append(buf, frag[:rem]...)
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		line := strings.TrimRight(string(buf), "\r\n")
+		return line, total, err
+	}
+}
+
+// listSourceDirectory returns a bounded list of exact absolute paths for a
+// SourceRead directory so the model can pass any entry straight back to
+// SourceRead or an edit tool.
+func listSourceDirectory(path string) (string, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(rootDir, path)
-	if err != nil {
-		rel = "."
-	}
-	rel = filepath.ToSlash(rel)
 	var b strings.Builder
-	fmt.Fprintf(&b, "directory %s (%d entries)\n", rel, len(entries))
+	fmt.Fprintf(&b, "# %s (%d entries)\n", path, len(entries))
 	for i, entry := range entries {
 		if i >= maxSourceDirEntries {
-			fmt.Fprintf(&b, "... %d more entries; use SourceList to list the whole root\n", len(entries)-maxSourceDirEntries)
+			fmt.Fprintf(&b, "... %d more entries; call SourceList with path=%s to list all files\n", len(entries)-maxSourceDirEntries, path)
 			break
 		}
-		name := entry.Name()
+		full := filepath.Join(path, entry.Name())
 		if entry.IsDir() {
-			name += "/"
+			full += string(os.PathSeparator)
 		}
-		b.WriteString(name)
+		b.WriteString(full)
 		b.WriteByte('\n')
 	}
 	return b.String(), nil
@@ -359,19 +587,18 @@ func (s *SourceRoots) describe() string {
 	return strings.Join(parts, "; ")
 }
 
-// ModuleListTool lists one root. With no module argument it lists the payload
-// module; producers, agent sources, and read-only dependencies are addressed
-// by name.
+// ModuleListTool lists source files as exact absolute paths inside a
+// configured root. Omitting path defaults to the payload module root.
 func ModuleListTool(trees *SourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceList,
-		Description: "List source files in one root. Defaults to the payload module. " +
-			"Set module to a producer (donut, crystal_pack), an agent source (c_agent, go_agent), or a configured read-only dependency.",
-		Prompt: "List module source files.",
+		Description: "List source files as exact absolute paths. Defaults to the payload module root. " +
+			"Pass path as an absolute directory path inside any configured source root to list that root or subdirectory.",
+		Prompt: "List source files and pass returned absolute paths to SourceRead or edit tools.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module": map[string]any{"type": "string", "description": "Source root name; default: the payload module."},
+				"path": map[string]any{"type": "string", "description": "Optional absolute directory path inside a configured source root; default: the payload module root."},
 			},
 		},
 		ReadOnly:   func(json.RawMessage) bool { return true },
@@ -381,34 +608,123 @@ func ModuleListTool(trees *SourceRoots) tool.CoreTool {
 		},
 		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var args struct {
-				Module string `json:"module"`
+				Path string `json:"path"`
 			}
-			_ = json.Unmarshal(raw, &args)
-			root, err := trees.pick(args.Module)
-			if err != nil {
-				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+				}
 			}
-			index := analysis.NewSourceIndex(root.Dir)
+			var dir string
+			if strings.TrimSpace(args.Path) == "" {
+				root, err := trees.pick("")
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				dir = root.Dir
+			} else {
+				_, resolved, err := trees.ResolveAbs(args.Path)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				info, err := os.Stat(resolved)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("list %s: %v", args.Path, err)), nil
+				}
+				if !info.IsDir() {
+					return tool.Text(resolved), nil
+				}
+				dir = resolved
+			}
+			index := analysis.NewSourceIndex(dir)
 			names := make([]string, 0, len(index.Files))
 			for _, file := range index.Files {
-				names = append(names, file.Rel)
+				names = append(names, filepath.Join(dir, filepath.FromSlash(file.Rel)))
 			}
 			return tool.Text(strings.Join(names, "\n")), nil
 		},
 	})
 }
 
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		*f = flexInt(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		parsed, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return err
+		}
+		*f = flexInt(parsed)
+		return nil
+	}
+	return fmt.Errorf("expected integer, got %s", string(trimmed))
+}
+
+// splitAbsPathLineRange strips an optional :line, :line:col, or :start-end
+// suffix from an absolute path copied from SourceSearch or compiler output.
+func splitAbsPathLineRange(raw string) (path string, start, end int, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !filepath.IsAbs(trimmed) {
+		return "", 0, 0, false
+	}
+	if _, err := os.Stat(filepath.Clean(trimmed)); err == nil {
+		return "", 0, 0, false
+	}
+	// Strip optional :col from file:line:col first.
+	candidate := trimmed
+	if last := strings.LastIndexByte(candidate, ':'); last > 0 {
+		suffix := candidate[last+1:]
+		if col, err := strconv.Atoi(suffix); err == nil && col > 0 {
+			before := candidate[:last]
+			if prev := strings.LastIndexByte(before, ':'); prev > 0 {
+				if line, err := strconv.Atoi(before[prev+1:]); err == nil && line > 0 {
+					return before[:prev], line, 0, true
+				}
+			}
+		}
+	}
+	last := strings.LastIndexByte(candidate, ':')
+	if last <= 0 {
+		return "", 0, 0, false
+	}
+	spec := candidate[last+1:]
+	base := candidate[:last]
+	if a, b, hasDash := strings.Cut(spec, "-"); hasDash {
+		s, errA := strconv.Atoi(a)
+		e, errB := strconv.Atoi(b)
+		if errA == nil && errB == nil && s > 0 && e > 0 {
+			return base, s, e, true
+		}
+		return "", 0, 0, false
+	}
+	if s, err := strconv.Atoi(spec); err == nil && s > 0 {
+		return base, s, 0, true
+	}
+	return "", 0, 0, false
+}
+
 func ModuleReadTool(trees *SourceRoots, onRead func(module, rel string)) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceRead,
-		Description: "Read one source file from a root, optionally a line range. " +
-			"Use module to read the payload module, a configured producer or agent source root, or a configured dependency; edits are limited to writable roots.",
-		Prompt: "Read a module source file.",
+		Description: "Read one source file (or list a directory) by exact absolute path inside a configured source root. " +
+			"Call SourceList, SourceTree, or SourceSearch first to obtain exact absolute paths. " +
+			"Returns up to 400 numbered lines with total line counts; use start_line and end_line to paginate.",
+		Prompt: "Read a source file by exact absolute path.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module":     map[string]any{"type": "string", "description": "Source root name; default: the payload module."},
-				"path":       AnalystSchemaPath,
+				"path":       map[string]any{"type": "string", "description": "Exact absolute file or directory path inside a configured source root."},
 				"start_line": map[string]any{"type": "integer", "description": "First line, 1-based."},
 				"end_line":   map[string]any{"type": "integer", "description": "Last line, inclusive."},
 			},
@@ -421,64 +737,78 @@ func ModuleReadTool(trees *SourceRoots, onRead func(module, rel string)) tool.Co
 		},
 		Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var args struct {
-				Module    string `json:"module"`
-				Path      string `json:"path"`
-				StartLine int    `json:"start_line"`
-				EndLine   int    `json:"end_line"`
+				Path      string  `json:"path"`
+				File      string  `json:"file"`
+				StartLine flexInt `json:"start_line"`
+				EndLine   flexInt `json:"end_line"`
+				Offset    flexInt `json:"offset"`
+				Limit     flexInt `json:"limit"`
 			}
 			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
+				return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 			}
-			root, path, err := trees.resolve(args.Module, args.Path)
+			rawPath := strings.TrimSpace(args.Path)
+			if rawPath == "" {
+				rawPath = strings.TrimSpace(args.File)
+			}
+			start := int(args.StartLine)
+			if start <= 0 && args.Offset > 0 {
+				start = int(args.Offset)
+			}
+			end := int(args.EndLine)
+			if end <= 0 && args.Limit > 0 {
+				base := start
+				if base <= 0 {
+					base = 1
+				}
+				end = base + int(args.Limit) - 1
+			}
+			if start == 0 && end == 0 {
+				if basePath, s, e, ok := splitAbsPathLineRange(rawPath); ok {
+					rawPath, start, end = basePath, s, e
+				}
+			}
+			root, path, err := trees.ResolveAbs(rawPath)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
 			info, err := os.Stat(path)
 			if err != nil {
-				return tool.Errorf(fmt.Sprintf("read %s: %v", args.Path, err)), nil
+				return tool.Errorf(fmt.Sprintf("read %s: %v", rawPath, err)), nil
 			}
 			if info.IsDir() {
-				listing, err := listSourceDirectory(root.Dir, path)
+				listing, err := listSourceDirectory(path)
 				if err != nil {
-					return tool.Errorf(fmt.Sprintf("list %s: %v", args.Path, err)), nil
-				}
-				if root.Name != trees.Def {
-					return tool.Text(fmt.Sprintf("# %s\n%s", root.Name, listing)), nil
+					return tool.Errorf(fmt.Sprintf("list %s: %v", rawPath, err)), nil
 				}
 				return tool.Text(listing), nil
 			}
-			data, err := readBoundedSource(path)
+			slice, err := readSourceLines(path, start, end)
 			if err != nil {
-				return tool.Errorf(fmt.Sprintf("read %s: %v", args.Path, err)), nil
-			}
-			lines := strings.Split(string(data), "\n")
-			start := args.StartLine
-			if start <= 0 {
-				start = 1
-			}
-			end := args.EndLine
-			if end > 0 && end < start {
-				return tool.Errorf("end_line is before start_line"), nil
-			}
-			if start > len(lines) {
-				return tool.Errorf(fmt.Sprintf("start_line %d is beyond end of file (%d lines)", start, len(lines))), nil
-			}
-			if end <= 0 || end > len(lines) {
-				end = len(lines)
-			}
-			if end-start+1 > MaxAnalystReadLines {
-				end = start + MaxAnalystReadLines - 1
+				return tool.Errorf(fmt.Sprintf("read %s: %v", path, err)), nil
 			}
 			var b strings.Builder
-			for lineNo := start; lineNo <= end && lineNo <= len(lines); lineNo++ {
-				fmt.Fprintf(&b, "%d: %s\n", lineNo, model.ClipUTF8(lines[lineNo-1], 400))
+			if slice.totalLines == 0 {
+				fmt.Fprintf(&b, "# %s (empty file, 0 lines)\n", path)
+			} else {
+				totalLabel := strconv.Itoa(slice.totalLines)
+				if slice.totalCapped {
+					totalLabel += "+"
+				}
+				fmt.Fprintf(&b, "# %s (lines %d-%d of %s)\n", path, slice.start, slice.end, totalLabel)
+				for i, line := range slice.lines {
+					fmt.Fprintf(&b, "%d: %s\n", slice.start+i, model.ClipUTF8(line, 400))
+				}
+				if slice.totalCapped {
+					fmt.Fprintf(&b, "... (more lines after %d; call SourceRead with start_line=%d to continue)\n", slice.end, slice.end+1)
+				} else if slice.end < slice.totalLines {
+					fmt.Fprintf(&b, "... (%d more lines; call SourceRead with start_line=%d to continue)\n", slice.totalLines-slice.end, slice.end+1)
+				}
 			}
 			if onRead != nil && root.Name != trees.Def {
-				rel := strings.TrimPrefix(strings.ReplaceAll(args.Path, "\\", "/"), root.Name+"/")
-				onRead(root.Name, strings.ToLower(rel))
-			}
-			if root.Name != trees.Def {
-				return tool.Text(fmt.Sprintf("# %s\n%s", root.Name, b.String())), nil
+				if rel, relErr := filepath.Rel(root.Dir, path); relErr == nil {
+					onRead(root.Name, strings.ToLower(filepath.ToSlash(rel)))
+				}
 			}
 			return tool.Text(b.String()), nil
 		},
@@ -488,15 +818,14 @@ func ModuleReadTool(trees *SourceRoots, onRead func(module, rel string)) tool.Co
 func ModuleSearchTool(trees *SourceRoots) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolSourceSearch,
-		Description: "Search one source root with a regular expression. Defaults to the payload module; " +
-			"use module for a producer, an agent source (c_agent, go_agent), or a configured dependency.",
-		Prompt: "Search module source.",
+		Description: "Search source files with a Go regular expression and return matches with exact absolute file paths. " +
+			"Defaults to the payload module root; pass path as an absolute file or directory path inside any configured source root to scope the search.",
+		Prompt: "Search source files and pass returned absolute paths to SourceRead.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module":  map[string]any{"type": "string", "description": "Source root name; default: the payload module."},
 				"pattern": map[string]any{"type": "string", "description": "Go regular expression."},
-				"path":    map[string]any{"type": "string", "description": "Optional file to search; default all source files."},
+				"path":    map[string]any{"type": "string", "description": "Optional absolute file or directory path inside a configured source root; default: the payload module root."},
 			},
 			"required": []string{"pattern"},
 		},
@@ -513,12 +842,11 @@ func ModuleSearchTool(trees *SourceRoots) tool.CoreTool {
 
 func runModuleSearch(trees *SourceRoots, raw json.RawMessage) (tool.Result, error) {
 	var args struct {
-		Module  string `json:"module"`
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Errorf("invalid arguments"), nil
+		return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
 	if len(args.Pattern) > 200 {
 		return tool.Errorf("pattern is too long"), nil
@@ -527,11 +855,7 @@ func runModuleSearch(trees *SourceRoots, raw json.RawMessage) (tool.Result, erro
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("invalid pattern: %v", err)), nil
 	}
-	root, err := trees.pick(args.Module)
-	if err != nil {
-		return tool.Errorf(fmt.Sprintf("%v", err)), nil
-	}
-	files, emptyMsg, err := moduleSearchFiles(trees, root, args.Module, args.Path)
+	files, emptyMsg, err := moduleSearchFiles(trees, args.Path)
 	if err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
@@ -541,11 +865,15 @@ func runModuleSearch(trees *SourceRoots, raw json.RawMessage) (tool.Result, erro
 	return tool.Text(searchSourceFiles(files, re)), nil
 }
 
-func moduleSearchFiles(trees *SourceRoots, root sourceRoot, module, pathArg string) ([]analysis.SourceFile, string, error) {
-	if pathArg == "" {
-		return analysis.NewSourceIndex(root.Dir).Files, "", nil
+func moduleSearchFiles(trees *SourceRoots, pathArg string) ([]analysis.SourceFile, string, error) {
+	if strings.TrimSpace(pathArg) == "" {
+		root, err := trees.pick("")
+		if err != nil {
+			return nil, "", err
+		}
+		return absSearchFiles(root.Dir, analysis.NewSourceIndex(root.Dir).Files), "", nil
 	}
-	resolvedRoot, path, err := trees.resolve(module, pathArg)
+	_, path, err := trees.ResolveAbs(pathArg)
 	if err != nil {
 		return nil, "", err
 	}
@@ -558,33 +886,24 @@ func moduleSearchFiles(trees *SourceRoots, root sourceRoot, module, pathArg stri
 		if err != nil {
 			return nil, "", fmt.Errorf("read %s: %w", pathArg, err)
 		}
-		rel, err := filepath.Rel(resolvedRoot.Dir, path)
-		if err != nil {
-			return nil, "", fmt.Errorf("resolve %s: %w", pathArg, err)
-		}
-		return []analysis.SourceFile{{Rel: filepath.ToSlash(rel), Lines: strings.Split(string(data), "\n")}}, "", nil
+		return []analysis.SourceFile{{Rel: path, Lines: strings.Split(string(data), "\n")}}, "", nil
 	}
-	files := analysis.NewSourceIndex(resolvedRoot.Dir).Files
-	rel, err := filepath.Rel(resolvedRoot.Dir, path)
-	if err != nil {
-		return nil, "", fmt.Errorf("resolve %s: %w", pathArg, err)
+	files := absSearchFiles(path, analysis.NewSourceIndex(path).Files)
+	if len(files) == 0 {
+		return nil, fmt.Sprintf("no source files under %s", path), nil
 	}
-	prefix := filepath.ToSlash(rel)
-	if prefix == "." {
-		prefix = ""
-	} else {
-		prefix = strings.TrimSuffix(prefix, "/") + "/"
-	}
-	scoped := make([]analysis.SourceFile, 0, len(files))
+	return files, "", nil
+}
+
+func absSearchFiles(baseDir string, files []analysis.SourceFile) []analysis.SourceFile {
+	out := make([]analysis.SourceFile, 0, len(files))
 	for _, file := range files {
-		if prefix == "" || strings.HasPrefix(file.Rel, prefix) {
-			scoped = append(scoped, file)
-		}
+		out = append(out, analysis.SourceFile{
+			Rel:   filepath.Join(baseDir, filepath.FromSlash(file.Rel)),
+			Lines: file.Lines,
+		})
 	}
-	if len(scoped) == 0 {
-		return nil, fmt.Sprintf("no source files under %s", pathArg), nil
-	}
-	return scoped, "", nil
+	return out
 }
 
 func searchSourceFiles(files []analysis.SourceFile, re *regexp.Regexp) string {
@@ -614,7 +933,7 @@ func (s *SourceRoots) Pick(name string) (sourceRoot, error) { return s.pick(name
 // Describe summarizes the available source roots.
 func (s *SourceRoots) Describe() string { return s.describe() }
 
-// Resolve resolves one named source root and optional relative path.
+// Resolve resolves an absolute path inside a configured source root.
 func (s *SourceRoots) Resolve(name, supplied string) (sourceRoot, string, error) {
 	return s.resolve(name, supplied)
 }

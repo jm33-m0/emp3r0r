@@ -33,12 +33,33 @@ var (
 	forbiddenLoaderMechanisms = []string{"sys_memfd_create", "memfd_create(", "__nr_memfd_create"}
 )
 
+// ValidateRelativePath verifies a root-relative path is non-empty, bounded,
+// and free of NUL or control characters.
+func ValidateRelativePath(supplied string) error {
+	supplied = strings.TrimSpace(strings.ReplaceAll(supplied, "\\", "/"))
+	if supplied == "" {
+		return fmt.Errorf("source path is empty")
+	}
+	if len(supplied) > 512 {
+		return fmt.Errorf("source path is too long")
+	}
+	for _, r := range supplied {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("source path contains control characters")
+		}
+	}
+	return nil
+}
+
 // AnalystPath resolves a relative path inside root, rejecting traversal and
 // symlink escapes.
 func AnalystPath(root, supplied string) (string, error) {
 	supplied = strings.TrimSpace(strings.ReplaceAll(supplied, "\\", "/"))
-	if supplied == "" || !AnalystSourcePath.MatchString(supplied) {
-		return "", fmt.Errorf("invalid source path")
+	if err := ValidateRelativePath(supplied); err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(supplied) {
+		return "", fmt.Errorf("source path escapes the module directory")
 	}
 	rootReal, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -277,8 +298,11 @@ func WriteSourceFileCount(root model.SourceRoot, file, oldText, newText string, 
 
 // NewSourcePath validates and returns the destination path for a new file.
 func NewSourcePath(root model.SourceRoot, file string) (string, error) {
-	if file == "" || !AnalystSourcePath.MatchString(file) {
-		return "", fmt.Errorf("invalid source path")
+	if err := ValidateRelativePath(file); err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(file) {
+		return "", fmt.Errorf("source path escapes the module directory")
 	}
 	rootReal, err := filepath.EvalSymlinks(root.Dir)
 	if err != nil {

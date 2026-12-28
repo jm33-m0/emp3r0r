@@ -56,7 +56,7 @@ func TestAgentSourceEditMarksDirty(t *testing.T) {
 		db: db, roots: roots, logf: func(logging.Class, string, ...any) {},
 	}
 	if got := callTool(t, e, "EditSource", map[string]any{
-		"module": "go_agent", "file": "agent.go", "old_string": "old", "new_string": "new",
+		"file": filepath.Join(agentDir, "agent.go"), "old_string": "old", "new_string": "new",
 	}); got.isError {
 		t.Fatalf("agent edit failed: %s", got.text)
 	}
@@ -65,7 +65,7 @@ func TestAgentSourceEditMarksDirty(t *testing.T) {
 	}
 	e.agentSourceDirty.Store(false)
 	if got := callTool(t, e, "EditSource", map[string]any{
-		"module": "loader_windows", "file": "loader.c", "old_string": "old", "new_string": "new",
+		"file": filepath.Join(moduleDir, "loader.c"), "old_string": "old", "new_string": "new",
 	}); got.isError {
 		t.Fatalf("module edit failed: %s", got.text)
 	}
@@ -960,7 +960,7 @@ func TestCrystalPackPICOEditRequiresContract(t *testing.T) {
 		logf:  func(logging.Class, string, ...any) {},
 	}
 	raw, err := json.Marshal(map[string]any{
-		"module": "crystal_pack", "file": "postex-loader/src/loader.c",
+		"file":       filepath.Join(dir, "postex-loader", "src", "loader.c"),
 		"old_string": "old", "new_string": "new",
 	})
 	if err != nil {
@@ -973,9 +973,15 @@ func TestCrystalPackPICOEditRequiresContract(t *testing.T) {
 	if !result.IsError {
 		t.Fatal("a PICO edit was accepted before the contract was read")
 	}
-	if got := result.Flatten(); !strings.Contains(got, "SourceRead module=crystal_pack path=README.md") ||
-		!strings.Contains(got, "postex-loader/loader.spec") {
-		t.Fatalf("missing prerequisite was not named: %s", got)
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReadme := "SourceRead path=" + filepath.Join(realDir, "README.md")
+	wantSpec := filepath.Join(realDir, "postex-loader", "loader.spec")
+	if got := result.Flatten(); !strings.Contains(got, wantReadme) ||
+		!strings.Contains(got, wantSpec) {
+		t.Fatalf("missing prerequisite was not named: %s (want %q and %q)", got, wantReadme, wantSpec)
 	}
 
 	e.producerReads.Store("crystal_pack|readme.md", struct{}{})

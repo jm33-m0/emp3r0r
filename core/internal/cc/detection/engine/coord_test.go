@@ -1245,19 +1245,23 @@ func TestSourceRootsAcceptModulePrefixedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ module, path string }{
-		{"", "module/selfload.c"},
-		{"module", "module/selfload.c"},
-		{"", "donut/config.json"},
+	for _, absPath := range []string{
+		filepath.Join(moduleDir, "selfload.c"),
+		filepath.Join(producerDir, "config.json"),
 	} {
-		root, path, err := roots.Resolve(tc.module, tc.path)
+		root, path, err := roots.ResolveAbs(absPath)
 		if err != nil {
-			t.Fatalf("resolve %s/%s: %v", tc.module, tc.path, err)
+			t.Fatalf("resolve %s: %v", absPath, err)
 		}
-		if !strings.HasSuffix(path, filepath.Base(tc.path)) {
-			t.Fatalf("resolve %s/%s = %s", tc.module, tc.path, path)
+		if !strings.HasSuffix(path, filepath.Base(absPath)) {
+			t.Fatalf("resolve %s = %s", absPath, path)
 		}
 		_ = root
+	}
+	for _, relPath := range []string{"module/selfload.c", "donut/config.json"} {
+		if _, _, err := roots.ResolveAbs(relPath); err == nil {
+			t.Fatalf("relative path %q was accepted", relPath)
+		}
 	}
 }
 

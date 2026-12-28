@@ -1541,17 +1541,15 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 func (e *evolver) editSourceTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolEditSource,
-		Description: "Replace one exact string in a module source file, or create a new file by passing an empty old_string. " +
-			"module selects the payload module (default), a configured producer, or an agent source root named in the brief. " +
+		Description: "Replace one exact string in a source file inside a writable root, or create a new file by passing an empty old_string. " +
+			"file must be an exact absolute path inside a writable source root from SourceList, SourceTree, SourceSearch, or the brief. " +
 			"Set replace_all to replace every occurrence. For whole-file writes, multi-edit patches, or deletion use SourceWrite, SourceMultiEdit, or SourceDelete. " +
-			"Use the stage/root names from the brief; the host fills producer inputs on the next build. " +
 			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next " + evolvecore.ToolRoundEvaluate + ".",
-		Prompt: "Apply one source edit or create one source file.",
+		Prompt: "Apply one source edit or create one source file using its exact absolute path.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"module":      map[string]any{"type": "string", "description": "Writable source root: the payload module (default), or a configured producer or agent root named in the brief."},
-				"file":        map[string]any{"type": "string", "description": "Path relative to the module root; its parent directory must already exist."},
+				"file":        map[string]any{"type": "string", "description": "Exact absolute file path inside a writable source root; its parent directory must already exist."},
 				"old_string":  map[string]any{"type": "string", "description": "Exact text to replace; must occur once unless replace_all is set. Empty creates the file and requires it not to exist."},
 				"new_string":  map[string]any{"type": "string", "description": "Replacement text, or the full content when creating a file."},
 				"replace_all": map[string]any{"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match."},
@@ -1564,30 +1562,31 @@ func (e *evolver) editSourceTool() tool.CoreTool {
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var args struct {
-				Module     string `json:"module"`
 				File       string `json:"file"`
+				Path       string `json:"path"`
 				OldString  string `json:"old_string"`
 				NewString  string `json:"new_string"`
 				ReplaceAll bool   `json:"replace_all"`
 				Reason     string `json:"reason"`
 			}
 			if err := json.Unmarshal(raw, &args); err != nil {
-				return tool.Errorf("invalid arguments"), nil
+				return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
 			}
 			if e.usedRounds() >= e.cfg.Iterations {
 				return tool.Errorf("iteration limit reached; the edit could not be built or tested"), nil
 			}
-			root, err := e.root(args.Module)
+			target := strings.TrimSpace(args.File)
+			if target == "" {
+				target = strings.TrimSpace(args.Path)
+			}
+			root, relFile, err := e.roots.ResolveWritableAbs(target)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			if !root.Writable {
-				return tool.Errorf(fmt.Sprintf("source root %s is read-only", root.Name)), nil
-			}
-			if err := e.requireProducerContract(root.Name, args.File); err != nil {
+			if err := e.requireProducerContract(root.Name, relFile); err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			result, err := e.applyEdit(ctx, root, args.File, args.OldString, args.NewString, args.Reason, args.ReplaceAll)
+			result, err := e.applyEdit(ctx, root, relFile, args.OldString, args.NewString, args.Reason, args.ReplaceAll)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -1649,9 +1648,14 @@ func (e *evolver) requireProducerContract(module, file string) error {
 		return nil
 	}
 	var missing []string
+	root, rootErr := e.root(module)
 	for _, doc := range contract.docs {
 		if _, ok := e.producerReads.Load(module + "|" + strings.ToLower(doc)); !ok {
-			missing = append(missing, "SourceRead module="+module+" path="+doc)
+			docPath := doc
+			if rootErr == nil {
+				docPath = filepath.Join(root.Dir, filepath.FromSlash(doc))
+			}
+			missing = append(missing, "SourceRead path="+docPath)
 		}
 	}
 	if e.knowledge != nil && len(contract.query) > 0 {
