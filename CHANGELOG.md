@@ -13,6 +13,13 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.18.4](https://github.com/jm33-m0/emp3r0r/compare/v5.18.3...v5.18.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **detection:** `0.12` floor is too high, improvements dropped incorrectly ([ab4181b](https://github.com/jm33-m0/emp3r0r/commit/ab4181bbd7ccdcb14cfabe5dceb5c440dd1a92ab))
+
 ## [5.18.3](https://github.com/jm33-m0/emp3r0r/compare/v5.18.2...v5.18.3) (2026-12-28)
 
 
