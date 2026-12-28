@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -190,9 +191,15 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 	if err != nil {
 		return model.CandidateEvaluation{}, err
 	}
-	observation, err := e.observeArtifact(ctx, artifact, e.iteration()+1,
+	execTimeout := time.Duration(0)
+	deferRuntimeVerify := e.cfg.Verify != nil
+	if rounds.ExtendedExecTimeout(ctx) {
+		execTimeout = e.cfg.SandboxExecTimeout
+		deferRuntimeVerify = false
+	}
+	observation, err := e.observeArtifactWithOptions(ctx, artifact, e.iteration()+1,
 		hypothesis{Mechanism: "round", Technique: candidate.Name, Note: candidate.Name},
-		pe.PEValidation{}, e.activeShellcode())
+		pe.PEValidation{}, e.activeShellcode(), execTimeout, deferRuntimeVerify)
 	if err != nil {
 		return model.CandidateEvaluation{}, err
 	}

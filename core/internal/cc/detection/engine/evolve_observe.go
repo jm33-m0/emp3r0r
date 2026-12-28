@@ -84,6 +84,12 @@ func observeRunTimeouts(execTimeout time.Duration) (stageTimeout, edrTimeout, ru
 func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, iteration int, h hypothesis,
 	peValidation pe.PEValidation, shellcode string,
 ) (artifactObservation, error) {
+	return e.observeArtifactWithOptions(ctx, artifact, iteration, h, peValidation, shellcode, e.cfg.SandboxExecTimeout, false)
+}
+
+func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model.Artifact, iteration int, h hypothesis,
+	peValidation pe.PEValidation, shellcode string, execTimeout time.Duration, deferRuntimeVerify bool,
+) (artifactObservation, error) {
 	observation := artifactObservation{}
 	static, dynamic, edr, err := evolvecore.ParseEvolveStages(e.cfg.Stages)
 	if err != nil {
@@ -107,16 +113,16 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 	// Watch the C2 while the payload runs. A sandbox beacon can check in and
 	// die before the post-run AgentStatus poll; seeing it once is proof that
 	// the payload executed and must not be downgraded to offline afterwards.
-	watch := e.watchAgentOnline(ctx, e.expectedAgentUUID)
+	watch := e.watchAgentOnlineMode(ctx, e.expectedAgentUUID, !deferRuntimeVerify)
 	// The run budget must outlast the EDR stage (EDRTimeout+30s) plus the
 	// static and dynamic stages; otherwise a slow analyzer fetch is cut by
 	// the outer context before the stage can report its own result.
-	stageTimeout, edrTimeout, runBudget := observeRunTimeouts(e.cfg.SandboxExecTimeout)
+	stageTimeout, edrTimeout, runBudget := observeRunTimeouts(execTimeout)
 	runCtx, cancel := context.WithTimeout(ctx, runBudget)
 	run, runErr := e.loop.RunPlan(runCtx, plan, evolvecore.RunOptions{
 		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
 		Timeout: stageTimeout, EDRTimeout: edrTimeout,
-		SandboxExecTimeout: e.cfg.SandboxExecTimeout, ParentKey: parentKey,
+		SandboxExecTimeout: execTimeout, ParentKey: parentKey,
 	})
 	cancel()
 	if watch != nil {
@@ -179,7 +185,7 @@ func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, 
 	observation.Execution = execution
 	observation.Online = online
 	observation.NetworkEvents = networkEvents
-	if (dynamic || edr) && e.cfg.Verify != nil {
+	if (dynamic || edr) && e.cfg.Verify != nil && !deferRuntimeVerify {
 		observation.Runtime = e.latchedRuntimeVerification(e.expectedAgentUUID)
 		if observation.Runtime == nil && observation.Execution == executionVerified {
 			// The post-run poll can observe a check-in that landed after the

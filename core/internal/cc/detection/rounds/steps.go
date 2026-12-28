@@ -450,39 +450,72 @@ func (r *Engine) prepareReplicate(ctx context.Context, candidate *model.Candidat
 	return r.Build(ctx, *candidate, dir)
 }
 
+type extendedExecTimeoutKey struct{}
+
+// WithExtendedExecTimeout marks ctx to request the extended sandbox execution
+// window and full runtime verification (true) or the sandbox's default window
+// with deferred runtime verification (false).
+func WithExtendedExecTimeout(ctx context.Context, extended bool) context.Context {
+	return context.WithValue(ctx, extendedExecTimeoutKey{}, extended)
+}
+
+// ExtendedExecTimeout reports whether ctx requests the extended sandbox
+// execution window.
+func ExtendedExecTimeout(ctx context.Context) bool {
+	extended, _ := ctx.Value(extendedExecTimeoutKey{}).(bool)
+	return extended
+}
+
 // executeReplicates runs and records every replicate build/detonation. invalid
 // reports a candidate failure with reason explaining why; a non-nil error
 // aborts the round.
-func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candidate, dir string, stats *roundReplicateStats) (string, bool, error) {
+func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candidate, dir string, stats *roundReplicateStats, baseVerified bool) (string, bool, error) {
+	useExtended := baseVerified
 	for replicate := range r.Replicates {
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		var (
-			artifact   string
-			evaluation model.CandidateEvaluation
-			buildErr   error
-		)
-		attempt := func() error {
-			buildErr = nil
-			built, err := r.prepareReplicate(ctx, candidate, dir)
-			if err != nil {
-				buildErr = err
+		runAttempt := func(extended bool) (string, model.CandidateEvaluation, error, error) {
+			var (
+				builtArtifact string
+				ev            model.CandidateEvaluation
+				bErr          error
+			)
+			attempt := func() error {
+				bErr = nil
+				built, err := r.prepareReplicate(ctx, candidate, dir)
+				if err != nil {
+					bErr = err
+					return nil
+				}
+				builtArtifact = built
+				detEv, err := r.Detonate(WithExtendedExecTimeout(ctx, extended), *candidate, builtArtifact)
+				if err != nil {
+					return err
+				}
+				ev = detEv
 				return nil
 			}
-			artifact = built
-			ev, err := r.Detonate(ctx, *candidate, artifact)
-			if err != nil {
-				return err
+			var runErr error
+			if r.Retry != nil {
+				runErr = r.Retry(ctx, "measure candidate "+candidate.Name, attempt)
+			} else {
+				runErr = attempt()
 			}
-			evaluation = ev
-			return nil
+			return builtArtifact, ev, bErr, runErr
 		}
-		var err error
-		if r.Retry != nil {
-			err = r.Retry(ctx, "measure candidate "+candidate.Name, attempt)
-		} else {
-			err = attempt()
+
+		artifact, evaluation, buildErr, err := runAttempt(useExtended)
+		if buildErr == nil && err == nil && !useExtended &&
+			evaluation.Execution == evolvecore.ExecutionVerified && !evaluation.Verified {
+			// The candidate checked in under the sandbox's default window while
+			// runtime verification was held off. Promote it to the extended
+			// window with a fresh identity and full runtime verification.
+			useExtended = true
+			if err := ctx.Err(); err != nil {
+				return "", false, err
+			}
+			artifact, evaluation, buildErr, err = runAttempt(true)
 		}
 		if buildErr != nil {
 			if stats.scored > 0 {
@@ -533,6 +566,9 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 			}
 		}
 		stats.record(evaluation, recordedArtifact)
+		if evaluation.Verified || evaluation.Execution == evolvecore.ExecutionVerified {
+			useExtended = true
+		}
 	}
 	if !stats.persisted {
 		return "candidate produced no build", true, nil

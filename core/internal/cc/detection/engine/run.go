@@ -70,7 +70,11 @@ func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts evolvecore.Run
 		return l.Store.Save(run)
 	}
 
-	upload, err := client.UploadWithTimeout(ctx, plan.Artifact.Path, opts.SandboxExecTimeout)
+	uploadTimeout := time.Duration(0)
+	if opts.Dynamic || opts.EDR {
+		uploadTimeout = opts.SandboxExecTimeout
+	}
+	upload, err := client.UploadWithTimeout(ctx, plan.Artifact.Path, uploadTimeout)
 	if err != nil {
 		return fail(fmt.Errorf("upload artifact: %w", err))
 	}

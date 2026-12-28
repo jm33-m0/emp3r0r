@@ -23,6 +23,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -3911,5 +3912,136 @@ func TestAgentOnlyModulePipelineAndBuildPayload(t *testing.T) {
 	}
 	if runnable, _ := buildOut["runnable"].(bool); !runnable {
 		t.Fatalf("buildPayload output = %v, want runnable=true", buildOut)
+	}
+}
+
+func TestRoundAdaptiveExecTimeoutKeepsOfflineAndBlockedOnDefault(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-adaptive-default"
+	type detCall struct {
+		name     string
+		extended bool
+	}
+	var calls []detCall
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(dctx context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			calls = append(calls, detCall{
+				name:     candidate.Name,
+				extended: rounds.ExtendedExecTimeout(dctx),
+			})
+			exec := executionOffline
+			if candidate.Name == baselineCandidateName {
+				exec = executionBlocked
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.90, Execution: exec,
+			}, nil
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+	if _, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Execution: executionBlocked,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("detonations = %d, want 4 (2 baseline + 2 alpha): %+v", len(calls), calls)
+	}
+	for i, c := range calls {
+		if c.extended {
+			t.Fatalf("call %d (%s) requested extended timeout, want default for blocked/offline", i, c.name)
+		}
+	}
+}
+
+func TestRoundAdaptiveExecTimeoutPromotesOnlineCandidateWithFreshIdentity(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-adaptive-promote"
+	type detCall struct {
+		uuid     string
+		extended bool
+	}
+	var calls []detCall
+	var seq atomic.Int32
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(dctx context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			ext := rounds.ExtendedExecTimeout(dctx)
+			calls = append(calls, detCall{uuid: candidate.AgentUUID, extended: ext})
+			if !ext {
+				// Screening checked in online with runtime probes deferred.
+				return CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.82, Execution: executionVerified, Verified: false,
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.78, Execution: executionVerified, Verified: true,
+			}, nil
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 2
+	engine.Prepare = func(_ context.Context) (rounds.CandidateIdentity, error) {
+		n := seq.Add(1)
+		return rounds.CandidateIdentity{
+			AgentUUID:    fmt.Sprintf("uuid-%d", n),
+			ShellcodeSHA: fmt.Sprintf("sha-%d", n),
+		}, nil
+	}
+	base := roundTestTraitBase(t, db, loopID)
+	result, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Measured: true, Score: 0.90, Execution: executionBlocked,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replicate 0 screens (false), promotes immediately (true) with rotated UUID;
+	// replicate 1 starts directly on extended (true) with another rotated UUID.
+	if len(calls) != 3 {
+		t.Fatalf("detonations = %+v, want 3 (screen, promoted rep0, extended rep1)", calls)
+	}
+	if calls[0].extended || !calls[1].extended || !calls[2].extended {
+		t.Fatalf("extended flags = %+v, want [false, true, true]", calls)
+	}
+	if calls[0].uuid == calls[1].uuid || calls[1].uuid == calls[2].uuid || calls[0].uuid == "" {
+		t.Fatalf("uuids did not rotate across screen/promotion/replicate: %+v", calls)
+	}
+	alpha := findTestCandidate(t, result, "alpha")
+	if alpha.Summary.N != 2 || !alpha.Verified {
+		t.Fatalf("alpha = %+v, want 2 verified extended replicates", alpha)
+	}
+	if diff := alpha.Summary.Median - 0.78; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("median = %v, want 0.78 from extended evaluations (screening replaced)", alpha.Summary.Median)
+	}
+}
+
+func TestRoundAdaptiveExecTimeoutVerifiedChampionBaselineStartsExtended(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-adaptive-verified-base"
+	seen := map[string][]bool{}
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(dctx context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			seen[candidate.Name] = append(seen[candidate.Name], rounds.ExtendedExecTimeout(dctx))
+			if candidate.Name == baselineCandidateName {
+				return CandidateEvaluation{
+					Model: "endpointpe-v4-model", Score: 0.85, Execution: executionVerified, Verified: true,
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model: "endpointpe-v4-model", Score: 0.88, Execution: executionOffline,
+			}, nil
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 1
+	base := roundTestTraitBase(t, db, loopID)
+	if _, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base, Execution: executionVerified,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(seen[baselineCandidateName], []bool{true}) {
+		t.Fatalf("baseline extended flags = %v, want [true]", seen[baselineCandidateName])
+	}
+	if !slices.Equal(seen["alpha"], []bool{false}) {
+		t.Fatalf("alpha extended flags = %v, want [false]", seen["alpha"])
 	}
 }

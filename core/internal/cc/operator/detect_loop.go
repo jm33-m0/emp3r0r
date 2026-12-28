@@ -211,7 +211,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("guest-ssh-fingerprint", "", "Pin the guest host key as SHA256:...")
 	cmd.Flags().Bool("guest-ssh-insecure", false, "Disable guest host-key verification (not recommended)")
 	cmd.Flags().Duration("guest-ssh-timeout", 60*time.Second, "Guest command timeout")
-	cmd.Flags().Duration("sandbox-exec-timeout", detection.DefaultAnalysisExecTimeout, "Sandbox payload runtime window sent at upload and per analysis; raise for slow modules or EDR profiles")
+	cmd.Flags().Duration("sandbox-exec-timeout", detection.DefaultAnalysisExecTimeout, "Extended sandbox payload runtime window sent only for verified candidates and verified champion baselines; unverified/offline screening uses LitterBox defaults")
 	cmd.Flags().Duration("timeout", 0, "Loop deadline; 0 means no deadline")
 	cmd.Flags().Duration("session-timeout", 2*time.Hour, "Wall-clock deadline for one model session")
 	cmd.Flags().Duration("tool-idle-timeout", 30*time.Minute, "Continue a model session that makes no tool call for this long")

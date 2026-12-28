@@ -425,7 +425,7 @@ func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan ev
 		return invalid, nil
 	}
 	stats := newRoundReplicateStats()
-	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, stats)
+	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, stats, baseline && base.Execution == evolvecore.ExecutionVerified)
 	if err != nil {
 		return model.CandidateResult{}, err
 	}

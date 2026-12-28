@@ -21,6 +21,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
@@ -640,6 +641,193 @@ func TestSandboxExecTimeoutScalesStageAndRunDeadlines(t *testing.T) {
 	}
 	if clamped.SandboxExecTimeout != sandbox.MaxAnalysisExecTimeout {
 		t.Fatalf("clamped SandboxExecTimeout = %v, want %v", clamped.SandboxExecTimeout, sandbox.MaxAnalysisExecTimeout)
+	}
+}
+
+func TestRunPlanStaticOnlyOmitsUploadExecTimeout(t *testing.T) {
+	var mu sync.Mutex
+	var gotUploadTimeout string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/upload":
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotUploadTimeout = r.FormValue("exec_timeout")
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/static/"):
+			_, _ = fmt.Fprint(w, `{"status":"completed"}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/static/"):
+			_, _ = fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	loop, err := NewLoop(LoopConfig{SandboxURL: server.URL, StoreRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "sample.exe")
+	if err := os.WriteFile(path, []byte("MZstatic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := InspectArtifact(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{
+		Module:   "loader_windows",
+		Platform: "windows",
+		Artifact: artifact,
+		Stages: []Stage{{
+			Kind: StageStatic, Tool: "yara", Runnable: true,
+		}},
+	}
+	if _, err := loop.RunPlan(context.Background(), plan, RunOptions{
+		Static: true, SandboxExecTimeout: 120 * time.Second,
+	}); err != nil {
+		t.Fatalf("RunPlan static: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotUploadTimeout != "" {
+		t.Fatalf("static upload exec_timeout = %q, want empty", gotUploadTimeout)
+	}
+}
+
+type syncStubVerifyOps struct {
+	mu   sync.Mutex
+	stub *stubVerifyOps
+}
+
+func (s *syncStubVerifyOps) AgentStatus(ctx context.Context, agentUUID string) (*VerifyAgentStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stub.AgentStatus(ctx, agentUUID)
+}
+
+func (s *syncStubVerifyOps) RunVerifyCommand(ctx context.Context, agentUUID string, command VerifyCommand) (*VerifyResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stub.RunVerifyCommand(ctx, agentUUID, command)
+}
+
+func (s *syncStubVerifyOps) ForgetAgent(ctx context.Context, agentUUID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stub.ForgetAgent(ctx, agentUUID)
+}
+
+func TestDetonateRoundCandidateScreeningDefersProbesAndOmitsExecTimeout(t *testing.T) {
+	var mu sync.Mutex
+	var uploadTimeouts []string
+	var dynamicTimeouts []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/health":
+			_, _ = fmt.Fprint(w, `{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`)
+		case r.URL.Path == "/api/edr/profiles":
+			_, _ = fmt.Fprint(w, `{"profiles":[]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/upload":
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			uploadTimeouts = append(uploadTimeouts, r.FormValue("exec_timeout"))
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"file_info":{"md5":"deadbeef","sha256":"deadbeef"}}`)
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
+			var req struct {
+				ExecTimeout int `json:"exec_timeout"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			dynamicTimeouts = append(dynamicTimeouts, req.ExecTimeout)
+			mu.Unlock()
+			_, _ = fmt.Fprint(w, `{"status":"success"}`)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
+			_, _ = fmt.Fprint(w, `{"status":"completed","scanners":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	storeRoot := t.TempDir()
+	loop, err := NewLoop(LoopConfig{SandboxURL: server.URL, StoreRoot: storeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := &syncStubVerifyOps{stub: &stubVerifyOps{}}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID:             "loop-screen-defer",
+			Module:             "loader_windows",
+			ModuleDir:          t.TempDir(),
+			Platform:           platformWindows,
+			Stages:             []string{"dynamic"},
+			StoreRoot:          storeRoot,
+			SandboxExecTimeout: 120 * time.Second,
+			Verify:             verify,
+		},
+		expectedAgentUUID:    "agent-uuid-1",
+		runtimeReconnectWait: -1,
+		loop:                 loop,
+		db:                   loop.Telemetry,
+		logf:                 func(logging.Class, string, ...any) {},
+	}
+	exePath := filepath.Join(t.TempDir(), "loader.exe")
+	if err := os.WriteFile(exePath, []byte("MZexe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Screening run (ExtendedExecTimeout=false) omits exec_timeout and holds off runtime probes.
+	screenEv, err := e.detonateRoundCandidate(rounds.WithExtendedExecTimeout(t.Context(), false), Candidate{Name: "alpha"}, exePath)
+	if err != nil {
+		t.Fatalf("screening detonateRoundCandidate: %v", err)
+	}
+	if screenEv.Execution != executionVerified {
+		t.Fatalf("screening execution = %q, want %q", screenEv.Execution, executionVerified)
+	}
+	if screenEv.Runtime != nil || screenEv.Verified {
+		t.Fatalf("screening evaluation = %+v, want deferred runtime verification (Runtime=nil, Verified=false)", screenEv)
+	}
+	verify.mu.Lock()
+	if len(verify.stub.builtinCalls) != 0 || len(verify.stub.moduleCalls) != 0 {
+		verify.mu.Unlock()
+		t.Fatalf("screening ran runtime probes unexpectedly: builtin=%v module=%v", verify.stub.builtinCalls, verify.stub.moduleCalls)
+	}
+	verify.mu.Unlock()
+
+	// Extended run (ExtendedExecTimeout=true) sends SandboxExecTimeout and runs runtime verification.
+	e.expectedAgentUUID = "agent-uuid-2"
+	extEv, err := e.detonateRoundCandidate(rounds.WithExtendedExecTimeout(t.Context(), true), Candidate{Name: "alpha"}, exePath)
+	if err != nil {
+		t.Fatalf("extended detonateRoundCandidate: %v", err)
+	}
+	if extEv.Execution != executionVerified || !extEv.Verified || extEv.Runtime == nil || !extEv.Runtime.Verified {
+		t.Fatalf("extended evaluation = %+v, want Verified=true with verified Runtime", extEv)
+	}
+	verify.mu.Lock()
+	if len(verify.stub.builtinCalls) == 0 {
+		verify.mu.Unlock()
+		t.Fatal("extended run did not invoke runtime verification probes")
+	}
+	verify.mu.Unlock()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(uploadTimeouts, []string{"", "120"}) {
+		t.Fatalf("upload exec_timeout = %v, want [\"\" \"120\"]", uploadTimeouts)
+	}
+	if !reflect.DeepEqual(dynamicTimeouts, []int{0, 120}) {
+		t.Fatalf("dynamic timeout = %v, want [0 120]", dynamicTimeouts)
 	}
 }
 
