@@ -36,7 +36,6 @@ func (e *evolver) resetDebuggerEvidence() {
 	e.debuggerMu.Lock()
 	e.debuggerGuest = nil
 	e.debuggerMu.Unlock()
-	e.debuggerToolCalls.Store(0)
 	e.debuggerSourceEdits.Store(0)
 	e.debuggerBuilds.Store(0)
 	e.debuggerRunCalls.Store(0)

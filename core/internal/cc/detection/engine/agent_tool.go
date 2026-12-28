@@ -64,6 +64,11 @@ func (e *evolver) buildBeaconTool() tool.CoreTool {
 					"enum":        builder.CAgentLibcs,
 					"description": "Linux C beacon libc. Defaults to the loop value.",
 				},
+				"resolver": map[string]any{
+					"type":        "string",
+					"enum":        builder.CAgentResolverProviders,
+					"description": "C beacon DNS resolver provider (doh or system). Use system for internal/container C2 hostnames. Defaults to the loop value.",
+				},
 				"tags": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string", "enum": builder.AllAgentTags()},

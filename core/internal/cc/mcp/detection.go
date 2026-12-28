@@ -151,39 +151,38 @@ func (a *Actions) detectionTools() map[string]Tool {
 					Name:        "detection_loop",
 					Description: "Run the autonomous Norma detection loop for loader_windows or stager_linux. It builds the selected module from a source directory, detonates it in LitterBox (Windows) or PenguinBox (Linux), imports every saved analyzer result (Windows: RedEdr, Moneta, pe-sieve, HollowsHunter, HSB, Patriot, Blender, YARA, CheckPlz, HolyGrail, and EDR profiles; Linux: Tracee, Falco, ELF, and YARA) into SQLite, edits module, agent, or producer source or build options, rebuilds, and compares payloads. A planner chooses the hypothesis, an editor applies the edits and runs one cycle, and a debugger inspects the Windows or Linux guest over SSH when the matching labs.json entry configured guest SSH. Pass agent_uuid for live C2 verification; otherwise the loop records execution=unverified and builds fresh agents for later cycles. When telemetry shows the loader, shellcode producer, wrapper, or injection path is detected, the planner may choose another mechanism. Full feedback, build logs, and per-payload telemetry stay in SQLite. Requires approve_execution=true. This edits module source and runs model-chosen builds with operator privileges; run it on a dedicated, disposable VM.",
 					Parameters: ObjectSchema(map[string]any{
-						"module":               StringProp("Payload module: loader_windows (default) or stager_linux."),
-						"module_dir":           StringProp("Module source directory; defaults to the installed module path."),
-						"agent_src":            StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
-						"shellcode":            StringProp("Windows agent shellcode, or the C agent PIC for stager_linux. Omit for an agent-only module that declares no shellcode or agent-pic option."),
-						"agent_uuid":           StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
-						"agent_type":           StringProp("Beacon artefact kind for rotation: auto (windows_pico for a Windows C agent without producers or operator shellcode, windows_dll otherwise), windows_dll, windows_executable, windows_pico, or linux_so."),
-						"agent_runtime":        StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
-						"arch":                 StringProp("Agent architecture for rotation. Default amd64."),
-						"agent_glibc":          StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
-						"agent_dynload":        StringProp("Linux C agent dynload mode for rotation: auto (default), libc_dl, or public."),
-						"agent_libc":           StringProp("Linux C agent libc for rotation: glibc (default) or musl."),
-						"agent_tags":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": builder.AllAgentTags()}, "description": "Exact Go agent feature-tag set for rotation. Omit to derive from the operator transport; [] builds the slim agent."},
-						"planner_timeout":      IntegerProp("Planner decision window in seconds. Default 600."),
-						"editor_timeout":       IntegerProp("Editor decision window in seconds. Default 900."),
-						"debugger_timeout":     IntegerProp("Debugger decision window in seconds. Default 1800."),
-						"planner_read_budget":  IntegerProp("Read-only calls before the planner must return a plan. Default 12; negative disables."),
-						"editor_read_budget":   IntegerProp("Read-only calls without an edit before the editor loses read tools. Default 24; negative disables."),
-						"debugger_tool_budget": IntegerProp("Total calls per debugger pass. 0 means no cap; turn and time limits still apply."),
-						"debugger_policy":      map[string]any{"type": "string", "enum": []string{"final", "candidate", "off"}, "description": "When the guest debugger runs: candidate (default: one pass after a round with offline or unverified candidates), final (one pass for a failed final payload verification), or off."},
-						"input_price":          map[string]any{"type": "number", "description": "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset."},
-						"output_price":         map[string]any{"type": "number", "description": "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset."},
-						"cache_read_price":     map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
-						"cache_write_price":    map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
-						"iterations":           IntegerProp("Maximum cycles including baseline. Default 3."),
-						"timeout_minutes":      IntegerProp("Overall loop timeout in minutes. Default 720 (12 hours); at most 1440."),
-						"stages":               map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; exactly one of dynamic or edr is required."},
-						"process":              StringProp("Sacrificial process override; omit to let the source default control it."),
-						"format":               StringProp("Windows loader host container: exe, dll, or service (the agent format is agent_type). stager_linux always builds an executable."),
-						"inject":               StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),
-						"smw":                  StringProp("on or off."),
-						"producers":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed shellcode producer names. The Linux producer is discovered from the module manifests and rejects this field."},
-						"turns":                IntegerProp("Maximum Norma turns per session. Default 60."),
-						"approve_execution":    BooleanProp("Allow the loop to detonate the payload and edit module source."),
+						"module":              StringProp("Payload module: loader_windows (default) or stager_linux."),
+						"module_dir":          StringProp("Module source directory; defaults to the installed module path."),
+						"agent_src":           StringProp("Agent source for stager_linux (c_agent) or loader_windows (go_agent); must equal the default sibling source tree."),
+						"shellcode":           StringProp("Windows agent shellcode, or the C agent PIC for stager_linux. Omit for an agent-only module that declares no shellcode or agent-pic option."),
+						"agent_uuid":          StringProp("UUID of the generated agent wrapped in the payload. Required for execution=verified checks and final verification."),
+						"agent_type":          StringProp("Beacon artefact kind for rotation: auto (windows_pico for a Windows C agent without producers or operator shellcode, windows_dll otherwise), windows_dll, windows_executable, windows_pico, or linux_so."),
+						"agent_runtime":       StringProp("Beacon runtime: auto (reads the source tree), go, or c."),
+						"arch":                StringProp("Agent architecture for rotation. Default amd64."),
+						"agent_glibc":         StringProp("Linux C agent oldest glibc ABI for rotation: 2.17 (default) or 2.34."),
+						"agent_dynload":       StringProp("Linux C agent dynload mode for rotation: auto (default), libc_dl, or public."),
+						"agent_libc":          StringProp("Linux C agent libc for rotation: glibc (default) or musl."),
+						"agent_tags":          map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": builder.AllAgentTags()}, "description": "Exact Go agent feature-tag set for rotation. Omit to derive from the operator transport; [] builds the slim agent."},
+						"planner_timeout":     IntegerProp("Planner decision window in seconds. Default 600."),
+						"editor_timeout":      IntegerProp("Editor decision window in seconds. Default 900."),
+						"debugger_timeout":    IntegerProp("Debugger decision window in seconds. Default 1800."),
+						"planner_read_budget": IntegerProp("Read-only calls before the planner must return a plan. Default 12; negative disables."),
+						"editor_read_budget":  IntegerProp("Read-only calls without an edit before the editor loses read tools. Default 24; negative disables."),
+						"debugger_policy":     map[string]any{"type": "string", "enum": []string{"final", "candidate", "off"}, "description": "When the guest debugger runs: candidate (default: one pass after a round with offline or unverified candidates), final (one pass for a failed final payload verification), or off."},
+						"input_price":         map[string]any{"type": "number", "description": "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset."},
+						"output_price":        map[string]any{"type": "number", "description": "USD per 1M output tokens for the cost estimate; 0 leaves the rate unset."},
+						"cache_read_price":    map[string]any{"type": "number", "description": "USD per 1M cache-read tokens for the cost estimate; 0 leaves the rate unset."},
+						"cache_write_price":   map[string]any{"type": "number", "description": "USD per 1M cache-write tokens for the cost estimate; 0 leaves the rate unset."},
+						"iterations":          IntegerProp("Maximum cycles including baseline. Default 3."),
+						"timeout_minutes":     IntegerProp("Overall loop timeout in minutes. Default 720 (12 hours); at most 1440."),
+						"stages":              map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"static", "dynamic", "edr"}}, "description": "Stages to run; exactly one of dynamic or edr is required."},
+						"process":             StringProp("Sacrificial process override; omit to let the source default control it."),
+						"format":              StringProp("Windows loader host container: exe, dll, or service (the agent format is agent_type). stager_linux always builds an executable."),
+						"inject":              StringProp("Where the loader runs the payload: self (default), apc, or ct. Omit to let the module default control it; format=service selects apc when omitted."),
+						"smw":                 StringProp("on or off."),
+						"producers":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Installed shellcode producer names. The Linux producer is discovered from the module manifests and rejects this field."},
+						"turns":               IntegerProp("Maximum Norma turns per session. Default 60."),
+						"approve_execution":   BooleanProp("Allow the loop to detonate the payload and edit module source."),
 					}, "approve_execution"),
 				},
 			},
@@ -237,55 +236,54 @@ func (a *Actions) detectionTools() map[string]Tool {
 }
 
 type detectionArgs struct {
-	Module             string    `json:"module"`
-	Artifact           string    `json:"artifact"`
-	Stages             []string  `json:"stages"`
-	EDRProfile         string    `json:"edr_profile"`
-	ApproveExecution   bool      `json:"approve_execution"`
-	RunID              string    `json:"run_id"`
-	Analyze            bool      `json:"analyze"`
-	Limit              int       `json:"limit"`
-	Path               string    `json:"path"`
-	URL                string    `json:"url"`
-	Source             string    `json:"source"`
-	SQL                string    `json:"sql"`
-	LoopID             string    `json:"loop_id"`
-	ModuleDir          string    `json:"module_dir"`
-	AgentSrc           string    `json:"agent_src"`
-	Shellcode          string    `json:"shellcode"`
-	AgentUUID          string    `json:"agent_uuid"`
-	AgentType          string    `json:"agent_type"`
-	AgentRuntime       string    `json:"agent_runtime"`
-	Arch               string    `json:"arch"`
-	AgentGlibc         string    `json:"agent_glibc"`
-	AgentDynload       string    `json:"agent_dynload"`
-	AgentLibc          string    `json:"agent_libc"`
-	AgentTags          *[]string `json:"agent_tags"`
-	GuestSSH           string    `json:"guest_ssh"`
-	GuestSSHKey        string    `json:"guest_ssh_key"`
-	GuestSSHExclude    string    `json:"guest_ssh_exclude"`
-	PlannerTimeout     int       `json:"planner_timeout"`
-	EditorTimeout      int       `json:"editor_timeout"`
-	DebuggerTimeout    int       `json:"debugger_timeout"`
-	PlannerReadBudget  int       `json:"planner_read_budget"`
-	EditorReadBudget   int       `json:"editor_read_budget"`
-	DebuggerToolBudget int       `json:"debugger_tool_budget"`
-	DebuggerPolicy     string    `json:"debugger_policy"`
-	InputPrice         float64   `json:"input_price"`
-	OutputPrice        float64   `json:"output_price"`
-	CacheReadPrice     float64   `json:"cache_read_price"`
-	CacheWritePrice    float64   `json:"cache_write_price"`
-	Iterations         int       `json:"iterations"`
-	TimeoutMinutes     int       `json:"timeout_minutes"`
-	Process            string    `json:"process"`
-	Format             string    `json:"format"`
-	Inject             string    `json:"inject"`
-	SMW                string    `json:"smw"`
-	Producers          []string  `json:"producers"`
-	ReadRoots          []string  `json:"read_roots"`
-	Turns              int       `json:"turns"`
-	From               string    `json:"from"`
-	To                 string    `json:"to"`
+	Module            string    `json:"module"`
+	Artifact          string    `json:"artifact"`
+	Stages            []string  `json:"stages"`
+	EDRProfile        string    `json:"edr_profile"`
+	ApproveExecution  bool      `json:"approve_execution"`
+	RunID             string    `json:"run_id"`
+	Analyze           bool      `json:"analyze"`
+	Limit             int       `json:"limit"`
+	Path              string    `json:"path"`
+	URL               string    `json:"url"`
+	Source            string    `json:"source"`
+	SQL               string    `json:"sql"`
+	LoopID            string    `json:"loop_id"`
+	ModuleDir         string    `json:"module_dir"`
+	AgentSrc          string    `json:"agent_src"`
+	Shellcode         string    `json:"shellcode"`
+	AgentUUID         string    `json:"agent_uuid"`
+	AgentType         string    `json:"agent_type"`
+	AgentRuntime      string    `json:"agent_runtime"`
+	Arch              string    `json:"arch"`
+	AgentGlibc        string    `json:"agent_glibc"`
+	AgentDynload      string    `json:"agent_dynload"`
+	AgentLibc         string    `json:"agent_libc"`
+	AgentTags         *[]string `json:"agent_tags"`
+	GuestSSH          string    `json:"guest_ssh"`
+	GuestSSHKey       string    `json:"guest_ssh_key"`
+	GuestSSHExclude   string    `json:"guest_ssh_exclude"`
+	PlannerTimeout    int       `json:"planner_timeout"`
+	EditorTimeout     int       `json:"editor_timeout"`
+	DebuggerTimeout   int       `json:"debugger_timeout"`
+	PlannerReadBudget int       `json:"planner_read_budget"`
+	EditorReadBudget  int       `json:"editor_read_budget"`
+	DebuggerPolicy    string    `json:"debugger_policy"`
+	InputPrice        float64   `json:"input_price"`
+	OutputPrice       float64   `json:"output_price"`
+	CacheReadPrice    float64   `json:"cache_read_price"`
+	CacheWritePrice   float64   `json:"cache_write_price"`
+	Iterations        int       `json:"iterations"`
+	TimeoutMinutes    int       `json:"timeout_minutes"`
+	Process           string    `json:"process"`
+	Format            string    `json:"format"`
+	Inject            string    `json:"inject"`
+	SMW               string    `json:"smw"`
+	Producers         []string  `json:"producers"`
+	ReadRoots         []string  `json:"read_roots"`
+	Turns             int       `json:"turns"`
+	From              string    `json:"from"`
+	To                string    `json:"to"`
 }
 
 // resolveMCPModuleDir binds the loop to the installed module path. The model
@@ -1210,9 +1208,6 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	if args.EditorReadBudget != 0 {
 		cfg.EditorReadBudget = args.EditorReadBudget
-	}
-	if args.DebuggerToolBudget != 0 {
-		cfg.DebuggerToolBudget = args.DebuggerToolBudget
 	}
 	if verify != nil {
 		cfg.FinalVerify = func(ctx context.Context, uuid string) (string, error) {

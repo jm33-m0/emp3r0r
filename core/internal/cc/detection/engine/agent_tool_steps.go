@@ -26,6 +26,7 @@ type beaconToolArgs struct {
 	GlibcVersion string    `json:"glibc_version"`
 	Dynload      string    `json:"dynload"`
 	Libc         string    `json:"libc"`
+	Resolver     string    `json:"resolver"`
 	Tags         *[]string `json:"tags"`
 	Note         string    `json:"note"`
 }
@@ -39,6 +40,7 @@ type beaconBuildPlan struct {
 	Glibc        string
 	Dynload      string
 	Libc         string
+	Resolver     string
 	BuildTags    []string
 	TagsProvided bool
 }
@@ -111,6 +113,17 @@ func (e *evolver) beaconToolPlan(args beaconToolArgs, platform string, kinds []s
 	plan.Glibc = strings.TrimSpace(args.GlibcVersion)
 	plan.Dynload = strings.TrimSpace(args.Dynload)
 	plan.Libc = strings.TrimSpace(args.Libc)
+	plan.Resolver = strings.ToLower(strings.TrimSpace(args.Resolver))
+	if plan.Resolver != "" {
+		if plan.Runtime != "c" {
+			return plan, fmt.Errorf("resolver applies to the C beacon only")
+		}
+		if !slices.Contains(builder.CAgentResolverProviders, plan.Resolver) {
+			return plan, fmt.Errorf("resolver must be one of %s", strings.Join(builder.CAgentResolverProviders, ", "))
+		}
+	} else if plan.Runtime == "c" {
+		plan.Resolver = e.activeAgentResolver()
+	}
 	if platform == platformLinux {
 		if err := e.beaconToolLinuxPlan(&plan); err != nil {
 			return plan, err
@@ -164,7 +177,7 @@ func (e *evolver) beaconToolBuild(plan beaconBuildPlan) (*buildkit.AgentBuildRes
 	result, err := e.cfg.BuildAgent(buildkit.AgentBuildOptions{
 		Type: plan.PayloadType, Runtime: plan.Runtime, Kind: plan.Kind, Arch: plan.Arch, Platform: plan.Platform,
 		SourceDir: e.cfg.AgentSourceDir, Glibc: plan.Glibc, Dynload: plan.Dynload, Libc: plan.Libc,
-		BuildTags: plan.BuildTags, Spoof: e.agentSpoofProviderFor(plan.Platform, plan.Arch),
+		Resolver: plan.Resolver, BuildTags: plan.BuildTags, Spoof: e.agentSpoofProviderFor(plan.Platform, plan.Arch),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build beacon: %w", err)
@@ -260,6 +273,10 @@ func (e *evolver) beaconToolApply(ctx context.Context, plan beaconBuildPlan, res
 		e.agentGlibc, e.agentDynload, e.agentLibc = plan.Glibc, plan.Dynload, plan.Libc
 		e.cfg.AgentGlibc, e.cfg.AgentDynload, e.cfg.AgentLibc = plan.Glibc, plan.Dynload, plan.Libc
 	}
+	if plan.Runtime == "c" && plan.Resolver != "" {
+		e.agentResolver = plan.Resolver
+		e.cfg.AgentResolver = plan.Resolver
+	}
 	// A repeated UUID with a new runtime key is rejected by TOFU. Forget
 	// the previous test agent before switching the loop to this build.
 	if old := e.expectedAgentUUID; old != "" && old != result.AgentUUID {
@@ -293,6 +310,9 @@ func (e *evolver) beaconToolResult(plan beaconBuildPlan, result *buildkit.AgentB
 		"size":          inspect.Size,
 		"message":       "the beacon is built but not wrapped; call BuildShellcode without an input argument. The new shellcode becomes active.",
 		"next":          map[string]any{"tool": evolvecore.ToolBuildShellcode, "reason": "wrap the active beacon"},
+	}
+	if plan.Resolver != "" {
+		out["resolver"] = plan.Resolver
 	}
 	if plan.Kind == builder.BeaconKindPICO {
 		out["shellcode_path"] = e.shellcode

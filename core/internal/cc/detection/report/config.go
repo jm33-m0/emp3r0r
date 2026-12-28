@@ -266,7 +266,6 @@ func normalizeEvolveTimeoutLimits(cfg *evolvecore.EvolveConfig) {
 func normalizeEvolveBudgetLimits(cfg *evolvecore.EvolveConfig) {
 	cfg.PlannerReadBudget = min(cfg.PlannerReadBudget, evolvecore.MaxToolBudget)
 	cfg.EditorReadBudget = min(cfg.EditorReadBudget, evolvecore.MaxToolBudget)
-	cfg.DebuggerToolBudget = min(max(cfg.DebuggerToolBudget, 0), evolvecore.MaxToolBudget)
 	if cfg.PlannerReadBudget == 0 {
 		cfg.PlannerReadBudget = evolvecore.PlannerReadBudget
 	}

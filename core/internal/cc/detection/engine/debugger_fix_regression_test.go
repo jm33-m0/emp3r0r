@@ -446,11 +446,14 @@ func TestRoleDebugEditorLabelModelProviderAndBuildCounters(t *testing.T) {
 	// A second Agent invocation gets a fresh crash-fix editor subagent and
 	// must not inherit the previous invocation's exhausted read budget.
 	e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Store(editorReadBudget)
-	var resetReadCalls atomic.Int32
-	_ = e.evolveRolesPostToolUseHook(roleDebugger, &resetReadCalls)(t.Context(), hook.Event{
+	var resetTotalCalls, resetReadCalls atomic.Int32
+	resetDecision := e.evolveRolesPreToolUseHook(roleDebugger, 0, 0, &resetTotalCalls, &resetReadCalls)(t.Context(), hook.Event{
 		ToolName: "Agent",
 		Input:    json.RawMessage(`{"agent_type":"editor","prompt":"second attempt"}`),
 	})
+	if resetDecision.Decision == "block" {
+		t.Fatalf("Agent editor invocation was blocked: %+v", resetDecision)
+	}
 	if got := e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Load(); got != 0 {
 		t.Fatalf("debug-editor read budget after Agent retry = %d, want 0", got)
 	}

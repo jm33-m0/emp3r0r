@@ -75,7 +75,6 @@ type EvolveConfig struct {
 	DebuggerTurns             int
 	PlannerReadBudget         int
 	EditorReadBudget          int
-	DebuggerToolBudget        int
 	DebuggerTimeout           time.Duration
 	WorkerModels              map[string]string
 	Guest                     *sandbox.GuestSSHConfig
@@ -103,6 +102,7 @@ type EvolveConfig struct {
 	AgentGlibc                string
 	AgentDynload              string
 	AgentLibc                 string
+	AgentResolver             string
 	AgentTags                 []string
 	Platform                  string
 	AgentSourceDir            string

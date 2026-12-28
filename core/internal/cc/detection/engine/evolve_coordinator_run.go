@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Autumn-27/norma/harness"
+
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
@@ -608,6 +610,10 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 	return nil
 }
 
+// errDebuggerFixUnverified marks a structurally valid diagnosis that still
+// leaves the expected beacon offline. The debugger session must continue.
+var errDebuggerFixUnverified = errors.New("debugger fix is not verified")
+
 // debugRequest describes one debugger pass. Targets names the round
 // candidates that produced no verified check-in; the final verification pass
 // carries none.
@@ -631,6 +637,8 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		}
 	}
 	beforeHashes := sourcetree.HashWritableRoots(e.roots)
+	beforeResolver := e.agentResolver
+	beforeCfgResolver := e.cfg.AgentResolver
 	backupDir, backupErr := os.MkdirTemp("", "detect-debug-backup-*")
 	var savedRoots []model.SourceRoot
 	if backupErr == nil {
@@ -642,7 +650,12 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		}
 	}
 	keepLive := false
+	keepResolver := false
 	defer func() {
+		if !keepResolver {
+			e.agentResolver = beforeResolver
+			e.cfg.AgentResolver = beforeCfgResolver
+		}
 		if keepLive {
 			return
 		}
@@ -659,6 +672,17 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		if err := e.materializeDebugTarget(ctx, req.Targets[0]); err != nil {
 			return nil, fmt.Errorf("prepare debugger candidate source: %w", err)
 		}
+		if e.verifyEnabled() {
+			if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
+				if status, statusErr := e.cfg.Verify.AgentStatus(ctx, uuid); statusErr == nil && status != nil && status.Online {
+					e.logClass(logging.ClassWarning, "clearing pre-existing online agent %s before candidate debugger pass", uuid)
+					e.markActiveAgentUsed()
+					if forgetErr := e.forgetAgent(ctx, uuid); forgetErr != nil {
+						e.logClass(logging.ClassWarning, "clear pre-existing agent %s: %v", uuid, forgetErr)
+					}
+				}
+			}
+		}
 	}
 	var exclusion string
 	status, exclusionErr := e.guest.EnsureExclusion(ctx)
@@ -672,7 +696,9 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 	prompt := c.DebuggerBrief(ctx, req) + "\nGuest staging: " + exclusion
 	ws := c.NewWorkerSession(roleDebugger)
 	defer ws.close()
-	for attempt := 0; ; attempt++ {
+	validationAttempts := 0
+	continuations := 0
+	for {
 		result, err := ws.run(ctx, prompt, c.DebuggerResume)
 		if err != nil {
 			c.RecordWorkerResult(ctx, roleDebugger, prompt, result, err)
@@ -683,8 +709,12 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		if jsonErr == nil {
 			validationErr = c.ValidateDebugDiagnosis(ctx, req, diag)
 		}
+		if validationErr == nil {
+			validationErr = c.confirmDebuggerFix(ctx, &diag)
+		}
 		c.RecordWorkerResult(ctx, roleDebugger, prompt, result, validationErr)
 		if validationErr == nil {
+			keepResolver = true
 			if len(req.Targets) > 0 {
 				c.SanitizeCandidateDiagnosis(ctx, &diag)
 			}
@@ -707,12 +737,28 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			return &diag, nil
 		}
 		e.logClass(logging.ClassWarning, "debugger answer was rejected: %v", validationErr)
-		if attempt >= maxDebugRetries || c.DebuggerCannotGatherMoreEvidence(jsonErr, validationErr) {
+		budgetLimited := result.reason == harness.ReasonMaxTurns || result.reason == harness.ReasonTimeout
+		pureBudgetCheckpoint := budgetLimited && jsonErr != nil
+		unverifiedFix := errors.Is(validationErr, errDebuggerFixUnverified)
+		if unverifiedFix || pureBudgetCheckpoint {
+			if continuations >= maxDebugContinuations {
+				return nil, validationErr
+			}
+			c.logDebuggerContinuation(validationErr, budgetLimited, continuations+1)
+			prompt = c.debuggerContinuationPrompt(validationErr, budgetLimited, pureBudgetCheckpoint)
+			if !e.backoff(ctx, continuations, "debugger fix not verified") {
+				return nil, ctx.Err()
+			}
+			continuations++
+			continue
+		}
+		if validationAttempts >= maxDebugRetries {
 			return nil, validationErr
 		}
-		if !e.backoff(ctx, attempt, "invalid debugger answer") {
+		if !e.backoff(ctx, validationAttempts, "invalid debugger answer") {
 			return nil, ctx.Err()
 		}
+		validationAttempts++
 		if jsonErr != nil {
 			prompt = "Your previous answer was not the required debugger JSON object: " + jsonErr.Error() + ". Return exactly one JSON object now."
 		} else {
@@ -722,18 +768,69 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 	}
 }
 
-// debuggerCannotGatherMoreEvidence reports when retrying the debugger cannot
-// succeed because its tool budget is exhausted and no guest evidence exists.
-func (c *coordinator) DebuggerCannotGatherMoreEvidence(jsonErr, validationErr error) bool {
+// confirmDebuggerFix requires a verified fix before a debugger pass may end.
+// Observed EDR prevention (already matched against real prevention findings)
+// ends the pass because the debugger cannot attempt evasion. When C2
+// verification is configured with a pinned agent UUID, the expected agent must
+// be online on a fresh host poll.
+func (c *coordinator) confirmDebuggerFix(ctx context.Context, diag *debugDiagnosis) error {
 	e := c.e
-	if jsonErr != nil || validationErr == nil {
-		return false
+	if diag == nil {
+		return fmt.Errorf("%w: debugger answer is missing", errDebuggerFixUnverified)
 	}
-	budget := e.cfg.DebuggerToolBudget
-	if budget <= 0 || int(e.debuggerToolCalls.Load()) < budget {
-		return false
+	if !diag.SourceFixRequired && diag.DebuggerEvidence != nil && diag.DebuggerEvidence.Kind == debuggerEvidenceEDR {
+		return nil
 	}
-	return len(e.debuggerGuestEvidenceSnapshot()) == 0
+	if !e.verifyEnabled() {
+		return nil
+	}
+	uuid := strings.TrimSpace(e.expectedAgentUUID)
+	if uuid == "" {
+		return nil
+	}
+	if !diag.SourceFixRequired && !diag.AgentOnlineAfter {
+		return fmt.Errorf("%w: no source fix was applied and the expected beacon is still offline; diagnose why the expected agent UUID never checks in, apply a real fix through the editor, verify with DebugRun, and confirm AgentStatus reports online", errDebuggerFixUnverified)
+	}
+	status, err := e.cfg.Verify.AgentStatus(ctx, uuid)
+	if err != nil {
+		diag.AgentOnlineAfter = false
+		return fmt.Errorf("%w: poll AgentStatus for %s: %v", errDebuggerFixUnverified, uuid, err)
+	}
+	if status == nil || !status.Online {
+		diag.AgentOnlineAfter = false
+		return fmt.Errorf("%w: expected agent UUID %s is still offline; keep debugging until AgentStatus reports online", errDebuggerFixUnverified, uuid)
+	}
+	diag.AgentOnlineAfter = true
+	return nil
+}
+
+func (c *coordinator) logDebuggerContinuation(validationErr error, budgetLimited bool, attempt int) {
+	reason := "fix is not verified"
+	if budgetLimited {
+		reason = "budget checkpoint reached before a verified fix"
+	}
+	c.e.logClass(logging.ClassWarning, "debugger must continue (%d/%d): %s (%v)", attempt, maxDebugContinuations, reason, validationErr)
+}
+
+func (c *coordinator) debuggerContinuationPrompt(validationErr error, budgetLimited, pureBudgetCheckpoint bool) string {
+	var b strings.Builder
+	b.WriteString("Your work is not finished. ")
+	if budgetLimited {
+		b.WriteString("The previous turn/time checkpoint elapsed before the fix was verified. The session continues with a fresh window; do not wrap up. ")
+	}
+	if !pureBudgetCheckpoint && validationErr != nil {
+		b.WriteString("Diagnosis rejected: ")
+		b.WriteString(validationErr.Error())
+		b.WriteString(".\n")
+	} else {
+		b.WriteByte('\n')
+	}
+	b.WriteString("Continue working inside this session until the expected agent UUID checks in (AgentStatus online) after a verified fix. If the payload process survives or exits without checking in, diagnose the C2 path before changing more loader source: from inside the guest resolve the C2 host with the guest OS resolver and test TCP/TLS to the C2 port.\n")
+	if strings.EqualFold(strings.TrimSpace(c.e.cfg.AgentRuntime), "c") {
+		b.WriteString("A C agent built with the default resolver uses public DoH (" + cAgentDefaultDoHServer + "); internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names cannot resolve through public DoH. If the guest OS resolver resolves the C2 host but the agent stays offline, delegate a resolver repair to the editor (call BuildBeacon with resolver=\"system\" or set RESOLVER=system in the C agent build config), rebuild the payload, call DebugRun, and confirm AgentStatus online.\n")
+	}
+	b.WriteString("Do not return cause-only or offline-only JSON. Return the debugger JSON object only after the beacon checks in.")
+	return b.String()
 }
 
 // sanitizeCandidateDiagnosis strips any debug-assisted check-in from a

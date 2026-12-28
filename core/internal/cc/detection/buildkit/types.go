@@ -12,6 +12,7 @@ type AgentBuildOptions struct {
 	Glibc        string
 	Dynload      string
 	Libc         string
+	Resolver     string
 	Spoof        string
 	PollInterval int
 	Jitter       int

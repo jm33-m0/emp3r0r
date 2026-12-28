@@ -211,6 +211,7 @@ func MakeConfig(opts AgentConfig) error {
 	if live.RuntimeConfig.Jitter == 0 {
 		live.RuntimeConfig.Jitter = 20
 	}
+	logging.Infof("Beacon interval: %d seconds, jitter %d%%", live.RuntimeConfig.PollInterval, live.RuntimeConfig.Jitter)
 
 	// An explicit kill date persists in the config; an absent one gets the
 	// per-build default in EncryptAgentConfig so each build starts a fresh
@@ -224,9 +225,9 @@ func MakeConfig(opts AgentConfig) error {
 		live.RuntimeConfig.OperatorIdleTimeout = *opts.OperatorIdleTimeout
 	}
 
-	// Preflight / Hybrid Mode intervals. Only the plain-HTTP and QUIC channel
-	// modes lack a TLS/TCP C2 endpoint, so preflight is served on the HTTP port
-	// for them; every other mode also has the h2 TLS listener.
+	// Only the plain-HTTP and QUIC channel modes lack a TLS/TCP C2 endpoint, so
+	// preflight is served on the HTTP port for them; every other mode also has
+	// the h2 TLS listener.
 	plainPreflight := live.RuntimeConfig.C2ChannelMode == def.C2ChannelModePlainHTTP || live.RuntimeConfig.C2ChannelMode == def.C2ChannelModeQUIC
 	preflightScheme := "https"
 	preflightPort := live.RuntimeConfig.CCH2Port
@@ -249,14 +250,6 @@ func MakeConfig(opts AgentConfig) error {
 		}
 		live.RuntimeConfig.PreflightURL = u.String()
 	}
-	if live.RuntimeConfig.PreflightIntervalMin == 0 {
-		live.RuntimeConfig.PreflightIntervalMin = util.RandInt(30, 120)
-	}
-	if live.RuntimeConfig.PreflightIntervalMax == 0 {
-		live.RuntimeConfig.PreflightIntervalMax = live.RuntimeConfig.PreflightIntervalMin + util.RandInt(30, 300)
-	}
-	logging.Infof("Conditional C2 (Hybrid Mode) beacon interval: %d - %d seconds", live.RuntimeConfig.PreflightIntervalMin, live.RuntimeConfig.PreflightIntervalMax)
-
 	// Mesh / P2P mode
 	live.RuntimeConfig.IsP2PEnabled = opts.IsP2PEnabled
 	live.RuntimeConfig.IsDirectC2Enabled = opts.IsDirectC2

@@ -39,6 +39,9 @@ func TestLabBeaconTimingFitsCaptureWindow(t *testing.T) {
 	if interval != labPollInterval || jitter != labPollJitter {
 		t.Fatalf("default timing = %d/%d, want %d/%d", interval, jitter, labPollInterval, labPollJitter)
 	}
+	if interval != 1 {
+		t.Fatalf("default lab poll interval = %ds, want the minimal 1s", interval)
+	}
 	if initial := interval * jitter / 100; initial > labMaxInitialDelay {
 		t.Fatalf("default initial delay = %ds, want <= %ds", initial, labMaxInitialDelay)
 	}
@@ -165,5 +168,19 @@ func TestResolveLoopBeaconAutoPICOForWindowsCAgent(t *testing.T) {
 	}
 	if plan.Kind != builder.BeaconKindDLL {
 		t.Fatalf("C auto with operator shellcode = %+v, want dll", plan)
+	}
+}
+
+func TestBuildBeaconArtifactForwardsResolverToCAgentBuilder(t *testing.T) {
+	cTree := writeCBeaconTree(t)
+	_, err := BuildBeaconArtifact("127.0.0.1", AgentBuildOptions{
+		Platform:  "windows",
+		Runtime:   "c",
+		Kind:      builder.BeaconKindPICO,
+		SourceDir: cTree,
+		Resolver:  "bad/value",
+	}, nil)
+	if err == nil {
+		t.Fatal("invalid resolver was accepted; AgentBuildOptions.Resolver was not forwarded")
 	}
 }

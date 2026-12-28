@@ -38,11 +38,12 @@ var beaconBuildMu sync.Mutex
 // payload at the end of its dynamic window (~16s), while the C agent draws its
 // first check-in delay from one fleet jitter window: interval * jitter%, up to
 // 30s with the shipped 60s/50% profile. A detection build therefore embeds a
-// lab profile whose initial delay fits the capture window and whose offline
-// grace still covers the post-run verification.
+// lab profile with the minimum one-second poll interval so runtime validation
+// commands are picked up before the capture window closes, an initial delay
+// that fits the window, and an offline grace that covers post-run verification.
 const (
-	labPollInterval = 10
-	labPollJitter   = 10
+	labPollInterval = 1
+	labPollJitter   = 1 // percent of interval
 	// labMaxInitialDelay bounds the C agent's first check-in wait. The
 	// sandbox kills the process after ~16s; leave startup and transport time.
 	labMaxInitialDelay = 2
@@ -296,7 +297,11 @@ func BuildBeaconArtifact(ccAddress string, opts AgentBuildOptions, sign func(uui
 	if dynload == "" {
 		dynload = "auto"
 	}
-	providers := builder.CAgentProviders{Arch: arch, Spoof: opts.Spoof}
+	providers := builder.CAgentProviders{
+		Arch:     arch,
+		Spoof:    opts.Spoof,
+		Resolver: strings.TrimSpace(opts.Resolver),
+	}
 	if plan.Platform == platformLinux {
 		dynload = builder.CAgentDynloadForLibc(libc, dynload, false)
 		providers.Libc = libc

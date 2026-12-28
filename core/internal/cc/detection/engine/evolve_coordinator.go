@@ -30,6 +30,9 @@ const (
 	maxPlanRetries = 5
 	// maxDebugRetries bounds parse and evidence repair inside one debugger pass.
 	maxDebugRetries = 3
+	// maxDebugContinuations bounds checkpoint/unverified-fix continuations inside
+	// one debugger pass so an unreachable C2 or unfixable fault cannot loop forever.
+	maxDebugContinuations = 6
 	// maxForcedResumes bounds how many times a stopping planner is sent back
 	// because actionable findings remain.
 	maxForcedResumes = 4
@@ -393,11 +396,11 @@ func (c *coordinator) EditorResume(reason string) string {
 func (c *coordinator) DebuggerResume(reason string) string {
 	switch reason {
 	case "empty":
-		return "Your last turn produced no content. Return exactly one debugger JSON object now with the cause, evidence, and guest actions you already have."
+		return "Your last turn produced no content. Continue debugging toward a verified fix; do not return until the expected agent checks in (AgentStatus online). Then return exactly one debugger JSON object with the cause, evidence, and guest actions."
 	case "session":
-		return "The debugger window elapsed. Return exactly one debugger JSON object now."
+		return "The debugger checkpoint window elapsed. The session continues: do not wrap up unless the fix is verified and the expected agent checks in (AgentStatus online). Continue debugging now."
 	case "idle":
-		return "The previous debugger turn made no tool call. Return the debugger JSON object now."
+		return "The previous debugger turn made no tool call. Continue debugging: inspect the guest and C2 connectivity, apply the fix through Agent, verify with DebugRun and AgentStatus online, then return exactly one debugger JSON object with the cause, evidence, and guest actions."
 	case "operator":
 		return "The previous debugger turn was interrupted by an operator instruction. Follow it and return exactly one debugger JSON object now."
 	default:

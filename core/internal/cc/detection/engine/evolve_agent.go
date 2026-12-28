@@ -274,12 +274,19 @@ func (e *evolver) agentSpoofStale() bool {
 	return built != want
 }
 
+func (e *evolver) activeAgentResolver() string {
+	if r := strings.TrimSpace(e.agentResolver); r != "" {
+		return r
+	}
+	return strings.TrimSpace(e.cfg.AgentResolver)
+}
+
 func (e *evolver) rotateAgentBuild(agentType, arch string) (*buildkit.AgentBuildResult, error) {
 	result, err := e.cfg.BuildAgent(buildkit.AgentBuildOptions{
 		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: buildkit.BeaconKindFromType(agentType),
 		Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
 		Glibc: e.agentGlibc, Dynload: e.agentDynload, Libc: e.agentLibc,
-		BuildTags: e.cfg.AgentTags, Spoof: e.agentSpoofProviderFor(e.platform(), arch),
+		Resolver: e.activeAgentResolver(), BuildTags: e.cfg.AgentTags, Spoof: e.agentSpoofProviderFor(e.platform(), arch),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("rotate agent: %w", err)

@@ -16,6 +16,8 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
+const cAgentDefaultDoHServer = "https://1.1.1.1/dns-query"
+
 // coordinatorBriefBuilder accumulates coordinator prompt sections in order.
 type coordinatorBriefBuilder struct {
 	b strings.Builder
@@ -418,6 +420,9 @@ func (c *coordinator) DebuggerBriefIntro(w *coordinatorBriefBuilder, req debugRe
 	w.printf("Trigger: %s\nLoop ID: %s (attempt %d)\n", req.Trigger, e.cfg.LoopID, e.attempt)
 	w.printf("Expected agent UUID: %s\nAgent C2: %s\n", evolvecore.HeaderOrNone(e.expectedAgentUUID), evolvecore.HeaderOrNone(e.cfg.AgentCC))
 	w.printf("Module: %s\nActive shellcode: %s\nProducer: %s\n", e.cfg.Module, e.shellcode, evolvecore.HeaderOrNone(e.activeProducer))
+	if strings.EqualFold(strings.TrimSpace(e.cfg.AgentRuntime), "c") {
+		w.printf("Agent resolver: the C agent uses public DoH (%s) unless built with RESOLVER=system; public DoH cannot resolve internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names. Test guest OS DNS and C2 TCP/TLS before blaming loader source when the process survives without a check-in.\n", cAgentDefaultDoHServer)
+	}
 	if e.cfg.Guest != nil {
 		w.printf("Guest: %s port %d user %s; staging/exclusion: %s\n",
 			e.cfg.Guest.Host, e.cfg.Guest.Port, e.cfg.Guest.User, e.cfg.Guest.ExcludePath)
@@ -437,15 +442,14 @@ func (c *coordinator) DebuggerBriefTargets(w *coordinatorBriefBuilder, req debug
 			evolvecore.HeaderOrNone(target.Verdict), target.TracePK, evolvecore.HeaderOrNone(target.Artifact),
 			evolvecore.HeaderOrNone(analysis.Clip(target.ArtifactSHA, 16)), evolvecore.HeaderOrNone(target.PayloadKey))
 	}
-	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory. Do not attempt evasion and do not relaunch a payload under the pinned agent UUID. The live source tree is materialized from the first target candidate; apply the fix there so the candidate traits and the fix are committed together for re-measurement.")
+	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory and confirm AgentStatus reports the expected agent online (the host cleans up the debug check-in before the next round). Do not attempt evasion. The live source tree is materialized from the first target candidate; apply the fix there so the candidate traits and the fix are committed together for re-measurement. Do not return a diagnosis until the expected agent checks in (AgentStatus online) after a verified fix, unless observed EDR prevention findings prove the payload was blocked.")
 }
 
 func (c *coordinator) DebuggerBriefLimits(w *coordinatorBriefBuilder, req debugRequest) {
-	e := c.e
-	w.printf("Host limits: %s; %d debugger turns; %s decision window. ", limitCalls(e.cfg.DebuggerToolBudget, "no total tool cap"), c.Turns(roleDebugger), c.SessionTimeout(roleDebugger))
+	w.printf("Host limits: %d debugger turns per checkpoint; %s decision checkpoint window. A checkpoint renews the window; it does not end the pass. ", c.Turns(roleDebugger), c.SessionTimeout(roleDebugger))
 	if len(req.Targets) > 0 {
-		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (staging directory on Windows and Linux) and the failed candidate's trace. If the payload process started and died, capture or run it under cdb/windbg/gdb and analyze the crash (exception code, faulting module, stack). Do not change detection settings or attempt evasion. When the cause is source-level, call Agent with agent_type=editor to apply the smallest fix and rebuild, then call DebugRun to launch the rebuilt sample in the exclusion directory; report source_fix_required=true only after that verification. Do not repeat a command that already failed.")
+		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (staging directory on Windows and Linux) and the failed candidate's trace. If the payload process started and died, capture or run it under cdb/windbg/gdb and analyze the crash (exception code, faulting module, stack). If the process survives or exits cleanly without checking in, test C2 DNS/DoH and TCP/TLS reachability from inside the guest first; an internal C2 hostname cannot resolve through public DoH. Do not change detection settings or attempt evasion. When the cause is source-level, call Agent with agent_type=editor to apply the smallest fix and rebuild, then call DebugRun to launch the rebuilt sample in the exclusion directory; confirm AgentStatus online before returning. Report source_fix_required=true only after the rebuilt sample runs and the expected agent is online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
 	} else {
-		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux). This is the final verification pass. Do not repeat a command that already failed.")
+		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux). This is the final verification pass. Test C2 DNS/DoH and TCP/TLS reachability from the guest when the process survives. Do not return until AgentStatus reports the expected agent online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
 	}
 }

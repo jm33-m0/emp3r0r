@@ -38,6 +38,9 @@ const (
 	// provider failures. The loop then reports an infrastructure failure
 	// instead of starting another indistinguishable session.
 	maxSessionRestarts = 4
+	// maxDebuggerSessionRestarts bounds watchdog checkpoint renewals inside one
+	// debugger run call so an idle or timed-out pass cannot spin forever.
+	maxDebuggerSessionRestarts = 6
 )
 
 var (
@@ -252,6 +255,16 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			e.logClass(logging.ClassWarning, "%s: session made no tool call for %s", ws.role.Label(), idleTimeout)
 		}
 		if halted != "" {
+			if ws.role == roleDebugger {
+				restarts++
+				if restarts > maxDebuggerSessionRestarts {
+					return result, fmt.Errorf("%w: %s stopped %d times (%s)", errSessionRestarts, ws.role.Label(), restarts, halted)
+				}
+				e.logClass(logging.ClassWarning, "%s: %s checkpoint %d/%d reached; continuing until the fix is verified", ws.role.Label(), halted, restarts, maxDebuggerSessionRestarts)
+				stepStarted = time.Now()
+				prompt = resume(halted)
+				continue
+			}
 			restarts++
 			if restarts > maxSessionRestarts {
 				return result, fmt.Errorf("%w: %s stopped %d times (%s)", errSessionRestarts, ws.role.Label(), restarts, halted)
@@ -265,6 +278,14 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			continue
 		}
 
+		if err == nil && result.err == nil && ws.role == roleDebugger && (result.reason == harness.ReasonMaxTurns || result.reason == harness.ReasonTimeout) {
+			if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
+				e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.Label())
+				prompt = promptqueue.FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
+				continue
+			}
+			return result, nil
+		}
 		if err == nil && !result.empty() && result.err == nil {
 			if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 				e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.Label())
@@ -458,8 +479,8 @@ func (c *coordinator) SettlementFor(role evolveRole) *harness.Settlement {
 		}
 	case roleDebugger:
 		return &harness.Settlement{
-			Prompt:   "The debugger budget is exhausted. Return exactly one debugger JSON object now with cause, evidence, debugger_evidence (kind, tool, command, and crash fields when applicable), guest_actions, agent_online_after, source_fix_required, and confidence.",
-			MaxTurns: 2, DisabledTools: []string{evolvecore.ToolGuestSSH, evolvecore.ToolAgentStatus, evolvecore.ToolRunModule, evolvecore.ToolCleanupAgent},
+			Prompt:   "The debugger budget checkpoint elapsed before a verified fix. Do not wrap up: keep debugging in this session until the expected agent checks in (AgentStatus online). Only then return exactly one debugger JSON object with cause, evidence, debugger_evidence (kind, tool, command, and crash fields when applicable), guest_actions, agent_online_after, source_fix_required, and confidence.",
+			MaxTurns: 2,
 		}
 	}
 	return nil

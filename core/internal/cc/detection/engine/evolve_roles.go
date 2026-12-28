@@ -260,7 +260,6 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 			editorRead = evolvecore.EditorReadBudget
 		}
 	}
-	debuggerTools := e.cfg.DebuggerToolBudget
 	budget := e.workerBudgetFor(role)
 	hooks := hook.NewRegistry()
 	// A queued operator prompt must reach the model at the next turn, not only
@@ -268,7 +267,7 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 	// deadline/provider retries; the Stop hook covers a model that pauses in
 	// the middle of a session.
 	hooks.On(hook.UserPromptSubmit, e.evolveRolesPromptHook())
-	hooks.On(hook.PreToolUse, e.evolveRolesPreToolUseHook(role, plannerRead, editorRead, debuggerTools, &budget.totalCalls, &budget.readOnlyCalls))
+	hooks.On(hook.PreToolUse, e.evolveRolesPreToolUseHook(role, plannerRead, editorRead, &budget.totalCalls, &budget.readOnlyCalls))
 	hooks.On(hook.PostToolUse, e.evolveRolesPostToolUseHook(role, &budget.readOnlyCalls))
 	hooks.On(hook.Stop, e.evolveRolesStopHook(role))
 	return hooks
@@ -283,14 +282,14 @@ func (e *evolver) evolveRolesPromptHook() func(context.Context, hook.Event) hook
 	}
 }
 
-func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editorRead, debuggerTools int, totalCalls, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
+func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editorRead int, totalCalls, readOnlyCalls *atomic.Int32) func(context.Context, hook.Event) hook.Result {
 	return func(_ context.Context, event hook.Event) hook.Result {
 		decision := e.allowToolHookFor(role, event.ToolName)
 		if decision.Decision == "block" {
 			e.logClass(logging.ClassWarning, "%s worker blocked tool %s: %s", role.Label(), event.ToolName, decision.Message)
 			return decision
 		}
-		if result, blocked := e.evolveRolesBudgetBlock(role, event.ToolName, plannerRead, editorRead, debuggerTools, totalCalls, readOnlyCalls); blocked {
+		if result, blocked := e.evolveRolesBudgetBlock(role, event.ToolName, plannerRead, editorRead, readOnlyCalls); blocked {
 			return result
 		}
 		e.toolGate.Lock()
@@ -298,12 +297,19 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 		if result, blocked := e.evolveRolesDeadlineBlock(role, event.ToolName); blocked {
 			return result
 		}
+		// Reset the crash-fix editor budget before the subagent starts, only
+		// after the Agent invocation itself is allowed to run.
+		if role == roleDebugger && event.ToolName == "Agent" {
+			var args struct {
+				AgentType string `json:"agent_type"`
+			}
+			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.AgentType), "editor") {
+				e.resetWorkerBudget(roleDebugEditor)
+			}
+		}
 		e.lastToolCall.Store(time.Now().UnixNano())
 		e.activeTools.Add(1)
 		totalCalls.Add(1)
-		if role == roleDebugger {
-			e.debuggerToolCalls.Add(1)
-		}
 		if readOnlyToolName(event.ToolName) {
 			readOnlyCalls.Add(1)
 		}
@@ -311,7 +317,7 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 	}
 }
 
-func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plannerRead, editorRead, debuggerTools int, totalCalls, readOnlyCalls *atomic.Int32) (hook.Result, bool) {
+func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plannerRead, editorRead int, readOnlyCalls *atomic.Int32) (hook.Result, bool) {
 	switch role {
 	case rolePlanner:
 		if plannerRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(plannerRead) {
@@ -324,10 +330,6 @@ func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plann
 	case roleDebugEditor:
 		if editorRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(editorRead) {
 			return e.blockTool(role, toolName, "the crash-fix editor read budget is exhausted; apply the source fix with EditSource and rebuild the payload now"), true
-		}
-	case roleDebugger:
-		if debuggerTools > 0 && totalCalls.Load() >= int32(debuggerTools) {
-			return e.blockTool(role, toolName, "the debugger tool budget is exhausted; return the debugger JSON object now with the cause you have"), true
 		}
 	}
 	return hook.Result{}, false
@@ -369,16 +371,6 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 			}
 			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Action), "exec") {
 				e.recordDebuggerGuestExchange(args.Command, string(event.Result))
-			}
-		}
-		if role == roleDebugger && event.ToolName == "Agent" {
-			var args struct {
-				AgentType string `json:"agent_type"`
-			}
-			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.AgentType), "editor") {
-				// Each Agent invocation starts a fresh crash-fix editor
-				// subagent with no memory of the previous subagent's reads.
-				e.resetWorkerBudget(roleDebugEditor)
 			}
 		}
 		e.lastToolCall.Store(time.Now().UnixNano())

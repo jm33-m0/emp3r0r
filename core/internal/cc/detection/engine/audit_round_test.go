@@ -19,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/hook"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -330,11 +332,13 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 		cfg: EvolveConfig{
 			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
 			RetryBase: time.Millisecond,
+			Verify:    &stubVerifyOps{},
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:    db,
-		guest: guest,
-		logf:  func(logging.Class, string, ...any) {},
+		db:                db,
+		guest:             guest,
+		expectedAgentUUID: "guest-repair-agent",
+		logf:              func(logging.Class, string, ...any) {},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 7, Name: "import-table", Traits: []string{"import-table"},
@@ -346,7 +350,7 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 			toolUseMessage("guest-1", toolGuestSSH, map[string]any{
 				"action": "exec", "command": "Get-Process candidate -ErrorAction SilentlyContinue",
 			}),
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH Get-Process found no candidate process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"Get-Process candidate -ErrorAction SilentlyContinue"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"guest staging repair: created the missing staging path","confidence":"medium"}`)}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH Get-Process found no candidate process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"Get-Process candidate -ErrorAction SilentlyContinue"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"guest staging repair: created the missing staging path","confidence":"medium"}`)}},
 		},
 	}}
 	c := newCoordinator(e, provider, "scripted", "")
@@ -373,6 +377,366 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	}
 }
 
+func TestDebuggerContinuesUntilBeaconOnlineAfterOfflineAnswer(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
+		t.Fatal(err)
+	}
+	guest := &fakeGuestRunner{}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
+			RetryBase: time.Millisecond,
+			Verify:    &stubVerifyOps{},
+			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+		},
+		db:                db,
+		guest:             guest,
+		expectedAgentUUID: "forced-continuation-agent",
+		logf:              func(logging.Class, string, ...any) {},
+	}
+	e.setDebugTargets([]debugTarget{{
+		CandidateID: 12, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
+	}})
+	command := "Test-NetConnection host.containers.internal -Port 32796"
+	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
+		"debugger": {
+			toolUseMessage("guest-c2", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
+				`{"cause":"public DoH cannot resolve host.containers.internal","evidence":["guest DNS test"],"debugger_evidence":{"kind":"connectivity","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"need to switch resolver","confidence":"high"}`,
+			)}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
+				`{"cause":"public DoH cannot resolve host.containers.internal; switched to system DNS and rebuilt","evidence":["guest DNS test","AgentStatus online"],"debugger_evidence":{"kind":"connectivity","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"switched C agent resolver to system and verified check-in","confidence":"high"}`,
+			)}},
+		},
+	}}
+	c := newCoordinator(e, provider, "scripted", "")
+	if err := c.AfterRound(ctx); err != nil {
+		t.Fatalf("afterRound: %v", err)
+	}
+	if c.LastDiagnosis == nil || !strings.Contains(c.LastDiagnosis.EditorBrief, "system") {
+		t.Fatalf("diagnosis = %+v, want the verified continuation answer", c.LastDiagnosis)
+	}
+	if got := provider.index["debugger"]; got < 3 {
+		t.Fatalf("debugger provider calls = %d, want continuation after the offline diagnosis", got)
+	}
+	if len(guest.commands) != 1 || guest.commands[0] != command {
+		t.Fatalf("debugger guest commands = %v, want one recorded connectivity inspection", guest.commands)
+	}
+}
+
+func TestDebuggerContinuesAfterTurnBudgetCheckpoint(t *testing.T) {
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	if err := db.SaveRound(ctx, RoundRecord{LoopID: "loop", Round: 1, Verdict: RoundVerdictEvaluated}); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
+			DebuggerTurns: 1, RetryBase: time.Millisecond,
+			Verify: &stubVerifyOps{},
+			Guest:  &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+		},
+		db:                db,
+		guest:             &fakeGuestRunner{},
+		expectedAgentUUID: "budget-checkpoint-agent",
+		logf:              func(logging.Class, string, ...any) {},
+	}
+	e.setDebugTargets([]debugTarget{{CandidateID: 1, Name: "offline", Execution: executionOffline, Artifact: "/tmp/a.exe"}})
+	command := "Get-Process candidate"
+	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
+		"debugger": {
+			toolUseMessage("guest-budget", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
+				`{"cause":"still offline at budget checkpoint","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"medium"}`,
+			)}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
+				`{"cause":"fixed after checkpoint","evidence":["no process","online"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fixed after checkpoint","confidence":"high"}`,
+			)}},
+		},
+	}}
+	c := newCoordinator(e, provider, "scripted", "")
+	if err := c.AfterRound(ctx); err != nil {
+		t.Fatalf("afterRound: %v", err)
+	}
+	if c.LastDiagnosis == nil || c.LastDiagnosis.EditorBrief != "fixed after checkpoint" {
+		t.Fatalf("diagnosis = %+v, want the post-checkpoint verified fix", c.LastDiagnosis)
+	}
+	if got := provider.index["debugger"]; got < 3 {
+		t.Fatalf("debugger model calls = %d, want continuation after budget checkpoint", got)
+	}
+}
+
+func TestConfirmDebuggerFixRequiresHostOnlineWhenVerifyEnabled(t *testing.T) {
+	e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, expectedAgentUUID: "offline-agent"}
+	c := &coordinator{e: e}
+	diag := &debugDiagnosis{SourceFixRequired: true}
+	err := c.confirmDebuggerFix(context.Background(), diag)
+	if !errors.Is(err, errDebuggerFixUnverified) {
+		t.Fatalf("confirmDebuggerFix error = %v, want errDebuggerFixUnverified", err)
+	}
+	if diag.AgentOnlineAfter {
+		t.Fatal("offline host status was accepted as agent_online_after")
+	}
+}
+
+func TestConfirmDebuggerFixAllowsObservedEDRPreventionAndDisabledVerify(t *testing.T) {
+	t.Run("observed edr_prevention passes while offline", func(t *testing.T) {
+		e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, expectedAgentUUID: "offline-agent"}
+		c := &coordinator{e: e}
+		diag := &debugDiagnosis{
+			SourceFixRequired: false,
+			DebuggerEvidence:  &debuggerEvidence{Kind: debuggerEvidenceEDR, Tool: "powershell", Command: "Get-MpThreatDetection"},
+		}
+		if err := c.confirmDebuggerFix(context.Background(), diag); err != nil {
+			t.Fatalf("confirmDebuggerFix(edr_prevention) = %v, want nil", err)
+		}
+	})
+
+	t.Run("disabled verify allows guest-side diagnosis", func(t *testing.T) {
+		e := &evolver{cfg: EvolveConfig{}, expectedAgentUUID: "agent-1"}
+		c := &coordinator{e: e}
+		diag := &debugDiagnosis{SourceFixRequired: false, AgentOnlineAfter: false}
+		if err := c.confirmDebuggerFix(context.Background(), diag); err != nil {
+			t.Fatalf("confirmDebuggerFix(verify disabled) = %v, want nil", err)
+		}
+	})
+
+	t.Run("empty expected UUID allows guest-side diagnosis", func(t *testing.T) {
+		e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}}
+		c := &coordinator{e: e}
+		diag := &debugDiagnosis{SourceFixRequired: false, AgentOnlineAfter: false}
+		if err := c.confirmDebuggerFix(context.Background(), diag); err != nil {
+			t.Fatalf("confirmDebuggerFix(empty uuid) = %v, want nil", err)
+		}
+	})
+}
+
+type statefulVerifyOps struct {
+	stubVerifyOps
+	online atomic.Bool
+}
+
+func (s *statefulVerifyOps) AgentStatus(_ context.Context, agentUUID string) (*VerifyAgentStatus, error) {
+	s.statusCalls = append(s.statusCalls, agentUUID)
+	return &VerifyAgentStatus{ExpectedAgent: agentUUID, Online: s.online.Load()}, nil
+}
+
+func (s *statefulVerifyOps) ForgetAgent(_ context.Context, agentUUID string) error {
+	s.forgetCalls = append(s.forgetCalls, agentUUID)
+	s.online.Store(false)
+	return nil
+}
+
+func TestDebuggerForgetsStaleOnlineAgentBeforeCandidatePass(t *testing.T) {
+	verify := &statefulVerifyOps{}
+	verify.online.Store(true)
+	guest := &fakeGuestRunner{}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-stale-online", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
+			RetryBase: time.Millisecond, Verify: verify,
+			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+		},
+		guest:             guest,
+		expectedAgentUUID: "sibling-verified-uuid",
+		logf:              func(logging.Class, string, ...any) {},
+	}
+	command := "Get-Process candidate"
+	offlineJSON := `{"cause":"stale check-in must not pass","evidence":["checked"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"confidence":"high"}`
+	msgs := []llm.Message{
+		toolUseMessage("guest-stale", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+	}
+	for range maxDebugContinuations + 2 {
+		msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(offlineJSON)}})
+	}
+	c := newCoordinator(e, &roleScriptProvider{scripts: map[string][]llm.Message{"debugger": msgs}}, "scripted", "")
+	_, err := c.Debug(t.Context(), debugRequest{
+		Trigger: "round 1 offline",
+		Targets: []debugTarget{{CandidateID: 1, Name: "offline-cand", Execution: executionOffline, Artifact: "/tmp/a.exe"}},
+	})
+	if !errors.Is(err, errDebuggerFixUnverified) {
+		t.Fatalf("Debug with stale pre-existing check-in error = %v, want errDebuggerFixUnverified", err)
+	}
+	if len(verify.forgetCalls) == 0 || verify.forgetCalls[0] != "sibling-verified-uuid" {
+		t.Fatalf("forgetCalls = %v, want sibling-verified-uuid cleared before debugging", verify.forgetCalls)
+	}
+}
+
+func TestBuildBeaconToolResolverPersistsAndRollsBackOnFailedDebug(t *testing.T) {
+	storeRoot := t.TempDir()
+	workspace := filepath.Dir(storeRoot)
+	var seenResolvers []string
+	buildNum := 0
+	makeArtifact := func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+		seenResolvers = append(seenResolvers, opts.Resolver)
+		buildNum++
+		path := filepath.Join(workspace, fmt.Sprintf("agent-%d.pico.bin", buildNum))
+		if err := os.WriteFile(path, make([]byte, minAgentShellcodeBytes+16), 0o600); err != nil {
+			return nil, err
+		}
+		return &AgentBuildResult{
+			ArtifactPath: path, ShellcodePath: path, Type: opts.Type, Runtime: opts.Runtime,
+			Kind: opts.Kind, Arch: opts.Arch, Platform: opts.Platform,
+			AgentUUID: fmt.Sprintf("uuid-%d", buildNum),
+		}, nil
+	}
+
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-resolver", StoreRoot: storeRoot, Platform: platformWindows,
+			AgentRuntime: "c", AgentKind: builder.BeaconKindPICO, AgentArch: "amd64",
+			BuildAgent: makeArtifact,
+		},
+		logf: func(logging.Class, string, ...any) {},
+	}
+
+	// BuildBeacon rejects resolver on Go runtime.
+	res, err := e.buildBeaconTool().Call(t.Context(), json.RawMessage(`{"runtime":"go","kind":"dll","resolver":"system"}`), &tool.ToolContext{})
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "C beacon only") {
+		t.Fatalf("Go runtime with resolver = err:%v isErr:%v out:%s", err, res.IsError, res.Flatten())
+	}
+
+	// BuildBeacon accepts resolver="system" on C runtime and persists it for rotateAgentBuild.
+	res, err = e.buildBeaconTool().Call(t.Context(), json.RawMessage(`{"runtime":"c","kind":"pico","resolver":"system"}`), &tool.ToolContext{})
+	if err != nil || res.IsError {
+		t.Fatalf("C runtime with resolver=system failed: err=%v out=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), `"resolver":"system"`) {
+		t.Fatalf("BuildBeacon result missing resolver: %s", res.Flatten())
+	}
+	if e.agentResolver != "system" || e.cfg.AgentResolver != "system" {
+		t.Fatalf("resolver not persisted: agentResolver=%q cfg=%q", e.agentResolver, e.cfg.AgentResolver)
+	}
+	if _, err := e.rotateAgentBuild(builder.PayloadTypeWindowsPICO, "amd64"); err != nil {
+		t.Fatalf("rotateAgentBuild: %v", err)
+	}
+	if len(seenResolvers) != 2 || seenResolvers[0] != "system" || seenResolvers[1] != "system" {
+		t.Fatalf("seenResolvers = %v, want [system system]", seenResolvers)
+	}
+
+	// Failed debugger pass rolls back an unverified resolver change.
+	e.agentResolver = "doh"
+	e.cfg.AgentResolver = "doh"
+	e.guest = &fakeGuestRunner{}
+	e.cfg.RetryBase = time.Millisecond
+	e.cfg.Guest = &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "sandbox", ExcludePath: guestStageDir}
+	var calls atomic.Int32
+	mutProv := &callbackScriptProvider{
+		calls: &calls,
+		onCall: func() string {
+			e.agentResolver = "system"
+			e.cfg.AgentResolver = "system"
+			return "not valid json"
+		},
+	}
+	c := newCoordinator(e, mutProv, "scripted", "")
+	if _, err := c.Debug(t.Context(), debugRequest{Trigger: "offline"}); err == nil {
+		t.Fatal("expected failed Debug")
+	}
+	if e.agentResolver != "doh" || e.cfg.AgentResolver != "doh" {
+		t.Fatalf("failed Debug did not roll back resolver: agentResolver=%q cfg=%q", e.agentResolver, e.cfg.AgentResolver)
+	}
+}
+
+type callbackScriptProvider struct {
+	calls  *atomic.Int32
+	onCall func() string
+}
+
+func (p *callbackScriptProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.calls.Add(1)
+	return scriptedProvider{answer: p.onCall()}.Stream(ctx, req)
+}
+
+func (p *callbackScriptProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.calls.Add(1)
+	return scriptedProvider{answer: p.onCall()}.Complete(ctx, req)
+}
+
+func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *testing.T) {
+	goCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "go"}}}
+	goPrompt := goCoord.debuggerContinuationPrompt(errors.New("unexpected end of JSON input"), true, true)
+	if strings.Contains(goPrompt, "RESOLVER=system") {
+		t.Fatalf("Go continuation prompt included C-agent resolver advice: %q", goPrompt)
+	}
+	if strings.Contains(goPrompt, "Diagnosis rejected:") {
+		t.Fatalf("pure budget checkpoint prompt claimed Diagnosis rejected: %q", goPrompt)
+	}
+
+	cCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c"}}}
+	cPrompt := cCoord.debuggerContinuationPrompt(errDebuggerFixUnverified, false, false)
+	if !strings.Contains(cPrompt, `resolver="system"`) || !strings.Contains(cPrompt, "Diagnosis rejected:") {
+		t.Fatalf("C continuation prompt = %q, want resolver advice and rejection reason", cPrompt)
+	}
+}
+
+func TestPreToolUseDoesNotResetDebugEditorBudgetWhenBlocked(t *testing.T) {
+	dir := t.TempDir()
+	e := &evolver{
+		cfg:   EvolveConfig{Module: "mod", ModuleDir: dir, StoreRoot: t.TempDir()},
+		roots: mustRoots(t, dir),
+		guest: &fakeGuestRunner{},
+		logf:  func(logging.Class, string, ...any) {},
+	}
+	e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Store(editorReadBudget)
+	e.deadlineHit.Store(true)
+	var totalCalls, readCalls atomic.Int32
+	decision := e.evolveRolesPreToolUseHook(roleDebugger, 0, 0, &totalCalls, &readCalls)(t.Context(), hook.Event{
+		ToolName: "Agent",
+		Input:    json.RawMessage(`{"agent_type":"editor","prompt":"blocked attempt"}`),
+	})
+	if decision.Decision != "block" {
+		t.Fatalf("expected deadline block, got %+v", decision)
+	}
+	if got := e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Load(); got != editorReadBudget {
+		t.Fatalf("blocked Agent call reset debug-editor budget to %d, want %d", got, editorReadBudget)
+	}
+}
+
+func TestDebuggerSessionCheckpointHonorsOperatorPrompt(t *testing.T) {
+	queue := NewOperatorPromptQueue()
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-op-prompt", StoreRoot: t.TempDir(), DebuggerTurns: 1,
+			RetryBase: time.Millisecond, ToolIdleTimeout: time.Minute, SessionTimeout: time.Minute,
+		},
+		guest:           &fakeGuestRunner{},
+		operatorPrompts: queue,
+		logf:            func(logging.Class, string, ...any) {},
+	}
+	var calls atomic.Int32
+	prov := &callbackScriptProvider{
+		calls: &calls,
+		onCall: func() string {
+			if calls.Load() == 1 {
+				_, _ = queue.Add("check resolver first")
+			}
+			return `{"cause":"done"}`
+		},
+	}
+	c := newCoordinator(e, prov, "scripted", "")
+	ws := c.NewWorkerSession(roleDebugger)
+	defer ws.close()
+	res, err := ws.run(t.Context(), "start", c.DebuggerResume)
+	if err != nil {
+		t.Fatalf("ws.run: %v", err)
+	}
+	if res.text != `{"cause":"done"}` || calls.Load() < 2 {
+		t.Fatalf("calls=%d text=%q, want operator prompt redirection", calls.Load(), res.text)
+	}
+}
+
 func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
 	if err != nil {
@@ -388,11 +752,13 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 		cfg: EvolveConfig{
 			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
 			RetryBase: time.Millisecond,
+			Verify:    &stubVerifyOps{},
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:    db,
-		guest: guest,
-		logf:  func(logging.Class, string, ...any) {},
+		db:                db,
+		guest:             guest,
+		expectedAgentUUID: "retry-repair-agent",
+		logf:              func(logging.Class, string, ...any) {},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 9, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
@@ -405,7 +771,7 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 				`{"cause":"sample crashed","evidence":["no process"],"debugger_evidence":{"kind":"crash_analysis","tool":"cdb","command":"cdb -z C:\\dump.dmp -c \".ecxr; !analyze -v\""},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"medium"}`,
 			)}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH found no candidate process"],"debugger_evidence":{"kind":"guest_inspection","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"fix the injection entry","confidence":"medium"}`,
+				`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH found no candidate process"],"debugger_evidence":{"kind":"guest_inspection","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fix the injection entry","confidence":"medium"}`,
 			)}},
 		},
 	}}
@@ -868,8 +1234,8 @@ func TestDebuggerRejectsSourceFixClaimWithoutEditorAndDebugRun(t *testing.T) {
 	e := &evolver{
 		cfg: EvolveConfig{
 			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate,
-			RetryBase: time.Millisecond, DebuggerToolBudget: 2,
-			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "sandbox", ExcludePath: guestStageDir},
+			RetryBase: time.Millisecond,
+			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "sandbox", ExcludePath: guestStageDir},
 		},
 		db: db, guest: guest,
 		logf: func(logging.Class, string, ...any) {},
@@ -1976,40 +2342,42 @@ func TestCoordinatorDebugBoundsRetriesAndStopsOnExhaustedToolBudget(t *testing.T
 		}
 	})
 
-	t.Run("stops retrying when tool budget is exhausted with no guest evidence", func(t *testing.T) {
+	t.Run("stops after maxDebugContinuations when beacon stays offline", func(t *testing.T) {
 		ctx := t.Context()
 		guest := &fakeGuestRunner{}
 		e := &evolver{
 			cfg: EvolveConfig{
-				LoopID: "loop-debug-budget", StoreRoot: t.TempDir(),
-				DebuggerPolicy: debuggerPolicyCandidate, DebuggerToolBudget: 1,
-				RetryBase: time.Millisecond,
-				Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+				LoopID: "loop-debug-cont-bound", StoreRoot: t.TempDir(),
+				DebuggerPolicy: debuggerPolicyCandidate, RetryBase: time.Millisecond,
+				Verify: &stubVerifyOps{offline: true},
+				Guest:  &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 			},
-			guest: guest,
-			logf:  func(logging.Class, string, ...any) {},
+			guest:             guest,
+			expectedAgentUUID: "still-offline-uuid",
+			logf:              func(logging.Class, string, ...any) {},
+		}
+		command := "Get-Process candidate"
+		offlineJSON := `{"cause":"still offline","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"low"}`
+		msgs := []llm.Message{
+			toolUseMessage("t1", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+		}
+		for range maxDebugContinuations + 3 {
+			msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(offlineJSON)}})
 		}
 		var calls atomic.Int32
-		provider := &sequenceScriptProvider{
-			calls: &calls,
-			messages: []llm.Message{
-				toolUseMessage("t1", e.pipelineTool().Name(), map[string]any{}),
-				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-					`{"cause":"crashed","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"Get-Process candidate"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"low"}`,
-				)}},
-			},
-		}
+		provider := &sequenceScriptProvider{calls: &calls, messages: msgs}
 		c := newCoordinator(e, provider, "scripted", "")
 		_, err := c.Debug(ctx, debugRequest{
 			Trigger: "round 1 offline",
 			Targets: []debugTarget{{CandidateID: 1, Name: "c1", Execution: executionOffline, Artifact: "/tmp/c1.exe"}},
 		})
-		if err == nil {
-			t.Fatal("debug accepted diagnosis without guest evidence")
+		if !errors.Is(err, errDebuggerFixUnverified) {
+			t.Fatalf("Debug error = %v, want errDebuggerFixUnverified", err)
 		}
-		// 2 provider calls for attempt 0 (tool call + answer); no extra retry turn after budget exhaustion.
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("debugger model calls = %d, want 2 (stopped immediately when tool budget exhausted)", got)
+		// 1 tool call + (maxDebugContinuations + 1) offline JSON answers.
+		wantCalls := int32(1 + maxDebugContinuations + 1)
+		if got := calls.Load(); got != wantCalls {
+			t.Fatalf("debugger model calls = %d, want %d (bounded by maxDebugContinuations)", got, wantCalls)
 		}
 	})
 }

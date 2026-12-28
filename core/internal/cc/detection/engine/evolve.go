@@ -240,6 +240,7 @@ type evolver struct {
 	agentGlibc                string
 	agentDynload              string
 	agentLibc                 string
+	agentResolver             string
 	// testedAgentUUIDs and testedShellcodes are sets shared with tool
 	// goroutines; sync.Map publishes immutable membership.
 	testedAgentUUIDs sync.Map
@@ -348,16 +349,13 @@ type evolver struct {
 	// beacon or shellcode producer artifact, allowing crash-fix rounds that
 	// change c_agent or producer code without payload-module traits.
 	sessionPayloadUpdated atomic.Bool
-	// debuggerToolCalls tracks tool calls executed during the active debugger
-	// pass so coordinator.debug stops retrying once the tool budget is spent.
-	debuggerToolCalls   atomic.Int32
-	debuggerSourceEdits atomic.Int32
-	debuggerBuilds      atomic.Int32
-	debuggerRunCalls    atomic.Int32
-	debuggerRunVerified atomic.Bool
-	debugBuiltArtifact  atomic.Pointer[debugArtifactRef]
-	debugTargetArtifact atomic.Pointer[debugArtifactRef]
-	providerForRole     func(evolveRole) llm.Provider
+	debuggerSourceEdits   atomic.Int32
+	debuggerBuilds        atomic.Int32
+	debuggerRunCalls      atomic.Int32
+	debuggerRunVerified   atomic.Bool
+	debugBuiltArtifact    atomic.Pointer[debugArtifactRef]
+	debugTargetArtifact   atomic.Pointer[debugArtifactRef]
+	providerForRole       func(evolveRole) llm.Provider
 	// guest is the debugger's sandbox surface. Nil when SSH is not configured.
 	guest sandbox.GuestRunner
 	// git records source commits in shadow repositories. Nil when disabled.
