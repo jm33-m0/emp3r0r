@@ -13,6 +13,24 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.18.3](https://github.com/jm33-m0/emp3r0r/compare/v5.18.2...v5.18.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **build:** pico support in detect_loop ([e287799](https://github.com/jm33-m0/emp3r0r/commit/e287799077f04225e57104f5fd86d7a42bb0883d))
+* **c_agent:** fuzzing found a crash in spcdns ([225761a](https://github.com/jm33-m0/emp3r0r/commit/225761a50915547c035b9f8f41c390ba8f0a710c))
+* **detection:** `dynamic` scoring system overhaul ([71c043f](https://github.com/jm33-m0/emp3r0r/commit/71c043fb427ef4ad6b4595f52363f15dea2f22be))
+* **detection:** configure sandbox timeout ([7399534](https://github.com/jm33-m0/emp3r0r/commit/73995341e9fb2703923391e4d1b2fcf35bd1709c))
+* **detection:** debugger cannot upload/download files ([bc9f222](https://github.com/jm33-m0/emp3r0r/commit/bc9f22272775370826487b0fd1b09f6b6b3c6b38))
+* **detection:** debugger not launched ([95484dd](https://github.com/jm33-m0/emp3r0r/commit/95484dd4cbcd65852488dcecb852904ac9e42669))
+* **detection:** editor cannot read some files ([71f6a97](https://github.com/jm33-m0/emp3r0r/commit/71f6a97b80fbf866b8c0b3122a6fb8d6b64dac33))
+* **detection:** force debugger to deliver a fix; reduce beacon interval ([2b3c1fd](https://github.com/jm33-m0/emp3r0r/commit/2b3c1fdc6b003558c33ec9276df07fc57ed5341a))
+* **detection:** sandbox timeout should only be increased for verified beacons ([5d022f3](https://github.com/jm33-m0/emp3r0r/commit/5d022f369514825154f3f53653e2275ebc7f17f8))
+* **detection:** simplify `SourceRead` ([ff4d903](https://github.com/jm33-m0/emp3r0r/commit/ff4d903236825a9006a63f8406e86496dbc6bf85))
+* **detection:** undecided round ([391b1e0](https://github.com/jm33-m0/emp3r0r/commit/391b1e03d88ff5742c03677fe6cb2cdf1d132baf))
+* **detection:** use system dns for internal C2 names; increase default sandbox timeout ([3e07d7b](https://github.com/jm33-m0/emp3r0r/commit/3e07d7b9ac995324189393ed7296885e4f01ddef))
+
 ## [5.18.2](https://github.com/jm33-m0/emp3r0r/compare/v5.18.1...v5.18.2) (2026-12-27)
 
 
