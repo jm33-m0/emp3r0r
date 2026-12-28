@@ -1355,7 +1355,7 @@ func TestEditSourceHasNoPerCycleCap(t *testing.T) {
 	}
 	for i := 0; i < 13; i++ {
 		raw, err := json.Marshal(map[string]any{
-			"file":       "loader.c",
+			"file":       path,
 			"old_string": fmt.Sprintf("v%d", i),
 			"new_string": fmt.Sprintf("v%d", i+1),
 		})
@@ -1520,7 +1520,7 @@ func TestEditSourceRecordsEditBeforeTheFirstPayload(t *testing.T) {
 		logf:  func(logging.Class, string, ...any) {},
 	}
 	raw, err := json.Marshal(map[string]any{
-		"file":       "build.sh",
+		"file":       path,
 		"old_string": "exit 1",
 		"new_string": "exit 0",
 		"reason":     "the self loader needs format=exe",
@@ -1808,8 +1808,9 @@ func TestEditSourceCreatesNewFileAndRevertsIt(t *testing.T) {
 		logf:  func(logging.Class, string, ...any) {},
 	}
 	content := "#pragma once\n"
+	newPath := filepath.Join(dir, "new.h")
 	raw, err := json.Marshal(map[string]any{
-		"file": "new.h", "new_string": content, "reason": "add a shared helper",
+		"file": newPath, "new_string": content, "reason": "add a shared helper",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1873,7 +1874,7 @@ func TestEditSourceRejectsMemfdLoader(t *testing.T) {
 		logf:  func(logging.Class, string, ...any) {},
 	}
 	add, err := json.Marshal(map[string]any{
-		"file": "stub.c", "old_string": "int keep;",
+		"file": filepath.Join(dir, "stub.c"), "old_string": "int keep;",
 		"new_string": "int keep;\nlong fd = syscall2(SYS_memfd_create, 0, 1);\n",
 		"reason":     "file-backed exec view",
 	})
@@ -1895,7 +1896,7 @@ func TestEditSourceRejectsMemfdLoader(t *testing.T) {
 		t.Fatalf("rejected edit changed the file: %q", data)
 	}
 	remove, err := json.Marshal(map[string]any{
-		"file": "old.c", "old_string": "long fd = syscall2(SYS_memfd_create, 0, 1);",
+		"file": filepath.Join(dir, "old.c"), "old_string": "long fd = syscall2(SYS_memfd_create, 0, 1);",
 		"new_string": "long fd = -1;", "reason": "restore anonymous loading",
 	})
 	if err != nil {

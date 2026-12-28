@@ -91,8 +91,13 @@ func TestAnalystToolsAreReadOnlyAndScoped(t *testing.T) {
 	if err != nil || !strings.Contains(result.Flatten(), "bootstrap.c") {
 		t.Fatalf("list = %q err=%v", result.Flatten(), err)
 	}
+	listedPath := strings.TrimSpace(result.Flatten())
 	read := analystReadTool(root)
-	result, err = read.Call(context.Background(), json.RawMessage(`{"path":"bootstrap.c","start_line":2,"end_line":2}`), nil)
+	readRaw, err := json.Marshal(map[string]any{"path": listedPath, "start_line": 2, "end_line": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = read.Call(context.Background(), readRaw, nil)
 	if err != nil || !strings.Contains(result.Flatten(), "VirtualAllocEx") {
 		t.Fatalf("read = %q err=%v", result.Flatten(), err)
 	}

@@ -1143,7 +1143,7 @@ func TestDebuggerFixesCrashWithEditorSubagentAndDebugRun(t *testing.T) {
 		},
 		"editor": {
 			toolUseMessage("edit-1", toolSourceWrite, map[string]any{
-				"module": "mod", "file": "a.c", "content": "fixed\n", "reason": "fix crash",
+				"file": filepath.Join(moduleDir, "a.c"), "content": "fixed\n", "reason": "fix crash",
 			}),
 			toolUseMessage("build-1", toolBuildPayload, map[string]any{}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
