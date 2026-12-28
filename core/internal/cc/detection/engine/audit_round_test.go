@@ -841,7 +841,7 @@ func TestDebuggerToolsPartitionForCrashFix(t *testing.T) {
 		return out
 	}
 	debugger := names(roleDebugger)
-	for _, want := range []string{"Agent", "DebugRun", "GuestSSH", "SourceRead"} {
+	for _, want := range []string{"Agent", "DebugRun", "GuestSSH", "GuestSFTP", "SourceRead"} {
 		if !debugger[want] {
 			t.Fatalf("debugger is missing %s", want)
 		}
@@ -858,7 +858,7 @@ func TestDebuggerToolsPartitionForCrashFix(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		"Agent", "DebugRun", "GuestSSH", "RoundEvaluate", "RoundDecision", "BuildOptions",
+		"Agent", "DebugRun", "GuestSSH", "GuestSFTP", "RoundEvaluate", "RoundDecision", "BuildOptions",
 		"LoopMemory", "InspectFeedback", "ComparePayloads", "ElasticRuleSearch", "SignatureDivide",
 		"TelemetryQuery", "Payloads", "Pipeline", "KnowledgeSearch", "KnowledgeRead",
 		"KnowledgeStats", "KnowledgeList", "GitHistory",

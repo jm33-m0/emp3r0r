@@ -92,16 +92,6 @@ func RemotePath(stageDir, name, platform string) (string, error) {
 	return stageDir + `\` + name, nil
 }
 
-// UploadScript is the guest-side script that decodes base64 from stdin into
-// remotePath. The host writes the base64 stream to the session's stdin.
-func UploadScript(remotePath, platform string) (string, error) {
-	if platform == PlatformLinux {
-		q := ShellQuote(remotePath)
-		return "base64 -d > " + q + " && chmod 0700 " + q, nil
-	}
-	return fmt.Sprintf(`$p='%s'; $b=[Console]::In.ReadToEnd(); if ([string]::IsNullOrEmpty($b)) { exit 2 }; [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String($b))`, StringsQuote(remotePath)), nil
-}
-
 // PowershellEncoded encodes a PowerShell script as UTF-16LE base64 for
 // -EncodedCommand so no intermediate quoting layer can alter it.
 func PowershellEncoded(script string) string {

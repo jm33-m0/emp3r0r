@@ -50,6 +50,7 @@ type (
 	GuestDebugRun         = sandbox.GuestDebugRun
 	GuestExclusionStatus  = sandbox.GuestExclusionStatus
 	GuestExecResult       = sandbox.GuestExecResult
+	GuestFileTransfer     = sandbox.GuestFileTransfer
 	GuestRunner           = sandbox.GuestRunner
 	GuestSSHConfig        = sandbox.GuestSSHConfig
 	Health                = sandbox.Health
@@ -137,6 +138,7 @@ const (
 	toolAgent                   = evolvecore.ToolAgent
 	toolBuildPayload            = evolvecore.ToolBuildPayload
 	toolDebugRun                = evolvecore.ToolDebugRun
+	toolGuestSFTP               = evolvecore.ToolGuestSFTP
 	toolGuestSSH                = evolvecore.ToolGuestSSH
 	toolRoundEvaluate           = evolvecore.ToolRoundEvaluate
 	toolSourceWrite             = evolvecore.ToolSourceWrite

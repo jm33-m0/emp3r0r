@@ -2069,8 +2069,8 @@ func TestLinuxSourceRootsAndTools(t *testing.T) {
 	if debugger["RunModule"] {
 		t.Fatalf("Linux debugger registered the Windows module runner: %v", debugger)
 	}
-	if !debugger["GuestSSH"] {
-		t.Fatalf("Linux debugger did not register GuestSSH: %v", debugger)
+	if !debugger["GuestSSH"] || !debugger["GuestSFTP"] {
+		t.Fatalf("Linux debugger did not register guest file tools: %v", debugger)
 	}
 }
 

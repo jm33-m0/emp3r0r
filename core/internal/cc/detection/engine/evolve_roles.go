@@ -132,7 +132,7 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 			}
 		}
 		if e.guest != nil {
-			tools = append(tools, e.guestSSHTool(), e.debugRunTool())
+			tools = append(tools, e.guestSSHTool(), e.guestSFTPTool(), e.debugRunTool())
 		}
 		tools = append(tools, e.debugAgentTool())
 	}

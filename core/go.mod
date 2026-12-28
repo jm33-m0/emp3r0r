@@ -21,6 +21,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/muesli/termenv v0.16.0
 	github.com/ncruces/go-dns v1.3.3
+	github.com/pkg/sftp v1.13.13
 	github.com/posener/h2conn v0.0.0-20231204025407-3997deeca0f0
 	github.com/quic-go/quic-go v0.63.0
 	github.com/reeflective/console v0.5.0
@@ -96,6 +97,7 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/klauspost/reedsolomon v1.14.1 // indirect
+	github.com/kr/fs v0.1.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect
 	github.com/mattn/go-isatty v0.0.23 // indirect

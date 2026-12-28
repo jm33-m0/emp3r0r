@@ -44,16 +44,6 @@ func TestRemotePathStaysInsideStageDir(t *testing.T) {
 	}
 }
 
-func TestUploadScriptSetsExecutableOnLinux(t *testing.T) {
-	script, err := UploadScript("/tmp/emp-debug/sample-abc", PlatformLinux)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(script, "chmod 0700 '/tmp/emp-debug/sample-abc'") {
-		t.Fatalf("Linux UploadScript missing chmod 0700: %s", script)
-	}
-}
-
 func TestRunScriptsAndParsers(t *testing.T) {
 	script := WindowsRunScript(`C:\Program Files\staging\sample.dll`, `C:\Program Files\staging`)
 	if !strings.Contains(script, "WaitForExit(") || !strings.Contains(script, "rundll32.exe") {
@@ -93,25 +83,11 @@ func TestRunScriptsAndParsers(t *testing.T) {
 	}
 }
 
-func TestLinuxUploadAndRunExecution(t *testing.T) {
+func TestLinuxRunExecution(t *testing.T) {
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "sample-run")
-	// Upload a short script via UploadScript and execute it with LinuxRunCommand.
-	uploadCmd, err := UploadScript(sample, PlatformLinux)
-	if err != nil {
+	if err := os.WriteFile(sample, []byte("#!/bin/sh\necho ok-$#\n"), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	cmd := exec.Command("bash", "-lc", uploadCmd)
-	cmd.Stdin = strings.NewReader("IyEvYmluL3NoCmVjaG8gb2stJCMK") // #!/bin/sh\necho ok-$#\n
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("upload failed: %v: %s", err, out)
-	}
-	info, err := os.Stat(sample)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o100 == 0 {
-		t.Fatalf("uploaded Linux sample is not executable: mode=%o", info.Mode().Perm())
 	}
 	runOut, err := exec.Command("bash", "-lc", LinuxRunCommand(sample, dir)).CombinedOutput()
 	if err != nil {

@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/guestdebug"
@@ -53,6 +55,20 @@ type GuestRunner interface {
 	Close() error
 }
 
+// GuestFileTransfer reports one SFTP transfer between the host and the guest.
+type GuestFileTransfer struct {
+	LocalPath string `json:"local_path,omitempty"`
+	GuestPath string `json:"guest_path"`
+	Bytes     int64  `json:"bytes"`
+}
+
+// GuestFileTransferrer is the optional SFTP surface implemented by GuestSSH.
+// Lighter guest runners used by unit tests do not have to implement it.
+type GuestFileTransferrer interface {
+	UploadFile(ctx context.Context, localPath, guestPath string) (GuestFileTransfer, error)
+	DownloadFile(ctx context.Context, guestPath, localPath string) (GuestFileTransfer, error)
+}
+
 type GuestSSH struct {
 	cfg GuestSSHConfig
 
@@ -85,13 +101,9 @@ func (g *GuestSSH) dropConn() {
 	}
 }
 
-// client reconnects lazily. The connection is published atomically, so
-// dialing, the handshake (which includes host-key file I/O), and closing never
-// hold a lock.
-func (g *GuestSSH) client(ctx context.Context) (*ssh.Client, error) {
-	if existing := g.conn.Load(); existing != nil {
-		return existing, nil
-	}
+// connect dials a fresh SSH connection with the configured credentials and
+// pinned host-key policy, bounding both TCP dial and SSH handshake with ctx.
+func (g *GuestSSH) connect(ctx context.Context) (*ssh.Client, error) {
 	key, err := os.ReadFile(g.cfg.KeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("read guest SSH key: %w", err)
@@ -100,25 +112,60 @@ func (g *GuestSSH) client(ctx context.Context) (*ssh.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse guest SSH key: %w", err)
 	}
+	timeout := g.cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultGuestSSHTimeout
+	}
 	config := &ssh.ClientConfig{
 		User:    g.cfg.User,
 		Auth:    []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		Timeout: g.cfg.Timeout,
+		Timeout: timeout,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 			return g.verifyHostKey(key)
 		},
 	}
-	dialer := &net.Dialer{Timeout: g.cfg.Timeout}
+	dialer := &net.Dialer{Timeout: timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", g.cfg.Addr())
 	if err != nil {
 		return nil, fmt.Errorf("dial guest %s: %w", g.cfg.Addr(), err)
 	}
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+	_ = conn.SetDeadline(deadline)
+	handshakeDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-handshakeDone:
+		}
+	}()
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, g.cfg.Addr(), config)
+	close(handshakeDone)
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("guest SSH handshake: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("guest SSH handshake: %w", err)
 	}
-	client := ssh.NewClient(clientConn, chans, reqs)
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(clientConn, chans, reqs), nil
+}
+
+// client reconnects lazily. The connection is published atomically, so
+// dialing, the handshake (which includes host-key file I/O), and closing never
+// hold a lock.
+func (g *GuestSSH) client(ctx context.Context) (*ssh.Client, error) {
+	if existing := g.conn.Load(); existing != nil {
+		return existing, nil
+	}
+	client, err := g.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if g.conn.CompareAndSwap(nil, client) {
 		return client, nil
 	}
@@ -379,71 +426,294 @@ type GuestDebugRunner interface {
 }
 
 func (g *GuestSSH) stageGuestFile(ctx context.Context, localPath, remotePath string) error {
-	file, err := os.Open(localPath)
-	if err != nil {
-		return fmt.Errorf("open artifact: %w", err)
+	_, err := g.UploadFile(ctx, localPath, remotePath)
+	return err
+}
+
+// guestSFTPPath converts a guest-native path into the POSIX-style path the
+// Windows OpenSSH SFTP server expects, for example C:\dir\file becomes
+// /C:/dir/file.
+func guestSFTPPath(path, platform string) string {
+	path = strings.TrimSpace(path)
+	if platform == guestdebug.PlatformLinux {
+		return path
 	}
-	defer func() { _ = file.Close() }()
-	platform := g.cfg.Platform
-	if platform == "" {
-		platform = guestdebug.PlatformWindows
+	path = strings.ReplaceAll(path, `\`, "/")
+	if len(path) >= 2 && path[1] == ':' && path[0] != '/' {
+		path = "/" + path
 	}
-	script, err := guestdebug.UploadScript(remotePath, platform)
-	if err != nil {
-		return err
+	return path
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// ValidateGuestTransferPath enforces platform-appropriate absolute file paths
+// with no traversal segments, control characters, UNC shares, or bare roots.
+func ValidateGuestTransferPath(path, platform string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("guest path is empty")
 	}
-	command := script
-	if platform == guestdebug.PlatformWindows {
-		command = guestdebug.WindowsCommand(script)
+	if strings.ContainsAny(path, "\x00\r\n") {
+		return fmt.Errorf("guest path contains control characters")
 	}
-	timeout := g.cfg.Timeout
+	if len(path) > 4096 {
+		return fmt.Errorf("guest path is too long")
+	}
+	if hasTraversalPath(path) {
+		return fmt.Errorf("guest path must not contain traversal segments")
+	}
+	if platform == guestdebug.PlatformLinux {
+		if !strings.HasPrefix(path, "/") || strings.Contains(path, `\`) {
+			return fmt.Errorf("guest path must be an absolute Linux path")
+		}
+		if path == "/" || strings.HasSuffix(path, "/") {
+			return fmt.Errorf("guest path must name a file, not a directory")
+		}
+		return nil
+	}
+	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") {
+		return fmt.Errorf("guest path must not be a UNC path")
+	}
+	if strings.Contains(path, "/") && strings.Contains(path, `\`) {
+		return fmt.Errorf("guest path must not use mixed path separators")
+	}
+	norm := strings.ReplaceAll(path, `\`, "/")
+	if strings.HasPrefix(norm, "/") && len(norm) >= 3 && norm[2] == ':' {
+		norm = norm[1:]
+	}
+	if len(norm) < 4 || !isASCIILetter(norm[0]) || norm[1:3] != ":/" {
+		return fmt.Errorf("guest path must be an absolute Windows file path")
+	}
+	if strings.HasSuffix(norm, "/") {
+		return fmt.Errorf("guest path must name a file, not a directory")
+	}
+	return nil
+}
+
+func guestSFTPContextError(parentCtx, commandCtx context.Context, op string, timeout time.Duration) error {
+	if parentCtx.Err() != nil {
+		return fmt.Errorf("guest SFTP %s cancelled: %w", op, parentCtx.Err())
+	}
+	if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("guest SFTP %s timed out after %s: %w", op, timeout, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("guest SFTP %s: %w", op, commandCtx.Err())
+}
+
+// withSFTP opens a dedicated SSH connection and SFTP session, runs fn, and
+// closes both even when ctx expires.
+func (g *GuestSSH) withSFTP(ctx context.Context, timeout time.Duration, fn func(*sftp.Client) error) error {
+	if timeout <= 0 {
+		timeout = g.cfg.Timeout
+	}
 	if timeout <= 0 {
 		timeout = DefaultGuestSSHTimeout
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client, err := g.client(commandCtx)
+	sshClient, err := g.connect(commandCtx)
 	if err != nil {
 		return err
 	}
-	session, err := client.NewSession()
-	if err != nil {
-		g.dropConn()
-		return fmt.Errorf("open guest session: %w", err)
+	type opened struct {
+		client *sftp.Client
+		err    error
 	}
-	defer func() { _ = session.Close() }()
-	stderr := &limitedWriter{limit: g.cfg.MaxOutput / 4}
-	session.Stderr = stderr
-	reader, writer := io.Pipe()
-	session.Stdin = reader
+	openedCh := make(chan opened, 1)
 	go func() {
-		encoder := base64.NewEncoder(base64.StdEncoding, writer)
-		_, copyErr := io.Copy(encoder, file)
-		if closeErr := encoder.Close(); copyErr == nil {
-			copyErr = closeErr
-		}
-		_ = writer.CloseWithError(copyErr)
+		client, openErr := sftp.NewClient(sshClient)
+		openedCh <- opened{client: client, err: openErr}
 	}()
-	done := make(chan error, 1)
-	go func() { done <- session.Run(command) }()
-	var runErr error
+	var sftpClient *sftp.Client
 	select {
-	case runErr = <-done:
-	case <-commandCtx.Done():
-		_ = reader.Close()
-		_ = session.Close()
-		return fmt.Errorf("guest artifact upload timed out after %s", timeout)
-	}
-	_ = reader.Close()
-	if runErr != nil {
-		var exit *ssh.ExitError
-		if errors.As(runErr, &exit) {
-			return fmt.Errorf("guest artifact upload failed (%d): %s", exit.ExitStatus(), model.ClipUTF8(stderr.String(), 400))
+	case result := <-openedCh:
+		if result.err != nil {
+			_ = sshClient.Close()
+			if commandCtx.Err() != nil {
+				return guestSFTPContextError(ctx, commandCtx, "open", timeout)
+			}
+			return fmt.Errorf("open guest SFTP: %w", result.err)
 		}
-		g.dropConn()
-		return fmt.Errorf("guest artifact upload: %w", runErr)
+		sftpClient = result.client
+	case <-commandCtx.Done():
+		_ = sshClient.Close()
+		go func() {
+			if result := <-openedCh; result.client != nil {
+				_ = result.client.Close()
+			}
+		}()
+		return guestSFTPContextError(ctx, commandCtx, "open", timeout)
+	}
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	closeAll := func() {
+		closeOnce.Do(func() {
+			_ = sftpClient.Close()
+			_ = sshClient.Close()
+		})
+	}
+	go func() {
+		select {
+		case <-commandCtx.Done():
+			closeAll()
+		case <-done:
+		}
+	}()
+	transferErr := fn(sftpClient)
+	close(done)
+	closeAll()
+	if transferErr != nil {
+		if commandCtx.Err() != nil {
+			return guestSFTPContextError(ctx, commandCtx, "transfer", timeout)
+		}
+		return transferErr
+	}
+	if commandCtx.Err() != nil {
+		return guestSFTPContextError(ctx, commandCtx, "transfer", timeout)
 	}
 	return nil
+}
+
+// UploadFile streams a local file to the guest over SFTP.
+func (g *GuestSSH) UploadFile(ctx context.Context, localPath, guestPath string) (GuestFileTransfer, error) {
+	localPath = strings.TrimSpace(localPath)
+	if localPath == "" {
+		return GuestFileTransfer{}, fmt.Errorf("local path is empty")
+	}
+	platform := g.cfg.Platform
+	if platform == "" {
+		platform = guestdebug.PlatformWindows
+	}
+	if err := ValidateGuestTransferPath(guestPath, platform); err != nil {
+		return GuestFileTransfer{}, err
+	}
+	info, err := os.Lstat(localPath)
+	if err != nil {
+		return GuestFileTransfer{}, fmt.Errorf("stat local file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return GuestFileTransfer{}, fmt.Errorf("local path must be a regular file")
+	}
+	if info.Size() < 0 || info.Size() > MaxGuestStagedBytes {
+		return GuestFileTransfer{}, fmt.Errorf("local file size %d is out of bounds", info.Size())
+	}
+	remoteSFTPPath := guestSFTPPath(guestPath, platform)
+	var written int64
+	err = g.withSFTP(ctx, g.cfg.Timeout, func(client *sftp.Client) error {
+		src, err := os.Open(localPath)
+		if err != nil {
+			return fmt.Errorf("open local file: %w", err)
+		}
+		defer func() { _ = src.Close() }()
+		srcInfo, err := src.Stat()
+		if err != nil {
+			return fmt.Errorf("stat open local file: %w", err)
+		}
+		if !srcInfo.Mode().IsRegular() {
+			return fmt.Errorf("local path must be a regular file")
+		}
+		if srcInfo.Size() < 0 || srcInfo.Size() > MaxGuestStagedBytes {
+			return fmt.Errorf("local file size %d is out of bounds", srcInfo.Size())
+		}
+		dst, err := client.OpenFile(remoteSFTPPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			return fmt.Errorf("open guest file: %w", err)
+		}
+		written, err = io.Copy(dst, io.LimitReader(src, MaxGuestStagedBytes+1))
+		closeErr := dst.Close()
+		if err != nil {
+			_ = client.Remove(remoteSFTPPath)
+			return fmt.Errorf("write guest file: %w", err)
+		}
+		if closeErr != nil {
+			_ = client.Remove(remoteSFTPPath)
+			return fmt.Errorf("close guest file: %w", closeErr)
+		}
+		if written > MaxGuestStagedBytes {
+			_ = client.Remove(remoteSFTPPath)
+			return fmt.Errorf("local file exceeds %d bytes", MaxGuestStagedBytes)
+		}
+		if platform == guestdebug.PlatformLinux {
+			if chmodErr := client.Chmod(remoteSFTPPath, 0o700); chmodErr != nil {
+				_ = client.Remove(remoteSFTPPath)
+				return fmt.Errorf("set guest file mode: %w", chmodErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return GuestFileTransfer{}, fmt.Errorf("upload guest file: %w", err)
+	}
+	return GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
+}
+
+// DownloadFile streams a guest file to the host over SFTP.
+func (g *GuestSSH) DownloadFile(ctx context.Context, guestPath, localPath string) (GuestFileTransfer, error) {
+	localPath = strings.TrimSpace(localPath)
+	if localPath == "" {
+		return GuestFileTransfer{}, fmt.Errorf("local path is empty")
+	}
+	platform := g.cfg.Platform
+	if platform == "" {
+		platform = guestdebug.PlatformWindows
+	}
+	if err := ValidateGuestTransferPath(guestPath, platform); err != nil {
+		return GuestFileTransfer{}, err
+	}
+	remoteSFTPPath := guestSFTPPath(guestPath, platform)
+	dir := filepath.Dir(localPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return GuestFileTransfer{}, fmt.Errorf("create local download directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, "")
+	if err != nil {
+		return GuestFileTransfer{}, fmt.Errorf("create local temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	var written int64
+	err = g.withSFTP(ctx, g.cfg.Timeout, func(client *sftp.Client) error {
+		remote, err := client.Open(remoteSFTPPath)
+		if err != nil {
+			return fmt.Errorf("open guest file: %w", err)
+		}
+		defer func() { _ = remote.Close() }()
+		remoteInfo, err := remote.Stat()
+		if err != nil {
+			return fmt.Errorf("stat guest file: %w", err)
+		}
+		if remoteInfo.IsDir() {
+			return fmt.Errorf("guest path is a directory")
+		}
+		if remoteInfo.Mode()&os.ModeType != 0 {
+			return fmt.Errorf("guest path must be a regular file")
+		}
+		if remoteInfo.Size() > MaxGuestStagedBytes {
+			return fmt.Errorf("guest file exceeds %d bytes", MaxGuestStagedBytes)
+		}
+		written, err = io.Copy(tmp, io.LimitReader(remote, MaxGuestStagedBytes+1))
+		if err != nil {
+			return fmt.Errorf("read guest file: %w", err)
+		}
+		if written > MaxGuestStagedBytes {
+			return fmt.Errorf("guest file exceeds %d bytes", MaxGuestStagedBytes)
+		}
+		if err := tmp.Sync(); err != nil {
+			return fmt.Errorf("sync local file: %w", err)
+		}
+		return tmp.Close()
+	})
+	if err != nil {
+		_ = tmp.Close()
+		return GuestFileTransfer{}, fmt.Errorf("download guest file: %w", err)
+	}
+	if err := os.Rename(tmpName, localPath); err != nil {
+		return GuestFileTransfer{}, fmt.Errorf("install local file: %w", err)
+	}
+	return GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
 }
 
 // DebugRun uploads the local artifact into the guest exclusion directory and

@@ -14,6 +14,7 @@ const (
 	ToolEditSource      = "EditSource"
 	ToolElasticRule     = "ElasticRuleSearch"
 	ToolGitHistory      = "GitHistory"
+	ToolGuestSFTP       = "GuestSFTP"
 	ToolGuestSSH        = "GuestSSH"
 	ToolInspectFeedback = "InspectFeedback"
 	ToolKnowledgeList   = "KnowledgeList"
