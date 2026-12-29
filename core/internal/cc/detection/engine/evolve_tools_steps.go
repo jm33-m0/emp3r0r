@@ -143,6 +143,7 @@ func (e *evolver) activateProducerShellcode(producer, inputName string, flags ma
 	e.shellcodeGenerated = true
 	e.cleanupShellcode(oldShellcode)
 	e.activeProducer = producer
+	e.recordBuiltProducerTreeHash(producer)
 	e.sessionPayloadUpdated.Store(true)
 	e.setDebugBuiltArtifact(artifactPath)
 	if e.agentArtifact != "" && sourcetree.SameSourceDir(input, e.agentArtifact) {

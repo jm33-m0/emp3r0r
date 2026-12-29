@@ -104,6 +104,10 @@ func (r *Recorder) MoveRef(root model.SourceRoot, ref, commit string) error {
 	return r.inner.MoveRef(root, ref, commit)
 }
 
+func (r *Recorder) DeleteRef(root model.SourceRoot, ref string) error {
+	return r.inner.DeleteRef(root, ref)
+}
+
 func (r *Recorder) TagRound(root model.SourceRoot, round int, commit string) error {
 	return r.inner.TagRound(root, round, commit)
 }

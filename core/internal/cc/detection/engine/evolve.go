@@ -345,6 +345,12 @@ type evolver struct {
 	// activeAgentSpoof holds the spoof provider ("smw", "none", or "") used
 	// to build the currently active beacon/PICO artifact.
 	activeAgentSpoof atomic.Value
+	// builtAgentTreeHash holds the source-dir hash of the agent tree used to
+	// compile the currently active beacon/PICO artifact.
+	builtAgentTreeHash atomic.Value
+	// builtProducerTreeHashes maps producer root name -> source-dir hash used
+	// to wrap the currently active shellcode.
+	builtProducerTreeHashes sync.Map
 	// sessionPayloadUpdated is set when the active editor session rebuilds the
 	// beacon or shellcode producer artifact, allowing crash-fix rounds that
 	// change c_agent or producer code without payload-module traits.
@@ -599,7 +605,7 @@ func (e *evolver) agentSourceBrief() string {
 				continue
 			}
 			if sourcetree.SameSourceDir(root.Dir, expected) {
-				return fmt.Sprintf("Agent source root: %s=%s (edit). Edit this root for agent behavior, then call BuildBeacon to rebuild it.", name, root.Dir)
+				return fmt.Sprintf("Agent source root: %s=%s (edit). Edit this root for agent behavior, declare traits against its files (using exact absolute paths or %s/<rel>) or call BuildBeacon and RoundEvaluate with no traits for a single external-source candidate.", name, root.Dir, name)
 			}
 		}
 	}
@@ -624,6 +630,54 @@ func (e *evolver) expectedAgentSourceDir() string {
 func (e *evolver) editTouchesAgentSource(root model.SourceRoot) bool {
 	expected := e.expectedAgentSourceDir()
 	return expected != "" && sourcetree.SameSourceDir(root.Dir, expected)
+}
+
+func (e *evolver) recordBuiltAgentTreeHash() {
+	if e == nil {
+		return
+	}
+	dir := strings.TrimSpace(e.expectedAgentSourceDir())
+	if dir == "" {
+		return
+	}
+	if hash, err := sourcetree.HashSourceDir(dir); err == nil && hash != "" {
+		e.builtAgentTreeHash.Store(hash)
+	}
+}
+
+func (e *evolver) lastBuiltAgentTreeHash() string {
+	if e == nil {
+		return ""
+	}
+	if v, ok := e.builtAgentTreeHash.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (e *evolver) recordBuiltProducerTreeHash(name string) {
+	if e == nil || e.roots == nil || strings.TrimSpace(name) == "" {
+		return
+	}
+	root, err := e.roots.Pick(name)
+	if err != nil {
+		return
+	}
+	if hash, err := sourcetree.HashSourceDir(root.Dir); err == nil && hash != "" {
+		e.builtProducerTreeHashes.Store(root.Name, hash)
+	}
+}
+
+func (e *evolver) lastBuiltProducerTreeHash(name string) string {
+	if e == nil || strings.TrimSpace(name) == "" {
+		return ""
+	}
+	if v, ok := e.builtProducerTreeHashes.Load(name); ok {
+		if hash, ok := v.(string); ok {
+			return hash
+		}
+	}
+	return ""
 }
 
 func (e *evolver) producerNames() []string {

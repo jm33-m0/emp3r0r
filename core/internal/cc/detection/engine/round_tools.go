@@ -17,11 +17,13 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
 	detusage "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/usage"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -114,12 +116,12 @@ func roundViewOf(result model.RoundResult) roundView {
 func (e *evolver) roundEvaluateTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name: evolvecore.ToolRoundEvaluate,
-		Description: "Measure one round of detection candidates. Edit the live module source once, then declare each " +
-			"technique as a trait with the exact files it owns. Every changed file must belong to exactly one trait. " +
-			"The host first preflights the edited live source build; a build failure reverts the live source to the champion and ends this editor session without consuming the round, so the coordinator starts a fresh attempt. " +
-			"Once the preflight passes, the host commits each trait separately, composes the single traits and their pairs, builds and detonates " +
-			"each candidate, and returns the score table. For a build-option-only round, set BuildOptions and call " +
-			"RoundEvaluate with no traits and no candidates; the host measures one build-options candidate against the champion. " +
+		Description: "Measure one round of detection candidates. Edit any configured writable source root (the payload module, agent source root, or producer root) once, then declare each " +
+			"technique as a trait with the exact files it owns (one writable source root per trait; link cross-root dependencies with requires). Every changed file must belong to exactly one trait. " +
+			"The host validates the declared traits, preflights the edited live source build (a build failure reverts the live source to the champion and ends this editor session without consuming the round), " +
+			"then commits each trait separately in its owning source root, composes the single traits and their pairs, builds and detonates " +
+			"each candidate, and returns the score table. For a build-option-only or single unsplit external-source round, call " +
+			"RoundEvaluate with no traits and no candidates; the host measures one build-options or external-source candidate against the champion. " +
 			"Then return your result; the planner decides which candidate becomes the champion with RoundDecision.",
 		Prompt: "Evaluate the round you prepared.",
 		Schema: roundEvaluateSchema(),
@@ -141,19 +143,19 @@ func roundEvaluateSchema() map[string]any {
 					"properties": map[string]any{
 						"name":         map[string]any{"type": "string", "description": "Short lowercase slug naming one technique."},
 						"kind":         map[string]any{"type": "string", "enum": []string{model.TraitKindSourcePatch}, "description": "Trait kind; only source-patch traits are implemented."},
-						"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files this trait changes, module-relative."},
+						"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files this trait changes (exact absolute paths inside a writable source root, root-prefixed <root>/<rel>, or root-relative paths). All files in one trait must belong to the same writable source root."},
 						"effect_class": map[string]any{"type": "string", "enum": []string{model.TraitEffectDetection, model.TraitEffectHygiene}, "description": "detection when it targets a detection finding, hygiene when it only removes static noise."},
 						"requires":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Other traits that must be in the same candidate for this trait to take effect, such as the trait that adds its call site. Generated candidates that omit a prerequisite are skipped."},
 						"note":         map[string]any{"type": "string", "description": "The actionable recipe: the rule or finding it targets and the implementation detail."},
 					},
 					"required": []string{"name", "files"},
 				},
-				"description": "One entry per technique. Files must be disjoint across traits; an unassigned change is rejected. Omit when measuring a build-option-only round.",
+				"description": "One entry per technique across any writable source root (payload module, agent source root, or producer). Files must be disjoint across traits; an unassigned change is rejected. Omit when measuring a build-option-only or single unsplit external-source round.",
 			},
 			"candidates": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"description": "Optional trait sets to measure. Omit for every single trait and every pair. Omit or pass empty sets for a build-option-only round.",
+				"description": "Optional trait sets to measure. Omit for every single trait and every pair. Omit or pass empty sets for a build-option-only or traitless external-source round.",
 			},
 			"note":       map[string]any{"type": "string", "description": "One falsifiable prediction for this round."},
 			"prediction": map[string]any{"type": "string", "description": "The observable that would prove or disprove the round."},
@@ -195,9 +197,11 @@ func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *
 	return res, err
 }
 
-// normalizeTraitFiles maps absolute file paths inside the payload module root
-// to canonical root-relative paths so editors using absolute paths in edit
-// tools can pass the same paths when declaring traits.
+// normalizeTraitFiles maps exact absolute file paths inside any configured
+// writable source root to canonical root-relative paths (bare rel for the
+// primary payload module, and "<root>/<rel>" for other writable roots such as
+// c_agent or a producer) so editors using absolute paths in edit tools can
+// pass those same paths when declaring traits.
 func (e *evolver) normalizeTraitFiles(specs []rounds.TraitSpec) []rounds.TraitSpec {
 	if len(specs) == 0 || e.roots == nil {
 		return specs
@@ -215,13 +219,37 @@ func (e *evolver) normalizeTraitFiles(specs []rounds.TraitSpec) []rounds.TraitSp
 				continue
 			}
 			root, rel, resErr := e.roots.ResolveWritableAbs(trimmed)
-			if resErr == nil && root.Name == primary.Name {
+			if resErr != nil {
+				continue
+			}
+			if root.Name == primary.Name {
 				files[j] = rel
+			} else {
+				files[j] = root.Name + "/" + rel
 			}
 		}
 		out[i].Files = files
 	}
 	return out
+}
+
+func (e *evolver) validateTraitFilePaths(specs []rounds.TraitSpec) error {
+	if len(specs) == 0 || e.roots == nil {
+		return nil
+	}
+	for _, spec := range specs {
+		name := strings.TrimSpace(spec.Name)
+		for _, raw := range spec.Files {
+			trimmed := strings.TrimSpace(raw)
+			if !filepath.IsAbs(trimmed) {
+				continue
+			}
+			if _, _, err := e.roots.ResolveWritableAbs(trimmed); err != nil {
+				return fmt.Errorf("trait %q file %q: %w", name, trimmed, err)
+			}
+		}
+	}
+	return nil
 }
 
 // validateRoundEvaluate rejects an unmeasurable request before the round starts.
@@ -247,7 +275,7 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 	if len(args.Traits) == 0 {
 		for _, set := range args.Candidates {
 			if len(set) > 0 {
-				msg := "no source traits were declared; omit candidates or pass empty candidate sets when measuring a build-option change"
+				msg := "no source traits were declared; omit candidates or pass empty candidate sets when measuring a build-option or external-source change"
 				e.setEvaluateRejection(msg, false)
 				return tool.Errorf(msg), false
 			}
@@ -257,6 +285,14 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 			return toolFailure(err), false
 		}
 	} else {
+		if err := e.validateTraitFilePaths(args.Traits); err != nil {
+			e.setEvaluateRejection(err.Error(), false)
+			return toolFailure(err), false
+		}
+		if err := rounds.ValidateTraitSpecs(args.Traits); err != nil {
+			e.setEvaluateRejection(err.Error(), false)
+			return toolFailure(err), false
+		}
 		for _, set := range args.Candidates {
 			if err := model.ValidateTraitSet(set); err != nil {
 				e.setEvaluateRejection(err.Error(), false)
@@ -292,7 +328,84 @@ func (e *evolver) hasExternalCrashFixChange() bool {
 	return e.agentSourceDirty.Load() || e.sessionPayloadUpdated.Load() || e.agentSpoofStale()
 }
 
+func (e *evolver) writableTraitRoots(primary model.SourceRoot) ([]model.SourceRoot, map[string]string, error) {
+	roots := []model.SourceRoot{primary}
+	bases := map[string]string{}
+	if e == nil || e.roots == nil {
+		return roots, bases, nil
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		roots = append(roots, other)
+		if e.git != nil {
+			sha, ok, err := e.ensureForeignChampionRef(other)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				bases[other.Name] = sha
+			}
+		}
+	}
+	return roots, bases, nil
+}
+
+// validateLiveTraitsBeforeBuild rejects invalid, read-only, or unassigned
+// trait declarations before executeRoundEvaluate spends a payload build.
+func (e *evolver) validateLiveTraitsBeforeBuild(ctx context.Context, args roundEvaluateArgs) (tool.Result, bool) {
+	if len(args.Traits) == 0 || e.git == nil || e.roots == nil {
+		return tool.Result{}, true
+	}
+	primary, err := e.roots.Pick(e.cfg.Module)
+	if err != nil {
+		return tool.Result{}, true
+	}
+	var champion model.ChampionState
+	if e.db != nil {
+		if stored, ok, dbErr := e.db.Champion(ctx, e.roundLoopID()); dbErr == nil && ok {
+			champion = stored
+		}
+	}
+	baseSHA := strings.TrimSpace(champion.CommitSHA)
+	if baseSHA == "" {
+		head, headErr := e.git.ResolveCommit(primary, "HEAD")
+		if headErr != nil {
+			return tool.Result{}, true
+		}
+		baseSHA = head.String()
+	}
+	writableRoots, bases, err := e.writableTraitRoots(primary)
+	if err != nil {
+		return toolFailure(err), false
+	}
+	bases[primary.Name] = baseSHA
+	specs := applyChampionRequires(champion, args.Traits)
+	extraction := rounds.TraitExtraction{
+		Rec:          e.git,
+		Root:         primary,
+		Roots:        writableRoots,
+		BaseSHAs:     bases,
+		Store:        e.db,
+		LoopID:       e.roundLoopID(),
+		BaseSHA:      baseSHA,
+		LiveDir:      e.cfg.ModuleDir,
+		StoreRoot:    e.cfg.StoreRoot,
+		BuildOptions: e.buildOptionsSnapshot(),
+		RootHint:     func(rel string) string { return e.foreignRootFor(primary, rel) },
+	}
+	if err := extraction.ValidateLive(ctx, specs); err != nil {
+		return toolFailure(err), false
+	}
+	return tool.Result{}, true
+}
+
 func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateArgs) (tool.Result, error) {
+	if failure, ok := e.validateLiveTraitsBeforeBuild(ctx, args); !ok {
+		return failure, nil
+	}
 	// Preflight the edited live source before allocating a round. A build
 	// failure reverts the live source and ends the editor session so a fresh
 	// attempt starts from the champion instead of grinding on a broken tree.
@@ -335,19 +448,35 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 		}
 	}
 	guard := e.snapshotRoundState(engine.Root, champion)
-	defer e.restoreRoundState(guard)
+	roundCompleted := false
+	defer func() {
+		if roundCompleted {
+			e.restoreRoundOptions(guard)
+			discardForeignRoots(guard.foreign)
+			return
+		}
+		e.restoreRoundState(guard)
+	}()
 	e.pinRoundBuildIdentity(planned)
 	result, err := engine.Run(ctx, champion, planned)
 	if err != nil {
 		return toolFailure(err), nil
 	}
+	if len(args.Traits) == 0 {
+		if _, err := e.recordRoundForeignCommits(ctx, round, engine.Root); err != nil {
+			return toolFailure(err), nil
+		}
+	} else {
+		e.clearRoundForeignCommits(round, engine.Root)
+	}
+	roundCompleted = true
 	return e.roundEvaluateResult(ctx, result)
 }
 
 func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root model.SourceRoot, champion model.ChampionState, args roundEvaluateArgs) ([]evolvecore.PlannedCandidate, tool.Result, bool) {
 	if len(args.Traits) == 0 {
 		if requires := model.PruneRequires(champion.Requires, champion.Traits); len(requires) > 0 {
-			return nil, tool.Errorf("build-option round cannot omit the champion's execution prerequisite traits (" + strings.Join(requires, ", ") + "); include them as source traits in this round"), false
+			return nil, tool.Errorf("traitless round cannot omit the champion's execution prerequisite traits (" + strings.Join(requires, ", ") + "); include them as source traits in this round"), false
 		}
 		extraction := rounds.TraitExtraction{
 			Rec: e.git, Root: root, Store: e.db, LoopID: e.roundLoopID(),
@@ -357,7 +486,13 @@ func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root mo
 		if _, err := extraction.DeclaredChangedFiles(ctx, nil); err != nil {
 			return nil, toolFailure(err), false
 		}
-		return []evolvecore.PlannedCandidate{{Name: model.BuildOptionsCandidateName}}, tool.Result{}, true
+		name := model.BuildOptionsCandidateName
+		buildChanged := !model.OptionsEqual(champion.BuildOptions, e.buildOptionsSnapshot())
+		producerChanged := !model.OptionsEqual(champion.ProducerOptions, e.activeProducerOptions())
+		if e.hasSessionForeignChange(ctx, root) || (e.sessionPayloadUpdated.Load() && !buildChanged && !producerChanged) {
+			name = model.ExternalSourceCandidateName
+		}
+		return []evolvecore.PlannedCandidate{{Name: name}}, tool.Result{}, true
 	}
 	args.Traits = applyChampionRequires(champion, args.Traits)
 	traits, err := e.extractRoundTraits(ctx, round, root, champion, args.Traits)
@@ -389,8 +524,14 @@ func applyChampionRequires(champion model.ChampionState, specs []rounds.TraitSpe
 }
 
 func (e *evolver) extractRoundTraits(ctx context.Context, round int, root model.SourceRoot, champion model.ChampionState, specs []rounds.TraitSpec) ([]model.Trait, error) {
+	writableRoots, bases, err := e.writableTraitRoots(root)
+	if err != nil {
+		return nil, err
+	}
+	bases[root.Name] = champion.CommitSHA
 	return (rounds.TraitExtraction{
-		Rec: e.git, Root: root, Store: e.db, LoopID: e.roundLoopID(),
+		Rec: e.git, Root: root, Roots: writableRoots, BaseSHAs: bases,
+		Store: e.db, LoopID: e.roundLoopID(),
 		Round: round, BaseSHA: champion.CommitSHA, LiveDir: e.cfg.ModuleDir,
 		StoreRoot:    e.cfg.StoreRoot,
 		BuildOptions: e.buildOptionsSnapshot(),
@@ -570,8 +711,8 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 		Name: evolvecore.ToolRoundDecision,
 		Description: "Apply the decision for the last measured round. Pass the candidate id that becomes the champion " +
 			"(0 keeps the current one), and list which traits survive and which do not. The host moves the champion " +
-			"commit and makes the live source match it. A build-options candidate keeps the source commit and updates " +
-			"the champion's build and producer options.",
+			"commit on every writable source root the chosen candidate modifies and makes the live source match it. " +
+			"A build-options or external-source candidate keeps the payload commit and updates the champion's options or non-payload source roots.",
 		Prompt: "Decide the round.",
 		Schema: map[string]any{
 			"type": "object",
@@ -641,6 +782,11 @@ func (e *evolver) roundDecisionTool() tool.CoreTool {
 				result.Mechanism = e.currentRoundMechanism()
 			}
 			e.memory().RecordTraitOutcomes(ctx, result)
+			if args.Champion > 0 && roundCandidateNeedsForeignPromote(result, args.Champion) {
+				if _, err := e.promoteRoundForeignRoots(ctx, round, engine.Root); err != nil {
+					return tool.Errorf(fmt.Sprintf("decision applied, but promoting foreign source roots failed: %v", err)), nil
+				}
+			}
 			if err := e.restoreLiveChampion(ctx); err != nil {
 				return tool.Errorf(fmt.Sprintf("decision applied, but restoring the live source failed: %v", err)), nil
 			}
@@ -796,22 +942,209 @@ func (e *evolver) restoreForeignRoots(foreign []foreignRoot) {
 		if err != nil {
 			continue
 		}
+		beforeHash, _ := sourcetree.HashSourceDir(root.Dir)
 		if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
 			e.logClass(logging.ClassWarning, "restore %s source after round: %v", backup.name, err)
 			continue
 		}
+		afterHash, _ := sourcetree.HashSourceDir(root.Dir)
+		if beforeHash != afterHash {
+			e.markForeignRootChanged(root)
+		}
 		_ = os.RemoveAll(backup.dir)
+	}
+}
+
+func (e *evolver) restoreRoundOptions(guard roundStateGuard) {
+	e.replaceBuildOptions(guard.options)
+	if guard.producer != "" {
+		e.replaceProducerOptions(guard.producer, guard.producerOptions)
 	}
 }
 
 // restoreRoundState puts the unscored state back after the round, so the next
 // round starts from the champion's build options and producer source.
 func (e *evolver) restoreRoundState(guard roundStateGuard) {
-	e.replaceBuildOptions(guard.options)
-	if guard.producer != "" {
-		e.replaceProducerOptions(guard.producer, guard.producerOptions)
-	}
+	e.restoreRoundOptions(guard)
 	e.restoreForeignRoots(guard.foreign)
+}
+
+func roundForeignBranch(round int) string {
+	return fmt.Sprintf("rounds-foreign/%d", round)
+}
+
+func roundCandidateNeedsForeignPromote(result model.RoundResult, candidateID int64) bool {
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.ID == candidateID {
+			return len(candidate.Candidate.TraitNames) == 0 && !model.IsBaselineCandidate(candidate.Candidate)
+		}
+	}
+	return false
+}
+
+// ensureForeignChampionRef pins refs/heads/champion on a non-payload writable
+// root before committing round candidates so CommitOnBase moving HEAD cannot
+// advance the retained champion reference.
+func (e *evolver) ensureForeignChampionRef(root model.SourceRoot) (string, bool, error) {
+	if e == nil || e.git == nil {
+		return "", false, nil
+	}
+	if commit, err := e.git.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+		return commit.String(), true, nil
+	}
+	head, err := e.git.ResolveCommit(root, "HEAD")
+	if err != nil {
+		return "", false, nil
+	}
+	if err := e.git.MoveRef(root, gitstore.ChampionBranch, head.String()); err != nil {
+		return "", false, fmt.Errorf("init champion ref (%s): %w", root.Name, err)
+	}
+	return head.String(), true, nil
+}
+
+// hasSessionForeignChange reports whether the current session modified any
+// writable root outside the payload module relative to its retained champion.
+// When git history is unavailable, it falls back to agentSourceDirty.
+func (e *evolver) hasSessionForeignChange(ctx context.Context, primary model.SourceRoot) bool {
+	if e == nil {
+		return false
+	}
+	if e.git != nil && e.roots != nil && strings.TrimSpace(e.cfg.StoreRoot) != "" {
+		return e.hasForeignRootChanges(ctx, primary)
+	}
+	return e.agentSourceDirty.Load()
+}
+
+// hasForeignRootChanges reports whether any writable root outside the payload
+// module differs from its retained champion commit.
+func (e *evolver) hasForeignRootChanges(ctx context.Context, primary model.SourceRoot) bool {
+	if e == nil || e.git == nil || e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return false
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		ref := gitstore.ChampionBranch
+		if _, err := e.git.ResolveCommit(other, ref); err != nil {
+			if _, headErr := e.git.ResolveCommit(other, "HEAD"); headErr != nil {
+				continue
+			}
+			ref = "HEAD"
+		}
+		baselineDir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "foreign-baseline", other.Name)
+		err := e.git.MaterializeCommit(ctx, other, ref, baselineDir)
+		if err != nil {
+			_ = os.RemoveAll(baselineDir)
+			continue
+		}
+		baseHash, err1 := sourcetree.HashSourceDir(baselineDir)
+		_ = os.RemoveAll(baselineDir)
+		liveHash, err2 := sourcetree.HashSourceDir(other.Dir)
+		if err1 == nil && err2 == nil && baseHash != liveHash {
+			return true
+		}
+	}
+	return false
+}
+
+// clearRoundForeignCommits deletes any pre-existing per-round foreign branch
+// refs for round so a retried or trait-composed round cannot promote stale refs.
+func (e *evolver) clearRoundForeignCommits(round int, primary model.SourceRoot) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return
+	}
+	branch := roundForeignBranch(round)
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		_ = e.git.DeleteRef(other, branch)
+	}
+}
+
+// recordRoundForeignCommits snapshots every modified writable root outside the
+// payload module onto a per-round branch so RoundDecision can promote or
+// discard those edits atomically with a traitless round's chosen candidate.
+func (e *evolver) recordRoundForeignCommits(ctx context.Context, round int, primary model.SourceRoot) ([]string, error) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return nil, nil
+	}
+	branch := roundForeignBranch(round)
+	var (
+		recorded      []string
+		recordedRoots []model.SourceRoot
+	)
+	rollback := func() {
+		for _, rt := range recordedRoots {
+			_ = e.git.DeleteRef(rt, branch)
+		}
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		otherBase, ok, err := e.ensureForeignChampionRef(other)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		msg := fmt.Sprintf("round %d: %s", round, other.Name)
+		commit, changed, err := e.git.CommitOnBase(ctx, other, other.Dir, otherBase, msg, false)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("commit round %d (%s): %w", round, other.Name, err)
+		}
+		if !changed {
+			if err := e.git.DeleteRef(other, branch); err != nil {
+				rollback()
+				return nil, fmt.Errorf("clear stale round %d ref (%s): %w", round, other.Name, err)
+			}
+			continue
+		}
+		if err := e.git.MoveRef(other, branch, commit); err != nil {
+			rollback()
+			return nil, fmt.Errorf("record round %d ref (%s): %w", round, other.Name, err)
+		}
+		recorded = append(recorded, other.Name)
+		recordedRoots = append(recordedRoots, other)
+	}
+	return recorded, nil
+}
+
+// promoteRoundForeignRoots advances refs/heads/champion on every non-payload
+// writable root that was modified and measured in a traitless round.
+func (e *evolver) promoteRoundForeignRoots(ctx context.Context, round int, primary model.SourceRoot) ([]string, error) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return nil, nil
+	}
+	var promoted []string
+	branch := roundForeignBranch(round)
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		commit, err := e.git.ResolveCommit(other, branch)
+		if err != nil {
+			continue
+		}
+		if err := e.git.MoveRef(other, gitstore.ChampionBranch, commit.String()); err != nil {
+			return promoted, fmt.Errorf("promote champion ref (%s): %w", other.Name, err)
+		}
+		if err := e.git.TagRound(other, round, commit.String()); err != nil {
+			return promoted, fmt.Errorf("tag round %d (%s): %w", round, other.Name, err)
+		}
+		promoted = append(promoted, other.Name)
+		e.logClass(logging.ClassEdit, "promoted %s source to champion %s (round %d)", other.Name, pathutil.ShortSHA(commit.String()), round)
+	}
+	return promoted, nil
 }
 
 type roundPlateauState = evolvecore.RoundPlateauState

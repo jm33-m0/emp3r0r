@@ -45,17 +45,28 @@ func IsOptionTraitSet(name string, traits []string) bool {
 	return len(traits) == 0 && strings.EqualFold(strings.TrimSpace(name), BuildOptionsCandidateName)
 }
 
+func IsExternalSourceTraitSet(name string, traits []string) bool {
+	return len(traits) == 0 && strings.EqualFold(strings.TrimSpace(name), ExternalSourceCandidateName)
+}
+
 // IsOptionCandidate identifies a build-option candidate. Its tree matches the
 // champion commit; only the pinned build and producer options differ.
 func IsOptionCandidate(candidate Candidate) bool {
 	return IsOptionTraitSet(candidate.Name, candidate.TraitNames)
 }
 
+// IsExternalSourceCandidate identifies a traitless candidate whose edits live
+// in a non-payload writable root (such as the agent or producer tree) rather
+// than pure build-option toggles.
+func IsExternalSourceCandidate(candidate Candidate) bool {
+	return IsExternalSourceTraitSet(candidate.Name, candidate.TraitNames)
+}
+
 // IsBaselineCandidate identifies the champion's own measurement candidate.
-// Build-option candidates also carry no traits, so they must not be mistaken
-// for the baseline.
+// Build-option and external-source candidates also carry no payload traits, so
+// they must not be mistaken for the baseline.
 func IsBaselineCandidate(candidate Candidate) bool {
-	return len(candidate.TraitNames) == 0 && !IsOptionCandidate(candidate)
+	return len(candidate.TraitNames) == 0 && !IsOptionCandidate(candidate) && !IsExternalSourceCandidate(candidate)
 }
 
 // RoundDecision is what the planner returns after a round's evaluation: which

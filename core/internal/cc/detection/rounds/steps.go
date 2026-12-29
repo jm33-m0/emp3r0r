@@ -52,7 +52,7 @@ func roundFirstPlanOptions(planned []evolvecore.PlannedCandidate) (buildOpts, pr
 // measureBaseline measures the champion's own source when the round has no
 // usable score reference, or when the planned option set drifted away from the
 // one the retained score was measured under.
-func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, result *model.RoundResult) (model.ChampionState, bool, *model.TelemetryCoverage, error) {
+func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) (model.ChampionState, bool, *model.TelemetryCoverage, error) {
 	baselineHigh := base.High
 	if len(planned) == 1 && isOptionPlan(planned[0]) {
 		// The option candidate is measured against the retained champion
@@ -82,7 +82,7 @@ func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, 
 		ProducerOptions: producerOpts,
 		AgentType:       agentType,
 	}
-	baseline, err := r.evaluate(ctx, base, baselinePlan, CandidateDirName(r.Round, -1), true)
+	baseline, err := r.evaluate(ctx, base, baselinePlan, CandidateDirName(r.Round, -1), true, foreignRoots)
 	if err != nil {
 		return base, baselineHigh, nil, err
 	}
@@ -98,7 +98,7 @@ func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, 
 	return base, baselineHigh, baseline.Coverage, nil
 }
 
-func (r *Engine) evaluatePlanned(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, result *model.RoundResult) error {
+func (r *Engine) evaluatePlanned(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) error {
 	for i, plan := range planned {
 		if len(plan.Traits) == 0 {
 			if !isOptionPlan(plan) {
@@ -107,7 +107,7 @@ func (r *Engine) evaluatePlanned(ctx context.Context, base model.ChampionState, 
 		} else if err := model.ValidateTraitSet(plan.Traits); err != nil {
 			return fmt.Errorf("candidate %d: %w", i, err)
 		}
-		candidate, err := r.evaluate(ctx, base, plan, CandidateDirName(r.Round, i), false)
+		candidate, err := r.evaluate(ctx, base, plan, CandidateDirName(r.Round, i), false, foreignRoots)
 		if err != nil {
 			return err
 		}
@@ -323,8 +323,51 @@ func roundCandidateFromPlan(loopID string, round int, baseCommit string, plan ev
 	}
 }
 
-func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedCandidate, candidate *model.Candidate) ([]gitstore.ComposedTrait, error) {
-	traits := make([]gitstore.ComposedTrait, 0, len(plan.Traits))
+type resolvedPlanTrait struct {
+	root   string
+	trait  gitstore.ComposedTrait
+	stored model.Trait
+}
+
+func (r *Engine) participatingForeignRoots(ctx context.Context, planned []evolvecore.PlannedCandidate) ([]model.SourceRoot, error) {
+	seen := map[string]model.SourceRoot{}
+	for _, plan := range planned {
+		for _, name := range plan.Traits {
+			trait, ok, err := r.Store.TraitByName(ctx, r.LoopID, name)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			mod := strings.TrimSpace(trait.Module)
+			if mod == "" || mod == r.Root.Name {
+				continue
+			}
+			root, exists := r.rootByName(mod)
+			if !exists {
+				return nil, fmt.Errorf("trait %q references unconfigured source root %q", trait.Name, mod)
+			}
+			seen[root.Name] = root
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := make([]model.SourceRoot, 0, len(names))
+	for _, name := range names {
+		out = append(out, seen[name])
+	}
+	return out, nil
+}
+
+func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedCandidate, candidate *model.Candidate) ([]resolvedPlanTrait, error) {
+	traits := make([]resolvedPlanTrait, 0, len(plan.Traits))
 	for _, name := range plan.Traits {
 		trait, ok, err := r.Store.TraitByName(ctx, r.LoopID, name)
 		if err != nil {
@@ -336,7 +379,15 @@ func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedC
 		if strings.TrimSpace(trait.CommitSHA) == "" {
 			return nil, fmt.Errorf("trait %q has no commit", name)
 		}
-		traits = append(traits, gitstore.ComposedTrait{Name: trait.Name, Commit: trait.CommitSHA})
+		rootName := strings.TrimSpace(trait.Module)
+		if rootName == "" {
+			rootName = r.Root.Name
+		}
+		traits = append(traits, resolvedPlanTrait{
+			root:   rootName,
+			trait:  gitstore.ComposedTrait{Name: trait.Name, Commit: trait.CommitSHA},
+			stored: trait,
+		})
 		candidate.TraitIDs = append(candidate.TraitIDs, trait.ID)
 		candidate.CompositionCommits = append(candidate.CompositionCommits, trait.CommitSHA)
 	}
@@ -344,17 +395,38 @@ func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedC
 }
 
 // composeEvaluateCandidate resolves the planned traits, composes the candidate
-// tree, and hashes it. A conflict returns the invalid candidate result instead
-// of an error.
-func (r *Engine) composeEvaluateCandidate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, candidate *model.Candidate) (string, model.CandidateResult, bool, error) {
-	traits, err := r.resolvePlanTraits(ctx, plan, candidate)
+// tree across every participating writable source root, and hashes it. A
+// conflict returns the invalid candidate result instead of an error.
+func (r *Engine) composeEvaluateCandidate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, foreignRoots []model.SourceRoot, candidate *model.Candidate) (string, map[string]string, model.CandidateResult, bool, error) {
+	resolved, err := r.resolvePlanTraits(ctx, plan, candidate)
 	if err != nil {
-		return "", model.CandidateResult{}, false, err
+		return "", nil, model.CandidateResult{}, false, err
+	}
+	byRoot := make(map[string][]gitstore.ComposedTrait, len(foreignRoots)+1)
+	for _, item := range resolved {
+		byRoot[item.root] = append(byRoot[item.root], item.trait)
 	}
 	dir := r.candidateDir(dirName)
-	conflicts, err := r.Rec.ComposeCandidate(ctx, r.Root, base.CommitSHA, traits, dir)
+	conflicts, err := r.Rec.ComposeCandidate(ctx, r.Root, base.CommitSHA, byRoot[r.Root.Name], dir)
 	if err != nil {
-		return "", model.CandidateResult{}, false, err
+		return "", nil, model.CandidateResult{}, false, err
+	}
+	var rootDirs map[string]string
+	if len(foreignRoots) > 0 {
+		rootDirs = make(map[string]string, len(foreignRoots))
+		for _, other := range foreignRoots {
+			otherBase, err := r.rootBaseSHA(other)
+			if err != nil {
+				return "", nil, model.CandidateResult{}, false, err
+			}
+			otherDir := r.candidateRootDir(dirName, other.Name)
+			otherConflicts, err := r.Rec.ComposeCandidate(ctx, other, otherBase, byRoot[other.Name], otherDir)
+			if err != nil {
+				return "", nil, model.CandidateResult{}, false, err
+			}
+			conflicts = append(conflicts, otherConflicts...)
+			rootDirs[other.Name] = otherDir
+		}
 	}
 	if len(conflicts) > 0 {
 		reasons := make([]string, 0, len(conflicts))
@@ -362,14 +434,46 @@ func (r *Engine) composeEvaluateCandidate(ctx context.Context, base model.Champi
 			reasons = append(reasons, conflict.String())
 		}
 		invalid, err := r.invalidCandidate(ctx, model.CandidateResult{}, *candidate, conflicts, strings.Join(reasons, "; "))
-		return "", invalid, true, err
+		return "", nil, invalid, true, err
 	}
-	treeSHA, err := hashSourceDir(dir)
+	var treeSHA string
+	if len(rootDirs) == 0 {
+		treeSHA, err = hashSourceDir(dir)
+	} else {
+		treeSHA, err = hashMultiRootDirs(r.Root.Name, dir, rootDirs)
+	}
 	if err != nil {
-		return "", model.CandidateResult{}, false, fmt.Errorf("hash candidate %s: %w", plan.Name, err)
+		return "", nil, model.CandidateResult{}, false, fmt.Errorf("hash candidate %s: %w", plan.Name, err)
 	}
 	candidate.TreeSHA = treeSHA
-	return dir, model.CandidateResult{}, false, nil
+	return dir, rootDirs, model.CandidateResult{}, false, nil
+}
+
+func hashMultiRootDirs(primaryName, primaryDir string, rootDirs map[string]string) (string, error) {
+	names := make([]string, 0, len(rootDirs)+1)
+	names = append(names, primaryName)
+	for name := range rootDirs {
+		if name != primaryName {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	for _, name := range names {
+		dir := primaryDir
+		if name != primaryName {
+			dir = rootDirs[name]
+		}
+		digest, err := hashSourceDir(dir)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(digest)
+		b.WriteByte('\n')
+	}
+	return hashStringSHA256(b.String()), nil
 }
 
 // roundReplicateStats accumulates replicate measurements for one candidate.
@@ -470,7 +574,16 @@ func (s *roundReplicateStats) candidateResult(candidate model.Candidate) model.C
 
 // prepareReplicate rotates the agent identity, computes the design key, and
 // builds one replicate artifact.
-func (r *Engine) prepareReplicate(ctx context.Context, candidate *model.Candidate, dir string) (string, error) {
+func (r *Engine) prepareReplicate(ctx context.Context, candidate *model.Candidate, dir string, rootDirs map[string]string) (string, error) {
+	if r.SwapRoots != nil && len(rootDirs) > 0 {
+		restore, err := r.SwapRoots(ctx, rootDirs)
+		if err != nil {
+			return "", err
+		}
+		if restore != nil {
+			defer restore()
+		}
+	}
 	if r.Prepare != nil {
 		identity, err := r.Prepare(ctx)
 		if err != nil {
@@ -503,7 +616,7 @@ func ExtendedExecTimeout(ctx context.Context) bool {
 // executeReplicates runs and records every replicate build/detonation. invalid
 // reports a candidate failure with reason explaining why; a non-nil error
 // aborts the round.
-func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candidate, dir string, stats *roundReplicateStats, baseVerified bool) (string, bool, error) {
+func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candidate, dir string, rootDirs map[string]string, stats *roundReplicateStats, baseVerified bool) (string, bool, error) {
 	useExtended := baseVerified
 	for replicate := range r.Replicates {
 		if err := ctx.Err(); err != nil {
@@ -517,7 +630,7 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 			)
 			attempt := func() error {
 				bErr = nil
-				built, err := r.prepareReplicate(ctx, candidate, dir)
+				built, err := r.prepareReplicate(ctx, candidate, dir, rootDirs)
 				if err != nil {
 					bErr = err
 					return nil
@@ -800,32 +913,91 @@ func (r *Engine) applyPromotionDecision(ctx context.Context, base model.Champion
 }
 
 func (r *Engine) composeChampionMove(ctx context.Context, base model.ChampionState, result model.RoundResult, chosen model.CandidateResult) (string, error) {
-	dir := r.candidateDir(fmt.Sprintf("r%d-decision", result.Round))
-	traits := make([]gitstore.ComposedTrait, 0, len(chosen.Candidate.TraitNames))
+	byRoot := map[string][]gitstore.ComposedTrait{}
+	commitsByRoot := map[string][]string{}
+	namesByRoot := map[string][]string{}
 	for i, name := range chosen.Candidate.TraitNames {
 		commit := ""
 		if i < len(chosen.Candidate.CompositionCommits) {
 			commit = chosen.Candidate.CompositionCommits[i]
 		}
-		traits = append(traits, gitstore.ComposedTrait{Name: name, Commit: commit})
+		rootName := r.Root.Name
+		if stored, ok, err := r.Store.TraitByName(ctx, r.LoopID, name); err == nil && ok {
+			if mod := strings.TrimSpace(stored.Module); mod != "" {
+				rootName = mod
+			}
+			if strings.TrimSpace(stored.CommitSHA) != "" {
+				commit = strings.TrimSpace(stored.CommitSHA)
+			}
+		}
+		byRoot[rootName] = append(byRoot[rootName], gitstore.ComposedTrait{Name: name, Commit: commit})
+		commitsByRoot[rootName] = append(commitsByRoot[rootName], commit)
+		namesByRoot[rootName] = append(namesByRoot[rootName], name)
 	}
-	conflicts, err := r.Rec.ComposeCandidate(ctx, r.Root, base.CommitSHA, traits, dir)
-	if err != nil {
-		return "", err
+	type stagedMove struct {
+		root    model.SourceRoot
+		baseSHA string
+		dir     string
+		parents []string
+		message string
 	}
-	if len(conflicts) > 0 {
-		return "", fmt.Errorf("chosen candidate does not compose cleanly: %v", conflicts)
+	var staged []stagedMove
+	affectedNames := make([]string, 0, len(byRoot))
+	for rootName := range byRoot {
+		affectedNames = append(affectedNames, rootName)
 	}
-	parents := append([]string{base.CommitSHA}, chosen.Candidate.CompositionCommits...)
-	message := fmt.Sprintf("round %d: %s", result.Round, strings.Join(chosen.Candidate.TraitNames, "+"))
-	commit, err := r.Rec.CommitComposition(ctx, r.Root, dir, message, parents)
-	if err != nil {
-		return "", err
+	slices.Sort(affectedNames)
+	// Compose and check conflicts across every affected root before moving any
+	// champion ref so a conflict in a second root never leaves partial promotion.
+	for _, rootName := range affectedNames {
+		root, ok := r.rootByName(rootName)
+		if !ok {
+			return "", fmt.Errorf("chosen candidate references unconfigured source root %q", rootName)
+		}
+		var baseSHA string
+		if root.Name == r.Root.Name {
+			baseSHA = base.CommitSHA
+		} else {
+			var err error
+			baseSHA, err = r.rootBaseSHA(root)
+			if err != nil {
+				return "", err
+			}
+		}
+		dir := r.candidateRootDir(fmt.Sprintf("r%d-decision", result.Round), root.Name)
+		conflicts, err := r.Rec.ComposeCandidate(ctx, root, baseSHA, byRoot[rootName], dir)
+		if err != nil {
+			return "", err
+		}
+		if len(conflicts) > 0 {
+			return "", fmt.Errorf("chosen candidate does not compose cleanly in %s: %v", root.Name, conflicts)
+		}
+		staged = append(staged, stagedMove{
+			root:    root,
+			baseSHA: baseSHA,
+			dir:     dir,
+			parents: append([]string{baseSHA}, commitsByRoot[rootName]...),
+			message: fmt.Sprintf("round %d: %s", result.Round, strings.Join(namesByRoot[rootName], "+")),
+		})
 	}
-	if err := r.Rec.MoveRef(r.Root, gitstore.ChampionBranch, commit); err != nil {
-		return "", err
+	primaryCommit := base.CommitSHA
+	for _, move := range staged {
+		commit, err := r.Rec.CommitComposition(ctx, move.root, move.dir, move.message, move.parents)
+		if err != nil {
+			return "", err
+		}
+		if err := r.Rec.MoveRef(move.root, gitstore.ChampionBranch, commit); err != nil {
+			return "", err
+		}
+		if move.root.Name == r.Root.Name {
+			primaryCommit = commit
+		} else {
+			if err := r.Rec.TagRound(move.root, result.Round, commit); err != nil {
+				return "", err
+			}
+		}
 	}
-	return commit, nil
+	return primaryCommit, nil
 }
 
 func roundCarriedTraits(base model.ChampionState, chosen model.CandidateResult) []string {

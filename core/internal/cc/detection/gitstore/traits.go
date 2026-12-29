@@ -332,6 +332,26 @@ func (g *gitRecorder) MoveRef(root sourceRoot, ref, commit string) error {
 	return nil
 }
 
+// DeleteRef removes a branch or tag reference from root's shadow repository.
+// A missing reference is a no-op.
+func (g *gitRecorder) DeleteRef(root sourceRoot, ref string) error {
+	repo, err := g.repo(root)
+	if err != nil {
+		return err
+	}
+	name := plumbing.ReferenceName(strings.TrimSpace(ref))
+	if name == "" {
+		return nil
+	}
+	if !strings.HasPrefix(string(name), "refs/") {
+		name = plumbing.NewBranchReferenceName(string(name))
+	}
+	if err := repo.Storer.RemoveReference(name); err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return fmt.Errorf("delete ref %s: %w", ref, err)
+	}
+	return nil
+}
+
 // TagRound records a round's metadata ref without touching source. The
 // decision itself lives in the database; the tag only lets an operator find
 // the evaluated commit.

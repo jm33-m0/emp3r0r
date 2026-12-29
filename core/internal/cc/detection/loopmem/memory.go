@@ -453,7 +453,7 @@ func MemoryTraitSlug(name string) string {
 }
 
 func (e *Store) ResolveMemoryExamplePath(file string) string {
-	if e == nil || strings.TrimSpace(e.Cfg.ModuleDir) == "" {
+	if e == nil {
 		return ""
 	}
 	file = strings.TrimSpace(file)
@@ -461,14 +461,47 @@ func (e *Store) ResolveMemoryExamplePath(file string) string {
 		return ""
 	}
 	file = filepath.ToSlash(filepath.Clean(file))
-	if prefix, rest, ok := strings.Cut(file, "/"); ok && strings.EqualFold(prefix, strings.TrimSpace(e.Cfg.Module)) {
-		file = rest
+	tryDir := func(dir, rel string) string {
+		if strings.TrimSpace(dir) == "" || strings.TrimSpace(rel) == "" {
+			return ""
+		}
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if pathutil.EnsureWithin(dir, full) != nil {
+			return ""
+		}
+		return full
 	}
-	full := filepath.Join(e.Cfg.ModuleDir, filepath.FromSlash(file))
-	if pathutil.EnsureWithin(e.Cfg.ModuleDir, full) != nil {
-		return ""
+	if prefix, rest, ok := strings.Cut(file, "/"); ok && rest != "" {
+		if strings.EqualFold(prefix, strings.TrimSpace(e.Cfg.Module)) {
+			return tryDir(e.Cfg.ModuleDir, rest)
+		}
+		if agentDir := strings.TrimSpace(e.Cfg.AgentSourceDir); agentDir != "" && strings.EqualFold(prefix, filepath.Base(filepath.Clean(agentDir))) {
+			return tryDir(agentDir, rest)
+		}
+		for name, dir := range e.Cfg.ProducerDirs {
+			if strings.EqualFold(prefix, name) {
+				return tryDir(dir, rest)
+			}
+		}
 	}
-	return full
+	if full := tryDir(e.Cfg.ModuleDir, file); full != "" {
+		if _, err := os.Stat(full); err == nil {
+			return full
+		}
+	}
+	if full := tryDir(e.Cfg.AgentSourceDir, file); full != "" {
+		if _, err := os.Stat(full); err == nil {
+			return full
+		}
+	}
+	for _, dir := range e.Cfg.ProducerDirs {
+		if full := tryDir(dir, file); full != "" {
+			if _, err := os.Stat(full); err == nil {
+				return full
+			}
+		}
+	}
+	return tryDir(e.Cfg.ModuleDir, file)
 }
 
 // memoryTechniqueAlreadyInLiveSource reports whether every substantive recorded
@@ -953,7 +986,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			INSERT INTO loop_memory_techniques
 				(mechanism, name, score_model, module, files, commit_sha, commit_loop, note, samples, wins, losses, neutral, avg_score, best_score, last_score,
 				 last_loop, last_iteration, last_trace, last_execution, last_ml_score, best_ml_score, updated_at)
-			VALUES('round-trait', ?, ?, '', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+			VALUES('round-trait', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
 			ON CONFLICT(mechanism, name, score_model) DO UPDATE SET
 				samples = samples + 1,
 				wins = wins + excluded.wins,
@@ -977,7 +1010,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 					WHEN best_ml_score <= 0 OR excluded.best_ml_score < best_ml_score THEN excluded.best_ml_score
 					ELSE best_ml_score END,
 				updated_at = excluded.updated_at`,
-				name, scoreModel, sanitizeMemoryText(strings.Join(trait.Files, ","), 500), ref.Commit, ref.LoopID, note,
+				name, scoreModel, sanitizeMemoryText(trait.Module, 120), sanitizeMemoryText(strings.Join(trait.Files, ","), 500), ref.Commit, ref.LoopID, note,
 				win, loss, neutral, candidate.Summary.Median, candidate.Summary.Median, candidate.Summary.Median,
 				loopID, result.Round, evolvecore.HeaderOrNone(candidate.Execution),
 				mlScore, mlScore, now); err != nil {
@@ -1058,6 +1091,7 @@ func (e *Store) LinkRoundTraitEdits(ctx context.Context, mechanism, name, scoreM
 	if editLoopID == "" {
 		editLoopID = loopID
 	}
+	traitModule := strings.TrimSpace(trait.Module)
 	for _, file := range trait.Files {
 		file = strings.TrimSpace(file)
 		if file == "" {
@@ -1070,9 +1104,10 @@ func (e *Store) LinkRoundTraitEdits(ctx context.Context, mechanism, name, scoreM
 			WHERE id = (
 				SELECT MAX(e2.id) FROM loop_edits e2
 				WHERE e2.loop_id IN (?, ?) AND e2.iteration = ? AND e2.kind = ? AND e2.reverted = 0
+				  AND (? = '' OR COALESCE(e2.module, '') = '' OR e2.module = ?)
 				  AND (e2.file = ? OR (COALESCE(e2.module, '') <> '' AND e2.module || '/' || e2.file = ?))
 			)`,
-			techniqueID, loopID, editLoopID, round, model.EditKindModel, file, file); err != nil {
+			techniqueID, loopID, editLoopID, round, model.EditKindModel, traitModule, traitModule, file, file); err != nil {
 			e.LogClass(logging.ClassWarning, "round memory: link edit %s: %v", file, err)
 		}
 	}

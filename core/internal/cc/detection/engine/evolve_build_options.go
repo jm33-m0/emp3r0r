@@ -314,9 +314,14 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	}
 	buildOpts := e.buildOptionsSnapshot()
 	producerOpts := e.activeProducerOptions()
+	var primary model.SourceRoot
+	if e.roots != nil {
+		primary, _ = e.roots.Pick(e.cfg.Module)
+	}
+	externalUpdated := e.hasSessionForeignChange(ctx, primary) || e.sessionPayloadUpdated.Load()
 	if !ok || !champion.Measured {
 		changed := !model.OptionsEqual(buildOpts, initialBuildOptions(e.cfg)) || len(producerOpts) > 0
-		if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() && changed {
+		if !externalUpdated && changed {
 			if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, ""); err != nil {
 				return err
 			}
@@ -325,21 +330,21 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	}
 	buildChanged := !model.OptionsEqual(champion.BuildOptions, buildOpts)
 	producerChanged := !model.OptionsEqual(champion.ProducerOptions, producerOpts)
-	if !buildChanged && !producerChanged && !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
+	if !buildChanged && !producerChanged && !externalUpdated {
 		return fmt.Errorf("a round needs source traits or a build/producer option change; Set BuildOptions (or reset an option) before calling RoundEvaluate")
 	}
-	if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() && strings.TrimSpace(champion.CommitSHA) != "" {
+	if !externalUpdated && strings.TrimSpace(champion.CommitSHA) != "" {
 		if round, dup := e.duplicateOptionRoundOnChampion(ctx, champion.CommitSHA, buildOpts, producerOpts); dup {
 			return fmt.Errorf("build-options set (%s) was already measured on champion %s in round %d; choose an untested option set or a source change",
 				evolvecore.FormatBuildOptions(buildOpts), pathutil.ShortSHA(champion.CommitSHA), round)
 		}
 	}
-	if !e.sessionPayloadUpdated.Load() && !e.agentSourceDirty.Load() {
+	if !externalUpdated {
 		if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, ""); err != nil {
 			return err
 		}
 	}
-	if champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
+	if !externalUpdated && champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
 		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
 			evolvecore.FormatBuildOptions(buildOpts))
 	}

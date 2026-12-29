@@ -40,8 +40,13 @@ func LoopWorkDir(storeRoot, loopID string, parts ...string) string {
 
 // TraitExtraction commits the live tree's edits as one trait per declaration.
 type TraitExtraction struct {
-	Rec       *gitstore.Recorder
-	Root      model.SourceRoot
+	Rec  *gitstore.Recorder
+	Root model.SourceRoot
+	// Roots lists every writable source root this round may extract traits from
+	// (including Root). When empty, extraction operates on Root alone.
+	Roots []model.SourceRoot
+	// BaseSHAs maps each writable source root name to its retained champion commit.
+	BaseSHAs  map[string]string
 	Store     *telemetry.TelemetryDB
 	LoopID    string
 	Round     int
@@ -125,32 +130,255 @@ func ValidateTraitSpecs(specs []TraitSpec) error {
 	return nil
 }
 
-// extract commits one trait per spec. It requires every file the live tree
-// changed to be declared by exactly one trait, so the round's source is fully
-// accounted for.
-func (x TraitExtraction) Extract(ctx context.Context, specs []TraitSpec) ([]model.Trait, error) {
+type resolvedTraitSpec struct {
+	spec    TraitSpec
+	root    model.SourceRoot
+	baseSHA string
+	files   []string
+}
+
+func (x TraitExtraction) effectiveRoots() []model.SourceRoot {
+	primary := x.Root
+	if strings.TrimSpace(x.LiveDir) != "" {
+		primary.Dir = x.LiveDir
+	}
+	if len(x.Roots) == 0 {
+		return []model.SourceRoot{primary}
+	}
+	out := make([]model.SourceRoot, 0, len(x.Roots)+1)
+	seen := map[string]bool{}
+	if strings.TrimSpace(primary.Name) != "" {
+		out = append(out, primary)
+		seen[primary.Name] = true
+	}
+	for _, root := range x.Roots {
+		if !root.Writable || strings.TrimSpace(root.Name) == "" || seen[root.Name] {
+			continue
+		}
+		if root.Name == x.Root.Name && strings.TrimSpace(x.LiveDir) != "" {
+			root.Dir = x.LiveDir
+		}
+		out = append(out, root)
+		seen[root.Name] = true
+	}
+	if len(out) == 0 {
+		return []model.SourceRoot{primary}
+	}
+	return out
+}
+
+func (x TraitExtraction) rootBaseSHA(root model.SourceRoot) (string, error) {
+	if sha := strings.TrimSpace(x.BaseSHAs[root.Name]); sha != "" {
+		return sha, nil
+	}
+	if root.Name == x.Root.Name && strings.TrimSpace(x.BaseSHA) != "" {
+		return strings.TrimSpace(x.BaseSHA), nil
+	}
+	if x.Rec == nil {
+		return "", fmt.Errorf("base commit unavailable for %s", root.Name)
+	}
+	if hash, err := x.Rec.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+		return hash.String(), nil
+	}
+	hash, err := x.Rec.ResolveCommit(root, "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("resolve base commit for %s: %w", root.Name, err)
+	}
+	return hash.String(), nil
+}
+
+func (x TraitExtraction) rootBaselineDir(root model.SourceRoot) string {
+	if root.Name == x.Root.Name {
+		return LoopWorkDir(x.StoreRoot, x.LoopID, "baseline")
+	}
+	return LoopWorkDir(x.StoreRoot, x.LoopID, "baseline-roots", root.Name)
+}
+
+func (x TraitExtraction) changedFilesByRoot(ctx context.Context, roots []model.SourceRoot) (map[string][]string, map[string]map[string]struct{}, map[string]string, error) {
+	changedMap := make(map[string][]string, len(roots))
+	changedSets := make(map[string]map[string]struct{}, len(roots))
+	bases := make(map[string]string, len(roots))
+	for _, root := range roots {
+		baseSHA, err := x.rootBaseSHA(root)
+		if err != nil {
+			if root.Name == x.Root.Name {
+				return nil, nil, nil, err
+			}
+			continue
+		}
+		bases[root.Name] = baseSHA
+		baseline := x.rootBaselineDir(root)
+		if err := x.Rec.MaterializeCommit(ctx, root, baseSHA, baseline); err != nil {
+			return nil, nil, nil, err
+		}
+		changed, err := changedSourceFiles(baseline, root.Dir)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		changedMap[root.Name] = changed
+		set := make(map[string]struct{}, len(changed))
+		for _, f := range changed {
+			set[f] = struct{}{}
+		}
+		changedSets[root.Name] = set
+	}
+	return changedMap, changedSets, bases, nil
+}
+
+func (x TraitExtraction) resolveTraitFile(raw string, roots []model.SourceRoot, changedSets map[string]map[string]struct{}) (model.SourceRoot, string, error) {
+	rel := pathutil.SourceRelPath(raw)
+	if len(roots) <= 1 {
+		return roots[0], rel, nil
+	}
+	if prefix, rest, ok := strings.Cut(rel, "/"); ok && rest != "" {
+		for _, root := range roots {
+			if strings.EqualFold(prefix, root.Name) {
+				if _, primaryChanged := changedSets[x.Root.Name][rel]; !primaryChanged || root.Name == x.Root.Name {
+					return root, rest, nil
+				}
+			}
+		}
+	}
+	var changedMatches []model.SourceRoot
+	for _, root := range roots {
+		if _, ok := changedSets[root.Name][rel]; ok {
+			changedMatches = append(changedMatches, root)
+		}
+	}
+	if len(changedMatches) == 1 {
+		return changedMatches[0], rel, nil
+	}
+	if len(changedMatches) > 1 {
+		names := make([]string, 0, len(changedMatches))
+		for _, root := range changedMatches {
+			names = append(names, root.Name)
+		}
+		return model.SourceRoot{}, "", fmt.Errorf("file %q changed in multiple source roots (%s); pass the exact absolute path or prefix with the root name (e.g. %s/%s)",
+			rel, strings.Join(names, ", "), changedMatches[0].Name, rel)
+	}
+	if _, err := os.Stat(filepath.Join(roots[0].Dir, filepath.FromSlash(rel))); err == nil {
+		return roots[0], rel, nil
+	}
+	for _, root := range roots[1:] {
+		if _, err := os.Stat(filepath.Join(root.Dir, filepath.FromSlash(rel))); err == nil {
+			return root, rel, nil
+		}
+	}
+	return roots[0], rel, nil
+}
+
+func (x TraitExtraction) prepareResolvedTraits(ctx context.Context, specs []TraitSpec) ([]resolvedTraitSpec, error) {
 	if err := ValidateTraitSpecs(specs); err != nil {
 		return nil, err
 	}
 	if x.Rec == nil {
 		return nil, fmt.Errorf("trait extraction needs source versioning")
 	}
-	if x.Store == nil {
-		return nil, fmt.Errorf("trait extraction needs a telemetry store")
-	}
-	changed, err := x.declaredChangedFiles(ctx, specs)
+	roots := x.effectiveRoots()
+	changedMap, changedSets, bases, err := x.changedFilesByRoot(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
-	if err := x.ensureTraitsOwnChanges(specs, changed); err != nil {
-		return nil, err
+	resolved := make([]resolvedTraitSpec, 0, len(specs))
+	declaredByRoot := make(map[string]map[string]string, len(roots))
+	for _, spec := range specs {
+		name := strings.TrimSpace(spec.Name)
+		var (
+			traitRoot model.SourceRoot
+			hasRoot   bool
+			relFiles  = make([]string, 0, len(spec.Files))
+		)
+		for _, file := range spec.Files {
+			root, rel, err := x.resolveTraitFile(file, roots, changedSets)
+			if err != nil {
+				return nil, fmt.Errorf("trait %q: %w", name, err)
+			}
+			if !hasRoot {
+				traitRoot = root
+				hasRoot = true
+			} else if root.Name != traitRoot.Name {
+				return nil, fmt.Errorf("trait %q mixes files from multiple source roots (%s and %s); declare one trait per source root and link them with requires",
+					name, traitRoot.Name, root.Name)
+			}
+			if declaredByRoot[root.Name] == nil {
+				declaredByRoot[root.Name] = map[string]string{}
+			}
+			if owner, taken := declaredByRoot[root.Name][rel]; taken && owner != name {
+				return nil, fmt.Errorf("file %s in %s is declared by both %q and %q; each file belongs to one trait", rel, root.Name, owner, name)
+			}
+			declaredByRoot[root.Name][rel] = name
+			relFiles = append(relFiles, rel)
+		}
+		resolved = append(resolved, resolvedTraitSpec{
+			spec:    spec,
+			root:    traitRoot,
+			baseSHA: bases[traitRoot.Name],
+			files:   relFiles,
+		})
+	}
+	for _, root := range roots {
+		var undeclared []string
+		declared := declaredByRoot[root.Name]
+		for _, file := range changedMap[root.Name] {
+			if _, ok := declared[file]; !ok {
+				undeclared = append(undeclared, file)
+			}
+		}
+		if len(undeclared) > 0 {
+			slices.Sort(undeclared)
+			if root.Name == x.Root.Name {
+				return nil, fmt.Errorf("live edits are not assigned to a trait: %s", strings.Join(undeclared, ", "))
+			}
+			return nil, fmt.Errorf("live edits in %s are not assigned to a trait: %s", root.Name, strings.Join(undeclared, ", "))
+		}
+	}
+	for _, item := range resolved {
+		if resolvedTraitOwnsChanged(item.files, changedSets[item.root.Name]) {
+			continue
+		}
+		hint := ""
+		if item.root.Name == x.Root.Name {
+			hint = x.traitRootHint(item.spec)
+		}
+		return nil, fmt.Errorf("trait %q owns no changed file of this round; its file list (%s) matches no edit in the %s module%s",
+			strings.TrimSpace(item.spec.Name), strings.Join(item.spec.Files, ", "), item.root.Name, hint)
 	}
 	if err := x.CheckShadowedBuildOptions(); err != nil {
 		return nil, err
 	}
-	traits := make([]model.Trait, 0, len(specs))
-	for _, spec := range specs {
-		trait, err := x.extractTrait(ctx, spec)
+	return resolved, nil
+}
+
+func resolvedTraitOwnsChanged(files []string, changed map[string]struct{}) bool {
+	for _, file := range files {
+		if _, ok := changed[file]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateLive verifies declared trait specs against live source trees across
+// all writable roots without creating commits or writing to the database.
+func (x TraitExtraction) ValidateLive(ctx context.Context, specs []TraitSpec) error {
+	_, err := x.prepareResolvedTraits(ctx, specs)
+	return err
+}
+
+// extract commits one trait per spec. It requires every file the live tree
+// changed to be declared by exactly one trait, so the round's source is fully
+// accounted for.
+func (x TraitExtraction) Extract(ctx context.Context, specs []TraitSpec) ([]model.Trait, error) {
+	if x.Store == nil {
+		return nil, fmt.Errorf("trait extraction needs a telemetry store")
+	}
+	resolved, err := x.prepareResolvedTraits(ctx, specs)
+	if err != nil {
+		return nil, err
+	}
+	traits := make([]model.Trait, 0, len(resolved))
+	for _, item := range resolved {
+		trait, err := x.extractTrait(ctx, item)
 		if err != nil {
 			return nil, err
 		}
@@ -198,31 +426,6 @@ func declaredTraitFileOwners(specs []TraitSpec) map[string]string {
 	return declared
 }
 
-func (x TraitExtraction) ensureTraitsOwnChanges(specs []TraitSpec, changed []string) error {
-	changedSet := make(map[string]struct{}, len(changed))
-	for _, file := range changed {
-		changedSet[file] = struct{}{}
-	}
-	for _, spec := range specs {
-		if traitSpecOwnsChanged(spec, changedSet) {
-			continue
-		}
-		hint := x.traitRootHint(spec)
-		return fmt.Errorf("trait %q owns no changed file of this round; its file list (%s) matches no edit in the %s module%s",
-			strings.TrimSpace(spec.Name), strings.Join(spec.Files, ", "), x.Root.Name, hint)
-	}
-	return nil
-}
-
-func traitSpecOwnsChanged(spec TraitSpec, changed map[string]struct{}) bool {
-	for _, file := range spec.Files {
-		if _, ok := changed[pathutil.SourceRelPath(file)]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 // CheckShadowedBuildOptions rejects a trait whose edit changes a module
 // default that the active BuildOptions still pass explicitly. Without this, a
 // trait that sets config.json/build.sh smw=off builds with the host's
@@ -231,9 +434,13 @@ func (x TraitExtraction) CheckShadowedBuildOptions() error {
 	if len(x.BuildOptions) == 0 {
 		return nil
 	}
+	liveDir := strings.TrimSpace(x.LiveDir)
+	if liveDir == "" {
+		liveDir = x.Root.Dir
+	}
 	baseline := LoopWorkDir(x.StoreRoot, x.LoopID, "baseline")
 	before, errBeforeOpts := evolvecore.ModuleOptions(baseline, x.Root.Name)
-	after, errAfterOpts := evolvecore.ModuleOptions(x.LiveDir, x.Root.Name)
+	after, errAfterOpts := evolvecore.ModuleOptions(liveDir, x.Root.Name)
 	if errBeforeOpts == nil && errAfterOpts == nil {
 		for name, active := range x.BuildOptions {
 			key := strings.ToLower(strings.TrimSpace(name))
@@ -362,7 +569,10 @@ func (x TraitExtraction) traitRootHint(spec TraitSpec) string {
 	return ""
 }
 
-func (x TraitExtraction) extractTrait(ctx context.Context, spec TraitSpec) (model.Trait, error) {
+func (x TraitExtraction) extractTrait(ctx context.Context, item resolvedTraitSpec) (model.Trait, error) {
+	spec := item.spec
+	root := item.root
+	baseSHA := item.baseSHA
 	name := strings.TrimSpace(spec.Name)
 	if existing, ok, err := x.Store.TraitByName(ctx, x.LoopID, name); err != nil {
 		return model.Trait{}, err
@@ -372,19 +582,19 @@ func (x TraitExtraction) extractTrait(ctx context.Context, spec TraitSpec) (mode
 		// re-declared because its source was never merged.
 		return model.Trait{}, fmt.Errorf("trait %q is part of the retained champion; pick a new name", name)
 	}
-	dir := LoopWorkDir(x.StoreRoot, x.LoopID, "traits", name, x.Root.Name)
-	if err := x.Rec.MaterializeCommit(ctx, x.Root, x.BaseSHA, dir); err != nil {
+	dir := LoopWorkDir(x.StoreRoot, x.LoopID, "traits", name, root.Name)
+	if err := x.Rec.MaterializeCommit(ctx, root, baseSHA, dir); err != nil {
 		return model.Trait{}, err
 	}
-	if err := copyDeclaredFiles(x.LiveDir, dir, name, spec.Files); err != nil {
+	if err := copyDeclaredFiles(root.Dir, dir, name, item.files); err != nil {
 		return model.Trait{}, err
 	}
 	kind := spec.Kind
 	if kind == "" {
 		kind = model.TraitKindSourcePatch
 	}
-	commit, err := x.Rec.CommitTrait(ctx, x.Root, gitstore.TraitBranch(name).String(), dir, x.BaseSHA,
-		gitstore.TraitCommitMessage(name, spec.Note), spec.Files)
+	commit, err := x.Rec.CommitTrait(ctx, root, gitstore.TraitBranch(name).String(), dir, baseSHA,
+		gitstore.TraitCommitMessage(name, spec.Note), item.files)
 	if err != nil {
 		return model.Trait{}, fmt.Errorf("commit trait %s: %w", name, err)
 	}
@@ -396,13 +606,13 @@ func (x TraitExtraction) extractTrait(ctx context.Context, spec TraitSpec) (mode
 		LoopID:      x.LoopID,
 		Name:        name,
 		Kind:        kind,
-		Module:      x.Root.Name,
-		Files:       cleanTraitFiles(spec.Files),
+		Module:      root.Name,
+		Files:       cleanTraitFiles(item.files),
 		EffectClass: effect,
 		Status:      model.TraitStatusCommitted,
 		Note:        model.ClipUTF8(spec.Note, 300),
 		Round:       x.Round,
-		BaseCommit:  x.BaseSHA,
+		BaseCommit:  baseSHA,
 		CommitSHA:   commit,
 		Branch:      gitstore.TraitBranch(name).String(),
 	}

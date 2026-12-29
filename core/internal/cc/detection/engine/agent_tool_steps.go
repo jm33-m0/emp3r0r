@@ -255,6 +255,7 @@ func (e *evolver) beaconToolApply(ctx context.Context, plan beaconBuildPlan, res
 		e.cfg.AgentTags = plan.BuildTags
 	}
 	e.agentSourceDirty.Store(false)
+	e.recordBuiltAgentTreeHash()
 	e.setActiveAgentSpoof(e.agentSpoofProviderFor(plan.Platform, plan.Arch))
 	e.sessionPayloadUpdated.Store(true)
 	e.setDebugBuiltArtifact(artifact)
@@ -316,7 +317,7 @@ func (e *evolver) beaconToolResult(plan beaconBuildPlan, result *buildkit.AgentB
 	}
 	if plan.Kind == builder.BeaconKindPICO {
 		out["shellcode_path"] = e.shellcode
-		out["message"] = "the PICO is already PIC shellcode and is active; no producer runs. Build the carrier or measure the round."
+		out["message"] = "the PICO is already PIC shellcode and is active; no producer runs. Build the carrier or call RoundEvaluate (with traits for your edits, or with no traits for a single external-source candidate)."
 		out["next"] = map[string]any{"tool": evolvecore.ToolBuildPayload, "reason": "build the carrier with the active PICO"}
 	}
 	data, _ := json.Marshal(out)

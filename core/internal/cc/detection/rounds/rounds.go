@@ -47,7 +47,7 @@ func CandidateDirName(round, index int) string {
 }
 
 func isOptionPlan(plan evolvecore.PlannedCandidate) bool {
-	return model.IsOptionTraitSet(plan.Name, plan.Traits)
+	return model.IsOptionTraitSet(plan.Name, plan.Traits) || model.IsExternalSourceTraitSet(plan.Name, plan.Traits)
 }
 
 // maxDebugTargets bounds one debugger pass to the first few offline
@@ -301,10 +301,15 @@ type (
 )
 
 type Engine struct {
-	LoopID     string
-	Round      int
-	Rec        *gitstore.Recorder
-	Root       model.SourceRoot
+	LoopID string
+	Round  int
+	Rec    *gitstore.Recorder
+	Root   model.SourceRoot
+	// Roots maps every writable source root (including Root) by name. When
+	// empty, the engine composes and promotes on Root alone.
+	Roots map[string]model.SourceRoot
+	// RootBases maps each writable source root name to its retained champion commit.
+	RootBases  map[string]string
 	Store      Store
 	StoreRoot  string
 	Replicates int
@@ -318,6 +323,10 @@ type Engine struct {
 	RequireUsableExecution bool
 	Build                  CandidateBuildFunc
 	Detonate               CandidateDetonateFunc
+	// SwapRoots temporarily swaps composed non-primary roots (such as c_agent
+	// or a producer) into their live directories for one candidate replicate
+	// build and returns a restore function.
+	SwapRoots func(ctx context.Context, rootDirs map[string]string) (func(), error)
 	// prepare rotates the agent before each build so a run never reuses an
 	// identity the C2 has already pinned.
 	Prepare candidatePrepareFunc
@@ -393,11 +402,15 @@ func (r *Engine) Run(ctx context.Context, base model.ChampionState, planned []ev
 	}
 	result = model.RoundResult{Round: r.Round, Champion: base, Mechanism: r.Mechanism}
 	retained := roundRetainedReference{measured: base.Measured, score: base.Score, model: base.ScoreModel}
-	base, baselineHigh, baseCoverage, err := r.measureBaseline(ctx, base, planned, &result)
+	foreignRoots, err := r.participatingForeignRoots(ctx, planned)
 	if err != nil {
 		return result, err
 	}
-	if err := r.evaluatePlanned(ctx, base, planned, &result); err != nil {
+	base, baselineHigh, baseCoverage, err := r.measureBaseline(ctx, base, planned, foreignRoots, &result)
+	if err != nil {
+		return result, err
+	}
+	if err := r.evaluatePlanned(ctx, base, planned, foreignRoots, &result); err != nil {
 		return result, err
 	}
 	if err := r.classifyRound(ctx, &result, roundClassification{
@@ -415,9 +428,9 @@ func (r *Engine) Run(ctx context.Context, base model.ChampionState, planned []ev
 }
 
 // evaluate composes, builds, and detonates one candidate.
-func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, baseline bool) (model.CandidateResult, error) {
+func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, baseline bool, foreignRoots []model.SourceRoot) (model.CandidateResult, error) {
 	candidate := roundCandidateFromPlan(r.LoopID, r.Round, base.CommitSHA, plan)
-	dir, invalid, isInvalid, err := r.composeEvaluateCandidate(ctx, base, plan, dirName, &candidate)
+	dir, rootDirs, invalid, isInvalid, err := r.composeEvaluateCandidate(ctx, base, plan, dirName, foreignRoots, &candidate)
 	if err != nil {
 		return invalid, err
 	}
@@ -425,7 +438,7 @@ func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan ev
 		return invalid, nil
 	}
 	stats := newRoundReplicateStats()
-	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, stats, baseline && base.Execution == evolvecore.ExecutionVerified)
+	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, rootDirs, stats, baseline && base.Execution == evolvecore.ExecutionVerified)
 	if err != nil {
 		return model.CandidateResult{}, err
 	}
@@ -705,7 +718,7 @@ func (r *Engine) ApplyDecision(ctx context.Context, result model.RoundResult, de
 				chosen.Candidate.ID, pathutil.ShortSHA(candBase), pathutil.ShortSHA(baseSHA))
 		}
 	}
-	if model.IsOptionCandidate(chosen.Candidate) {
+	if model.IsOptionCandidate(chosen.Candidate) || model.IsExternalSourceCandidate(chosen.Candidate) {
 		return r.applyOptionDecision(ctx, base, result, decision, chosen, record)
 	}
 	if model.IsBaselineCandidate(chosen.Candidate) {
@@ -774,7 +787,43 @@ func (r *Engine) persist(ctx context.Context, candidate *model.Candidate) error 
 }
 
 func (r *Engine) candidateDir(name string) string {
-	return filepath.Join(r.StoreRoot, "worktrees", pathutil.SanitizeName(r.LoopID), "candidates", pathutil.SanitizeName(name), r.Root.Name)
+	return r.candidateRootDir(name, r.Root.Name)
+}
+
+func (r *Engine) candidateRootDir(name, rootName string) string {
+	return filepath.Join(r.StoreRoot, "worktrees", pathutil.SanitizeName(r.LoopID), "candidates", pathutil.SanitizeName(name), pathutil.SanitizeName(rootName))
+}
+
+func (r *Engine) rootByName(name string) (model.SourceRoot, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == r.Root.Name {
+		return r.Root, true
+	}
+	if r.Roots != nil {
+		if root, ok := r.Roots[name]; ok {
+			return root, true
+		}
+	}
+	return model.SourceRoot{}, false
+}
+
+func (r *Engine) rootBaseSHA(root model.SourceRoot) (string, error) {
+	if r.RootBases != nil {
+		if sha := strings.TrimSpace(r.RootBases[root.Name]); sha != "" {
+			return sha, nil
+		}
+	}
+	if hash, err := r.Rec.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+		return hash.String(), nil
+	}
+	hash, err := r.Rec.ResolveCommit(root, "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("resolve base commit for %s: %w", root.Name, err)
+	}
+	if err := r.Rec.MoveRef(root, gitstore.ChampionBranch, hash.String()); err != nil {
+		return "", fmt.Errorf("init champion ref (%s): %w", root.Name, err)
+	}
+	return hash.String(), nil
 }
 
 // EnsureChampion resolves the retained commit, recording the baseline as the
@@ -839,6 +888,11 @@ func hashSourceDir(dir string) (string, error) {
 		return "", nil
 	}
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func hashStringSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // FileSHA256 streams a file into a sha256 digest, returning an empty string

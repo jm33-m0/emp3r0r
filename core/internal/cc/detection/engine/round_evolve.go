@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,12 +16,14 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
 )
 
 // setRoundMechanism records the planner mechanism for the active editor
@@ -61,11 +64,25 @@ func (e *evolver) roundEngine(round int) (*rounds.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	writableRoots := map[string]model.SourceRoot{root.Name: root}
+	rootBases := map[string]string{}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == root.Name {
+			continue
+		}
+		writableRoots[other.Name] = other
+		if sha, ok, baseErr := e.ensureForeignChampionRef(other); baseErr == nil && ok {
+			rootBases[other.Name] = sha
+		}
+	}
 	return &rounds.Engine{
 		LoopID:                 e.roundLoopID(),
 		Round:                  round,
 		Rec:                    e.git,
 		Root:                   root,
+		Roots:                  writableRoots,
+		RootBases:              rootBases,
 		Store:                  e.db,
 		StoreRoot:              e.cfg.StoreRoot,
 		Replicates:             model.DefaultReplicates,
@@ -73,6 +90,7 @@ func (e *evolver) roundEngine(round int) (*rounds.Engine, error) {
 		RequireUsableExecution: e.dynamicEnabled(),
 		Build:                  e.buildRoundCandidate,
 		Detonate:               e.detonateRoundCandidate,
+		SwapRoots:              e.swapCandidateRoots,
 		Prepare:                e.prepareRoundCandidate,
 		Retry:                  e.retrySandboxOperation,
 	}, nil
@@ -260,10 +278,141 @@ func (e *evolver) restoreLiveChampion(ctx context.Context) error {
 	if err := replaceSourceFiles(dir, e.cfg.ModuleDir); err != nil {
 		return err
 	}
+	if err := e.restoreLiveForeignChampions(ctx, root); err != nil {
+		return err
+	}
 	if champion.Measured || champion.Candidate > 0 {
 		e.replaceBuildOptions(champion.BuildOptions)
 		if e.activeProducer != "" {
 			e.replaceProducerOptions(e.activeProducer, champion.ProducerOptions)
+		}
+	}
+	e.sourceTreeHash = e.computeSourceTreeHash()
+	return nil
+}
+
+// markForeignRootChanged flags the matching rebuild stage whenever a writable
+// non-payload root (agent tree or producer tree) changes on disk.
+func (e *evolver) markForeignRootChanged(other model.SourceRoot) {
+	if e == nil {
+		return
+	}
+	if e.editTouchesAgentSource(other) {
+		e.agentSourceDirty.Store(true)
+		return
+	}
+	if strings.TrimSpace(e.activeProducer) != "" || len(e.cfg.ProducerDirs) > 0 {
+		e.agentNeedsWrap.Store(true)
+	}
+}
+
+// syncForeignRootDirty marks the agent or producer dirty when the live tree's
+// hash differs from the tree that built the currently active artifact.
+func (e *evolver) syncForeignRootDirty(other model.SourceRoot, currentHash string) {
+	if e == nil {
+		return
+	}
+	if e.editTouchesAgentSource(other) {
+		if built := e.lastBuiltAgentTreeHash(); built == "" || currentHash != built {
+			e.agentSourceDirty.Store(true)
+		}
+		return
+	}
+	if strings.TrimSpace(e.activeProducer) != "" || len(e.cfg.ProducerDirs) > 0 {
+		if built := e.lastBuiltProducerTreeHash(other.Name); built == "" || currentHash != built {
+			e.agentNeedsWrap.Store(true)
+		}
+	}
+}
+
+// swapCandidateRoots temporarily replaces composed non-primary writable roots
+// (such as c_agent or a producer) on disk before a replicate builds the beacon
+// and payload carrier, returning a restore function that puts live trees back.
+func (e *evolver) swapCandidateRoots(ctx context.Context, rootDirs map[string]string) (func(), error) {
+	if e == nil || e.roots == nil || len(rootDirs) == 0 {
+		return func() {}, nil
+	}
+	names := make([]string, 0, len(rootDirs))
+	for name := range rootDirs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var backups []foreignRoot
+	rollback := func() {
+		for i := len(backups) - 1; i >= 0; i-- {
+			backup := backups[i]
+			root, err := e.roots.Pick(backup.name)
+			if err != nil {
+				_ = os.RemoveAll(backup.dir)
+				continue
+			}
+			if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
+				e.logClass(logging.ClassError, "restore %s source after candidate build: %v", backup.name, err)
+			} else if hash, hashErr := sourcetree.HashSourceDir(root.Dir); hashErr == nil {
+				e.syncForeignRootDirty(root, hash)
+			}
+			_ = os.RemoveAll(backup.dir)
+		}
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			rollback()
+			return nil, err
+		}
+		other, err := e.roots.Pick(name)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("swap candidate root %s: %w", name, err)
+		}
+		backup, ok := e.snapshotSourceDir(other.Name, other.Dir)
+		if !ok {
+			rollback()
+			return nil, fmt.Errorf("snapshot %s source before candidate build", other.Name)
+		}
+		backups = append(backups, backup)
+		if err := replaceSourceFiles(rootDirs[name], other.Dir); err != nil {
+			rollback()
+			return nil, fmt.Errorf("materialize candidate root %s: %w", other.Name, err)
+		}
+		if hash, hashErr := sourcetree.HashSourceDir(other.Dir); hashErr == nil {
+			e.syncForeignRootDirty(other, hash)
+		} else {
+			e.markForeignRootChanged(other)
+		}
+	}
+	return rollback, nil
+}
+
+// restoreLiveForeignChampions synchronizes every writable root outside the
+// payload module with its retained champion ref (falling back to HEAD before
+// any foreign promotion) and flags rebuilds when the live tree changes.
+func (e *evolver) restoreLiveForeignChampions(ctx context.Context, primary model.SourceRoot) error {
+	if e == nil || e.git == nil || e.roots == nil {
+		return nil
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		commitHash, err := e.git.ResolveCommit(other, gitstore.ChampionBranch)
+		if err != nil {
+			commitHash, err = e.git.ResolveCommit(other, "HEAD")
+			if err != nil {
+				continue
+			}
+		}
+		beforeHash, _ := sourcetree.HashSourceDir(other.Dir)
+		dir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "champion-live", other.Name)
+		if err := e.git.MaterializeCommit(ctx, other, commitHash.String(), dir); err != nil {
+			return fmt.Errorf("materialize %s champion: %w", other.Name, err)
+		}
+		if err := replaceSourceFiles(dir, other.Dir); err != nil {
+			return fmt.Errorf("restore %s champion: %w", other.Name, err)
+		}
+		afterHash, _ := sourcetree.HashSourceDir(other.Dir)
+		if beforeHash != afterHash {
+			e.markForeignRootChanged(other)
 		}
 	}
 	return nil

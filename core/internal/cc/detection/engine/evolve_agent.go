@@ -395,6 +395,7 @@ func (e *evolver) rotateAgentBuildProducer(ctx context.Context, agentType, artif
 
 func (e *evolver) rotateAgentCommit(agentType, arch, newUUID string) {
 	e.agentSourceDirty.Store(false)
+	e.recordBuiltAgentTreeHash()
 	e.setActiveAgentSpoof(e.agentSpoofProviderFor(e.platform(), arch))
 	e.expectedAgentUUID = newUUID
 	e.payloadSeenOnline.Store(false)

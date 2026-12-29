@@ -121,7 +121,7 @@ func SourceTreeFile(name string) bool {
 	case ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".inl", ".inc",
 		".go", ".s", ".asm", ".sh", ".py", ".cs", ".java", ".json", ".md",
 		".txt", ".mk", ".cmake", ".ld", ".def", ".rc", ".bat", ".ps1",
-		".yml", ".yaml", ".toml", ".mod", ".sum":
+		".spec", ".yml", ".yaml", ".toml", ".mod", ".sum":
 		return true
 	}
 	return false

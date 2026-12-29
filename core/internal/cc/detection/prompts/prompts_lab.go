@@ -130,18 +130,20 @@ Work loop:
    (BuildBeacon, then BuildShellcode through the active producer for a wrapped
    agent; BuildOptions for a payload-option change). The host rotates identities
    before a dynamic round; never reuse a stale artifact. Call Pipeline when the
-   active stage or next legal call is unclear. Only a payload-module source
-   patch is measured as a trait.
+   active stage or next legal call is unclear. Traits may target any configured
+   writable source root (the payload module, the editable agent root, or a
+   writable producer root), with one writable root per trait.
 4. Build options are part of the design. Call BuildOptions with no options to
    see declared values and choices, then set the option the hypothesis needs.
    The host fills agent-pic and fixes format=executable. For a build-option-only
-   change, make no source edit and call RoundEvaluate with no traits and no
-   candidates to measure the build-options candidate against the champion.
+   or single unsplit external-source change, call RoundEvaluate with no traits
+   and no candidates to measure one build-options or external-source candidate
+   against the champion.
 5. Call RoundEvaluate exactly once with one trait per technique: name, files,
    effect_class, and a note, plus one falsifiable prediction for the round. Keep
-   each technique's files disjoint and inside the payload module; the host
-   rejects a change that no trait declares and a second RoundEvaluate in the
-   same session.
+   each technique's files disjoint and inside one writable source root (use
+   exact absolute paths or <root>/<rel>); the host rejects a change that no
+   trait declares and a second RoundEvaluate in the same session.
 7. ComparePayloads the previous and new payloads. A round with a coverage gap
    is not comparable; do not treat it as clean or as an improvement.
 8. If a round regresses, revert with RevertToPayload before another hypothesis.
