@@ -207,21 +207,49 @@ func appendFinalResidual(final map[string]any, item string) {
 	}
 }
 
-func (c *coordinator) Watchdog(ctx context.Context, cancel context.CancelFunc, done <-chan struct{}, hardSession bool, sessionTimeout, idleTimeout time.Duration, started time.Time, sessionExpired, idleExpired *atomic.Bool) {
+func (c *coordinator) Watchdog(ctx context.Context, cancel context.CancelFunc, done <-chan struct{}, hardSession bool, sessionTimeout, idleTimeout time.Duration, started time.Time, busyAtStart time.Duration, sessionExpired, idleExpired *atomic.Bool) {
 	e := c.e
-	tick := idleTimeout / 4
-	if tick > time.Minute {
-		tick = time.Minute
+	tick := time.Minute
+	if idleTimeout > 0 {
+		tick = min(tick, idleTimeout/4)
 	}
-	if tick < time.Second {
-		tick = time.Second
+	if sessionTimeout > 0 {
+		tick = min(tick, sessionTimeout/2)
+	}
+	if tick < 50*time.Millisecond {
+		tick = 50 * time.Millisecond
+	}
+	nonToolElapsed := func(now time.Time) time.Duration {
+		busy := e.toolBusyElapsedLocked(now) - busyAtStart
+		if busy < 0 {
+			busy = 0
+		}
+		elapsed := now.Sub(started) - busy
+		if elapsed < 0 {
+			return 0
+		}
+		return elapsed
 	}
 	next := func() time.Duration {
 		wait := tick
-		if e.activeTools.Load() == 0 {
-			wait = min(wait, idleTimeout-time.Since(time.Unix(0, e.lastToolCall.Load())))
-			wait = min(wait, sessionTimeout-time.Since(started))
+		e.toolGate.Lock()
+		now := time.Now()
+		tools := e.activeTools.Load()
+		if tools == 0 {
+			if idleTimeout > 0 {
+				wait = min(wait, idleTimeout-now.Sub(time.Unix(0, e.lastToolCall.Load())))
+			}
+			if sessionTimeout > 0 {
+				if hardSession {
+					wait = min(wait, sessionTimeout-now.Sub(started))
+				} else {
+					wait = min(wait, sessionTimeout-nonToolElapsed(now))
+				}
+			}
+		} else if hardSession && sessionTimeout > 0 {
+			wait = min(wait, sessionTimeout-now.Sub(started))
 		}
+		e.toolGate.Unlock()
 		if wait < 10*time.Millisecond {
 			wait = 10 * time.Millisecond
 		}
@@ -238,23 +266,24 @@ func (c *coordinator) Watchdog(ctx context.Context, cancel context.CancelFunc, d
 		case <-timer.C:
 		}
 		e.toolGate.Lock()
+		now := time.Now()
 		tools := e.activeTools.Load()
-		idleFor := time.Since(time.Unix(0, e.lastToolCall.Load()))
-		if hardSession && time.Since(started) >= sessionTimeout {
+		idleFor := now.Sub(time.Unix(0, e.lastToolCall.Load()))
+		if hardSession && sessionTimeout > 0 && now.Sub(started) >= sessionTimeout {
 			e.deadlineHit.Store(true)
 			sessionExpired.Store(true)
 			cancel()
 			e.toolGate.Unlock()
 			return
 		}
-		if tools == 0 && idleFor >= idleTimeout {
+		if tools == 0 && idleTimeout > 0 && idleFor >= idleTimeout {
 			e.deadlineHit.Store(true)
 			idleExpired.Store(true)
 			cancel()
 			e.toolGate.Unlock()
 			return
 		}
-		if tools == 0 && time.Since(started) >= sessionTimeout {
+		if tools == 0 && sessionTimeout > 0 && nonToolElapsed(now) >= sessionTimeout {
 			e.deadlineHit.Store(true)
 			sessionExpired.Store(true)
 			cancel()

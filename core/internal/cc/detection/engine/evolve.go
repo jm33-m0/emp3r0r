@@ -316,11 +316,13 @@ type evolver struct {
 	lastReason         atomic.Value
 	usage              detusage.Tracker
 	// toolGate closes the race between a deadline cancelling a session and a
-	// tool starting in that same session.
-	toolGate  sync.Mutex
-	started   time.Time
-	toolCalls atomic.Int64
-	sessions  atomic.Int64
+	// tool starting in that same session, and guards active-tool busy timing.
+	toolGate      sync.Mutex
+	toolBusySince time.Time
+	toolBusyTotal time.Duration
+	started       time.Time
+	toolCalls     atomic.Int64
+	sessions      atomic.Int64
 	// agentSeenOnline is the loop-wide "any agent checked in" latch used for
 	// reporting and restart decisions.
 	agentSeenOnline atomic.Bool
@@ -630,6 +632,25 @@ func (e *evolver) expectedAgentSourceDir() string {
 func (e *evolver) editTouchesAgentSource(root model.SourceRoot) bool {
 	expected := e.expectedAgentSourceDir()
 	return expected != "" && sourcetree.SameSourceDir(root.Dir, expected)
+}
+
+func (e *evolver) toolBusyElapsedLocked(now time.Time) time.Duration {
+	total := e.toolBusyTotal
+	if e.activeTools.Load() > 0 && !e.toolBusySince.IsZero() {
+		if delta := now.Sub(e.toolBusySince); delta > 0 {
+			total += delta
+		}
+	}
+	return total
+}
+
+func (e *evolver) toolBusyElapsed() time.Duration {
+	if e == nil {
+		return 0
+	}
+	e.toolGate.Lock()
+	defer e.toolGate.Unlock()
+	return e.toolBusyElapsedLocked(time.Now())
 }
 
 func (e *evolver) recordBuiltAgentTreeHash() {

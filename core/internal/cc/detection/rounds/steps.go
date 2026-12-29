@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,29 +130,66 @@ func roundScoreModel(candidates []model.CandidateResult, championModel string) s
 }
 
 type roundClassification struct {
-	base         model.ChampionState
-	band         float64
-	baseCoverage *model.TelemetryCoverage
-	baselineHigh bool
-	retained     roundRetainedReference
+	base          model.ChampionState
+	band          float64
+	baseSpread    float64
+	hasBaseSpread bool
+	baseModel     string
+	refScore      float64
+	baseCoverage  *model.TelemetryCoverage
+	baselineHigh  bool
+	retained      roundRetainedReference
 }
 
-// estimateSigmaForModel computes replicate spread only over candidates measured
-// under scoreModel so a candidate that transitioned to another score model
-// (for example findings/detection inside an endpoint ML round) cannot inflate
-// the round's acceptance band.
-func estimateSigmaForModel(candidates []model.CandidateResult, scoreModel string) float64 {
-	scoreModel = strings.TrimSpace(scoreModel)
-	if scoreModel == "" {
-		return model.EstimateSigma(candidates)
+// candidateSpread returns one candidate's half-range replicate spread when it
+// has at least two measured replicates, or 0 otherwise.
+func candidateSpread(candidate model.CandidateResult) float64 {
+	if candidate.Summary.N < 2 {
+		return 0
 	}
-	matched := make([]model.CandidateResult, 0, len(candidates))
+	spread := (candidate.Summary.Max - candidate.Summary.Min) / 2
+	if math.IsNaN(spread) || spread < 0 {
+		return 0
+	}
+	return spread
+}
+
+// roundSummarySigma reports the round-level sigma for display and storage:
+// the baseline candidate's own spread when measured under scoreModel, or the
+// tightest non-baseline candidate spread under scoreModel when the baseline
+// was carried over from an earlier round. A single noisy sibling must not
+// inflate the round's reported band.
+func roundSummarySigma(candidates []model.CandidateResult, scoreModel string) (sigma float64, baseSpread float64, hasBase bool) {
+	scoreModel = strings.TrimSpace(scoreModel)
+	var minCandSpread float64
+	hasCand := false
 	for _, candidate := range candidates {
-		if strings.TrimSpace(candidate.ScoreModel) == scoreModel {
-			matched = append(matched, candidate)
+		if scoreModel != "" && strings.TrimSpace(candidate.ScoreModel) != scoreModel {
+			continue
+		}
+		spread := candidateSpread(candidate)
+		if model.IsBaselineCandidate(candidate.Candidate) {
+			if candidate.Summary.N >= 2 {
+				baseSpread = spread
+				hasBase = true
+			}
+			continue
+		}
+		if candidate.Summary.N < 2 {
+			continue
+		}
+		if !hasCand || spread < minCandSpread {
+			minCandSpread = spread
+			hasCand = true
 		}
 	}
-	return model.EstimateSigma(matched)
+	if hasBase {
+		return baseSpread, baseSpread, true
+	}
+	if hasCand {
+		return minCandSpread, 0, false
+	}
+	return 0, 0, false
 }
 
 func roundReferenceScore(class roundClassification, baseModel string) float64 {
@@ -169,6 +207,23 @@ func roundReferenceScore(class roundClassification, baseModel string) float64 {
 	return refScore
 }
 
+func (r *Engine) candidateAcceptanceBand(candidate model.CandidateResult, class roundClassification) float64 {
+	candModel := strings.TrimSpace(candidate.ScoreModel)
+	if candModel == "" {
+		candModel = class.baseModel
+	}
+	pairSigma := candidateSpread(candidate)
+	sameModel := class.baseModel == "" || candModel == class.baseModel
+	if class.hasBaseSpread && sameModel {
+		pairSigma = max(pairSigma, class.baseSpread)
+	}
+	refScore := 0.0
+	if sameModel {
+		refScore = class.refScore
+	}
+	return AcceptanceBandForScore(pairSigma, r.Replicates, candModel, refScore)
+}
+
 func (r *Engine) classifyRound(ctx context.Context, result *model.RoundResult, class roundClassification) error {
 	baseModel := class.base.ScoreModel
 	if baseModel == "" && class.retained.measured {
@@ -176,9 +231,14 @@ func (r *Engine) classifyRound(ctx context.Context, result *model.RoundResult, c
 	}
 	roundModel := roundScoreModel(result.Candidates, baseModel)
 	refScore := roundReferenceScore(class, baseModel)
-	result.Sigma = estimateSigmaForModel(result.Candidates, roundModel)
+	sigma, baseSpread, hasBase := roundSummarySigma(result.Candidates, roundModel)
+	result.Sigma = sigma
 	result.Band = AcceptanceBandForScore(result.Sigma, r.Replicates, roundModel, refScore)
 	class.band = result.Band
+	class.baseSpread = baseSpread
+	class.hasBaseSpread = hasBase
+	class.baseModel = roundModel
+	class.refScore = refScore
 	for i := range result.Candidates {
 		if err := r.classifyRoundCandidate(ctx, &result.Candidates[i], class); err != nil {
 			return err
@@ -201,7 +261,9 @@ func (r *Engine) classifyRoundCandidate(ctx context.Context, candidate *model.Ca
 	if class.baselineHigh {
 		candidate.NewDetectionHigh = false
 	}
-	candidate.Verdict = r.roundCandidateVerdict(candidate, class)
+	candClass := class
+	candClass.band = r.candidateAcceptanceBand(*candidate, class)
+	candidate.Verdict = r.roundCandidateVerdict(candidate, candClass)
 	candidate.Candidate.Verdict = string(candidate.Verdict)
 	_, err := r.Store.SaveCandidate(ctx, candidate.Candidate)
 	return err

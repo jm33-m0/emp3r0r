@@ -324,3 +324,22 @@ func TestSelectScoreModelSkipsEmptySlices(t *testing.T) {
 		t.Fatalf("selectScoreModel = (%q, %v, %d), want (%q, [0.55 0.65], 0)", gotModel, scores, dropped, scoreModelFindingsDetection)
 	}
 }
+
+func TestCandidateAcceptanceBandIsolatesCrossModelRefScore(t *testing.T) {
+	eng := &Engine{Replicates: 2}
+	class := roundClassification{
+		baseModel:     "endpointpe-v4-model",
+		refScore:      0.95,
+		baseSpread:    0.15,
+		hasBaseSpread: true,
+	}
+	cand := model.CandidateResult{
+		ScoreModel: scoreModelFindingsDetection,
+		Summary:    model.ReplicateSummary{N: 2, Min: 0.50, Max: 0.50, Median: 0.50},
+	}
+	// A findings/detection candidate in an ML-baseline round must not inherit the
+	// ML baseline's refScore (0.95 -> tapered floor 0.02) or ML baseSpread (0.15).
+	if got := eng.candidateAcceptanceBand(cand, class); got != FindingsBandFloor {
+		t.Fatalf("cross-model candidateAcceptanceBand = %.4f, want FindingsBandFloor %.4f", got, FindingsBandFloor)
+	}
+}

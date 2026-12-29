@@ -109,9 +109,11 @@ func (c *coordinator) NewWorkerSession(role evolveRole) *workerSession {
 		Settlement:             c.SettlementFor(role),
 		OnWarn:                 func(line string) { e.logf(logging.ClassWarning, "%s: %s", role.Label(), line) },
 	}
-	if timeout := c.SessionTimeout(role); timeout > 0 {
-		// MaxDuration is checked at the turn boundary and triggers the
-		// settlement prompt. The watchdog remains the mid-stream stop.
+	if timeout := c.SessionTimeout(role); timeout > 0 && role == rolePlanner {
+		// Norma derives toolCtx from MaxDuration, which interrupts long tools
+		// mid-run. Only the planner (read-only tools) uses MaxDuration; the
+		// editor and debugger rely on Watchdog so running tools such as
+		// RoundEvaluate and DebugRun suspend the decision window.
 		opts.MaxDuration = timeout
 	}
 	if store := c.TranscriptStore(); store != nil {
@@ -196,6 +198,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 	restarts := 0
 	providerErrors := 0
 	stepStarted := time.Now()
+	busyAtStart := e.toolBusyElapsed()
 	forced := false
 	for {
 		e.sessions.Add(1)
@@ -210,11 +213,16 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		}
 		e.lastToolCall.Store(time.Now().UnixNano())
 		watchdogDone := make(chan struct{})
-		go c.Watchdog(sessionCtx, cancel, watchdogDone, hardSession, attemptTimeout, idleTimeout, stepStarted, &sessionExpired, &idleExpired)
+		watchdogExited := make(chan struct{})
+		go func() {
+			defer close(watchdogExited)
+			c.Watchdog(sessionCtx, cancel, watchdogDone, hardSession, attemptTimeout, idleTimeout, stepStarted, busyAtStart, &sessionExpired, &idleExpired)
+		}()
 		promptDone := make(chan struct{})
 		operatorPrompts, operatorWatchDone := c.InterruptOnOperatorPrompt(promptDone, cancel)
 		result, err := ws.prompt(sessionCtx, prompt)
 		close(watchdogDone)
+		<-watchdogExited
 		close(promptDone)
 		<-operatorWatchDone
 		cancel()
@@ -262,6 +270,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 				}
 				e.logClass(logging.ClassWarning, "%s: %s checkpoint %d/%d reached; continuing until the fix is verified", ws.role.Label(), halted, restarts, maxDebuggerSessionRestarts)
 				stepStarted = time.Now()
+				busyAtStart = e.toolBusyElapsed()
 				prompt = resume(halted)
 				continue
 			}
@@ -274,6 +283,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 			// cannot reset the overall step clock.
 			forced = true
 			stepStarted = time.Now()
+			busyAtStart = e.toolBusyElapsed()
 			prompt = resume(halted)
 			continue
 		}

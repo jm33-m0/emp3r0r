@@ -307,8 +307,11 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 				e.resetWorkerBudget(roleDebugEditor)
 			}
 		}
-		e.lastToolCall.Store(time.Now().UnixNano())
-		e.activeTools.Add(1)
+		now := time.Now()
+		e.lastToolCall.Store(now.UnixNano())
+		if e.activeTools.Add(1) == 1 {
+			e.toolBusySince = now
+		}
 		totalCalls.Add(1)
 		if readOnlyToolName(event.ToolName) {
 			readOnlyCalls.Add(1)
@@ -373,7 +376,6 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 				e.recordDebuggerGuestExchange(args.Command, string(event.Result))
 			}
 		}
-		e.lastToolCall.Store(time.Now().UnixNano())
 		e.toolCalls.Add(1)
 		e.evolveRolesReleaseActiveTool()
 		e.evolveRolesLogToolResult(role, event)
@@ -382,17 +384,31 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 }
 
 func (e *evolver) evolveRolesReleaseActiveTool() {
+	now := time.Now()
+	e.toolGate.Lock()
+	e.lastToolCall.Store(now.UnixNano())
+	becameIdle := false
 	for {
 		active := e.activeTools.Load()
 		if active <= 0 {
-			return
+			break
 		}
 		if e.activeTools.CompareAndSwap(active, active-1) {
 			if active == 1 {
-				e.notifyToolsIdle()
+				if !e.toolBusySince.IsZero() {
+					if delta := now.Sub(e.toolBusySince); delta > 0 {
+						e.toolBusyTotal += delta
+					}
+					e.toolBusySince = time.Time{}
+				}
+				becameIdle = true
 			}
-			return
+			break
 		}
+	}
+	e.toolGate.Unlock()
+	if becameIdle {
+		e.notifyToolsIdle()
 	}
 }
 

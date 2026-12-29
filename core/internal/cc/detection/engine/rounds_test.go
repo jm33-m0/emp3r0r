@@ -3719,6 +3719,76 @@ func TestRoundEDRSigmaNotPollutedByOtherScoreModel(t *testing.T) {
 	}
 }
 
+func TestRoundNoisySiblingDoesNotBlockDeterministicImprovement(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-noisy-sibling-band"
+	calls := map[string]int{}
+	engine, db, rec, root := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			calls[candidate.Name]++
+			n := calls[candidate.Name]
+			switch candidate.Name {
+			case baselineCandidateName:
+				return model.CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: 0.682,
+					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+				}, nil
+			case "alpha": // deterministic -0.113 win
+				return model.CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: 0.569,
+					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+				}, nil
+			case "beta": // flaky sibling spiking from intermittent HSB critical
+				score := 0.569
+				if n == 2 {
+					score = 0.923
+				}
+				return model.CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: score,
+					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+				}, nil
+			default: // gamma: own spread (0.50, 0.70 -> median 0.60, sigma 0.10, band 0.141) must still stay neutral
+				score := 0.500
+				if n == 2 {
+					score = 0.700
+				}
+				return model.CandidateEvaluation{
+					Model: scoreModelFindingsDetection, Score: score,
+					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+				}, nil
+			}
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 2
+	base := roundTestTraitBase(t, db, loopID)
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "beta", "b.c", "b1\n")
+	commitTestTrait(t, ctx, rec, root, db, loopID, base, "gamma", "g.c", "g1\n")
+	champion := model.ChampionState{LoopID: loopID, CommitSHA: base}
+	if err := db.SetChampion(ctx, champion); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, champion, []plannedCandidate{
+		{Name: "alpha", Traits: []string{"alpha"}},
+		{Name: "beta", Traits: []string{"beta"}},
+		{Name: "gamma", Traits: []string{"gamma"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Sigma != 0 || result.Band != findingsBandFloor {
+		t.Fatalf("round sigma=%.4f band=%.4f, want sigma=0 band=%v", result.Sigma, result.Band, findingsBandFloor)
+	}
+	if got := findTestCandidate(t, result, "alpha").Verdict; got != model.CandidateVerdictAccepted {
+		t.Fatalf("deterministic alpha (0.682 -> 0.569) verdict = %q, want accepted", got)
+	}
+	if got := findTestCandidate(t, result, "beta").Verdict; got != model.CandidateVerdictNeutral {
+		t.Fatalf("noisy beta (0.569/0.923) verdict = %q, want neutral", got)
+	}
+	if got := findTestCandidate(t, result, "gamma").Verdict; got != model.CandidateVerdictNeutral {
+		t.Fatalf("flaky gamma (0.500/0.700, own band 0.141) verdict = %q, want neutral", got)
+	}
+}
+
 func TestRoundCrossModelTierTransition(t *testing.T) {
 	ctx := t.Context()
 	const loopID = "loop-tier-transition"

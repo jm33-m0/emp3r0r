@@ -263,6 +263,227 @@ func TestEditorDecisionWindowForcesRetry(t *testing.T) {
 	}
 }
 
+type slowToolThenAnswerProvider struct {
+	toolName    string
+	input       string
+	answer      string
+	toolTurns   int
+	failAfter   int
+	failErr     error
+	turn        int
+	failedCount int
+}
+
+func (p *slowToolThenAnswerProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *slowToolThenAnswerProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.turn++
+	turn := p.turn
+	toolTurns := p.toolTurns
+	if toolTurns <= 0 {
+		toolTurns = 1
+	}
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if turn <= toolTurns {
+			emitScriptedMessage(yield, llm.Message{
+				Role: llm.RoleAssistant,
+				Content: []llm.ContentBlock{{
+					Type:  llm.BlockToolUse,
+					ID:    fmt.Sprintf("call-%d", turn),
+					Name:  p.toolName,
+					Input: json.RawMessage(p.input),
+				}},
+			})
+			return
+		}
+		if p.failErr != nil && p.failAfter > 0 && turn == toolTurns+1 && p.failedCount == 0 {
+			p.failedCount++
+			yield(llm.StreamEvent{}, p.failErr)
+			return
+		}
+		emitScriptedMessage(yield, llm.Message{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{{Type: llm.BlockText, Text: p.answer}},
+		})
+	}
+}
+
+func TestEditorDecisionWindowSuspendsDuringActiveTool(t *testing.T) {
+	moduleDir := t.TempDir()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellcodePath := filepath.Join(t.TempDir(), "agent.bin")
+	if err := os.WriteFile(shellcodePath, make([]byte, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "payload.bin")
+	if err := os.WriteFile(outPath, make([]byte, 256*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buildCompleted bool
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-editor-tool-suspend", Module: "loader_windows", ModuleDir: moduleDir,
+			Shellcode: shellcodePath,
+			StoreRoot: t.TempDir(), Turns: 4, EditorTimeout: 150 * time.Millisecond,
+			ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+			Build: func(_ string, _ map[string]string) (string, error) {
+				time.Sleep(350 * time.Millisecond)
+				buildCompleted = true
+				return fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", outPath, 256*1024), nil
+			},
+		},
+		db: db, roots: roots, logf: func(logging.Class, string, ...any) {},
+	}
+	// Mark a cycle complete so the editor stop hook lets the post-tool answer finish.
+	e.sessionCycles.Store(1)
+	provider := &slowToolThenAnswerProvider{
+		toolName: "BuildPayload",
+		input:    `{}`,
+		answer:   `{"status":"done"}`,
+	}
+	c := newCoordinator(e, provider, "scripted", "")
+	var reasons []string
+	text, err := c.RunSession(context.Background(), roleEditor, "build and finish", func(reason string) string {
+		reasons = append(reasons, reason)
+		return "retry"
+	})
+	if !buildCompleted {
+		t.Fatal("active editor tool did not complete")
+	}
+	if err != nil || text != `{"status":"done"}` {
+		t.Fatalf("RunSession = %q err=%v", text, err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("editor decision window fired despite active tool suspension: reasons=%v", reasons)
+	}
+}
+
+func TestEditorDecisionWindowExcludesSubTickToolTime(t *testing.T) {
+	moduleDir := t.TempDir()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellcodePath := filepath.Join(t.TempDir(), "agent.bin")
+	if err := os.WriteFile(shellcodePath, make([]byte, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "payload.bin")
+	if err := os.WriteFile(outPath, make([]byte, 256*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// EditorTimeout=180ms yields a 90ms Watchdog tick; 5 consecutive 55ms tools
+	// total 275ms (> EditorTimeout) while each individual tool is shorter than the
+	// tick. Exact tool-busy accounting must not fire the decision window.
+	buildCalls := 0
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-editor-subtick", Module: "loader_windows", ModuleDir: moduleDir,
+			Shellcode: shellcodePath,
+			StoreRoot: t.TempDir(), Turns: 8, EditorTimeout: 180 * time.Millisecond,
+			ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+			Build: func(_ string, _ map[string]string) (string, error) {
+				buildCalls++
+				time.Sleep(55 * time.Millisecond)
+				return fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", outPath, 256*1024), nil
+			},
+		},
+		db: db, roots: roots, logf: func(logging.Class, string, ...any) {},
+	}
+	e.sessionCycles.Store(1)
+	provider := &slowToolThenAnswerProvider{
+		toolName:  "BuildPayload",
+		input:     `{}`,
+		toolTurns: 5,
+		answer:    `{"status":"done"}`,
+	}
+	c := newCoordinator(e, provider, "scripted", "")
+	var reasons []string
+	text, err := c.RunSession(context.Background(), roleEditor, "five builds", func(reason string) string {
+		reasons = append(reasons, reason)
+		return "retry"
+	})
+	if err != nil || text != `{"status":"done"}` {
+		t.Fatalf("RunSession = %q err=%v", text, err)
+	}
+	if buildCalls != 5 {
+		t.Fatalf("buildCalls = %d, want 5", buildCalls)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("editor decision window fired on sub-tick tool time: reasons=%v", reasons)
+	}
+}
+
+func TestEditorDecisionWindowPreservesBusyTimeAcrossProviderRetry(t *testing.T) {
+	moduleDir := t.TempDir()
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellcodePath := filepath.Join(t.TempDir(), "agent.bin")
+	if err := os.WriteFile(shellcodePath, make([]byte, 128*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "payload.bin")
+	if err := os.WriteFile(outPath, make([]byte, 256*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-editor-provider-retry", Module: "loader_windows", ModuleDir: moduleDir,
+			Shellcode: shellcodePath, RetryBase: time.Millisecond,
+			StoreRoot: t.TempDir(), Turns: 6, EditorTimeout: 200 * time.Millisecond,
+			ToolIdleTimeout: time.Hour, SessionTimeout: time.Hour,
+			Build: func(_ string, _ map[string]string) (string, error) {
+				time.Sleep(320 * time.Millisecond)
+				return fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", outPath, 256*1024), nil
+			},
+		},
+		db: db, roots: roots, logf: func(logging.Class, string, ...any) {},
+	}
+	e.sessionCycles.Store(1)
+	provider := &slowToolThenAnswerProvider{
+		toolName:  "BuildPayload",
+		input:     `{}`,
+		toolTurns: 1,
+		failAfter: 1,
+		failErr:   errors.New("transient provider error"),
+		answer:    `{"status":"recovered"}`,
+	}
+	c := newCoordinator(e, provider, "scripted", "")
+	var reasons []string
+	text, err := c.RunSession(context.Background(), roleEditor, "build then recover", func(reason string) string {
+		reasons = append(reasons, reason)
+		return "continue"
+	})
+	if err != nil || text != `{"status":"recovered"}` {
+		t.Fatalf("RunSession = %q err=%v", text, err)
+	}
+	if len(reasons) != 1 || reasons[0] != "provider" {
+		t.Fatalf("resume reasons = %v, want [provider] without premature session expiry", reasons)
+	}
+}
+
 func TestDebuggerPolicyNormalization(t *testing.T) {
 	dir := t.TempDir()
 	shellcode := filepath.Join(dir, "agent.bin")
