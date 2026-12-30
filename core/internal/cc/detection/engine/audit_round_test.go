@@ -24,6 +24,7 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -570,6 +571,97 @@ func TestDebuggerForgetsStaleOnlineAgentBeforeCandidatePass(t *testing.T) {
 	}
 	if len(verify.forgetCalls) == 0 || verify.forgetCalls[0] != "sibling-verified-uuid" {
 		t.Fatalf("forgetCalls = %v, want sibling-verified-uuid cleared before debugging", verify.forgetCalls)
+	}
+}
+
+type orderCheckDebugGuest struct {
+	fakeGuestRunner
+	onRun func()
+}
+
+func (g *orderCheckDebugGuest) DebugRun(ctx context.Context, localPath string) (GuestDebugRun, error) {
+	if g.onRun != nil {
+		g.onRun()
+	}
+	return g.fakeGuestRunner.DebugRun(ctx, localPath)
+}
+
+func TestDebugRunForgetsPriorPinnedAgentBeforeLaunch(t *testing.T) {
+	verify := &statefulVerifyOps{}
+	verify.online.Store(true)
+	var forgetCountAtLaunch int
+	guest := &orderCheckDebugGuest{
+		onRun: func() {
+			forgetCountAtLaunch = len(verify.forgetCalls)
+		},
+	}
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-tofu-reset", StoreRoot: t.TempDir(), Verify: verify,
+			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+		},
+		guest:             guest,
+		expectedAgentUUID: "pinned-debug-uuid",
+		logf:              func(logging.Class, string, ...any) {},
+	}
+	e.runtimeResults.Store("pinned-debug-uuid", &model.RuntimeVerification{Verified: true})
+	e.setDebugBuiltArtifact("/tmp/rebuilt.exe")
+
+	res, err := e.debugRunTool().Call(t.Context(), []byte(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("DebugRun call failed: err=%v res=%+v", err, res)
+	}
+	if forgetCountAtLaunch != 1 {
+		t.Fatalf("forget calls before runner.DebugRun = %d, want 1", forgetCountAtLaunch)
+	}
+	if len(verify.forgetCalls) != 1 || verify.forgetCalls[0] != "pinned-debug-uuid" {
+		t.Fatalf("forgetCalls = %v, want [pinned-debug-uuid]", verify.forgetCalls)
+	}
+	if verify.online.Load() {
+		t.Fatal("stale online state was not cleared before DebugRun launch")
+	}
+	if e.latchedRuntimeVerification("pinned-debug-uuid") != nil {
+		t.Fatal("stale runtimeResults entry was not cleared before DebugRun launch")
+	}
+	if _, used := e.testedAgentUUIDs.Load("pinned-debug-uuid"); !used {
+		t.Fatal("expectedAgentUUID was not marked used before DebugRun launch")
+	}
+}
+
+type errForgetVerifyOps struct {
+	stubVerifyOps
+	err error
+}
+
+func (s *errForgetVerifyOps) ForgetAgent(_ context.Context, agentUUID string) error {
+	s.forgetCalls = append(s.forgetCalls, agentUUID)
+	return s.err
+}
+
+func TestDebugRunTreatsAgentNotFoundAsExpectedAbsence(t *testing.T) {
+	verify := &errForgetVerifyOps{err: errors.New("agent not found")}
+	var warnings []string
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID: "loop-tofu-not-found", StoreRoot: t.TempDir(), Verify: verify,
+			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
+		},
+		guest:             &fakeGuestRunner{},
+		expectedAgentUUID: "unregistered-debug-uuid",
+		logf: func(class logging.Class, format string, args ...any) {
+			if class == logging.ClassWarning {
+				warnings = append(warnings, fmt.Sprintf(format, args...))
+			}
+		},
+	}
+	e.setDebugBuiltArtifact("/tmp/rebuilt.exe")
+
+	res, err := e.debugRunTool().Call(t.Context(), []byte(`{}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("DebugRun call failed: err=%v res=%+v", err, res)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings for expected agent-not-found: %v", warnings)
 	}
 }
 

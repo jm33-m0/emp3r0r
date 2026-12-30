@@ -174,25 +174,26 @@ func validateCrashAnalysis(e Evidence, exchanges []Exchange) error {
 	if strings.TrimSpace(e.ExceptionCode) == "" || strings.TrimSpace(e.FaultingModule) == "" || len(stack) == 0 {
 		return fmt.Errorf("debugger_evidence.kind=%s requires exception_code, faulting_module, and a non-empty stack", KindCrash)
 	}
-	matches := matchingExchangesForTool(e.Command, tool, exchanges)
-	if len(matches) == 0 {
+	matchIndices := matchingExchangeIndicesForTool(e.Command, tool, exchanges)
+	if len(matchIndices) == 0 {
 		// The diagnosis often summarizes a long PowerShell/cdb invocation.
 		// Any recorded exchange that actually invoked the declared tool is
 		// valid evidence as long as its output verifies the crash fields.
-		for _, exchange := range exchanges {
-			if strings.Contains(strings.ToLower(exchange.Command), tool) {
-				matches = append(matches, exchange)
+		for i := len(exchanges) - 1; i >= 0; i-- {
+			if strings.Contains(strings.ToLower(exchanges[i].Command), tool) {
+				matchIndices = append(matchIndices, i)
 			}
 		}
 	}
-	if len(matches) == 0 {
+	if len(matchIndices) == 0 {
 		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
 	}
 	if dumpPath != "" && !exchangesContainDumpPath(exchanges, dumpPath) {
 		return fmt.Errorf("debugger_evidence.dump_path %q does not appear in any recorded debugger command or output", e.DumpPath)
 	}
 	var firstErr error
-	for _, exchange := range matches {
+	for _, matchIdx := range matchIndices {
+		exchange := exchanges[matchIdx]
 		err := verifyCrashOutput(e, stack, strings.ToLower(exchange.Output))
 		if err == nil {
 			return nil
@@ -200,8 +201,181 @@ func validateCrashAnalysis(e Evidence, exchanges []Exchange) error {
 		if firstErr == nil {
 			firstErr = err
 		}
+		if combined := linkedCrashOutputForMatch(matchIdx, dumpPath, exchanges); combined != "" {
+			if err := verifyCrashOutput(e, stack, combined); err == nil {
+				return nil
+			}
+		}
 	}
 	return firstErr
+}
+
+// linkedCrashOutputForMatch combines one matched crash-analysis exchange's
+// output with subsequent GuestSSH exchanges that read a log or dump file
+// produced by that command (for example `cdb ... -cf cmd.txt | Out-Null`
+// writing `.logopen c43log.txt` followed by `Get-Content c43log.txt`).
+// Restricting linkage to a single match and later exchanges prevents stale
+// prior reads or unrelated debugger runs from cross-contaminating evidence.
+func linkedCrashOutputForMatch(matchIdx int, dumpPath string, exchanges []Exchange) string {
+	refs := collectCrashArtifactRefs(matchIdx, dumpPath, exchanges)
+	if len(refs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	appendOutput := func(out string) {
+		out = strings.TrimSpace(out)
+		if out == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strings.ToLower(out))
+	}
+	appendOutput(exchanges[matchIdx].Output)
+	for i := matchIdx + 1; i < len(exchanges); i++ {
+		ex := exchanges[i]
+		if strings.TrimSpace(ex.Output) == "" {
+			continue
+		}
+		for _, ref := range refs {
+			if containsArtifactRef(ex.Command, ref) || containsArtifactRef(ex.Output, ref) {
+				appendOutput(ex.Output)
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+func collectCrashArtifactRefs(matchIdx int, dumpPath string, exchanges []Exchange) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	addRef := func(raw string) {
+		cleaned := normalizeArtifactPathText(strings.Trim(strings.TrimSpace(raw), `"'`+"`.,;()[]{}<>"))
+		if cleaned == "" || strings.ContainsAny(cleaned, "*?") {
+			return
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			refs = append(refs, cleaned)
+		}
+		if idx := strings.LastIndexByte(cleaned, '\\'); idx >= 0 {
+			base := cleaned[idx+1:]
+			if base != "" && !seen[base] {
+				seen[base] = true
+				refs = append(refs, base)
+			}
+		}
+	}
+	match := exchanges[matchIdx]
+	extractArtifactRefs(match.Command, addRef)
+	extractArtifactRefs(match.Output, addRef)
+
+	// Follow one backward hop from script/config refs referenced by the matched
+	// debugger command (for example `Set-Content cmd43.txt ".logopen c43log.txt..."`
+	// executed before `cdb -cf cmd43.txt`) so the output log written by the
+	// script links to subsequent `Get-Content` reads without trusting an
+	// unreferenced dump_path.
+	directRefs := append([]string(nil), refs...)
+	if len(directRefs) > 0 {
+		for j := 0; j < matchIdx; j++ {
+			cmd := exchanges[j].Command
+			for _, ref := range directRefs {
+				if containsArtifactRef(cmd, ref) {
+					extractArtifactRefs(cmd, addRef)
+					break
+				}
+			}
+		}
+	}
+	if cleaned := normalizeDumpPath(dumpPath); cleaned != "" {
+		// Only include dumpPath when the matched debugger command itself
+		// referenced it (handles cdb single-backslash path mangling too).
+		if exchangesContainDumpPath([]Exchange{match}, cleaned) {
+			addRef(cleaned)
+		}
+	}
+	return refs
+}
+
+func extractArtifactRefs(text string, addRef func(string)) {
+	for _, tok := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\r' || r == '\n' ||
+			r == ';' || r == '|' || r == '"' || r == '\'' || r == '`' ||
+			r == '(' || r == ')' || r == '[' || r == ']' || r == '{' || r == '}' ||
+			r == ',' || r == '=' || r == '<' || r == '>'
+	}) {
+		cleaned := strings.Trim(strings.TrimSpace(tok), `"'`+"`.,;()[]{}<>")
+		cleaned = stripArtifactFlagPrefix(cleaned)
+		cleaned = strings.Trim(strings.TrimSpace(cleaned), `"'`+"`.,;()[]{}<>")
+		if cleaned == "" || strings.ContainsAny(cleaned, "*?") {
+			continue
+		}
+		lower := strings.ToLower(cleaned)
+		for _, ext := range []string{".log", ".txt", ".out", ".dmp"} {
+			if strings.HasSuffix(lower, ext) && len(lower) > len(ext) {
+				stem := lower[:len(lower)-len(ext)]
+				if stem != "" && !strings.HasSuffix(stem, `\`) && !strings.HasSuffix(stem, "/") {
+					addRef(cleaned)
+				}
+				break
+			}
+		}
+	}
+}
+
+func stripArtifactFlagPrefix(tok string) string {
+	if len(tok) < 3 || (tok[0] != '-' && tok[0] != '/') {
+		return tok
+	}
+	idx := strings.IndexByte(tok, ':')
+	if idx < 2 || idx == len(tok)-1 {
+		return tok
+	}
+	for i := 1; i < idx; i++ {
+		c := tok[i]
+		isWord := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+		if !isWord {
+			return tok
+		}
+	}
+	return tok[idx+1:]
+}
+
+func normalizeArtifactPathText(s string) string {
+	s = strings.ToLower(strings.ReplaceAll(s, "/", `\`))
+	for strings.Contains(s, `\\`) {
+		s = strings.ReplaceAll(s, `\\`, `\`)
+	}
+	return s
+}
+
+func isArtifactNameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+func containsArtifactRef(text, ref string) bool {
+	needle := normalizeArtifactPathText(strings.TrimSpace(ref))
+	if needle == "" {
+		return false
+	}
+	hay := normalizeArtifactPathText(text)
+	for offset := 0; offset <= len(hay)-len(needle); {
+		idx := strings.Index(hay[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isArtifactNameChar(hay[pos-1])
+		rightOK := end == len(hay) || !isArtifactNameChar(hay[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
+	return false
 }
 
 func verifyCrashOutput(e Evidence, stack []string, output string) error {
@@ -233,12 +407,24 @@ func matchingExchanges(command string, exchanges []Exchange) []Exchange {
 }
 
 func matchingExchangesForTool(command, requiredTool string, exchanges []Exchange) []Exchange {
+	indices := matchingExchangeIndicesForTool(command, requiredTool, exchanges)
+	if len(indices) == 0 {
+		return nil
+	}
+	matches := make([]Exchange, 0, len(indices))
+	for _, idx := range indices {
+		matches = append(matches, exchanges[idx])
+	}
+	return matches
+}
+
+func matchingExchangeIndicesForTool(command, requiredTool string, exchanges []Exchange) []int {
 	needle := normalizeCommand(command)
 	if needle == "" {
 		return nil
 	}
 	requiredTool = strings.ToLower(strings.TrimSpace(requiredTool))
-	var matches []Exchange
+	var matches []int
 	for i := len(exchanges) - 1; i >= 0; i-- {
 		recorded := normalizeCommand(exchanges[i].Command)
 		if requiredTool != "" && !strings.Contains(recorded, requiredTool) {
@@ -247,7 +433,7 @@ func matchingExchangesForTool(command, requiredTool string, exchanges []Exchange
 		if recorded == needle ||
 			(len(needle) >= MinCommandMatch && strings.Contains(recorded, needle)) ||
 			(len(recorded) >= MinCommandMatch && strings.Contains(needle, recorded)) {
-			matches = append(matches, exchanges[i])
+			matches = append(matches, i)
 		}
 	}
 	if len(matches) > 0 {
@@ -283,7 +469,7 @@ func matchingExchangesForTool(command, requiredTool string, exchanges []Exchange
 		}
 		for _, clause := range clauses {
 			if strings.Contains(recorded, clause) {
-				matches = append(matches, exchanges[i])
+				matches = append(matches, i)
 				break
 			}
 		}

@@ -266,6 +266,22 @@ func (e *evolver) debugRunTool() tool.CoreTool {
 				return tool.Errorf("no artifact to run: build a payload with the editor subagent first"), nil
 			}
 			e.audit("guest_debug_run", e.guestAddr(), analysis.Clip(sanitize.SanitizeOneLine(artifact), 300))
+			if e.verifyEnabled() {
+				if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
+					e.runtimeResults.Delete(uuid)
+					e.markActiveAgentUsed()
+					if forgetErr := e.forgetAgent(ctx, uuid); forgetErr != nil {
+						if strings.Contains(strings.ToLower(forgetErr.Error()), "agent not found") {
+							e.audit("cleanup_agent", uuid, "pre-debug-run tofu reset (not registered)")
+						} else {
+							e.logClass(logging.ClassWarning, "debug run pre-clean forget %s: %v", uuid, forgetErr)
+							e.audit("cleanup_agent_denied", uuid, forgetErr.Error())
+						}
+					} else {
+						e.audit("cleanup_agent", uuid, "pre-debug-run tofu reset")
+					}
+				}
+			}
 			e.debuggerRunVerified.Store(false)
 			run, err := runner.DebugRun(ctx, artifact)
 			if err != nil {
