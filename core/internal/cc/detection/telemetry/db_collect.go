@@ -332,9 +332,6 @@ func (c *telemetryFindingsCollector) collectChildProcesses() error {
 		}
 		seenProcess[key] = struct{}{}
 		severity := "medium"
-		if image == "" || !isSystemExecutable(image, c.platform) {
-			severity = "high"
-		}
 		detail := fmt.Sprintf("payload created process %d from %s", child, firstNonEmpty(image, "an unknown image"))
 		if command := row.string("command"); command != "" {
 			detail += ": " + command
@@ -412,6 +409,7 @@ func (c *telemetryFindingsCollector) collectImages() error {
 	if err != nil {
 		return err
 	}
+	origName, md5Prefix := payloadInfoHints(c.meta)
 	seenImages := map[string]struct{}{}
 	signalImages := 0
 	for _, row := range images {
@@ -420,6 +418,15 @@ func (c *telemetryFindingsCollector) collectImages() error {
 			continue
 		}
 		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
+		baseLow := strings.ToLower(base)
+		if baseLow == "dll_runner.exe" || baseLow == "whiskers.exe" {
+			continue
+		}
+		if origName != "" {
+			if baseLow == origName || (md5Prefix != "" && baseLow == md5Prefix+"_"+origName) {
+				continue
+			}
+		}
 		if !strings.ContainsAny(image, `\/`) {
 			if _, ok := systemModules[moduleBaseName(image)]; ok {
 				continue
@@ -473,6 +480,7 @@ func (c *telemetryFindingsCollector) collectAudits() error {
 		access := row.int("access")
 		caller := row.int("pid")
 		eventID := row.int("event_id")
+		remote := target != 0 && caller != 0 && target != caller
 		switch eventID {
 		case 3:
 			if _, ok := seenAudit["symlink"]; !ok {
@@ -481,32 +489,55 @@ func (c *telemetryFindingsCollector) collectAudits() error {
 					fmt.Sprintf("audit-visible symbolic link creation by payload (event=%s)", row.string("event")))
 			}
 		case 4:
-			if _, ok := seenAudit["setcontext"]; !ok {
-				seenAudit["setcontext"] = struct{}{}
-				c.add("high", "telemetry/thread-context", "SetContextThread",
+			sev := "medium"
+			key := "setcontext-local"
+			if remote || target == 0 {
+				sev = "high"
+				key = "setcontext-remote"
+			}
+			if _, ok := seenAudit[key]; !ok {
+				seenAudit[key] = struct{}{}
+				c.add(sev, "telemetry/thread-context", "SetContextThread",
 					fmt.Sprintf("audit-visible thread context change: caller=%d target_pid=%d target_tid=%d",
 						caller, target, targetThread))
 			}
 		case 6:
-			if _, ok := seenAudit["openthread"]; !ok {
-				seenAudit["openthread"] = struct{}{}
-				c.add("medium", "telemetry/thread-access", "OpenThread",
+			sev := "low"
+			key := "openthread-local"
+			if remote {
+				sev = "medium"
+				key = "openthread-remote"
+			}
+			if _, ok := seenAudit[key]; !ok {
+				seenAudit[key] = struct{}{}
+				c.add(sev, "telemetry/thread-access", "OpenThread",
 					fmt.Sprintf("audit-visible thread handle: caller=%d target_pid=%d access=0x%x",
 						caller, target, access))
 			}
 		case 5:
-			remote := target != 0 && caller != 0 && target != caller
-			risky := access != 0 && (access&0x1F0FFF) == 0x1F0FFF
-			if !remote && !risky {
+			// PROCESS_VM_WRITE (0x20) | PROCESS_VM_OPERATION (0x08) |
+			// PROCESS_CREATE_THREAD (0x02) | PROCESS_ALL_ACCESS (0x1F0FFF).
+			risky := access != 0 && ((access&0x1F0FFF) == 0x1F0FFF || (access&0x002A) != 0)
+			if !remote {
 				continue
 			}
-			if _, ok := seenAudit["openprocess"]; ok {
+			key := "openprocess-query"
+			if risky {
+				key = "openprocess-risky"
+			}
+			if _, ok := seenAudit[key]; ok {
 				continue
 			}
-			seenAudit["openprocess"] = struct{}{}
-			c.add("high", "telemetry/process-access", "OpenProcess",
-				fmt.Sprintf("audit-visible process handle: caller=%d target=%d access=0x%x event=%s",
-					caller, target, access, row.string("event")))
+			seenAudit[key] = struct{}{}
+			if risky {
+				c.add("high", "telemetry/process-access", "OpenProcess",
+					fmt.Sprintf("audit-visible process handle: caller=%d target=%d access=0x%x event=%s",
+						caller, target, access, row.string("event")))
+			} else {
+				c.add("low", "telemetry/process-query", "OpenProcess",
+					fmt.Sprintf("audit-visible process query handle: caller=%d target=%d access=0x%x event=%s",
+						caller, target, access, row.string("event")))
+			}
 		default:
 			key := fmt.Sprintf("audit-%d", eventID)
 			if _, ok := seenAudit[key]; ok {
@@ -592,10 +623,14 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 			if cross {
 				severity, rule, indicator = "high", "telemetry/cross-process-protect", "VirtualProtectEx"
 			} else {
-				severity, rule, indicator = "medium", "telemetry/self-protect", "VirtualProtect"
+				severity, rule, indicator = "low", "telemetry/self-protect", "VirtualProtect"
 			}
 		case "suspend":
-			severity, rule, indicator = "high", "telemetry/thread-suspend", "SuspendThread"
+			if cross {
+				severity, rule, indicator = "high", "telemetry/thread-suspend", "SuspendThread"
+			} else {
+				severity, rule, indicator = "low", "telemetry/self-suspend", "SuspendThread"
+			}
 		case "allocate":
 			if cross {
 				severity, rule, indicator = "medium", "telemetry/cross-process-alloc", "VirtualAllocEx"
@@ -605,7 +640,11 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 		case "read":
 			severity, rule, indicator = "low", "telemetry/readvm", "ReadProcessMemory"
 		case "map":
-			severity, rule, indicator = "medium", "telemetry/map-view", "MapViewOfFile"
+			if cross {
+				severity, rule, indicator = "medium", "telemetry/cross-process-map", "MapViewOfFile"
+			} else {
+				severity, rule, indicator = "low", "telemetry/map-view", "MapViewOfFile"
+			}
 		}
 		dedupe := rule + "|" + indicator + "|" + strconv.FormatInt(group.target, 10)
 		if _, ok := seenMemory[dedupe]; ok {

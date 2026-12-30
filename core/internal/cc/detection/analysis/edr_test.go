@@ -261,3 +261,53 @@ func TestParseGenericSkipsPerProcessDuplicates(t *testing.T) {
 		t.Fatalf("parseGeneric missed top-level finding: %+v", findings)
 	}
 }
+
+func TestElasticExecStatusNoDuplicateCriticalWhenCriticalAlertPresent(t *testing.T) {
+	// Critical alert + blocked_by_av keeps execution-virus at medium so one AV
+	// block is not double-counted as two criticals in the elastic bucket.
+	withCrit := json.RawMessage(`{
+		"profile": "elastic",
+		"summary": {"blocked_by_av": true},
+		"execution": {"exec_status": "virus", "message": "Antivirus blocked spawn"},
+		"alerts": [{"title": "Malware Prevention Alert", "severity": "critical"}]
+	}`)
+	critFindings := parseEDRResults("elastic", withCrit)
+	byRule := map[string]Finding{}
+	for _, f := range critFindings {
+		byRule[f.Rule] = f
+	}
+	if byRule["elastic/malware-prevention-alert"].Severity != "critical" {
+		t.Fatalf("alert = %+v, want critical", byRule["elastic/malware-prevention-alert"])
+	}
+	if byRule["elastic/execution-virus"].Severity != "medium" {
+		t.Fatalf("execution-virus = %+v, want medium when critical alert already present", byRule["elastic/execution-virus"])
+	}
+
+	// Non-critical alert + blocked_by_av promotes execution-virus to critical.
+	withHigh := json.RawMessage(`{
+		"profile": "elastic",
+		"summary": {"blocked_by_av": true},
+		"execution": {"exec_status": "virus", "message": "Antivirus blocked spawn"},
+		"alerts": [{"title": "Malware Prevention Alert", "severity": "high"}]
+	}`)
+	highFindings := parseEDRResults("elastic", withHigh)
+	byRule = map[string]Finding{}
+	for _, f := range highFindings {
+		byRule[f.Rule] = f
+	}
+	if byRule["elastic/execution-virus"].Severity != "critical" {
+		t.Fatalf("execution-virus = %+v, want critical when alerts are non-critical", byRule["elastic/execution-virus"])
+	}
+
+	// Empty alerts + blocked_by_av emits blocked-by-av at critical.
+	noAlerts := json.RawMessage(`{
+		"profile": "elastic",
+		"summary": {"blocked_by_av": true},
+		"execution": {"exec_status": "virus", "message": "Antivirus blocked spawn"},
+		"alerts": []
+	}`)
+	emptyFindings := parseEDRResults("elastic", noAlerts)
+	if len(emptyFindings) != 1 || emptyFindings[0].Rule != "elastic/blocked-by-av" || emptyFindings[0].Severity != "critical" {
+		t.Fatalf("empty alerts findings = %+v, want single critical elastic/blocked-by-av", emptyFindings)
+	}
+}

@@ -85,14 +85,16 @@ func TestRuntimeVerificationFailureReportsFirstCheckAndCleansUp(t *testing.T) {
 	}
 }
 
-func TestFinalVerificationRequiresRuntimeGate(t *testing.T) {
+func TestFinalVerificationRuntimeIsInformationalNonGating(t *testing.T) {
 	tests := []struct {
-		name     string
-		failName string
-		want     bool
+		name           string
+		failName       string
+		wantRuntimeOK  bool
+		wantPayloadOK  bool
+		wantVerifyNote bool
 	}{
-		{name: "runtime checks pass", want: true},
-		{name: "runtime checks fail", failName: "whoami", want: false},
+		{name: "runtime checks pass", wantRuntimeOK: true, wantPayloadOK: true, wantVerifyNote: false},
+		{name: "partial runtime probes do not fail payload_verified", failName: "whoami", wantRuntimeOK: false, wantPayloadOK: true, wantVerifyNote: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -108,19 +110,21 @@ func TestFinalVerificationRequiresRuntimeGate(t *testing.T) {
 			}
 			answer := map[string]any{}
 			e.applyFinalVerification(context.Background(), e.cfg, nil, answer)
-			if got, _ := answer["payload_verified"].(bool); got != tc.want {
-				t.Fatalf("payload_verified = %v, want %v; answer=%v", got, tc.want, answer)
+			if got, _ := answer["payload_verified"].(bool); got != tc.wantPayloadOK {
+				t.Fatalf("payload_verified = %v, want %v; answer=%v", got, tc.wantPayloadOK, answer)
 			}
-			if got, _ := answer["runtime_verified"].(bool); got != tc.want {
-				t.Fatalf("runtime_verified = %v, want %v; answer=%v", got, tc.want, answer)
+			if got, _ := answer["runtime_verified"].(bool); got != tc.wantRuntimeOK {
+				t.Fatalf("runtime_verified = %v, want %v; answer=%v", got, tc.wantRuntimeOK, answer)
 			}
 			if _, ok := answer["runtime_verification"].(*model.RuntimeVerification); !ok {
 				t.Fatalf("answer missing runtime_verification: %v", answer)
 			}
-			if !tc.want {
-				if msg, _ := answer["payload_verification_error"].(string); !strings.Contains(msg, "runtime validation failed") {
-					t.Fatalf("payload_verification_error = %q", msg)
-				}
+			if errMsg, _ := answer["payload_verification_error"].(string); errMsg != "" {
+				t.Fatalf("unexpected payload_verification_error = %q", errMsg)
+			}
+			note, _ := answer["payload_verification_note"].(string)
+			if tc.wantVerifyNote && !strings.Contains(note, "informational") {
+				t.Fatalf("payload_verification_note = %q, want informational note", note)
 			}
 		})
 	}

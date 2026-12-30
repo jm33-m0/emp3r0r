@@ -86,8 +86,8 @@ func writeRoundReportRoundsTable(b *strings.Builder, rounds []model.RoundRecord)
 // the per-candidate finding lines shown below the table.
 func (e *evolver) writeRoundReportCandidatesTable(ctx context.Context, b *strings.Builder, loadedRounds []model.RoundResult) (total, verified int, findingLines []string) {
 	b.WriteString("## Candidates\n\n")
-	b.WriteString("| Round | Candidate | Traits | Score | Verdict | Execution | Verified | High | Findings | Coverage |\n")
-	b.WriteString("| ---: | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
+	b.WriteString("| Round | Candidate | Traits | Score | Mem | Verdict | Execution | Runtime | Verified | High | Findings | Coverage |\n")
+	b.WriteString("| ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
 	for _, result := range loadedRounds {
 		for _, candidate := range result.Candidates {
 			total++
@@ -98,16 +98,21 @@ func (e *evolver) writeRoundReportCandidatesTable(ctx context.Context, b *string
 			if candidate.Summary.N > 0 {
 				score = fmt.Sprintf("%.3f", candidate.Summary.Median)
 			}
+			mem := "—"
+			if candidate.MemoryScore > 0 {
+				mem = fmt.Sprintf("%.3f", candidate.MemoryScore)
+			}
+			runtimeLabel := evolvecore.HeaderOrNone(candidate.RuntimeSummary)
 			evaluations, _ := e.db.Evaluations(ctx, candidate.Candidate.ID)
 			var coverage *model.TelemetryCoverage
 			if len(evaluations) > 0 {
 				coverage = evaluations[len(evaluations)-1].Coverage
 			}
-			fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s | %s | %d | %s |\n",
+			fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s |\n",
 				result.Round, evolvecore.HeaderOrNone(candidate.Candidate.Name),
 				evolvecore.HeaderOrNone(strings.Join(candidate.Candidate.TraitNames, "+")),
-				score, evolvecore.HeaderOrNone(string(candidate.Verdict)), evolvecore.HeaderOrNone(candidate.Execution),
-				yesNoLabel(candidate.Verified), yesNoLabel(candidate.DetectionHigh),
+				score, mem, evolvecore.HeaderOrNone(string(candidate.Verdict)), evolvecore.HeaderOrNone(candidate.Execution),
+				runtimeLabel, yesNoLabel(candidate.Verified), yesNoLabel(candidate.DetectionHigh),
 				len(candidate.Findings), coverageLabel(coverage))
 			if len(candidate.Findings) > 0 {
 				findingLines = append(findingLines, fmt.Sprintf("- `%s` (round %d): %s",

@@ -126,6 +126,7 @@ const (
 	findingContext              = analysis.FindingContext
 	findingDetection            = analysis.FindingDetection
 	findingHygiene              = analysis.FindingHygiene
+	findingMemory               = analysis.FindingMemory
 	findingsBandFloor           = rounds.FindingsBandFloor
 	generatedPayloadMarker      = artifacts.GeneratedPayloadMarker
 	guestStageDir               = sandbox.DefaultStageDir

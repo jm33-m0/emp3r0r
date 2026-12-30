@@ -49,8 +49,8 @@ func parseDynamicResults(raw json.RawMessage) []Finding {
 			continue
 		}
 		fallbackSeverity, _ := analyzerReport(block)
-		parsed := parseAnalyzerBlock(tool, block, fallbackSeverity)
-		if len(parsed) == 0 {
+		parsed, handled := parseAnalyzerBlock(tool, block, fallbackSeverity)
+		if !handled {
 			parsed = parseGenericAnalyzerBlock(block, tool)
 		}
 		out = append(out, parsed...)
@@ -70,11 +70,13 @@ func parseGenericAnalyzerBlock(block json.RawMessage, tool string) []Finding {
 }
 
 // parseAnalyzerBlock dispatches one analyzer result block to its adapter.
-func parseAnalyzerBlock(tool string, block json.RawMessage, fallbackSeverity string) []Finding {
+// It reports handled=true when tool has a structured adapter so intentionally
+// filtered noise does not fall back to the generic JSON walker.
+func parseAnalyzerBlock(tool string, block json.RawMessage, fallbackSeverity string) ([]Finding, bool) {
 	if parse := analyzerParsers[tool]; parse != nil {
-		return parse(block, fallbackSeverity)
+		return parse(block, fallbackSeverity), true
 	}
-	return nil
+	return nil, false
 }
 
 func analyzerFindingSeverity(level, fallbackSeverity string) (string, string) {
@@ -148,7 +150,9 @@ func analyzerLevelSeverity(level string) string {
 		return "low"
 	case "info", "informational":
 		return "info"
-	case "100", "80":
+	case "100":
+		return "critical"
+	case "80":
 		return "high"
 	case "50":
 		return "medium"
@@ -357,21 +361,31 @@ func parsePatriotFindings(raw json.RawMessage, fallbackSeverity string) []Findin
 }
 
 type monetaBlock struct {
-	Findings struct {
-		MemoryRegions []map[string]any `json:"memory_regions"`
-		RawOutput     string           `json:"raw_output"`
-	} `json:"findings"`
+	Findings map[string]any `json:"findings"`
+}
+
+var monetaCounterNames = []string{
+	"total_private_rwx",
+	"total_abnormal_private_exec",
+	"total_modified_code",
+	"total_heap_executable",
+	"total_modified_pe_header",
+	"total_private_rx",
+	"total_inconsistent_x",
+	"total_missing_peb",
+	"total_mismatching_peb",
+	"total_threads_non_image",
 }
 
 type monetaCollector struct {
-	fallbackSeverity string
+	explicitSeverity string
 	seen             map[string]int
 	out              []Finding
 }
 
-func newMonetaCollector(fallbackSeverity string) *monetaCollector {
+func newMonetaCollector(explicitSeverity string) *monetaCollector {
 	return &monetaCollector{
-		fallbackSeverity: fallbackSeverity,
+		explicitSeverity: explicitSeverity,
 		seen:             map[string]int{},
 	}
 }
@@ -382,9 +396,39 @@ func monetaAnnotationRelevant(annotation string) bool {
 		return false
 	}
 	lower := strings.ToLower(annotation)
+	if strings.Contains(lower, "unsigned module") {
+		return false
+	}
 	return strings.Contains(lower, "abnormal") ||
 		strings.Contains(lower, "modified") ||
-		strings.Contains(lower, "executable")
+		strings.Contains(lower, "executable") ||
+		strings.Contains(lower, "non-image") ||
+		strings.Contains(lower, "inconsistent") ||
+		strings.Contains(lower, "missing peb") ||
+		strings.Contains(lower, "mismatching peb")
+}
+
+func monetaFindingSeverity(annotationOrKey, perms, explicitSeverity string) (string, string) {
+	if sev := analyzerLevelSeverity(explicitSeverity); sev != "" {
+		return sev, "analyzer"
+	}
+	lower := strings.ToLower(strings.TrimSpace(annotationOrKey))
+	permsLower := strings.ToLower(strings.TrimSpace(perms))
+	if strings.Contains(lower, "rwx") ||
+		strings.Contains(permsLower, "rwx") ||
+		strings.Contains(lower, "modified code") ||
+		strings.Contains(lower, "total_modified_code") ||
+		strings.Contains(lower, "non-image") ||
+		strings.Contains(lower, "total_threads_non_image") ||
+		strings.Contains(lower, "heap_executable") ||
+		(strings.Contains(lower, "heap") && strings.Contains(lower, "executable")) ||
+		strings.Contains(lower, "inconsistent") ||
+		strings.Contains(lower, "abnormal private executable") ||
+		strings.Contains(lower, "total_abnormal_private_exec") ||
+		strings.Contains(lower, "total_private_rwx") {
+		return "high", "analyzer"
+	}
+	return "medium", "host"
 }
 
 func (c *monetaCollector) add(base string, size int64, state, annotation, evidence string) {
@@ -392,23 +436,30 @@ func (c *monetaCollector) add(base string, size int64, state, annotation, eviden
 	if !monetaAnnotationRelevant(annotation) {
 		return
 	}
-	base = trimHexPrefix(base)
+	normBase := NormalizeHexKey(base)
 	rule := analyzerRule("moneta", annotation)
-	indicator := fmt.Sprintf("0x%s:0x%x %s", base, size, annotation)
+	indicator := annotation
+	if normBase != "" {
+		if size > 0 {
+			indicator = fmt.Sprintf("0x%s:0x%x %s", normBase, size, annotation)
+		} else {
+			indicator = fmt.Sprintf("0x%s %s", normBase, annotation)
+		}
+	}
 	key := normalizedFindingKey(rule, indicator)
-	if normBase := NormalizeHexKey(base); normBase != "" {
+	if normBase != "" {
 		key = normalizedFindingKey(rule, normBase)
 	}
 	detail := evidence
 	if state != "" {
 		detail += "; state=" + state
 	}
-	severity, severitySource := analyzerFindingSeverity("", c.fallbackSeverity)
+	severity, severitySource := monetaFindingSeverity(annotation, state, c.explicitSeverity)
 	upsertAnalyzerFinding(&c.out, c.seen, key, Finding{
 		Stage: StageDynamic, Tool: "moneta", Source: "litterbox", SeveritySource: severitySource,
 		Rule: rule, Severity: severity,
 		Indicator: indicator, Detail: detail, Executes: true,
-		RegionBase: base, RegionSize: size,
+		RegionBase: normBase, RegionSize: size,
 	})
 }
 
@@ -437,21 +488,46 @@ func isMonetaHeader(state string) bool {
 
 // monetaRegionLine matches one moneta memory region line:
 // "0xBASE:0xSIZE | STATE | ... | ANNOTATION".
-func parseMonetaFindings(raw json.RawMessage, fallbackSeverity string) []Finding {
+func parseMonetaFindings(raw json.RawMessage, _ string) []Finding {
 	var block monetaBlock
-	if json.Unmarshal(raw, &block) != nil {
+	if json.Unmarshal(raw, &block) != nil || block.Findings == nil {
 		return nil
 	}
-	collector := newMonetaCollector(fallbackSeverity)
-	for _, region := range block.Findings.MemoryRegions {
-		base := stringField(region, "base", "address")
-		size := int64Field(region, "size", "size_decimal")
-		state := stringField(region, "state", "type", "protection")
-		annotation := stringField(region, "description", "annotation", "name")
-		collector.add(trimHexPrefix(base), size, state, annotation,
-			strings.TrimSpace(fmt.Sprintf("%v", region)))
+	explicitSev := stringField(block.Findings, "severity")
+	collector := newMonetaCollector(explicitSev)
+	if regions, ok := block.Findings["memory_regions"].([]any); ok {
+		for _, item := range regions {
+			region, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			base := stringField(region, "base", "address")
+			size := int64Field(region, "size", "size_decimal")
+			state := stringField(region, "state", "type", "permissions", "perms", "protection")
+			annotation := stringField(region, "description", "annotation", "name")
+			collector.add(trimHexPrefix(base), size, state, annotation,
+				strings.TrimSpace(fmt.Sprintf("%v", region)))
+		}
 	}
-	parseMonetaRawOutput(collector, block.Findings.RawOutput)
+	if rawOutput, ok := block.Findings["raw_output"].(string); ok && rawOutput != "" {
+		parseMonetaRawOutput(collector, rawOutput)
+	}
+	if len(collector.out) == 0 {
+		for _, key := range monetaCounterNames {
+			count := int64Field(block.Findings, key)
+			if count <= 0 {
+				continue
+			}
+			sev, sevSrc := monetaFindingSeverity(key, "", explicitSev)
+			collector.out = append(collector.out, Finding{
+				Stage: StageDynamic, Tool: "moneta", Source: "litterbox", SeveritySource: sevSrc,
+				Rule: analyzerRule("moneta", key), Severity: sev,
+				Indicator: fmt.Sprintf("%s=%d", key, count),
+				Detail:    fmt.Sprintf("moneta reported %s=%d", key, count),
+				Executes:  true,
+			})
+		}
+	}
 	return capAnalyzerFindings(collector.out, maxAnalyzerFindings)
 }
 
@@ -531,93 +607,141 @@ var peSieveCounterNames = []string{
 	"hdrs_modified", "hooked", "iat_hooks", "total_suspicious",
 }
 
-func parsePeSieveFindings(raw json.RawMessage, fallbackSeverity string) []Finding {
+func parsePeSieveFindings(raw json.RawMessage, _ string) []Finding {
 	var block peSieveBlock
 	if json.Unmarshal(raw, &block) != nil {
 		return nil
 	}
+	explicitSev := stringField(block.Findings, "severity")
 	rawText, _ := block.Findings["raw_output"].(string)
 	summary := peSieveSummary(rawText)
 	// pe-sieve dumps every implanted region. Report one finding per dumped
 	// region so each carries its own base and can be attributed to one owner;
 	// the counters alone cannot say which region belongs to which component.
 	if bases := peSieveDumpedRegions(rawText); len(bases) > 0 {
-		return peSieveDumpedFindings(bases, summary, fallbackSeverity)
+		return peSieveDumpedFindings(bases, summary, explicitSev)
 	}
-	return peSieveCounterFindings(block.Findings, summary, fallbackSeverity)
+	return peSieveCounterFindings(block.Findings, summary, explicitSev)
 }
 
-func peSieveDumpedFindings(bases []string, summary, fallbackSeverity string) []Finding {
-	severity, severitySource := analyzerFindingSeverity("", fallbackSeverity)
-	out := make([]Finding, 0, len(bases))
-	for _, base := range bases {
-		detail := fmt.Sprintf("pe-sieve dumped an implanted region at 0x%s as VIRTUAL", base)
+type peSieveDump struct {
+	base string
+	ext  string
+}
+
+func peSieveDumpedFindings(dumps []peSieveDump, summary, fallbackSeverity string) []Finding {
+	severity := analyzerLevelSeverity(fallbackSeverity)
+	severitySource := "analyzer"
+	if severity == "" {
+		severity = "high"
+	}
+	out := make([]Finding, 0, len(dumps))
+	for _, dump := range dumps {
+		kind := "implanted_pe"
+		if dump.ext == ".shc" {
+			kind = "implanted_shc"
+		}
+		detail := fmt.Sprintf("pe-sieve dumped an implanted region (%s) at 0x%s as VIRTUAL", kind, dump.base)
 		if summary != "" {
 			detail += "; " + summary
 		}
 		out = append(out, Finding{
 			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: severitySource,
-			Rule: analyzerRule("pe_sieve", "implanted-shc"), Severity: severity,
-			Indicator: "implanted_shc at 0x" + base, Detail: detail, Executes: true,
-			RegionBase: base,
+			Rule: analyzerRule("pe_sieve", kind), Severity: severity,
+			Indicator: fmt.Sprintf("%s at 0x%s", kind, dump.base), Detail: detail, Executes: true,
+			RegionBase: dump.base,
 		})
 	}
 	return capAnalyzerFindings(out, maxAnalyzerFindings)
 }
 
-func peSieveCounterFindings(values map[string]any, summary, fallbackSeverity string) []Finding {
-	severity, severitySource := analyzerFindingSeverity("", fallbackSeverity)
+func peSieveCounterSeverity(name, fallbackSeverity string) (string, string) {
+	if sev := analyzerLevelSeverity(fallbackSeverity); sev != "" {
+		return sev, "analyzer"
+	}
+	switch name {
+	case "implanted_shc", "implanted_pe", "implanted", "replaced":
+		return "high", "analyzer"
+	case "other":
+		return "low", "host"
+	default:
+		return "medium", "host"
+	}
+}
+
+func peSieveCounterFindings(values map[string]any, summary, explicitSev string) []Finding {
+	var out []Finding
+	hasImplantedSpecific := false
 	for _, name := range peSieveCounterNames {
+		if name == "implanted" && hasImplantedSpecific {
+			continue
+		}
+		if name == "total_suspicious" && len(out) > 0 {
+			continue
+		}
 		count := int64Field(values, name)
 		if count <= 0 {
 			continue
 		}
+		if name == "implanted_shc" || name == "implanted_pe" {
+			hasImplantedSpecific = true
+		}
+		severity, severitySource := peSieveCounterSeverity(name, explicitSev)
 		detail := fmt.Sprintf("pe-sieve reported %s=%d", name, count)
 		if summary != "" {
 			detail += "; " + summary
 		}
-		return []Finding{{
+		out = append(out, Finding{
 			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: severitySource,
 			Rule: analyzerRule("pe_sieve", name), Severity: severity,
 			Indicator: fmt.Sprintf("%s=%d", name, count), Detail: detail, Executes: true,
-		}}
+		})
 	}
-	return nil
+	return capAnalyzerFindings(out, maxAnalyzerFindings)
 }
 
-func peSieveDumpedRegions(raw string) []string {
-	var out []string
+func peSieveDumpedRegions(raw string) []peSieveDump {
+	var out []peSieveDump
 	seen := map[string]bool{}
 	for _, line := range strings.Split(raw, "\n") {
-		base := peSieveDumpedBase(line)
+		base, ext := peSieveDumpedBase(line)
 		if base == "" {
 			continue
 		}
 		key := firstNonEmpty(NormalizeHexKey(base), strings.ToLower(base))
-		if seen[key] {
+		if key == "" || seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, base)
+		out = append(out, peSieveDump{base: key, ext: ext})
 	}
 	return out
 }
 
-func peSieveDumpedBase(line string) string {
+func peSieveDumpedBase(line string) (string, string) {
 	lower := strings.ToLower(line)
 	if !strings.Contains(lower, "dumped module to:") && !strings.Contains(lower, "dumped pe to:") {
-		return ""
+		return "", ""
 	}
 	for _, token := range strings.FieldsFunc(line, func(r rune) bool { return r == '\\' || r == ' ' }) {
-		if !strings.HasSuffix(token, ".shc") {
+		tlow := strings.ToLower(token)
+		ext := ""
+		for _, suffix := range []string{".shc", ".dll", ".exe"} {
+			if strings.HasSuffix(tlow, suffix) {
+				ext = suffix
+				break
+			}
+		}
+		if ext == "" {
 			continue
 		}
-		candidate := strings.TrimSuffix(token, ".shc")
-		if _, err := strconv.ParseUint(candidate, 16, 64); err == nil {
-			return candidate
+		trimmed := token[:len(token)-len(ext)]
+		candidate, _, _ := strings.Cut(trimmed, ".")
+		if norm := NormalizeHexKey(candidate); norm != "" {
+			return norm, ext
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func peSieveSummary(raw string) string {
@@ -1016,6 +1140,18 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 	return out, true
 }
 
+func elasticBlockHasCriticalAlert(block elasticBlock) bool {
+	for _, alert := range block.Alerts {
+		if isElasticHarnessCleanup(alert) {
+			continue
+		}
+		if sev, _ := elasticSeverity(alert.Severity, alert.Details.RiskScore); sev == "critical" {
+			return true
+		}
+	}
+	return false
+}
+
 // elasticExecStatusFinding keeps a denied spawn visible: it is the harness
 // result, not an Elastic detection, but it explains an otherwise empty alert
 // list. killed_by_edr is ignored because LitterBox emits it for ordinary
@@ -1024,6 +1160,27 @@ func parseElasticFindings(raw json.RawMessage) ([]Finding, bool) {
 func elasticExecStatusFinding(block elasticBlock, profile string) (Finding, bool) {
 	status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
 	message := strings.TrimSpace(block.Execution.Message)
+	avBlocked := block.Summary.BlockedByAV ||
+		strings.EqualFold(strings.TrimSpace(block.Status), "blocked_by_av") ||
+		status == "virus"
+	if avBlocked && len(block.Alerts) == 0 {
+		indicator := firstNonEmpty(message, "blocked_by_av")
+		detail := "Elastic profile " + profile + " blocked binary (AV intercept)"
+		if block.Hostname != "" {
+			detail += " host=" + block.Hostname
+		}
+		if block.Summary.BlockedByAV {
+			detail += " blocked_by_av=true"
+		}
+		if message != "" {
+			detail += "; " + message
+		}
+		return Finding{
+			Stage: StageEDR, Tool: profile, Source: "litterbox", SeveritySource: "analyzer",
+			Rule: analyzerRule(profile, "blocked-by-av"), Severity: "critical",
+			Indicator: indicator, Detail: clipUTF8(sanitizeMultiline(detail), 1000), Executes: true,
+		}, true
+	}
 	if status == "" || (status == "killed_by_edr" && !block.Summary.BlockedByAV) || status == "ok" || status == "success" || message == "" {
 		return Finding{}, false
 	}
@@ -1035,9 +1192,13 @@ func elasticExecStatusFinding(block elasticBlock, profile string) (Finding, bool
 		detail += " blocked_by_av=true"
 	}
 	detail += "; " + message
+	severity := "medium"
+	if avBlocked && !elasticBlockHasCriticalAlert(block) {
+		severity = "critical"
+	}
 	return Finding{
 		Stage: StageEDR, Tool: profile, Source: "litterbox", SeveritySource: "host",
-		Rule: analyzerRule(profile, "execution-"+status), Severity: "medium",
+		Rule: analyzerRule(profile, "execution-"+status), Severity: severity,
 		Indicator: message, Detail: clipUTF8(sanitizeMultiline(detail), 1000), Executes: true,
 	}, true
 }

@@ -33,7 +33,7 @@ func TestRenderRuntimeValidationRendersChecksFromStructAndJSON(t *testing.T) {
 			rendered := b.String()
 			for _, want := range []string{
 				"## Runtime validation",
-				"Runtime gate: **passed** (2/2 checks passed)",
+				"Runtime validation (informational, non-gating): **passed** (2/2 checks passed)",
 				`| builtin | pwd | ok | current working directory: C:\LitterBox |`,
 				`| module | whoami | ok | NT AUTHORITY\SYSTEM \| admin |`,
 			} {
@@ -66,7 +66,8 @@ func TestRenderRuntimeValidationShowsFailureAndSkipsMissing(t *testing.T) {
 	})
 	rendered := b.String()
 	for _, want := range []string{
-		"Runtime gate: **failed** (1/2 checks passed)",
+		"Runtime validation (informational, non-gating): **partial** (1/2 checks passed)",
+		"Runtime validation is informational and does not reject candidates.",
 		"| module | whoami | failed | whoami failed |",
 	} {
 		if !strings.Contains(rendered, want) {

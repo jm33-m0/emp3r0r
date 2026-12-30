@@ -407,6 +407,8 @@ func CountFindings(findings []model.Finding) FindingCounts {
 				counts.DetectionHigh++
 			case analysis.FindingHygiene:
 				counts.HygieneHigh++
+			case analysis.FindingMemory:
+				counts.MemoryHigh++
 			}
 		case "medium":
 			counts.Medium++
@@ -415,6 +417,8 @@ func CountFindings(findings []model.Finding) FindingCounts {
 				counts.DetectionMedium++
 			case analysis.FindingHygiene:
 				counts.HygieneMedium++
+			case analysis.FindingMemory:
+				counts.MemoryMedium++
 			}
 		}
 		if finding.Stage == model.StageStatic {
@@ -426,7 +430,7 @@ func CountFindings(findings []model.Finding) FindingCounts {
 		if class != analysis.FindingContext {
 			counts.StableTotal++
 		}
-		if class == analysis.FindingDetection && finding.Owner != "" && finding.RegionSize > 0 {
+		if (class == analysis.FindingDetection || class == analysis.FindingMemory) && finding.Owner != "" && finding.RegionSize > 0 {
 			if counts.Keys == nil {
 				counts.Keys = make(map[string]struct{})
 			}

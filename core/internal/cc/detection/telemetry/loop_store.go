@@ -180,12 +180,13 @@ func (t *TelemetryDB) SaveEvaluation(ctx context.Context, evaluation CandidateEv
 	_, err := t.db.ExecContext(ctx, `
 		INSERT INTO loop_evaluations
 			(candidate_id, replicate, artifact_sha256, trace_pk, ml_model,
-			 ml_score, ml_threshold, blocked, execution, detection_high, verified, findings, coverage, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 ml_score, memory_score, ml_threshold, blocked, execution, detection_high, verified, runtime_summary, findings, coverage, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		evaluation.CandidateID, evaluation.Replicate, evaluation.ArtifactSHA,
-		evaluation.TracePK, evaluation.Model, evaluation.Score,
+		evaluation.TracePK, evaluation.Model, evaluation.Score, evaluation.MemoryScore,
 		evaluation.Threshold, model.BoolInt(evaluation.Blocked), evaluation.Execution,
 		model.BoolInt(evaluation.DetectionHigh), model.BoolInt(evaluation.Verified),
+		evaluation.RuntimeSummary,
 		encodeStored(evaluation.Findings), encodeStored(evaluation.Coverage), evaluation.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("save evaluation: %w", err)
@@ -200,8 +201,8 @@ func (t *TelemetryDB) Evaluations(ctx context.Context, candidateID int64) ([]Can
 	}
 	rows, err := t.db.QueryContext(ctx, `
 		SELECT candidate_id, replicate, artifact_sha256, trace_pk, ml_model,
-		       ml_score, ml_threshold, blocked, execution, detection_high, verified,
-		       findings, coverage, created_at
+		       ml_score, memory_score, ml_threshold, blocked, execution, detection_high, verified,
+		       runtime_summary, findings, coverage, created_at
 		FROM loop_evaluations WHERE candidate_id = ? ORDER BY replicate, id`, candidateID)
 	if err != nil {
 		return nil, fmt.Errorf("evaluations: %w", err)
@@ -213,8 +214,8 @@ func (t *TelemetryDB) Evaluations(ctx context.Context, candidateID int64) ([]Can
 		var findings, coverage string
 		var blocked, detectionHigh, verified int
 		if err := rows.Scan(&item.CandidateID, &item.Replicate, &item.ArtifactSHA, &item.TracePK,
-			&item.Model, &item.Score, &item.Threshold, &blocked,
-			&item.Execution, &detectionHigh, &verified, &findings, &coverage, &item.CreatedAt); err != nil {
+			&item.Model, &item.Score, &item.MemoryScore, &item.Threshold, &blocked,
+			&item.Execution, &detectionHigh, &verified, &item.RuntimeSummary, &findings, &coverage, &item.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan evaluation: %w", err)
 		}
 		item.Blocked = blocked != 0

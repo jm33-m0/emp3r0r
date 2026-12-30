@@ -272,6 +272,8 @@ type FindingCounts struct {
 	DetectionMedium int
 	HygieneHigh     int
 	HygieneMedium   int
+	MemoryHigh      int
+	MemoryMedium    int
 	HygieneStatic   int
 	StableTotal     int
 	Keys            map[string]struct{}

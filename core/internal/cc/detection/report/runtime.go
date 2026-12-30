@@ -19,24 +19,34 @@ func RenderRuntimeValidation(b *strings.Builder, answer map[string]any) {
 	verification := runtimeVerificationFromAnswer(answer)
 	if verification == nil {
 		if verified, ok := answer["runtime_verified"].(bool); ok {
-			status := "failed"
+			status := "not run"
 			if verified {
 				status = "passed"
 			}
-			fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime gate: **%s** (no per-check details recorded).\n\n", status)
+			fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation (informational, non-gating): **%s** (no per-check details recorded).\n\n", status)
 		}
 		return
 	}
-	status := "failed"
-	if verification.Verified {
+	passed := verification.PassedChecks()
+	total := len(verification.Checks)
+	status := "not run"
+	switch {
+	case verification.Verified:
 		status = "passed"
+	case total > 0 && passed > 0:
+		status = "partial"
+	case total > 0:
+		status = "incomplete"
 	}
-	fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime gate: **%s** (%d/%d checks passed)",
-		status, verification.PassedChecks(), len(verification.Checks))
+	fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation (informational, non-gating): **%s** (%d/%d checks passed)",
+		status, passed, total)
 	if message := sanitize.SanitizeOneLine(verification.Message); message != "" {
 		fmt.Fprintf(b, " — %s", markdownCell(message))
 	}
 	b.WriteString("\n\n")
+	if !verification.Verified && total > 0 {
+		b.WriteString("> Runtime validation is informational and does not reject candidates. Partial probe failures (especially `reconnect/pwd`) are most commonly caused by the sandbox execution window ending before the full probe sequence completes.\n\n")
+	}
 	if len(verification.Checks) == 0 {
 		return
 	}

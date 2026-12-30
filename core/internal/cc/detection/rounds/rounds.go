@@ -198,7 +198,7 @@ func debugReplicateWorthRepair(run model.CandidateReplicate, champion model.Cham
 
 func debugReplicateScoreTier(run model.CandidateReplicate) int {
 	if run.DetectionHigh && strings.TrimSpace(run.Model) == "" {
-		return 4
+		return model.ScoreTierEndpointML + 1
 	}
 	return model.ScoreTier(run.Model)
 }
@@ -633,7 +633,7 @@ func ExecutionRequires(base model.ChampionState, result model.RoundResult) []str
 		// Offline/unverified candidates only prove the static gate opened
 		// when they carry a real endpoint-model measurement. A findings-only
 		// fallback score (for example an unloadable image) is not evidence.
-		if candidate.Execution != evolvecore.ExecutionVerified && model.ScoreTier(candidate.ScoreModel) < 3 {
+		if candidate.Execution != evolvecore.ExecutionVerified && !model.IsEndpointMLScoreModel(candidate.ScoreModel) {
 			continue
 		}
 		traits := model.PruneRequires(candidate.Candidate.TraitNames, base.Traits)

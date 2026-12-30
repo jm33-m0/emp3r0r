@@ -68,35 +68,74 @@ func TestPatriotDeduplicatesByNormalizedRegionAndCaps(t *testing.T) {
 }
 
 func TestMonetaPeSieveAndHSBNormalizationAndFallback(t *testing.T) {
-	// Moneta: empty fallbackSeverity defaults to medium/host; leading-zero hex bases dedupe.
+	// Moneta: abnormal private executable defaults to high/analyzer; leading-zero hex bases dedupe;
+	// Unsigned module noise is excluded.
 	monetaRaw := json.RawMessage(`{
 		"findings": {
 			"memory_regions": [
-				{"base": "0x0000022d3c870000", "size": 405504, "state": "Private", "annotation": "Abnormal private executable memory"}
+				{"base": "0x0000022d3c870000", "size": 405504, "state": "Private", "annotation": "Abnormal private executable memory"},
+				{"base": "0x00007ff600000000", "size": 65536, "state": "Image", "annotation": "Unsigned module"}
 			],
 			"raw_output": "  0x22D3C870000:0x00063000 | RX | 0x00000000 | Abnormal private executable memory\n"
 		}
 	}`)
 	moneta := parseMonetaFindings(monetaRaw, "")
 	if len(moneta) != 1 {
-		t.Fatalf("moneta findings = %d (%+v), want 1", len(moneta), moneta)
+		t.Fatalf("moneta findings = %d (%+v), want 1 (unsigned module excluded)", len(moneta), moneta)
 	}
-	if moneta[0].Severity != "medium" || moneta[0].SeveritySource != "host" {
-		t.Fatalf("moneta severity/source = (%q, %q), want (medium, host)", moneta[0].Severity, moneta[0].SeveritySource)
+	if moneta[0].Severity != "high" || moneta[0].SeveritySource != "analyzer" {
+		t.Fatalf("moneta severity/source = (%q, %q), want (high, analyzer)", moneta[0].Severity, moneta[0].SeveritySource)
 	}
 
-	// pe-sieve: duplicate dumped base addresses collapse; empty fallback defaults to medium/host.
+	// pe-sieve: duplicate dumped base addresses collapse; supports .shc/.dll/.exe and defaults to high/analyzer.
 	peSieveRaw := json.RawMessage(`{
 		"findings": {
-			"raw_output": "[*] Dumped module to: C:\\out\\000022d3c870000.shc as VIRTUAL\n[*] Dumped module to: C:\\out\\22d3c870000.shc as VIRTUAL\n"
+			"raw_output": "[*] Dumped module to: C:\\out\\000022d3c870000.shc as VIRTUAL\n[*] Dumped module to: C:\\out\\22d3c870000.shc as VIRTUAL\n[*] Dumped PE to: C:\\out\\7ff600001000.sample.dll as VIRTUAL\n"
 		}
 	}`)
 	peSieve := parsePeSieveFindings(peSieveRaw, "")
-	if len(peSieve) != 1 {
-		t.Fatalf("pe-sieve findings = %d (%+v), want 1", len(peSieve), peSieve)
+	if len(peSieve) != 2 {
+		t.Fatalf("pe-sieve findings = %d (%+v), want 2", len(peSieve), peSieve)
 	}
-	if peSieve[0].Severity != "medium" || peSieve[0].SeveritySource != "host" {
-		t.Fatalf("pe-sieve severity/source = (%q, %q), want (medium, host)", peSieve[0].Severity, peSieve[0].SeveritySource)
+	if peSieve[0].Severity != "high" || peSieve[0].SeveritySource != "analyzer" {
+		t.Fatalf("pe-sieve severity/source = (%q, %q), want (high, analyzer)", peSieve[0].Severity, peSieve[0].SeveritySource)
+	}
+	// pe-sieve counter fallback emits component counters without double-counting
+	// aggregate totals (implanted, total_suspicious).
+	peSieveCounters := parsePeSieveFindings(json.RawMessage(`{"findings":{"implanted_pe":2,"implanted":2,"replaced":1,"hooked":1,"total_suspicious":4}}`), "")
+	if len(peSieveCounters) != 3 {
+		t.Fatalf("pe-sieve counter findings = %d (%+v), want 3 (no duplicate aggregates)", len(peSieveCounters), peSieveCounters)
+	}
+	peSieveAggregateOnly := parsePeSieveFindings(json.RawMessage(`{"findings":{"implanted":2,"total_suspicious":2}}`), "")
+	if len(peSieveAggregateOnly) != 1 || peSieveAggregateOnly[0].Rule != "pe_sieve/implanted" {
+		t.Fatalf("pe-sieve implanted fallback = %+v, want only pe_sieve/implanted", peSieveAggregateOnly)
+	}
+	peSieveTotalOnly := parsePeSieveFindings(json.RawMessage(`{"findings":{"total_suspicious":3}}`), "")
+	if len(peSieveTotalOnly) != 1 || peSieveTotalOnly[0].Rule != "pe_sieve/total-suspicious" {
+		t.Fatalf("pe-sieve total_suspicious fallback = %+v, want only pe_sieve/total-suspicious", peSieveTotalOnly)
+	}
+
+	// Moneta counter fallback includes total_abnormal_private_exec at high severity.
+	monetaCounter := parseMonetaFindings(json.RawMessage(`{"findings":{"total_abnormal_private_exec":2}}`), "")
+	if len(monetaCounter) != 1 || monetaCounter[0].Rule != "moneta/total-abnormal-private-exec" || monetaCounter[0].Severity != "high" {
+		t.Fatalf("moneta total_abnormal_private_exec = %+v, want 1 high finding", monetaCounter)
+	}
+
+	// Structured parser filtering all noise (Unsigned module only) must not fall
+	// back to parseGenericAnalyzerBlock in parseDynamicResults.
+	unsignedOnly := json.RawMessage(`{
+		"moneta": {
+			"status": "completed",
+			"findings": {
+				"severity": "medium",
+				"memory_regions": [
+					{"base": "0x00007ff600000000", "size": 65536, "state": "Image", "annotation": "Unsigned module"}
+				]
+			}
+		}
+	}`)
+	if got := parseDynamicResults(unsignedOnly); len(got) != 0 {
+		t.Fatalf("parseDynamicResults(unsigned-only moneta) = %+v, want 0 findings", got)
 	}
 
 	// HSB: skips non-meaningful indicators and upgrades severity on duplicates.

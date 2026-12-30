@@ -16,45 +16,54 @@ import (
 // endpoint ML classifiers; the gate selects one model and compares only that
 // model's samples.
 const (
-	// scoreModelFindingsDetection is the normalized [0, 1) confidence derived
-	// from active detection findings (EDR rules, Defender/CheckPlz, dynamic
-	// memory scanners, Tracee/Falco, YARA) when no endpoint ML verdict fired.
-	scoreModelFindingsDetection = "findings/detection"
-	// scoreModelFindingsHygiene is the normalized [0, 1) confidence derived
-	// from static hygiene findings (PE/ELF structural notes) once active
-	// detections are zero or in static-only mode.
-	scoreModelFindingsHygiene = "findings/hygiene"
+	scoreModelFindingsDetection = model.ScoreModelFindingsDetection
+	scoreModelFindingsHygiene   = model.ScoreModelFindingsHygiene
+	scoreModelFindingsMemory    = model.ScoreModelFindingsMemory
+	scoreModelFindingsLow       = model.ScoreModelFindingsLow
 	// FindingsBandFloor is the base minimum delta on [0, 1) a finding-derived
-	// confidence score must beat to count as progress. It sits strictly above a
-	// single medium finding's maximum impact (0.051), so one noisy medium alert
-	// cannot move the verdict on its own while removing two mediums or one high
-	// clears the floor. Near 1.0, FindingsBandFloorAt tapers smoothly down to
-	// model.TraitNoiseFloor (0.02) to match Noisy-OR ceiling compression and
-	// stay consistent with endpoint ML bands.
-	FindingsBandFloor = 0.06
+	// confidence score must beat to count as progress. It sits strictly below
+	// removing 1 high from 3 highs in one bucket (0.055) while blocking single
+	// low noise (+0.012) and single medium noise inside a high (+0.039) or
+	// critical (+0.014) bucket. Near 1.0, FindingsBandFloorAt tapers smoothly
+	// down to model.TraitNoiseFloor (0.02) to match Noisy-OR ceiling
+	// compression and stay consistent with endpoint ML bands.
+	FindingsBandFloor = 0.05
 	// FindingsExtraWeightScale controls diminishing returns for additional
 	// finding weight inside one analyzer bucket beyond its single highest-
 	// severity anchor finding.
 	FindingsExtraWeightScale = 8.0
 	// findingsCeilingBandScale tapers the findings acceptance floor in the
-	// Noisy-OR ceiling-compression zone (above 0.76) while remaining >2.5x
-	// above a single medium alert's impact at every baseline score.
+	// Noisy-OR ceiling-compression zone (above 0.80).
 	findingsCeilingBandScale = 0.25
 
-	severityAnchorLow       = 0.02
-	severityCeilingLow      = 0.05
-	severityAnchorMedium    = 0.05
-	severityCeilingMedium   = 0.35
-	severityAnchorHigh      = 0.45
-	severityCeilingHigh     = 0.72
-	severityAnchorCritical  = 0.80
-	severityCeilingCritical = 0.92
+	// Shared non-inflated severity bands synchronized with LitterBox
+	// app/utils/risk_analyzer.py:
+	//   - low:      0.05 -> 0.25 (multiple lows remain Low)
+	//   - medium:   0.20 -> 0.50 (isolated medium = Low; clustered mediums = Medium)
+	//   - high:     0.55 -> 0.78 (2 independent highs = 0.798 High; 3 = 0.909 Critical)
+	//   - critical: 0.90 -> 0.98 (confirmed AV/EDR/Defender/CheckPlz verdict = Critical)
+	severityAnchorLow       = 0.05
+	severityCeilingLow      = 0.25
+	severityAnchorMedium    = 0.20
+	severityCeilingMedium   = 0.50
+	severityAnchorHigh      = 0.55
+	severityCeilingHigh     = 0.78
+	severityAnchorCritical  = 0.90
+	severityCeilingCritical = 0.98
 )
 
 // IsFindingsScoreModel reports whether model is a finding-derived score whose
 // comparability depends on scanner coverage parity.
-func IsFindingsScoreModel(model string) bool {
-	return model == scoreModelFindingsDetection || model == scoreModelFindingsHygiene
+func IsFindingsScoreModel(scoreModel string) bool {
+	switch scoreModel {
+	case scoreModelFindingsDetection,
+		scoreModelFindingsHygiene,
+		scoreModelFindingsMemory,
+		scoreModelFindingsLow:
+		return true
+	default:
+		return false
+	}
 }
 
 // FindingsBandFloorAt returns the minimum findings acceptance band at refScore.
@@ -98,25 +107,74 @@ func AcceptanceBandForScore(sigma float64, k int, scoreModel string, refScore fl
 	return max(band, scoreMetricFloor(scoreModel, refScore))
 }
 
-// ExtractRoundScore picks the primary numeric measurement for one detonation:
-//  1. Endpoint ML classifier probability (e.g. Elastic endpointpe-v4-model).
-//  2. Severity-weighted active detection findings (EDR/dynamic/AV/YARA/Tracee/Falco).
-//  3. Severity-weighted static hygiene findings (PE/ELF notes).
-//
-// Returns ("", 0, 0) when the run produced neither an ML verdict nor any
-// actionable finding.
+// RoundScoreBreakdown carries both the active tier's primary score and the
+// independent real-world detection, static hygiene, memory forensics, and
+// residual low scores for one detonation.
+type RoundScoreBreakdown struct {
+	Model          string
+	Score          float64
+	Threshold      float64
+	DetectionScore float64
+	HygieneScore   float64
+	MemoryScore    float64
+	LowScore       float64
+}
+
+// ExtractRoundScores computes the separated detection, static hygiene, memory
+// forensics, and residual low scores and picks the primary tier using the
+// shared priority order synchronized with LitterBox:
+//  5. Endpoint ML classifier probability (when score > 0 and meets threshold).
+//  4. findings/detection (actionable real-world EDR/AV/Defender/CheckPlz/YARA/telemetry).
+//  3. findings/hygiene (actionable static YARA + PE/ELF hygiene).
+//  2. findings/memory (actionable deep memory scanners: Moneta/PE-Sieve/Patriot/HSB).
+//  1. findings/low (residual low-only findings when nothing actionable remains).
+//  0. "" / 0 (clean).
+func ExtractRoundScores(stages []model.StageResult, findings []model.Finding) RoundScoreBreakdown {
+	mlModel, mlScore, mlThreshold := analysis.EDRMalwareVerdict(stages)
+	mlMeetsThreshold := mlScore > 0 && (mlThreshold <= 0 || mlScore >= mlThreshold)
+
+	detDedup, hygDedup, memDedup := partitionScoredFindings(findings)
+	detScore := scoreBucketedConfidence(detDedup)
+	hygScore := scoreBucketedConfidence(hygDedup)
+	memScore := scoreBucketedConfidence(memDedup)
+
+	detActionable := dedupHasActionable(detDedup)
+	hygActionable := dedupHasActionable(hygDedup)
+	memActionable := dedupHasActionable(memDedup)
+
+	out := RoundScoreBreakdown{
+		DetectionScore: detScore,
+		HygieneScore:   hygScore,
+		MemoryScore:    memScore,
+	}
+
+	switch {
+	case mlMeetsThreshold:
+		out.Model = mlModel
+		out.Score = mlScore
+		out.Threshold = mlThreshold
+	case detActionable:
+		out.Model = scoreModelFindingsDetection
+		out.Score = detScore
+	case hygActionable:
+		out.Model = scoreModelFindingsHygiene
+		out.Score = hygScore
+	case memActionable:
+		out.Model = scoreModelFindingsMemory
+		out.Score = memScore
+	case detScore > 0 || hygScore > 0 || memScore > 0:
+		lowDedup := mergeDedupMaps(detDedup, hygDedup, memDedup)
+		out.LowScore = scoreBucketedConfidence(lowDedup)
+		out.Model = scoreModelFindingsLow
+		out.Score = out.LowScore
+	}
+	return out
+}
+
+// ExtractRoundScore picks the primary numeric measurement for one detonation.
 func ExtractRoundScore(stages []model.StageResult, findings []model.Finding) (string, float64, float64) {
-	if model, score, threshold := analysis.EDRMalwareVerdict(stages); score > 0 {
-		return model, score, threshold
-	}
-	detWeight, hygWeight := weightedFindingScores(findings)
-	if detWeight > 0 {
-		return scoreModelFindingsDetection, detWeight, 0
-	}
-	if hygWeight > 0 {
-		return scoreModelFindingsHygiene, hygWeight, 0
-	}
-	return "", 0, 0
+	b := ExtractRoundScores(stages, findings)
+	return b.Model, b.Score, b.Threshold
 }
 
 type scoredFindingEntry struct {
@@ -129,9 +187,29 @@ type scoreBucketAccum struct {
 	maxWeight float64
 }
 
-func weightedFindingScores(findings []model.Finding) (detection, hygiene float64) {
-	detDedup := map[string]scoredFindingEntry{}
-	hygDedup := map[string]scoredFindingEntry{}
+func dedupHasActionable(dedup map[string]scoredFindingEntry) bool {
+	for _, entry := range dedup {
+		if entry.weight >= 1.5 {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeDedupMaps(maps ...map[string]scoredFindingEntry) map[string]scoredFindingEntry {
+	merged := map[string]scoredFindingEntry{}
+	for _, m := range maps {
+		for k, entry := range m {
+			addScoredFinding(merged, k, entry.bucket, entry.weight)
+		}
+	}
+	return merged
+}
+
+func partitionScoredFindings(findings []model.Finding) (detDedup, hygDedup, memDedup map[string]scoredFindingEntry) {
+	detDedup = map[string]scoredFindingEntry{}
+	hygDedup = map[string]scoredFindingEntry{}
+	memDedup = map[string]scoredFindingEntry{}
 	for idx, f := range findings {
 		if strings.EqualFold(strings.TrimSpace(f.Rule), analysis.ElasticHarnessCleanupFinding) {
 			continue
@@ -143,14 +221,17 @@ func weightedFindingScores(findings []model.Finding) (detection, hygiene float64
 		bucket := scoreToolBucket(f)
 		switch analysis.ClassifyFinding(f) {
 		case analysis.FindingDetection:
-			key, resolvedBucket := scoreFindingKey(f, bucket, true, idx)
+			key, resolvedBucket := scoreFindingKey(f, bucket, false, idx)
 			addScoredFinding(detDedup, key, resolvedBucket, weight)
 		case analysis.FindingHygiene:
 			key, resolvedBucket := scoreFindingKey(f, bucket, false, idx)
 			addScoredFinding(hygDedup, key, resolvedBucket, weight)
+		case analysis.FindingMemory:
+			key, resolvedBucket := scoreFindingKey(f, bucket, true, idx)
+			addScoredFinding(memDedup, key, resolvedBucket, weight)
 		}
 	}
-	return scoreBucketedConfidence(detDedup), scoreBucketedConfidence(hygDedup)
+	return detDedup, hygDedup, memDedup
 }
 
 func addScoredFinding(dedup map[string]scoredFindingEntry, key, bucket string, weight float64) {
@@ -169,6 +250,8 @@ func normalizeAnalyzerBucketName(name string) string {
 	switch name {
 	case "pe-sieve", "pe_sieve":
 		return "pe_sieve"
+	case "hollows-hunter", "hollowshunter", "hollows_hunter":
+		return "hollows_hunter"
 	case "pe-info", "pe_info", "pe":
 		return "pe-info"
 	default:

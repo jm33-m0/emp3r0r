@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -36,18 +37,42 @@ type findingClass int
 const (
 	findingDetection findingClass = iota
 	findingHygiene
+	findingMemory
 	findingContext
 )
 
-// classifyFinding separates a real detection from static hygiene and from
-// build-random context. The regression gate and top-finding view use this
-// split; the raw high/medium totals remain available for reporting.
+func isMemoryScannerTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "moneta", "pe_sieve", "pe-sieve", "patriot", "hsb", "memory", "hollows_hunter", "hollows-hunter", "hollowshunter":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMemoryScannerRule(rule string) bool {
+	prefix, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(rule)), "/")
+	if !ok {
+		return false
+	}
+	return isMemoryScannerTool(prefix)
+}
+
+// classifyFinding separates a real-world detection from deep memory forensics,
+// static hygiene, and build-random context. The regression gate, scoring
+// tracks, and top-finding view use this split; raw totals remain available for
+// reporting.
 func classifyFinding(finding Finding) findingClass {
 	if finding.Signal == "noise" || finding.Signal == "baseline" {
 		return findingContext
 	}
 	switch finding.Stage {
-	case StageDynamic, StageEDR:
+	case StageEDR:
+		return findingDetection
+	case StageDynamic:
+		if isMemoryScannerTool(finding.Tool) || isMemoryScannerRule(finding.Rule) {
+			return findingMemory
+		}
 		return findingDetection
 	case StageStatic:
 		if strings.EqualFold(finding.Tool, "stringnalyzer") {
@@ -71,6 +96,8 @@ func classifyFinding(finding Finding) findingClass {
 			// its result block, carry the rule and evidence; counting the
 			// summary as a detection made a permanent, unremovable finding.
 			return findingContext
+		case isMemoryScannerTool(finding.Tool) || isMemoryScannerRule(rule):
+			return findingMemory
 		}
 		return findingDetection
 	}
@@ -347,6 +374,7 @@ func isEDRDetection(finding Finding) bool {
 // ranking the list is sorted by.
 func findingPriority(finding Finding) int {
 	rule := strings.ToLower(strings.TrimSpace(finding.Rule))
+	class := classifyFinding(finding)
 	switch {
 	case isEDRDetection(finding) && (finding.Severity == "critical" || finding.Severity == "high" || finding.Signal == "verdict"):
 		return 6
@@ -354,12 +382,14 @@ func findingPriority(finding Finding) int {
 		return 5
 	case isEDRDetection(finding):
 		return 4
-	case finding.Severity == "critical" || finding.Severity == "high":
+	case class == findingDetection && (finding.Severity == "critical" || finding.Severity == "high"):
 		return 4
 	case finding.Owner != "":
 		return 3
 	case finding.Stage == StageTelemetry && actionableTelemetryRule(rule):
 		return 3
+	case class == findingMemory && (finding.Severity == "critical" || finding.Severity == "high"):
+		return 2
 	case len(finding.Sources) > 0:
 		return 2
 	case strings.HasPrefix(rule, "analyzer/"):
@@ -712,7 +742,7 @@ func parseCheckPlz(raw json.RawMessage) []Finding {
 			continue
 		}
 		findings = append(findings, Finding{
-			Stage: StageEDR, Tool: "checkplz", Severity: "high", Rule: key,
+			Stage: StageEDR, Tool: "checkplz", Severity: "critical", Rule: key,
 			Indicator: threat,
 		})
 	}
@@ -877,16 +907,44 @@ func (c *feedbackParseInfoCollector) checksumFinding(detail string) Finding {
 	}
 }
 
+func isGoOrRustBuild(pe map[string]any) bool {
+	if bw := strings.ToLower(strings.TrimSpace(jsonString(pe["build_with"]))); bw == "go" || bw == "rust" {
+		return true
+	}
+	if checksum, ok := pe["checksum_info"].(map[string]any); ok {
+		if bw := strings.ToLower(strings.TrimSpace(jsonString(checksum["build_with"]))); bw == "go" || bw == "rust" {
+			return true
+		}
+	}
+	return false
+}
+
+func checksumValuesDiffer(stored, calculated string) bool {
+	if stored == "" || calculated == "" {
+		return false
+	}
+	sVal, sErr := strconv.ParseUint(stored, 0, 64)
+	cVal, cErr := strconv.ParseUint(calculated, 0, 64)
+	if sErr == nil && cErr == nil {
+		return sVal != cVal
+	}
+	return !strings.EqualFold(stored, calculated)
+}
+
 func (c *feedbackParseInfoCollector) addChecksum(pe map[string]any) {
 	checksum, ok := pe["checksum_info"].(map[string]any)
 	if !ok {
+		return
+	}
+	if isGoOrRustBuild(pe) {
 		return
 	}
 	valid, hasValid := checksum["is_valid"].(bool)
 	needsUpdate, _ := checksum["needs_update"].(bool)
 	stored := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["stored_checksum"]), 128)), 32)
 	calculated := clipUTF8(sanitizeLine(clipUTF8(jsonString(checksum["calculated_checksum"]), 128)), 32)
-	if (hasValid && !valid) || needsUpdate {
+	mismatch := (hasValid && !valid) || needsUpdate || (!hasValid && checksumValuesDiffer(stored, calculated))
+	if mismatch {
 		detail := "PE checksum is missing or invalid"
 		if stored != "" || calculated != "" {
 			detail = fmt.Sprintf("stored checksum %s, calculated %s",
@@ -897,6 +955,7 @@ func (c *feedbackParseInfoCollector) addChecksum(pe map[string]any) {
 }
 
 func (c *feedbackParseInfoCollector) addDetectionNotes(pe map[string]any) {
+	skipChecksum := isGoOrRustBuild(pe)
 	for i, item := range anySlice(pe["detection_notes"]) {
 		if i >= maxInfoDetectionNotes {
 			break
@@ -910,7 +969,9 @@ func (c *feedbackParseInfoCollector) addDetectionNotes(pe map[string]any) {
 		switch {
 		case strings.Contains(lower, "checksum") &&
 			(strings.Contains(lower, "invalid") || strings.Contains(lower, "mismatch") || strings.Contains(lower, "missing")):
-			c.add(c.checksumFinding(note))
+			if !skipChecksum {
+				c.add(c.checksumFinding(note))
+			}
 		case strings.Contains(lower, "non-standard pe section") || strings.Contains(lower, "nonstandard pe section"):
 			c.add(Finding{
 				Severity:   "medium",
@@ -940,6 +1001,9 @@ func (c *feedbackParseInfoCollector) addImports(pe map[string]any) {
 		if !ok {
 			continue
 		}
+		if isRuntime, _ := imp["is_runtime_import"].(bool); isRuntime {
+			continue
+		}
 		fn, _ := imp["function"].(string)
 		dll, _ := imp["dll"].(string)
 		fn = clipUTF8(sanitizeLine(clipUTF8(fn, 512)), 200)
@@ -948,7 +1012,7 @@ func (c *feedbackParseInfoCollector) addImports(pe map[string]any) {
 			continue
 		}
 		c.add(Finding{
-			Severity:   "medium",
+			Severity:   "low",
 			Rule:       "pe/import",
 			Indicator:  fn,
 			Detail:     "suspicious import from " + dll,
@@ -973,7 +1037,7 @@ func (c *feedbackParseInfoCollector) addSections(pe map[string]any) {
 			continue
 		}
 		c.add(Finding{
-			Severity:   "high",
+			Severity:   "medium",
 			Rule:       "pe/entropy",
 			Indicator:  name,
 			Detail:     fmt.Sprintf("section entropy %.2f", entropy),
@@ -1448,10 +1512,8 @@ func normalizeSeverity(value string) string {
 		return "high"
 	case "50":
 		return "medium"
-	case "20":
+	case "20", "5":
 		return "low"
-	case "5":
-		return "info"
 	}
 	return "medium"
 }

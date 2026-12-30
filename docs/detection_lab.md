@@ -117,22 +117,24 @@ Static analyzers follow the same model. A YARA match is one finding per matching
 
 ## Score protocol
 
-Every round evaluation records a `(score_model, score)` pair so candidates from any lab or sensor stack are judged on one consistent scale without mixing incompatible metrics. The extractor selects the highest-priority model that produced a non-zero score for the run:
+Every round evaluation records a `(score_model, score)` pair (plus an independent `memory_score` for deep memory scanners) so candidates from any lab or sensor stack are judged on one consistent scale synchronized with LitterBox without mixing incompatible metrics. The extractor selects the highest-priority tier that produced an actionable signal for the run:
 
 | Tier | `score_model` | Source | Scale | Minimum band |
 | --- | --- | --- | --- | --- |
-| 3 | `<edr-model>` (for example `endpointpe-v4-model`) | Endpoint ML prevention classifier probability from an EDR stage | `[0, 1]` | `0.02` |
-| 2 | `findings/detection` | Normalized detection confidence from active findings (EDR rules, AV/CheckPlz, dynamic memory scanners, Tracee, Falco, YARA) | `[0, 1)` | `0.06` (`0.02` near `1.0`) |
-| 1 | `findings/hygiene` | Normalized confidence from static hygiene findings (`pe/*`, ELF) when active detections are zero or in static-only mode | `[0, 1)` | `0.06` (`0.02` near `1.0`) |
-| 0 | `""` (empty) | Neither an ML verdict nor any actionable finding fired | `0` | — |
+| 5 | `<edr-model>` (for example `endpointpe-v4-model`) | Endpoint ML prevention classifier probability from an EDR stage when meeting threshold | `[0, 1]` | `0.02` |
+| 4 | `findings/detection` | Actionable (`medium`/`high`/`critical`) real-world detection confidence (EDR rules, Defender, CheckPlz, dynamic YARA, RedEdr/Tracee/Falco telemetry) | `[0, 1)` | `0.05` (`0.02` near `1.0`) |
+| 3 | `findings/hygiene` | Actionable static hygiene findings (static YARA, `pe/*`, ELF) once real-world detections are cleared or in static-only mode | `[0, 1)` | `0.05` (`0.02` near `1.0`) |
+| 2 | `findings/memory` | Actionable deep memory-scanner findings (Moneta, PE-Sieve, Patriot, HSB) tackled after real-world detections and static hygiene are cleared | `[0, 1)` | `0.05` (`0.02` near `1.0`) |
+| 1 | `findings/low` | Residual non-actionable `low`-severity findings only (for example benign self-alloc telemetry) | `[0, 0.25)` | `0.05` |
+| 0 | `""` (empty / `clean`) | Neither an above-threshold ML verdict nor any finding fired | `0` | — |
 
 ### Finding weights
 
-Finding-derived models (`findings/detection` and `findings/hygiene`) weight normalized finding severities (`critical = 10.0`, `high = 4.0`, `medium = 1.5`, `low = 0.5`, `info = 0`), deduplicate overlapping memory-scanner hits on the same normalized region base into a shared `memory` bucket, and anchor each analyzer bucket by its highest observed severity (`low` `0.02–0.05`, `medium` `0.05–0.35`, `high` `0.45–0.72`, `critical` `0.80–0.92`) with exponential saturation for additional weight before combining independent buckets via Noisy-OR (`1 - ∏(1 - p_b)`). Events marked `noise`, `baseline`, or `context` (including analyzer coverage summaries and sandbox harness-cleanup rules) are excluded.
+Finding-derived models (`findings/detection`, `findings/hygiene`, `findings/memory`, and `findings/low`) weight normalized finding severities (`critical = 10.0`, `high = 4.0`, `medium = 1.5`, `low = 0.5`, `info = 0`), deduplicate overlapping memory-scanner hits on the same normalized region base into a shared `memory` bucket inside `findings/memory` (excluding unsigned-lab-binary noise), and anchor each analyzer bucket by its highest observed severity (`low` `0.05–0.25`, `medium` `0.20–0.50`, `high` `0.55–0.78`, `critical` `0.90–0.98`) with exponential saturation (`ExtraWeightScale = 8.0`) before combining independent buckets via Noisy-OR (`1 - ∏(1 - p_b)`). Events marked `noise`, `baseline`, or `context` (including analyzer coverage summaries and sandbox harness-cleanup rules) are excluded.
 
 ### Comparability, tier transitions, and coverage parity
 
-- **Metric and option pinning:** The champion row stores `score_model`, `build_options`, and `producer_options`. Numeric scores are compared only when `champion.score_model == candidate.score_model`, using replicate spread `σ` computed strictly over candidates sharing that `score_model` and acceptance band `max(2σ/√k, min_band)` where `min_band` is `0.02` for `[0, 1]` ML models and `min(0.06, max(0.02, 0.25*(1-ref_score)))` for `findings/*`.
+- **Metric and option pinning:** The champion row stores `score_model`, `build_options`, and `producer_options`. Numeric scores are compared only when `champion.score_model == candidate.score_model`, using replicate spread `σ` computed strictly over candidates sharing that `score_model` and acceptance band `max(2σ/√k, min_band)` where `min_band` is `0.02` for `[0, 1]` ML models and `min(0.05, max(0.02, 0.25*(1-ref_score)))` for `findings/*`.
 - **Tier transitions:** Lower tiers represent lower detection risk. When `candidate.score_model` differs from `champion.score_model`, a drop to a lower tier with usable execution and no fresh detection high is classified `accepted` (for example, bypassing an ML prevention alert so only `findings/hygiene` remains); moving to a higher tier is classified `rejected`; different models in the same tier are `neutral`.
 - **Option-drift guard:** When a round's `build_options` or `producer_options` differ from the champion's, the round re-measures a baseline under the new options. Candidates are judged against `min(drifted_baseline, retained_champion)` when both share the same `score_model`, so a worse drifted baseline cannot promote a regression over the retained champion. Keep decisions preserve the champion's retained reference and options, and unpromoted option edits are restored after each round.
 - **Coverage parity:** For `findings/*` models, every source in the baseline's `coverage.delivered` and every non-failing analyzer in `coverage.analyzers` must also be delivered in the candidate's run. If coverage shrank (for example, a memory scanner or rule engine failed), a lower finding score is downgraded to `neutral` rather than `accepted`.

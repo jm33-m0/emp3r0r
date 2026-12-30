@@ -386,7 +386,7 @@ func (c *coordinator) ValidateOptionPlan(ctx context.Context, plan plannerPlan) 
 	if err := e.knownBadOptionSetError(ctx, buildOpts, producerOpts, "planned "); err != nil {
 		return err
 	}
-	if measuredChampion && champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
+	if measuredChampion && champion.Execution == executionBlocked && model.IsEndpointMLScoreModel(champion.ScoreModel) && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
 		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
 			evolvecore.FormatBuildOptions(buildOpts))
 	}

@@ -344,7 +344,7 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 			return err
 		}
 	}
-	if !externalUpdated && champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3 && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
+	if !externalUpdated && champion.Execution == executionBlocked && model.IsEndpointMLScoreModel(champion.ScoreModel) && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
 		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
 			evolvecore.FormatBuildOptions(buildOpts))
 	}

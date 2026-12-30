@@ -15,7 +15,7 @@ func almostEqual(a, b, tol float64) bool {
 }
 
 func TestExtractRoundScorePriority(t *testing.T) {
-	t.Run("edr ml verdict wins over findings", func(t *testing.T) {
+	t.Run("above-threshold edr ml verdict wins over findings", func(t *testing.T) {
 		stages := []model.StageResult{{
 			Kind: model.StageEDR, Status: "completed",
 			Raw: json.RawMessage(`{"alerts":[{"severity":"high","raw":{"file":{"Ext":{"malware_classification":{"identifier":"endpointpe-v4-model","score":0.87,"threshold":0.58}}}}}]}`),
@@ -29,31 +29,76 @@ func TestExtractRoundScorePriority(t *testing.T) {
 		}
 	})
 
-	t.Run("detection findings fallback skips cleanup and noise", func(t *testing.T) {
+	t.Run("sub-threshold edr ml does not suppress detection or memory findings", func(t *testing.T) {
+		stages := []model.StageResult{{
+			Kind: model.StageEDR, Status: "completed",
+			Raw: json.RawMessage(`{"alerts":[{"severity":"low","raw":{"file":{"Ext":{"malware_classification":{"identifier":"endpointpe-v4-model","score":0.25,"threshold":0.58}}}}}]}`),
+		}}
+		findings := []model.Finding{
+			{Stage: model.StageDynamic, Tool: "pe_sieve", Severity: "high", Rule: "pe_sieve/implanted-shc", Indicator: "implanted_shc=1"},
+		}
+		b := ExtractRoundScores(stages, findings)
+		if b.Model != scoreModelFindingsMemory || !almostEqual(b.Score, severityAnchorHigh, 1e-9) {
+			t.Fatalf("got %+v, want findings/memory %.3f", b, severityAnchorHigh)
+		}
+	})
+
+	t.Run("detection findings separate from memory forensics and skip cleanup and noise", func(t *testing.T) {
 		findings := []model.Finding{
 			{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/memfd"},
 			{Stage: model.StageDynamic, Tool: "tracee", Severity: "medium", Rule: "tracee/ptrace"},
+			{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
 			{Stage: model.StageEDR, Tool: "elastic", Severity: "medium", Rule: analysis.ElasticHarnessCleanupFinding},
 			{Stage: model.StageDynamic, Tool: "tracee", Severity: "high", Rule: "tracee/noise", Signal: "noise"},
 			{Stage: model.StageStatic, Tool: "pe-info", Severity: "medium", Rule: "pe/sections"},
 		}
-		// falco high (0.55) combined via Noisy-OR with tracee medium (0.10) => 1 - 0.45*0.90 = 0.595.
-		want := 1 - (1-severityAnchorHigh)*(1-severityAnchorMedium)
-		gotModel, score, _ := ExtractRoundScore(nil, findings)
-		if gotModel != scoreModelFindingsDetection || !almostEqual(score, want, 1e-9) {
-			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", gotModel, score, scoreModelFindingsDetection, want)
+		// falco high (0.55) combined via Noisy-OR with tracee medium (0.20) => 1 - 0.45*0.80 = 0.640.
+		// moneta stays in MemoryScore (0.550) and NEVER inflates DetectionScore.
+		wantDet := 1 - (1-severityAnchorHigh)*(1-severityAnchorMedium)
+		b := ExtractRoundScores(nil, findings)
+		if b.Model != scoreModelFindingsDetection || !almostEqual(b.Score, wantDet, 1e-9) {
+			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", b.Model, b.Score, scoreModelFindingsDetection, wantDet)
+		}
+		if !almostEqual(b.MemoryScore, severityAnchorHigh, 1e-9) {
+			t.Fatalf("MemoryScore = %.6f, want %.6f", b.MemoryScore, severityAnchorHigh)
 		}
 	})
 
-	t.Run("hygiene findings fallback when detections are zero", func(t *testing.T) {
+	t.Run("hygiene wins over memory when real-world detections are zero or low-only", func(t *testing.T) {
 		findings := []model.Finding{
+			{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/self-alloc", Indicator: "VirtualAlloc"},
 			{Stage: model.StageStatic, Tool: "pe-info", Severity: "medium", Rule: "pe/sections"},
 			{Stage: model.StageStatic, Tool: "pe-info", Severity: "low", Rule: "pe/checksum"},
+			{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
 		}
-		want := bucketConfidence(2.0, 1.5)
-		gotModel, score, _ := ExtractRoundScore(nil, findings)
-		if gotModel != scoreModelFindingsHygiene || !almostEqual(score, want, 1e-9) {
-			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", gotModel, score, scoreModelFindingsHygiene, want)
+		wantHyg := bucketConfidence(2.0, 1.5)
+		b := ExtractRoundScores(nil, findings)
+		if b.Model != scoreModelFindingsHygiene || !almostEqual(b.Score, wantHyg, 1e-9) {
+			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", b.Model, b.Score, scoreModelFindingsHygiene, wantHyg)
+		}
+		if !almostEqual(b.MemoryScore, severityAnchorHigh, 1e-9) {
+			t.Fatalf("MemoryScore = %.6f, want %.6f", b.MemoryScore, severityAnchorHigh)
+		}
+	})
+
+	t.Run("memory tier activates once real-world detection and static hygiene are cleared", func(t *testing.T) {
+		findings := []model.Finding{
+			{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/self-alloc", Indicator: "VirtualAlloc"},
+			{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
+		}
+		b := ExtractRoundScores(nil, findings)
+		if b.Model != scoreModelFindingsMemory || !almostEqual(b.Score, severityAnchorHigh, 1e-9) {
+			t.Fatalf("got %+v, want findings/memory %.3f", b, severityAnchorHigh)
+		}
+	})
+
+	t.Run("residual low-only noise lands in findings/low", func(t *testing.T) {
+		findings := []model.Finding{
+			{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/self-alloc", Indicator: "VirtualAlloc"},
+		}
+		b := ExtractRoundScores(nil, findings)
+		if b.Model != scoreModelFindingsLow || !almostEqual(b.Score, severityAnchorLow, 1e-9) {
+			t.Fatalf("got %+v, want findings/low %.3f", b, severityAnchorLow)
 		}
 	})
 
@@ -95,8 +140,8 @@ func TestFindingsScoreSeverityDominanceAndSaturation(t *testing.T) {
 	if (med10-med2)/8 >= (med2 - med1) {
 		t.Fatalf("medium saturation did not show diminishing returns: d(1->2)=%.4f avg_d(2->10)=%.4f", med2-med1, (med10-med2)/8)
 	}
-	if low100 > severityCeilingLow+1e-9 || low100 > med1 {
-		t.Fatalf("100 lows (%.4f) exceeded low ceiling (%.2f) or beat 1 medium (%.4f)", low100, severityCeilingLow, med1)
+	if low100 > severityCeilingLow+1e-9 || low100 >= 0.40 {
+		t.Fatalf("100 lows (%.4f) exceeded low ceiling (%.2f) or left Low band", low100, severityCeilingLow)
 	}
 	if med100 > severityCeilingMedium+1e-9 || med100 >= high1 {
 		t.Fatalf("100 mediums (%.4f) exceeded medium ceiling (%.2f) or beat 1 high (%.4f)", med100, severityCeilingMedium, high1)
@@ -108,11 +153,16 @@ func TestFindingsScoreSeverityDominanceAndSaturation(t *testing.T) {
 		t.Fatalf("1 critical = %.4f, want in [%.2f, 1.0)", crit1, severityAnchorCritical)
 	}
 
-	// Independent sensors combine via Noisy-OR to raise overall confidence while staying < 1.0.
-	corroborated := append(makeToolFindings("falco", "high", 1), makeToolFindings("tracee", "high", 1)...)
-	_, twoHighs, _ := ExtractRoundScore(nil, corroborated)
-	if twoHighs <= high1 || twoHighs >= 1.0 {
-		t.Fatalf("corroborated two-sensor high = %.4f, want in (%.4f, 1.0)", twoHighs, high1)
+	// Cross-repo parity check: 2 independent high sensors = 0.7975 (High), 3 = 0.9089 (Critical).
+	twoSensors := append(makeToolFindings("falco", "high", 1), makeToolFindings("tracee", "high", 1)...)
+	_, twoHighs, _ := ExtractRoundScore(nil, twoSensors)
+	if !almostEqual(twoHighs, 0.7975, 1e-4) {
+		t.Fatalf("2 independent high sensors = %.4f, want 0.7975", twoHighs)
+	}
+	threeSensors := append(twoSensors, makeToolFindings("yara", "high", 1)...)
+	_, threeHighs, _ := ExtractRoundScore(nil, threeSensors)
+	if !almostEqual(threeHighs, 0.908875, 1e-4) {
+		t.Fatalf("3 independent high sensors = %.4f, want 0.9089", threeHighs)
 	}
 }
 
@@ -146,7 +196,7 @@ func TestFindingsScoreAnalyzerComparability(t *testing.T) {
 
 func TestFindingsScoreCrossAnalyzerRegionDedupeAndOrderIndependence(t *testing.T) {
 	// Three memory scanners flagging the exact same virtual address with different hex formatting
-	// must count once at the strongest reported severity regardless of input order.
+	// must count once at the strongest reported severity inside findings/memory regardless of order.
 	forward := []model.Finding{
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/abnormal-mapped-executable-memory", Indicator: "m1", RegionBase: "0x0000022d3c870000", RegionSize: 0x63000},
 		{Stage: model.StageDynamic, Tool: "patriot", Severity: "high", Rule: "patriot/elevated-unbacked-execute", Indicator: "p1", RegionBase: "0000022d3c870000", RegionSize: 0x63000},
@@ -154,8 +204,11 @@ func TestFindingsScoreCrossAnalyzerRegionDedupeAndOrderIndependence(t *testing.T
 	}
 	reversed := []model.Finding{forward[2], forward[1], forward[0]}
 
-	_, scoreFwd, _ := ExtractRoundScore(nil, forward)
-	_, scoreRev, _ := ExtractRoundScore(nil, reversed)
+	mFwd, scoreFwd, _ := ExtractRoundScore(nil, forward)
+	mRev, scoreRev, _ := ExtractRoundScore(nil, reversed)
+	if mFwd != scoreModelFindingsMemory || mRev != scoreModelFindingsMemory {
+		t.Fatalf("models = (%q, %q), want %q", mFwd, mRev, scoreModelFindingsMemory)
+	}
 	if !almostEqual(scoreFwd, severityAnchorHigh, 1e-12) {
 		t.Fatalf("shared-region score = %.6f, want single high anchor %.6f", scoreFwd, severityAnchorHigh)
 	}
@@ -164,9 +217,12 @@ func TestFindingsScoreCrossAnalyzerRegionDedupeAndOrderIndependence(t *testing.T
 	}
 }
 
-func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
+func TestFindingsBandFloorCalibration(t *testing.T) {
 	if band := AcceptanceBandForModel(0, 2, scoreModelFindingsDetection); band != FindingsBandFloor {
 		t.Fatalf("AcceptanceBandForModel = %v, want FindingsBandFloor %v", band, FindingsBandFloor)
+	}
+	if band := AcceptanceBandForModel(0, 2, scoreModelFindingsMemory); band != FindingsBandFloor {
+		t.Fatalf("Memory AcceptanceBandForModel = %v, want FindingsBandFloor %v", band, FindingsBandFloor)
 	}
 	// Endpoint ML models keep TraitNoiseFloor (0.02) regardless of refScore.
 	for _, ref := range []float64{0, 0.50, 0.84, 0.94} {
@@ -174,29 +230,28 @@ func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
 			t.Fatalf("EDR ML AcceptanceBandForScore(ref=%.2f) = %v, want %v", ref, band, model.TraitNoiseFloor)
 		}
 	}
-	// Single medium from zero (worst-case delta) is strictly below FindingsBandFloor.
-	_, oneMed, _ := ExtractRoundScore(nil, []model.Finding{
-		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
+	// Removing 1 low from 2 lows stays strictly below floor.
+	_, oneLow, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/a", Indicator: "a"},
 	})
-	if oneMed >= FindingsBandFloorAt(oneMed) {
-		t.Fatalf("single medium score = %.4f, must be strictly below floor %.4f", oneMed, FindingsBandFloorAt(oneMed))
-	}
-	// Removing 1 medium from 2 mediums (same tool or two tools) stays below floor.
-	_, twoMedSame, _ := ExtractRoundScore(nil, []model.Finding{
-		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
-		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/b", Indicator: "b"},
+	_, twoLows, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/a", Indicator: "a"},
+		{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/b", Indicator: "b"},
 	})
-	if twoMedSame-oneMed >= FindingsBandFloorAt(twoMedSame) {
-		t.Fatalf("removing 1 of 2 mediums delta = %.4f, want < %.4f", twoMedSame-oneMed, FindingsBandFloorAt(twoMedSame))
+	if twoLows-oneLow >= FindingsBandFloorAt(twoLows) {
+		t.Fatalf("removing 1 of 2 lows delta = %.4f, want < %.4f", twoLows-oneLow, FindingsBandFloorAt(twoLows))
 	}
-	_, twoMedSplit, _ := ExtractRoundScore(nil, []model.Finding{
-		{Stage: model.StageDynamic, Tool: "moneta", Severity: "medium", Rule: "moneta/a", Indicator: "a"},
-		{Stage: model.StageDynamic, Tool: "hsb", Severity: "medium", Rule: "hsb/b", Indicator: "b"},
+	// Removing 1 medium inside a high or critical bucket stays below floor.
+	_, oneHigh, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
 	})
-	if twoMedSplit-oneMed >= FindingsBandFloorAt(twoMedSplit) {
-		t.Fatalf("removing 1 medium across two tools delta = %.4f, want < %.4f", twoMedSplit-oneMed, FindingsBandFloorAt(twoMedSplit))
+	_, highPlusMed, _ := ExtractRoundScore(nil, []model.Finding{
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
+		{Stage: model.StageDynamic, Tool: "falco", Severity: "medium", Rule: "falco/m1", Indicator: "m1"},
+	})
+	if highPlusMed-oneHigh >= FindingsBandFloorAt(highPlusMed) {
+		t.Fatalf("removing 1 medium from high bucket delta = %.4f, want < %.4f", highPlusMed-oneHigh, FindingsBandFloorAt(highPlusMed))
 	}
-	// Removing 1 medium at high/critical confidence also stays below the tapered floor.
 	_, critOnly, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
 	})
@@ -207,13 +262,7 @@ func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
 	if critPlusMed-critOnly >= FindingsBandFloorAt(critPlusMed) {
 		t.Fatalf("removing 1 medium from critical bucket delta = %.4f, want < %.4f", critPlusMed-critOnly, FindingsBandFloorAt(critPlusMed))
 	}
-	// Removing 2 mediums, 1 high, 1 of 2 highs, or 1 of 3 highs clears the floor.
-	if twoMedSame < FindingsBandFloorAt(twoMedSame) {
-		t.Fatalf("removing 2 mediums delta = %.4f, want >= %.4f", twoMedSame, FindingsBandFloorAt(twoMedSame))
-	}
-	_, oneHigh, _ := ExtractRoundScore(nil, []model.Finding{
-		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
-	})
+	// Removing 1 high from 1, 2, or 3 highs in one bucket clears FindingsBandFloor (0.05).
 	_, twoHighs, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/b", Indicator: "b"},
@@ -229,7 +278,7 @@ func TestFindingsBandFloorBlocksSingleMedium(t *testing.T) {
 		t.Fatalf("high removals did not clear floor: oneHigh=%.4f d(2->1)=%.4f d(3->2)=%.4f floor=%.4f",
 			oneHigh, twoHighs-oneHigh, threeHighs-twoHighs, FindingsBandFloor)
 	}
-	// High-confidence ceiling compression (0.94 -> 0.89 removing 1 high from 3-sensor run, and 0.94 -> 0.84) clears the tapered floor.
+	// High-confidence ceiling compression (critical + 2 high sensors -> critical + 1 high sensor) clears tapered floor.
 	_, threeSensors, _ := ExtractRoundScore(nil, []model.Finding{
 		{Stage: model.StageTelemetry, Tool: "defender", Severity: "critical", Rule: "defender/verdict", Indicator: "t1"},
 		{Stage: model.StageDynamic, Tool: "falco", Severity: "high", Rule: "falco/a", Indicator: "a"},
@@ -303,13 +352,16 @@ func TestExtractRoundScoreUnaffectedByPresentationCapAndPrecedingNoise(t *testin
 	if len(fbNoisy.Findings) <= 100 {
 		t.Fatalf("len(fbNoisy.Findings) = %d, want > 100", len(fbNoisy.Findings))
 	}
-	mClean, sClean, _ := ExtractRoundScore(cleanRun.Stages, fbClean.Findings)
-	mNoisy, sNoisy, _ := ExtractRoundScore(noisyRun.Stages, fbNoisy.Findings)
-	if mClean != scoreModelFindingsDetection || mNoisy != mClean {
-		t.Fatalf("models = (%q, %q), want %q", mClean, mNoisy, scoreModelFindingsDetection)
+	bClean := ExtractRoundScores(cleanRun.Stages, fbClean.Findings)
+	bNoisy := ExtractRoundScores(noisyRun.Stages, fbNoisy.Findings)
+	if bClean.Model != scoreModelFindingsDetection || bNoisy.Model != bClean.Model {
+		t.Fatalf("models = (%q, %q), want %q", bClean.Model, bNoisy.Model, scoreModelFindingsDetection)
 	}
-	if !almostEqual(sClean, sNoisy, 1e-12) {
-		t.Fatalf("scores diverged after preceding context findings: clean=%.6f noisy=%.6f", sClean, sNoisy)
+	if !almostEqual(bClean.Score, bNoisy.Score, 1e-12) {
+		t.Fatalf("scores diverged after preceding context findings: clean=%.6f noisy=%.6f", bClean.Score, bNoisy.Score)
+	}
+	if !almostEqual(bClean.MemoryScore, severityAnchorHigh, 1e-9) {
+		t.Fatalf("MemoryScore = %.6f, want %.6f (moneta separated from elastic detection)", bClean.MemoryScore, severityAnchorHigh)
 	}
 }
 
@@ -337,9 +389,24 @@ func TestCandidateAcceptanceBandIsolatesCrossModelRefScore(t *testing.T) {
 		ScoreModel: scoreModelFindingsDetection,
 		Summary:    model.ReplicateSummary{N: 2, Min: 0.50, Max: 0.50, Median: 0.50},
 	}
-	// A findings/detection candidate in an ML-baseline round must not inherit the
-	// ML baseline's refScore (0.95 -> tapered floor 0.02) or ML baseSpread (0.15).
 	if got := eng.candidateAcceptanceBand(cand, class); got != FindingsBandFloor {
 		t.Fatalf("cross-model candidateAcceptanceBand = %.4f, want FindingsBandFloor %.4f", got, FindingsBandFloor)
+	}
+}
+
+func TestPersistedMemoryScannerFindingsScoreUnderFindingsMemory(t *testing.T) {
+	reloaded := []model.Finding{
+		{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "high", Rule: "moneta/abnormal-private-executable-memory", Indicator: "0x1000"},
+		{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "high", Rule: "hollows-hunter/implanted-pe", Indicator: "0x2000"},
+	}
+	b := ExtractRoundScores(nil, reloaded)
+	if b.Model != scoreModelFindingsMemory {
+		t.Fatalf("Model = %q, want %q", b.Model, scoreModelFindingsMemory)
+	}
+	if b.DetectionScore != 0 {
+		t.Fatalf("DetectionScore = %.4f, want 0", b.DetectionScore)
+	}
+	if b.MemoryScore <= severityAnchorHigh {
+		t.Fatalf("MemoryScore = %.4f, want > %.4f across two memory scanners", b.MemoryScore, severityAnchorHigh)
 	}
 }

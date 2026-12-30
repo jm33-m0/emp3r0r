@@ -45,7 +45,7 @@ func prepareTelemetry(parsed *parsedTelemetry) {
 			parsed.Attribution = "unknown"
 		}
 	} else {
-		parsed.PayloadPID, parsed.PayloadImage, parsed.Attribution = identifyPayload(parsed.Events, parsed.Source)
+		parsed.PayloadPID, parsed.PayloadImage, parsed.Attribution = identifyPayload(parsed.Events, parsed.Source, parsed.Meta)
 	}
 	processes, children := buildProcessMap(parsed.Events)
 	for i := range parsed.Events {
@@ -116,16 +116,39 @@ func telemetryEventWeight(event telemetryEvent) int {
 	return weight
 }
 
-// identifyPayload finds the detonated process from its PEB query. There is no
-// fallback to an arbitrary PID: a capture that never observed the payload PEB is
-// reported as unknown instead of attributing MsMpEng events to the sample.
-func identifyPayload(events []telemetryEvent, source string) (int64, string, string) {
+// identifyPayload finds the detonated process from its PEB query. For DLL
+// payloads launched via a host process (dll_runner.exe, rundll32.exe,
+// regsvr32.exe, Whiskers.exe --load-dll), it falls back to matching the host
+// PEB command line against the uploaded payload, then to dynamic
+// analysis_metadata.root_pid. There is no fallback to an arbitrary PID.
+func identifyPayload(events []telemetryEvent, source string, meta map[string]any) (int64, string, string) {
 	type candidate struct {
 		pid   int64
 		image string
 		order int
 		hits  int
 	}
+	pickBest := func(candidates []candidate) (int64, string, bool) {
+		if len(candidates) == 0 {
+			return 0, "", false
+		}
+		for index := range candidates {
+			for _, event := range events {
+				if event.PID == candidates[index].pid || event.ActorPID == candidates[index].pid ||
+					event.TargetPID == candidates[index].pid {
+					candidates[index].hits++
+				}
+			}
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].hits == candidates[j].hits {
+				return candidates[i].order < candidates[j].order
+			}
+			return candidates[i].hits > candidates[j].hits
+		})
+		return candidates[0].pid, candidates[0].image, true
+	}
+
 	var candidates []candidate
 	seen := map[int64]int{}
 	for index, event := range events {
@@ -145,23 +168,55 @@ func identifyPayload(events []telemetryEvent, source string) (int64, string, str
 		seen[event.PID] = len(candidates)
 		candidates = append(candidates, candidate{pid: event.PID, image: image, order: index})
 	}
-	for index := range candidates {
-		for _, event := range events {
-			if event.PID == candidates[index].pid || event.ActorPID == candidates[index].pid ||
-				event.TargetPID == candidates[index].pid {
-				candidates[index].hits++
+	if pid, image, ok := pickBest(candidates); ok {
+		return pid, image, "peb"
+	}
+
+	// Pass 2: DLL host-runner PEB fallback (rundll32.exe, regsvr32.exe,
+	// dll_runner.exe, whiskers.exe) when its command line references the
+	// uploaded payload.
+	origName, md5Prefix := payloadInfoHints(meta)
+	var hostCandidates []candidate
+	hostSeen := map[int64]int{}
+	for index, event := range events {
+		if !isPEBEvent(event) || event.PID == 0 {
+			continue
+		}
+		image := strings.TrimSpace(event.Image)
+		if !isDLLHostImage(image) {
+			continue
+		}
+		if !commandReferencesPayload(event.Command, origName, md5Prefix) {
+			continue
+		}
+		if position, ok := hostSeen[event.PID]; ok {
+			if hostCandidates[position].image == "" {
+				hostCandidates[position].image = image
+			}
+			continue
+		}
+		hostSeen[event.PID] = len(hostCandidates)
+		hostCandidates = append(hostCandidates, candidate{pid: event.PID, image: image, order: index})
+	}
+	if pid, image, ok := pickBest(hostCandidates); ok {
+		return pid, image, "peb-host"
+	}
+
+	// Pass 3: analysis_metadata.root_pid fallback from LitterBox dynamic JSON.
+	if rootPID := metadataRootPID(events); rootPID > 0 {
+		processes, _ := buildProcessMap(events)
+		image := processes[rootPID].Image
+		if image == "" {
+			for _, event := range events {
+				if event.PID == rootPID && event.Process != "" {
+					image = event.Process
+					break
+				}
 			}
 		}
+		return rootPID, image, "metadata-root-pid"
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].hits == candidates[j].hits {
-			return candidates[i].order < candidates[j].order
-		}
-		return candidates[i].hits > candidates[j].hits
-	})
-	if len(candidates) > 0 {
-		return candidates[0].pid, candidates[0].image, "peb"
-	}
+
 	if strings.EqualFold(source, "defender_observer") {
 		counts := map[int64]int{}
 		images := map[int64]string{}
@@ -190,6 +245,87 @@ func identifyPayload(events []telemetryEvent, source string) (int64, string, str
 		}
 	}
 	return 0, "", "unknown"
+}
+
+func payloadInfoHints(meta map[string]any) (origName, md5Prefix string) {
+	if meta == nil {
+		return "", ""
+	}
+	info, _ := meta["info"].(map[string]any)
+	if info == nil {
+		return "", ""
+	}
+	origName = strings.ToLower(strings.TrimSpace(jsonString(info["original_name"])))
+	md5Prefix = strings.ToLower(strings.TrimSpace(jsonString(info["md5"])))
+	return origName, md5Prefix
+}
+
+func isDLLHostImage(image string) bool {
+	base := strings.ToLower(strings.TrimSpace(image))
+	if idx := strings.LastIndexAny(base, `\/`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	switch base {
+	case "rundll32.exe", "regsvr32.exe", "dll_runner.exe", "whiskers.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func commandReferencesPayload(command, origName, md5Prefix string) bool {
+	cmd := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(command), "/", `\`))
+	if cmd == "" {
+		return false
+	}
+	if origName != "" && strings.Contains(cmd, origName) {
+		return true
+	}
+	if md5Prefix != "" && strings.Contains(cmd, md5Prefix) {
+		return true
+	}
+	if strings.Contains(cmd, `\uploads\`) {
+		return true
+	}
+	if origName != "" || md5Prefix != "" {
+		return false
+	}
+	// Fallback only when no payload metadata is available: require a qualified
+	// .dll path (with a directory separator) outside Windows system directories
+	// so bare ambient commands like "rundll32.exe shell32.dll,Control_RunDLL"
+	// are not attributed as the payload.
+	for _, token := range strings.FieldsFunc(cmd, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == '"' || r == '\''
+	}) {
+		if !strings.Contains(token, ".dll") || !strings.Contains(token, `\`) {
+			continue
+		}
+		if strings.Contains(token, `\windows\system32\`) ||
+			strings.Contains(token, `\windows\syswow64\`) ||
+			strings.Contains(token, `\windows\winsxs\`) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func metadataRootPID(events []telemetryEvent) int64 {
+	for _, event := range events {
+		if event.Category != "analysis" || !strings.EqualFold(strings.TrimSpace(event.Event), "dynamic/analysis_metadata") {
+			continue
+		}
+		var attrs map[string]any
+		dec := json.NewDecoder(strings.NewReader(event.Attrs))
+		dec.UseNumber()
+		if dec.Decode(&attrs) != nil {
+			continue
+		}
+		if pid := firstInt(attrs, "root_pid"); pid > 0 {
+			return pid
+		}
+	}
+	return 0
 }
 
 func isPEBEvent(event telemetryEvent) bool {

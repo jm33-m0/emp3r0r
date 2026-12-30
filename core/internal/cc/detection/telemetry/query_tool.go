@@ -40,8 +40,9 @@ loop_candidates(id, loop_id, name, round, base_commit, trait_names JSON,
   producer_options JSON, agent_uuid, agent_type, shellcode_sha, pack_key,
   design_key, state, verdict, reason, updated_at)
 loop_evaluations(id, candidate_id, replicate, artifact_sha256, trace_pk,
-  ml_model, ml_score, ml_threshold, blocked, execution, detection_high,
-  verified, findings JSON, coverage JSON, created_at)
+  ml_model, ml_score, memory_score, ml_threshold, blocked, execution,
+  detection_high, verified, runtime_summary, findings JSON, coverage JSON,
+  created_at)
 loop_traits(id, loop_id, name, kind, module, files JSON, effect_class, status,
   note, round, base_commit, commit_sha, branch, updated_at)
 loop_champion(loop_id, commit_sha, candidate_id, traits JSON, carry JSON,

@@ -48,24 +48,44 @@ func PlatformForManifest(mod *def.ModuleConfig) string {
 const (
 	ScoreModelFindingsDetection = "findings/detection"
 	ScoreModelFindingsHygiene   = "findings/hygiene"
-	ExecutionVerified           = "verified"
-	ExecutionBlocked            = "blocked"
-	ExecutionStatic             = "static"
-	ExecutionOffline            = "offline"
-	ExecutionUnverified         = "unverified"
+	ScoreModelFindingsMemory    = "findings/memory"
+	ScoreModelFindingsLow       = "findings/low"
+
+	ScoreTierClean      = 0
+	ScoreTierLow        = 1
+	ScoreTierMemory     = 2
+	ScoreTierHygiene    = 3
+	ScoreTierDetection  = 4
+	ScoreTierEndpointML = 5
+
+	ExecutionVerified   = "verified"
+	ExecutionBlocked    = "blocked"
+	ExecutionStatic     = "static"
+	ExecutionOffline    = "offline"
+	ExecutionUnverified = "unverified"
 )
 
 func ScoreTier(model string) int {
 	switch strings.TrimSpace(model) {
-	case "":
-		return 0
+	case "", "clean":
+		return ScoreTierClean
+	case ScoreModelFindingsLow:
+		return ScoreTierLow
+	case ScoreModelFindingsMemory:
+		return ScoreTierMemory
 	case ScoreModelFindingsHygiene:
-		return 1
+		return ScoreTierHygiene
 	case ScoreModelFindingsDetection:
-		return 2
+		return ScoreTierDetection
 	default:
-		return 3
+		return ScoreTierEndpointML
 	}
+}
+
+// IsEndpointMLScoreModel reports whether model names an endpoint ML classifier
+// (tier ScoreTierEndpointML) rather than a findings/* or clean model.
+func IsEndpointMLScoreModel(model string) bool {
+	return ScoreTier(model) == ScoreTierEndpointML
 }
 
 func ExecutionRank(execution string) int {

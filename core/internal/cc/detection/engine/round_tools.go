@@ -45,21 +45,24 @@ type roundView struct {
 }
 
 type candidateView struct {
-	ID        int64    `json:"id"`
-	Name      string   `json:"name"`
-	Traits    []string `json:"traits"`
-	Score     float64  `json:"score"`
-	NoScore   int      `json:"no_score,omitempty"`
-	Low       float64  `json:"low"`
-	High      float64  `json:"high"`
-	Scans     int      `json:"scans"`
-	Verdict   string   `json:"verdict"`
-	Execution string   `json:"execution,omitempty"`
-	State     string   `json:"state,omitempty"`
-	Reason    string   `json:"reason,omitempty"`
-	Findings  []string `json:"findings,omitempty"`
-	Verified  bool     `json:"verified,omitempty"`
-	Conflict  []string `json:"conflict,omitempty"`
+	ID          int64    `json:"id"`
+	Name        string   `json:"name"`
+	Traits      []string `json:"traits"`
+	ScoreModel  string   `json:"score_model,omitempty"`
+	Score       float64  `json:"score"`
+	MemoryScore float64  `json:"memory_score,omitempty"`
+	NoScore     int      `json:"no_score,omitempty"`
+	Low         float64  `json:"low"`
+	High        float64  `json:"high"`
+	Scans       int      `json:"scans"`
+	Verdict     string   `json:"verdict"`
+	Execution   string   `json:"execution,omitempty"`
+	Runtime     string   `json:"runtime,omitempty"`
+	State       string   `json:"state,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	Findings    []string `json:"findings,omitempty"`
+	Verified    bool     `json:"verified,omitempty"`
+	Conflict    []string `json:"conflict,omitempty"`
 }
 
 // candidateScoreLabel names the comparable classifier result and separates
@@ -88,20 +91,23 @@ func roundViewOf(result model.RoundResult) roundView {
 	}
 	for _, candidate := range result.Candidates {
 		item := candidateView{
-			ID:        candidate.Candidate.ID,
-			Name:      candidate.Candidate.Name,
-			Traits:    candidate.Candidate.TraitNames,
-			Score:     candidate.Summary.Median,
-			NoScore:   candidate.Summary.NoScore,
-			Low:       candidate.Summary.Min,
-			High:      candidate.Summary.Max,
-			Scans:     candidate.Summary.N,
-			Verdict:   string(candidate.Verdict),
-			Execution: candidate.Execution,
-			State:     candidate.Candidate.State,
-			Reason:    candidate.Candidate.Reason,
-			Findings:  append([]string(nil), candidate.Findings...),
-			Verified:  candidate.Verified,
+			ID:          candidate.Candidate.ID,
+			Name:        candidate.Candidate.Name,
+			Traits:      candidate.Candidate.TraitNames,
+			ScoreModel:  candidate.ScoreModel,
+			Score:       candidate.Summary.Median,
+			MemoryScore: candidate.MemoryScore,
+			NoScore:     candidate.Summary.NoScore,
+			Low:         candidate.Summary.Min,
+			High:        candidate.Summary.Max,
+			Scans:       candidate.Summary.N,
+			Verdict:     string(candidate.Verdict),
+			Execution:   candidate.Execution,
+			Runtime:     candidate.RuntimeSummary,
+			State:       candidate.Candidate.State,
+			Reason:      candidate.Candidate.Reason,
+			Findings:    append([]string(nil), candidate.Findings...),
+			Verified:    candidate.Verified,
 		}
 		for _, conflict := range candidate.Conflicts {
 			item.Conflict = append(item.Conflict, conflict.String())
@@ -1159,7 +1165,7 @@ func (e *evolver) roundPlateauState(ctx context.Context) roundPlateauState {
 	if err == nil && ok {
 		st.Champion = champion
 		st.HasChampion = true
-		st.StaticMLBlocked = champion.Execution == executionBlocked && model.ScoreTier(champion.ScoreModel) == 3
+		st.StaticMLBlocked = champion.Execution == executionBlocked && model.IsEndpointMLScoreModel(champion.ScoreModel)
 		st.ChampionThreshold = e.championEvaluationThreshold(ctx, champion)
 	}
 	rounds, err := e.db.Rounds(ctx, loopID)

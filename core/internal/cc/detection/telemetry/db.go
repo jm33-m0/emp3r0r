@@ -418,12 +418,15 @@ CREATE TABLE IF NOT EXISTS loop_evaluations (
 	trace_pk INTEGER NOT NULL DEFAULT 0,
 	ml_model TEXT NOT NULL DEFAULT '',
 	ml_score REAL NOT NULL DEFAULT 0,
+	memory_score REAL NOT NULL DEFAULT 0,
 	ml_threshold REAL NOT NULL DEFAULT 0,
 	blocked INTEGER NOT NULL DEFAULT 0,
 	execution TEXT NOT NULL DEFAULT '',
 	detection_high INTEGER NOT NULL DEFAULT 0,
 	verified INTEGER NOT NULL DEFAULT 0,
+	runtime_summary TEXT NOT NULL DEFAULT '',
 	findings TEXT NOT NULL DEFAULT '',
+	coverage TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS loop_evaluations_candidate ON loop_evaluations(candidate_id, replicate);
@@ -659,6 +662,8 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		{"loop_rounds", "band", "REAL NOT NULL DEFAULT 0"},
 		{"loop_rounds", "mechanism", "TEXT NOT NULL DEFAULT ''"},
 		{"loop_evaluations", "coverage", "TEXT NOT NULL DEFAULT ''"},
+		{"loop_evaluations", "memory_score", "REAL NOT NULL DEFAULT 0"},
+		{"loop_evaluations", "runtime_summary", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
 			_ = db.Close()

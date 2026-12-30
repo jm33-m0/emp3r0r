@@ -419,7 +419,7 @@ func (e *Store) ActiveScoreModel(ctx context.Context) string {
 
 func memoryMLScore(scoreModel string, score float64) float64 {
 	scoreModel = strings.TrimSpace(scoreModel)
-	if scoreModel != "" && model.ScoreTier(scoreModel) < 3 {
+	if scoreModel != "" && !model.IsEndpointMLScoreModel(scoreModel) {
 		return 0
 	}
 	return score
@@ -434,7 +434,7 @@ func memoryMeasurementNote(note, scoreModel, baseModel string, score, baseScore 
 		return strings.TrimSpace(fmt.Sprintf("%s %s score %.3f (base %s score %.3f; %s, %d scans; scores not comparable)",
 			note, scoreModel, score, baseModel, baseScore, verdict, scans))
 	}
-	if scoreModel != "" && model.ScoreTier(scoreModel) < 3 {
+	if scoreModel != "" && !model.IsEndpointMLScoreModel(scoreModel) {
 		return strings.TrimSpace(fmt.Sprintf("%s %s score %.3f (%s, %d scans; no endpoint score)",
 			note, evolvecore.HeaderOrNone(scoreModel), score, verdict, scans))
 	}

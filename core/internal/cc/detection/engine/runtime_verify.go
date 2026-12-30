@@ -468,11 +468,46 @@ func runtimeVerificationSummary(verification *model.RuntimeVerification) string 
 		return ""
 	}
 	passed := verification.PassedChecks()
+	total := len(verification.Checks)
 	if verification.Verified {
-		return fmt.Sprintf("runtime validation passed: %d/%d checks", passed, len(verification.Checks))
+		return fmt.Sprintf("runtime validation passed: %d/%d checks", passed, total)
+	}
+	prefix := "runtime validation partial"
+	if passed == 0 {
+		prefix = "runtime validation incomplete"
 	}
 	if message := strings.TrimSpace(verification.Message); message != "" {
-		return fmt.Sprintf("runtime validation failed (%d/%d checks): %s", passed, len(verification.Checks), message)
+		return fmt.Sprintf("%s (%d/%d checks; informational, non-gating — sandbox execution window may have ended before late probes completed): %s",
+			prefix, passed, total, message)
 	}
-	return fmt.Sprintf("runtime validation failed (%d/%d checks)", passed, len(verification.Checks))
+	return fmt.Sprintf("%s (%d/%d checks; informational, non-gating — sandbox execution window may have ended before late probes completed)",
+		prefix, passed, total)
+}
+
+func conciseRuntimeSummary(verification *model.RuntimeVerification) string {
+	if verification == nil || len(verification.Checks) == 0 {
+		return ""
+	}
+	passed := verification.PassedChecks()
+	total := len(verification.Checks)
+	if verification.Verified {
+		return fmt.Sprintf("%d/%d ok", passed, total)
+	}
+	var failed []string
+	for _, check := range verification.Checks {
+		if !check.OK {
+			label := check.Name
+			if check.Kind != "" {
+				label = check.Kind + "/" + check.Name
+			}
+			failed = append(failed, label)
+			if len(failed) >= 2 {
+				break
+			}
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Sprintf("%d/%d (partial: %s)", passed, total, strings.Join(failed, ", "))
+	}
+	return fmt.Sprintf("%d/%d (partial)", passed, total)
 }

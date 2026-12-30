@@ -795,8 +795,8 @@ func TestDetonateRoundCandidateScreeningDefersProbesAndOmitsExecTimeout(t *testi
 	if screenEv.Execution != executionVerified {
 		t.Fatalf("screening execution = %q, want %q", screenEv.Execution, executionVerified)
 	}
-	if screenEv.Runtime != nil || screenEv.Verified {
-		t.Fatalf("screening evaluation = %+v, want deferred runtime verification (Runtime=nil, Verified=false)", screenEv)
+	if screenEv.Runtime != nil || !screenEv.RuntimeDeferred || !screenEv.Verified {
+		t.Fatalf("screening evaluation = %+v, want deferred runtime verification (Runtime=nil, RuntimeDeferred=true, Verified=true)", screenEv)
 	}
 	verify.mu.Lock()
 	if len(verify.stub.builtinCalls) != 0 || len(verify.stub.moduleCalls) != 0 {
@@ -1137,7 +1137,7 @@ func TestTelemetryImportsRedEdrAndFinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := findingRules(findings)
-	if rules["telemetry/child-process"].Severity != "high" {
+	if rules["telemetry/child-process"].Severity != "medium" {
 		t.Fatalf("child process finding = %+v", rules["telemetry/child-process"])
 	}
 	if rules["telemetry/file-write"].Severity != "medium" {
@@ -1258,13 +1258,17 @@ func TestAnalyzerSummaryIsContextNotADetection(t *testing.T) {
 	findings := []Finding{
 		{Stage: StageTelemetry, Severity: "medium", Rule: "analyzer/dynamic/moneta", Indicator: "dynamic/moneta"},
 		{Stage: StageTelemetry, Severity: "medium", Rule: "moneta/abnormal-private-executable-memory", Indicator: "0x1000:0x1000 Abnormal private executable memory"},
+		{Stage: StageTelemetry, Severity: "medium", Rule: "telemetry/child-process", Indicator: "cmd.exe"},
 	}
 	counts := countFindings(findings)
-	if counts.DetectionMedium != 1 {
-		t.Fatalf("detection medium = %d, want only the analyzer's own finding: %+v", counts.DetectionMedium, counts)
+	if counts.MemoryMedium != 1 || counts.DetectionMedium != 1 {
+		t.Fatalf("counts = %+v, want MemoryMedium=1 (moneta) and DetectionMedium=1 (telemetry)", counts)
 	}
 	if classifyFinding(findings[0]) != findingContext {
 		t.Fatal("an analyzer aggregate row was counted as a detection")
+	}
+	if classifyFinding(findings[1]) != findingMemory {
+		t.Fatalf("reloaded moneta finding classified as %v, want findingMemory", classifyFinding(findings[1]))
 	}
 }
 
@@ -2297,8 +2301,8 @@ func TestImportSandboxPersistsAnalyzerDetailFindings(t *testing.T) {
 	if !ok {
 		t.Fatalf("initial_threat finding missing: %+v", rules)
 	}
-	if threat.Severity != "high" || threat.Stage != StageEDR || threat.Tool != "checkplz" || classifyFinding(threat) != findingDetection {
-		t.Fatalf("initial_threat = sev:%q stage:%q tool:%q class:%v, want high/edr/checkplz/detection",
+	if threat.Severity != "critical" || threat.Stage != StageEDR || threat.Tool != "checkplz" || classifyFinding(threat) != findingDetection {
+		t.Fatalf("initial_threat = sev:%q stage:%q tool:%q class:%v, want critical/edr/checkplz/detection",
 			threat.Severity, threat.Stage, threat.Tool, classifyFinding(threat))
 	}
 	// Reloading through persistedFindings must keep pe/* classified as hygiene.
@@ -2312,6 +2316,106 @@ func TestImportSandboxPersistsAnalyzerDetailFindings(t *testing.T) {
 	}
 	if threatReloaded, ok := reloadedRules["initial_threat"]; !ok || classifyFinding(threatReloaded) != findingDetection {
 		t.Fatalf("reloaded initial_threat = %+v class=%v, want detection", threatReloaded, classifyFinding(threatReloaded))
+	}
+	// Reloaded memory-scanner rules keep findingMemory across SQLite round-trips.
+	for _, rule := range []string{"moneta/abnormal-private-executable-memory", "pe_sieve/implanted-shc", "hollows-hunter/implanted-pe"} {
+		f := Finding{Stage: StageTelemetry, Tool: "telemetry", Severity: "high", Rule: rule}
+		if got := classifyFinding(f); got != findingMemory {
+			t.Fatalf("classifyFinding(%s) = %v, want findingMemory", rule, got)
+		}
+	}
+}
+
+func TestCollectAuditsDoesNotShadowRemoteWithEarlierLocalOrQuery(t *testing.T) {
+	db := openTestTelemetry(t)
+	raw := `[
+		{"type":"process_query","func":"peb","pid":4000,"image_path":"C:\\LitterBox\\Uploads\\sample.exe"},
+		{"type":"etw","event":"PspLogAuditOpenProcessEvent","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":5,"etw_pid":4000,"targetprocessid":5000,"desiredaccess":4096},
+		{"type":"etw","event":"PspLogAuditOpenProcessEvent","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":5,"etw_pid":4000,"targetprocessid":5001,"desiredaccess":2035711},
+		{"type":"etw","event":"SetContextThread","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":4,"etw_pid":4000,"targetprocessid":4000,"targetthreadid":4001},
+		{"type":"etw","event":"SetContextThread","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":4,"etw_pid":4000,"targetprocessid":5001,"targetthreadid":5002},
+		{"type":"etw","event":"OpenThread","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":6,"etw_pid":4000,"targetprocessid":4000,"desiredaccess":64},
+		{"type":"etw","event":"OpenThread","etw_provider_name":"Microsoft-Windows-Kernel-Audit-API-Calls","etw_event_id":6,"etw_pid":4000,"targetprocessid":5001,"desiredaccess":64}
+	]`
+	trace, err := db.Import(context.Background(), []byte(raw), ImportOptions{
+		Source: "rededr", RunID: "audit-shadow", Module: "loader_windows", ArtifactSHA256: "deadbeef",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := db.Findings(context.Background(), trace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := findingRules(findings)
+	if f, ok := rules["telemetry/process-query"]; !ok || f.Severity != "low" {
+		t.Fatalf("missing low telemetry/process-query in %+v", findings)
+	}
+	if f, ok := rules["telemetry/process-access"]; !ok || f.Severity != "high" {
+		t.Fatalf("risky OpenProcess shadowed by earlier query: %+v", findings)
+	}
+	hasRemoteSetCtx := false
+	hasRemoteOpenThread := false
+	for _, f := range findings {
+		if f.Rule == "telemetry/thread-context" && f.Severity == "high" {
+			hasRemoteSetCtx = true
+		}
+		if f.Rule == "telemetry/thread-access" && f.Severity == "medium" {
+			hasRemoteOpenThread = true
+		}
+	}
+	if !hasRemoteSetCtx {
+		t.Fatalf("remote high SetContextThread shadowed by earlier self call: %+v", findings)
+	}
+	if !hasRemoteOpenThread {
+		t.Fatalf("remote medium OpenThread shadowed by earlier self call: %+v", findings)
+	}
+}
+
+func TestCollectImagesSkipsExactPayloadAndWhiskersNotSuffixCollision(t *testing.T) {
+	db := openTestTelemetry(t)
+	results := SandboxResults{
+		Info: json.RawMessage(`{"original_name": "sample.dll", "md5": "abc123"}`),
+		Dynamic: json.RawMessage(`{
+			"rededr": {
+				"findings": {
+					"events": [
+						{"type":"process_query","func":"peb","pid":4242,"image_path":"C:\\Windows\\System32\\rundll32.exe","commandline":"rundll32.exe C:\\LitterBox\\Uploads\\abc123_sample.dll,Run"},
+						{"type":"etw","event":"ImageLoad","etw_provider_name":"Microsoft-Windows-Kernel-Process","etw_pid":4242,"imagename":"C:\\LitterBox\\Uploads\\abc123_sample.dll"},
+						{"type":"etw","event":"ImageLoad","etw_provider_name":"Microsoft-Windows-Kernel-Process","etw_pid":4242,"imagename":"C:\\LitterBox\\Utils\\Whiskers.exe"},
+						{"type":"etw","event":"ImageLoad","etw_provider_name":"Microsoft-Windows-Kernel-Process","etw_pid":4242,"imagename":"C:\\Users\\Public\\other_sample.dll"}
+					]
+				}
+			}
+		}`),
+	}
+	trace, err := db.ImportSandbox(context.Background(), results, ImportOptions{
+		Source: "sandbox", RunID: "image-skip", Module: "loader_windows", ArtifactSHA256: "deadbeef",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trace.Attribution != "peb-host" || trace.PayloadPID != 4242 {
+		t.Fatalf("attribution = (%q, %d), want (peb-host, 4242)", trace.Attribution, trace.PayloadPID)
+	}
+	findings, err := db.Findings(context.Background(), trace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawOther := false
+	for _, f := range findings {
+		if f.Rule != "telemetry/user-image" && f.Rule != "telemetry/user-module" {
+			continue
+		}
+		if strings.EqualFold(f.Indicator, "abc123_sample.dll") || strings.EqualFold(f.Indicator, "whiskers.exe") {
+			t.Fatalf("unexpected user-image finding for payload/host: %+v", f)
+		}
+		if strings.EqualFold(f.Indicator, "other_sample.dll") {
+			sawOther = true
+		}
+	}
+	if !sawOther {
+		t.Fatalf("unrelated suffix-matching other_sample.dll was skipped: %+v", findings)
 	}
 }
 

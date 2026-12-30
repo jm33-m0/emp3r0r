@@ -68,23 +68,26 @@ type Candidate struct {
 }
 
 type CandidateEvaluation struct {
-	CandidateID   int64                `json:"candidate_id"`
-	Replicate     int                  `json:"replicate"`
-	ArtifactSHA   string               `json:"artifact_sha,omitempty"`
-	Artifact      string               `json:"artifact,omitempty"`
-	TracePK       int64                `json:"trace_pk,omitempty"`
-	PayloadKey    string               `json:"payload_key,omitempty"`
-	Model         string               `json:"model,omitempty"`
-	Score         float64              `json:"score"`
-	Threshold     float64              `json:"threshold"`
-	Blocked       bool                 `json:"blocked"`
-	Execution     string               `json:"execution,omitempty"`
-	DetectionHigh bool                 `json:"detection_high,omitempty"`
-	Verified      bool                 `json:"verified,omitempty"`
-	Runtime       *RuntimeVerification `json:"runtime,omitempty"`
-	Findings      []string             `json:"findings,omitempty"`
-	Coverage      *TelemetryCoverage   `json:"coverage,omitempty"`
-	CreatedAt     int64                `json:"created_at,omitempty"`
+	CandidateID     int64                `json:"candidate_id"`
+	Replicate       int                  `json:"replicate"`
+	ArtifactSHA     string               `json:"artifact_sha,omitempty"`
+	Artifact        string               `json:"artifact,omitempty"`
+	TracePK         int64                `json:"trace_pk,omitempty"`
+	PayloadKey      string               `json:"payload_key,omitempty"`
+	Model           string               `json:"model,omitempty"`
+	Score           float64              `json:"score"`
+	MemoryScore     float64              `json:"memory_score,omitempty"`
+	Threshold       float64              `json:"threshold"`
+	Blocked         bool                 `json:"blocked"`
+	Execution       string               `json:"execution,omitempty"`
+	DetectionHigh   bool                 `json:"detection_high,omitempty"`
+	Verified        bool                 `json:"verified,omitempty"`
+	RuntimeDeferred bool                 `json:"-"`
+	Runtime         *RuntimeVerification `json:"runtime,omitempty"`
+	RuntimeSummary  string               `json:"runtime_summary,omitempty"`
+	Findings        []string             `json:"findings,omitempty"`
+	Coverage        *TelemetryCoverage   `json:"coverage,omitempty"`
+	CreatedAt       int64                `json:"created_at,omitempty"`
 }
 
 type ChampionState struct {
@@ -161,6 +164,8 @@ type CandidateResult struct {
 	Candidate        Candidate
 	Summary          ReplicateSummary
 	ScoreModel       string
+	MemoryScore      float64
+	RuntimeSummary   string
 	Coverage         *TelemetryCoverage
 	Verdict          CandidateVerdict
 	Verified         bool

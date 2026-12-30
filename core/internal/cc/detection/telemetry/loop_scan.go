@@ -46,6 +46,8 @@ func (t *TelemetryDB) loadRoundCandidates(ctx context.Context, loopID string, ro
 func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation) CandidateResult {
 	scoresByModel := make(map[string][]float64, 2)
 	modelOrder := make([]string, 0, 2)
+	var memoryScores []float64
+	runtimeSummary := ""
 	noScore := 0
 	var findings []string
 	verifiedCount := 0
@@ -60,6 +62,12 @@ func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation)
 			scoresByModel[evaluation.Model] = append(scoresByModel[evaluation.Model], evaluation.Score)
 		} else {
 			noScore++
+		}
+		if evaluation.MemoryScore > 0 {
+			memoryScores = append(memoryScores, evaluation.MemoryScore)
+		}
+		if evaluation.RuntimeSummary != "" {
+			runtimeSummary = evaluation.RuntimeSummary
 		}
 		if model.ReplicateExecutionPreferred(evaluation.Execution, execution) {
 			execution = evaluation.Execution
@@ -78,11 +86,14 @@ func loadCandidateResult(candidate Candidate, evaluations []CandidateEvaluation)
 	scoreModel, scores, mismatched := model.SelectScoreModel(scoresByModel, modelOrder)
 	summary := model.SummarizeReplicates(scores)
 	summary.NoScore = noScore + mismatched
+	memScore := model.SummarizeReplicates(memoryScores).Median
 	verified := len(evaluations) > 0 && verifiedCount == len(evaluations)
 	return CandidateResult{
 		Candidate:        candidate,
 		Summary:          summary,
 		ScoreModel:       scoreModel,
+		MemoryScore:      memScore,
+		RuntimeSummary:   runtimeSummary,
 		Coverage:         coverage,
 		Verdict:          CandidateVerdict(candidate.Verdict),
 		Verified:         verified,

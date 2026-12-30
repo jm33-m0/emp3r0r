@@ -49,5 +49,6 @@ const (
 	ElasticHarnessCleanupFinding = elasticHarnessCleanupFinding
 	FindingDetection             = findingDetection
 	FindingHygiene               = findingHygiene
+	FindingMemory                = findingMemory
 	FindingContext               = findingContext
 )

@@ -2229,8 +2229,8 @@ func TestParseInfoStaticHygiene(t *testing.T) {
 		"pe/checksum":  "medium",
 		"pe/sections":  "medium",
 		"pe/injection": "medium",
-		"pe/entropy":   "high",
-		"pe/import":    "medium",
+		"pe/entropy":   "medium",
+		"pe/import":    "low",
 	}
 	got := map[string]Finding{}
 	for _, finding := range findings {
@@ -2256,6 +2256,43 @@ func TestParseInfoStaticHygiene(t *testing.T) {
 	}
 	if got["pe/checksum"].SourceHint != "OUTPUT_ABS" {
 		t.Fatalf("checksum source hint = %q", got["pe/checksum"].SourceHint)
+	}
+}
+
+func TestParseInfoGoRustChecksumAndHexFormatting(t *testing.T) {
+	goRaw := json.RawMessage(`{
+		"pe_info": {
+			"build_with": "go",
+			"checksum_info": {
+				"is_valid": false,
+				"needs_update": true,
+				"stored_checksum": "0x0",
+				"calculated_checksum": "0x1234"
+			},
+			"detection_notes": [
+				"PE checksum mismatch detected",
+				"Non-standard PE sections detected"
+			]
+		}
+	}`)
+	for _, f := range parseInfo(goRaw) {
+		if f.Rule == "pe/checksum" {
+			t.Fatalf("Go build emitted pe/checksum from checksum_info or detection_notes: %+v", f)
+		}
+	}
+
+	hexFmtRaw := json.RawMessage(`{
+		"pe_info": {
+			"checksum_info": {
+				"stored_checksum": "0x0001a2b3",
+				"calculated_checksum": "0x1A2B3"
+			}
+		}
+	}`)
+	for _, f := range parseInfo(hexFmtRaw) {
+		if f.Rule == "pe/checksum" {
+			t.Fatalf("equivalent hex checksums emitted pe/checksum: %+v", f)
+		}
 	}
 }
 

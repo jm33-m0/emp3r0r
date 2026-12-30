@@ -4222,3 +4222,135 @@ func TestRoundAdaptiveExecTimeoutVerifiedChampionBaselineStartsExtended(t *testi
 		t.Fatalf("alpha extended flags = %v, want [false]", seen["alpha"])
 	}
 }
+
+func TestRoundAcceptsImprovedCandidateWithPartialRuntimeProbes(t *testing.T) {
+	ctx := t.Context()
+	const loopID = "loop-partial-runtime-accepted"
+	engine, db, _, _ := newRoundTestEngine(t, loopID, roundTestBuild,
+		func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
+			if candidate.Name == baselineCandidateName {
+				return CandidateEvaluation{
+					Model:          scoreModelFindingsDetection,
+					Score:          0.722,
+					MemoryScore:    0.640,
+					Execution:      executionVerified,
+					Verified:       true,
+					RuntimeSummary: "11/12 (partial: reconnect/pwd)",
+				}, nil
+			}
+			return CandidateEvaluation{
+				Model:          scoreModelFindingsDetection,
+				Score:          0.612,
+				MemoryScore:    0.640,
+				Execution:      executionVerified,
+				Verified:       true,
+				RuntimeSummary: "11/12 (partial: reconnect/pwd)",
+				Runtime: &model.RuntimeVerification{
+					Verified: false,
+					Message:  "reconnect/pwd: sandbox window ended",
+					Checks: []model.RuntimeCheckResult{
+						{Kind: model.RuntimeCheckBuiltin, Name: "pwd", OK: true},
+						{Kind: model.RuntimeCheckReconnect, Name: "pwd", OK: false, Error: "agent offline"},
+					},
+				},
+			}, nil
+		})
+	defer func() { _ = db.Close() }()
+	engine.Replicates = 1
+	engine.RequireUsableExecution = true
+	base := roundTestTraitBase(t, db, loopID)
+	result, err := engine.Run(ctx, ChampionState{
+		LoopID: loopID, CommitSHA: base,
+	}, []plannedCandidate{{Name: "alpha", Traits: []string{"alpha"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := findTestCandidate(t, result, "alpha")
+	if alpha.Verdict != CandidateVerdictAccepted {
+		t.Fatalf("alpha verdict = %q, want accepted even when runtime probes are partial (11/12)", alpha.Verdict)
+	}
+	if !alpha.Verified || alpha.MemoryScore != 0.640 || alpha.RuntimeSummary != "11/12 (partial: reconnect/pwd)" {
+		t.Fatalf("alpha metadata = verified:%v mem:%.3f runtime:%q", alpha.Verified, alpha.MemoryScore, alpha.RuntimeSummary)
+	}
+	loaded, err := db.LoadRound(ctx, loopID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded := findTestCandidate(t, loaded, "alpha")
+	if reloaded.MemoryScore != 0.640 || reloaded.RuntimeSummary != "11/12 (partial: reconnect/pwd)" {
+		t.Fatalf("persisted round lost metadata: mem=%.3f runtime=%q", reloaded.MemoryScore, reloaded.RuntimeSummary)
+	}
+}
+
+func TestMemoryHighDoesNotSetDetectionHighOrRejectRealWorldProgress(t *testing.T) {
+	findings := []model.Finding{
+		{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
+		{Stage: model.StageDynamic, Tool: "pe_sieve", Severity: "high", Rule: "pe_sieve/implanted-shc", RegionBase: "0x1000"},
+	}
+	counts := evolvecore.CountFindings(findings)
+	if counts.DetectionHigh != 0 {
+		t.Fatalf("DetectionHigh = %d, want 0 for memory-scanner-only highs", counts.DetectionHigh)
+	}
+	if counts.MemoryHigh != 2 {
+		t.Fatalf("MemoryHigh = %d, want 2", counts.MemoryHigh)
+	}
+}
+
+func TestRoundObjectiveLabelsMemoryAndLowResiduals(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		scoreModel string
+		findings   []string
+		wantSubstr string
+	}{
+		{
+			name:       "memory",
+			scoreModel: model.ScoreModelFindingsMemory,
+			findings:   []string{"high moneta/private-rwx 0x1000"},
+			wantSubstr: "deep memory-scanner residuals",
+		},
+		{
+			name:       "low-reducible",
+			scoreModel: model.ScoreModelFindingsLow,
+			findings:   []string{"medium telemetry/self-alloc"},
+			wantSubstr: "residual low-severity findings",
+		},
+		{
+			name:       "low-only-stops",
+			scoreModel: model.ScoreModelFindingsLow,
+			findings:   []string{"low telemetry/self-alloc"},
+			wantSubstr: "Stop:",
+		},
+		{
+			name:       "hygiene",
+			scoreModel: model.ScoreModelFindingsHygiene,
+			findings:   []string{"medium pe/checksum PE checksum"},
+			wantSubstr: "static residuals",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestTelemetry(t)
+			loopID := "loop-obj-" + tc.name
+			if err := db.SetChampion(ctx, ChampionState{
+				LoopID:     loopID,
+				CommitSHA:  "abc1234",
+				Measured:   true,
+				Score:      0.55,
+				ScoreModel: tc.scoreModel,
+				Execution:  executionVerified,
+				Findings:   tc.findings,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e := &evolver{
+				cfg: EvolveConfig{LoopID: loopID},
+				db:  db,
+			}
+			got := e.roundObjective()
+			if !strings.Contains(got, tc.wantSubstr) {
+				t.Fatalf("roundObjective(%s) = %q, want substring %q", tc.scoreModel, got, tc.wantSubstr)
+			}
+		})
+	}
+}

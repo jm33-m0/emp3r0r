@@ -544,6 +544,8 @@ type roundReplicateStats struct {
 	coveragesByModel map[string][]*model.TelemetryCoverage
 	allCoverages     []*model.TelemetryCoverage
 	modelOrder       []string
+	memoryScores     []float64
+	runtimeSummary   string
 	scored           int
 	noScore          int
 	findings         []string
@@ -587,6 +589,12 @@ func (s *roundReplicateStats) record(evaluation model.CandidateEvaluation, artif
 	} else {
 		s.noScore++
 	}
+	if evaluation.MemoryScore > 0 {
+		s.memoryScores = append(s.memoryScores, evaluation.MemoryScore)
+	}
+	if summary := strings.TrimSpace(evaluation.RuntimeSummary); summary != "" {
+		s.runtimeSummary = summary
+	}
 	s.allCoverages = append(s.allCoverages, evaluation.Coverage)
 	if model.ReplicateExecutionPreferred(evaluation.Execution, s.execution) {
 		s.execution = evaluation.Execution
@@ -611,10 +619,14 @@ func (s *roundReplicateStats) candidateResult(candidate model.Candidate) model.C
 	scoreModel, scores, mismatched := model.SelectScoreModel(s.scoresByModel, s.modelOrder)
 	summary := model.SummarizeReplicates(scores)
 	summary.NoScore = s.noScore + mismatched
+	memScore := model.SummarizeReplicates(s.memoryScores).Median
 	result := model.CandidateResult{
 		Candidate:        candidate,
 		Summary:          summary,
 		ScoreModel:       scoreModel,
+		MemoryScore:      memScore,
+		RuntimeSummary:   s.runtimeSummary,
+		Coverage:         nil,
 		Execution:        s.execution,
 		Findings:         s.findings,
 		Verified:         s.evaluations > 0 && s.verifiedCount == s.evaluations,
@@ -716,10 +728,10 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 
 		artifact, evaluation, buildErr, err := runAttempt(useExtended)
 		if buildErr == nil && err == nil && !useExtended &&
-			evaluation.Execution == evolvecore.ExecutionVerified && !evaluation.Verified {
+			evaluation.Execution == evolvecore.ExecutionVerified && (evaluation.RuntimeDeferred || !evaluation.Verified) {
 			// The candidate checked in under the sandbox's default window while
 			// runtime verification was held off. Promote it to the extended
-			// window with a fresh identity and full runtime verification.
+			// window with a fresh identity and full informational runtime probes.
 			useExtended = true
 			if err := ctx.Err(); err != nil {
 				return "", false, err

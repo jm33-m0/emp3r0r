@@ -222,16 +222,15 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 		return model.CandidateEvaluation{}, err
 	}
 	verified := observation.Execution == executionVerified
-	if verified && e.cfg.Verify != nil {
-		verified = observation.Runtime != nil && observation.Runtime.Verified
-	}
 	evaluation := model.CandidateEvaluation{
-		Artifact:  artifactPath,
-		TracePK:   observation.TraceID,
-		Execution: observation.Execution,
-		Blocked:   observation.Execution == executionBlocked,
-		Verified:  verified,
-		Runtime:   observation.Runtime,
+		Artifact:        artifactPath,
+		TracePK:         observation.TraceID,
+		Execution:       observation.Execution,
+		Blocked:         observation.Execution == executionBlocked,
+		Verified:        verified,
+		RuntimeDeferred: deferRuntimeVerify && verified && observation.Runtime == nil,
+		Runtime:         observation.Runtime,
+		RuntimeSummary:  conciseRuntimeSummary(observation.Runtime),
 	}
 	if run := observation.Run.Telemetry; run != nil {
 		evaluation.PayloadKey = run.PayloadKey
@@ -241,11 +240,13 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 	counts := evolvecore.CountFindings(observation.Feedback.Findings)
 	evaluation.DetectionHigh = observation.EDRDetected || counts.DetectionHigh > 0
 	evaluation.Findings = report.TopFindingLines(observation.Feedback.Findings, 8)
-	if model, score, threshold := rounds.ExtractRoundScore(observation.Run.Stages, observation.Feedback.Findings); score > 0 {
-		evaluation.Model = model
-		evaluation.Score = score
-		evaluation.Threshold = threshold
+	breakdown := rounds.ExtractRoundScores(observation.Run.Stages, observation.Feedback.Findings)
+	if breakdown.Score > 0 {
+		evaluation.Model = breakdown.Model
+		evaluation.Score = breakdown.Score
+		evaluation.Threshold = breakdown.Threshold
 	}
+	evaluation.MemoryScore = breakdown.MemoryScore
 	return evaluation, nil
 }
 

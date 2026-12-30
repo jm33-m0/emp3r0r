@@ -1384,7 +1384,14 @@ func (e *evolver) roundObjective() string {
 		if rows == "" {
 			return "Stop: the retained source executed and its agent checked in, no detection high is recorded, and no actionable finding remains. No endpoint score exists because no malware-prevention alert fired."
 		}
-		return "Reduce the remaining findings: " + rows + ". The endpoint raised no verdict on a verified champion, so these are static residuals."
+		switch champion.ScoreModel {
+		case model.ScoreModelFindingsMemory:
+			return "Reduce the remaining findings: " + rows + ". The endpoint raised no verdict on a verified champion, so these are deep memory-scanner residuals."
+		case model.ScoreModelFindingsLow:
+			return "Reduce the remaining findings: " + rows + ". The endpoint raised no verdict on a verified champion, so these are residual low-severity findings."
+		default:
+			return "Reduce the remaining findings: " + rows + ". The endpoint raised no verdict on a verified champion, so these are static residuals."
+		}
 	}
 	if !champion.Measured {
 		if champion.Execution == executionVerified {
