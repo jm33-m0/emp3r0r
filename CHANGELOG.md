@@ -13,6 +13,16 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.18.5](https://github.com/jm33-m0/emp3r0r/compare/v5.18.4...v5.18.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* **detection:** make runtime verification informational, unify 6-tier scoring, and attribute DLL hosts ([6edcfcd](https://github.com/jm33-m0/emp3r0r/commit/6edcfcd376c7c69051b27ea297bec63a79c1a09d))
+* **detection:** multi-root trait composition and foreign-root promotion ([1269d24](https://github.com/jm33-m0/emp3r0r/commit/1269d243ba7e3d75b1750f446eee673aa030d958))
+* **detection:** reset TOFU state before DebugRun and link split crash logs per match ([565987b](https://github.com/jm33-m0/emp3r0r/commit/565987b0e4393fa593815f2a169d92abbc955911))
+* **detection:** scope per-candidate acceptance bands and suspend editor window during active tools ([58c7773](https://github.com/jm33-m0/emp3r0r/commit/58c7773e25b4b11de814d0a6cf73aee2d45d8faa))
+
 ## [5.18.4](https://github.com/jm33-m0/emp3r0r/compare/v5.18.3...v5.18.4) (2026-12-28)
 
 
