@@ -36,6 +36,14 @@
 - Do not add empty tests. Tests must assert real behavior.
 - Keep code building on Linux and Windows; operator and C2 code is Linux-only. Put platform code behind `//go:build` tags and provide stubs.
 
+## Architecture and Modularity
+
+- Keep package sizes balanced in shallow (one-level) domain subpackages, targeting roughly 5-25 non-test files per package: split a growing package by cohesive domain before it turns into a monolith, and avoid 1-2 file micro-packages or type-alias forwarding shims across packages.
+- Avoid god structs: keep stateful orchestrators small by extracting cohesive sub-structs for distinct concerns (artifacts, verification, debugging, session gates).
+- Keep files cohesive: avoid artificial tiny split files (`*_steps.go`, `*_helpers.go`, one-function wrappers) and avoid single files that mix unrelated responsibilities.
+- Share setup, validation, and runtime glue across entrypoints (CLI, MCP, library callers) instead of duplicating it per caller.
+- Delete dead code, unused wrappers, and superseded tables/commands in the same change rather than leaving compatibility shims behind.
+
 ## Concurrency
 
 - Use `sync.Map` for state shared across goroutines, never a plain map.
@@ -120,12 +128,12 @@
 
 - Do not hard-wrap prose in Markdown. Keep every paragraph, list item, and table row on one line.
 - Write only user-facing or developer-facing technical reference. Never put conversational notes, prompt responses, or rule-compliance disclaimers into documentation.
-- Put project guides in `docs/`. Keep the root `README.md`, `AGENTS.md`, `CHANGELOG.md`, and `LICENSE` at the repository root.
-- Keep each component's or module's `README.md` in its directory. If it has a guide in `docs/`, the README only links to that guide.
-- Write user-facing docs in `docs/` for usage only: prerequisites, commands, options, output, and constraints. Leave internals out.
-- Add a `docs/<name>.md` page for a tool or module that operators configure or run directly. Do not duplicate a docs page in a README.
-- Keep links relative and valid. Update every reference when moving, renaming, or adding a doc.
-- Do NOT touch `SECURITY.md` and `CHANGELOG.md` unless you are asked to.
+- Put docs where they belong instead of forcing everything into `docs/`. Keep `README.md`, `AGENTS.md`, `CHANGELOG.md`, and `LICENSE` at the repository root, keep top-level operator, protocol, and contributor guides in `docs/`, and keep component or module internals and module-specific usage in that component's or module's own `README.md`.
+- Keep user-facing guides in `docs/` concise and usage-focused: prerequisites, commands, options, output, and constraints. Leave implementation internals in code comments or the component's `README.md`.
+- Do not duplicate documentation across `docs/`, `README.md`, and component `README.md` files; link to the single source of truth.
+- When changing behavior, update or replace the relevant section in place instead of appending more prose onto existing paragraphs, and remove obsolete flags, commands, tables, and images in the same change.
+- Keep links relative and valid. Update every reference when moving, renaming, or deleting a doc.
+- Do NOT touch `docs/SECURITY.md` or `CHANGELOG.md` unless asked.
 
 ## Testing
 

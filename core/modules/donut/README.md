@@ -1,26 +1,30 @@
-# Donut shellcode producer
+# Donut Shellcode Producer (`donut`)
 
-Local C2 module that builds Donut from the vendored source in `src/` and emits
-position-independent shellcode from a Windows PE.
+Local C2 module that compiles vendored Donut (`src/`, TheWover/donut v1.1, BSD-3-Clause) from source with `zig` on every invocation and converts a Windows PE (EXE/DLL) into x86/x64 PIC shellcode.
 
 ```text
-donut --input agent.exe --output agent.exe.donut.bin
-donut --input payload.dll --arch 2 --entropy 3 --compression 2 --bypass 3
+donut --input /path/to/agent.exe
+donut --input /path/to/postex.dll --arch 2 --entropy 3 --compression 2 --bypass 3
 ```
 
-`build.sh` rebuilds three artifacts from source on every invocation:
+## Source layout and build
 
-1. the x86 and x64 freestanding loader stubs (`src/loader`),
-2. `exe2h`, which turns each stub's `.text` section into the loader headers,
-3. the Linux Donut generator (`src/donut.c`), which emits the shellcode.
+`build.sh` requires `zig` on `PATH` (or `ZIG=/path/to/zig`) and rebuilds the freestanding Windows loader stubs (`src/loader/` + `src/loader/mem_shim.c`), `exe2h`, and the Linux generator (`src/donut.c` + `src/lib/aplib64.a`) on every run so edits to `src/loader/*.c` or `src/donut.c` take effect immediately.
 
-The build needs `zig` on `PATH` (or `ZIG=/path/to/zig`). It uses the loader
-sources directly, so edits to `src/loader/*.c`, `src/donut.c`, or the generator
-headers change the generated shellcode. `src/loader/mem_shim.c` is a local
-addition that supplies `memcpy`/`memset`/`memmove` for the freestanding stubs.
+## Options
 
-Options are declared in `config.json`; the detection loop's `BuildShellcode`
-tool validates against the same schema and forces the output under its store.
+Options are declared in `config.json` and validated by both the C2 and `build.sh`:
 
-Upstream source: TheWover/donut v1.1, BSD-3-Clause (see `src/LICENSE`).
-See [docs/donut.md](../../../docs/donut.md) for operator usage.
+| Option | Values | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `--input` | path | required | Windows PE (EXE/DLL) to convert. |
+| `--output` | path | `<input>.donut.bin` | Output shellcode path. |
+| `--arch` | `1`, `2`, `3` | `2` | x86, amd64, or both. |
+| `--entropy` | `1`, `2`, `3` | `3` | Names only, random names, or random names + encryption. |
+| `--compression` | `1`, `2`, `3` | `2` | None, aPLib, or LZNT1. |
+| `--bypass` | `1`, `2`, `3` | `3` | AMSI/WLDP: none, abort, or continue. |
+| `--decoy` | path | unset | Regular PE in the operator payload directory for module overloading. |
+| `--method` / `--params` | string | unset | DLL entrypoint method and payload command-line parameters. |
+| `--run-thread` / `--exit` | `0`/`1`, `1`/`2`/`3` | `1`, `1` | Run in new thread; exit thread, exit process, or block. |
+
+Used automatically as a Windows shellcode producer in `detect_loop` (`--producer donut` or `--producer donut=/path/to/core/modules/donut`).
