@@ -344,20 +344,8 @@ func (c *mcpClient) HTTPClient() *http.Client {
 	return c.http
 }
 
-func NewMCPClient(raw string) (*mcpClient, error) {
-	return newMCPClient(raw)
-}
-
-func FTSTerms(query string) []string {
-	return ftsTerms(query)
-}
-
 func SanitizeText(text string) string {
 	return sanitizeKnowledgeText(text)
-}
-
-func BoundsText(text string) string {
-	return boundsKnowledgeText(text)
 }
 
 const MaxKnowledgeHits = maxKnowledgeHits

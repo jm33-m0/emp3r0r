@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 const (
@@ -20,7 +20,7 @@ const (
 	maxCollectedFindings   = 2000
 	maxFeedbackSourceEdits = 200
 	maxSourceFiles         = 5000
-	maxSourceFileBytes     = pathutil.MaxSourceFileBytes
+	maxSourceFileBytes     = model.MaxSourceFileBytes
 	maxSourceTotalBytes    = 16 << 20
 	maxSourceLocations     = 3
 	maxGenericNodes        = 20000

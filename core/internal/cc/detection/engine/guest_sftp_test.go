@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"net"
 	"os"
 	"path/filepath"
@@ -314,7 +315,7 @@ func TestGuestSFTPToolEndToEndRealSFTPServer(t *testing.T) {
 	storeRoot := t.TempDir()
 	remoteDir := t.TempDir()
 	tcpAddr := ln.Addr().(*net.TCPAddr)
-	guest, err := sandbox.NewGuestSSH(sandbox.GuestSSHConfig{
+	guest, err := sandbox.NewGuestSSH(model.GuestSSHConfig{
 		Platform:    platformLinux,
 		Host:        "127.0.0.1",
 		Port:        tcpAddr.Port,
@@ -338,8 +339,8 @@ func TestGuestSFTPToolEndToEndRealSFTPServer(t *testing.T) {
 				User: "penguinbox", ExcludePath: remoteDir,
 			},
 		},
-		guest: guest,
-		logf:  func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: guest},
 	}
 	toolUnderTest := e.guestSFTPTool()
 

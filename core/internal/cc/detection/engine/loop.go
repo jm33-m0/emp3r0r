@@ -8,11 +8,11 @@ import (
 	"strings"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/store"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 )
 
@@ -32,7 +32,7 @@ type Loop struct {
 	Client         *sandbox.Client
 	Clients        map[string]*sandbox.Client
 	Labs           sandbox.LabsConfig
-	Store          *store.Store
+	Store          *sandbox.Store
 	Telemetry      *telemetry.TelemetryDB
 	AnalystFactory func(workingDir string, telemetry *telemetry.TelemetryDB) (*report.Analyst, error)
 }
@@ -69,7 +69,7 @@ func NewLoop(cfg LoopConfig) (*Loop, error) {
 		Client:         client,
 		Clients:        clients,
 		Labs:           labs,
-		Store:          store.NewStore(cfg.StoreRoot),
+		Store:          sandbox.NewStore(cfg.StoreRoot),
 		AnalystFactory: cfg.AnalystFactory,
 	}
 	if strings.TrimSpace(cfg.StoreRoot) != "" {
@@ -113,7 +113,7 @@ func (l *Loop) CreatePlan(ctx context.Context, req sandbox.Request) (model.Plan,
 }
 
 // CreateAndRun plans and executes a passive run in one call.
-func (l *Loop) CreateAndRun(ctx context.Context, req sandbox.Request, opts evolvecore.RunOptions) (model.Plan, model.Run, error) {
+func (l *Loop) CreateAndRun(ctx context.Context, req sandbox.Request, opts model.RunOptions) (model.Plan, model.Run, error) {
 	plan, err := l.CreatePlan(ctx, req)
 	if err != nil {
 		return model.Plan{}, model.Run{}, err
@@ -240,7 +240,7 @@ func (l *Loop) Compare(runID string) (*Comparison, error) {
 	}
 	seenResolved := map[string]struct{}{}
 	for _, finding := range previousFeedback.Findings {
-		key := evolvecore.FindingKey(finding)
+		key := model.FindingKey(finding)
 		if _, ok := currentKeys[key]; ok {
 			continue
 		}
@@ -252,7 +252,7 @@ func (l *Loop) Compare(runID string) (*Comparison, error) {
 	}
 	seenAdded := map[string]struct{}{}
 	for _, finding := range currentFeedback.Findings {
-		key := evolvecore.FindingKey(finding)
+		key := model.FindingKey(finding)
 		if _, ok := previousKeys[key]; ok {
 			comparison.Unchanged++
 			continue
@@ -269,7 +269,7 @@ func (l *Loop) Compare(runID string) (*Comparison, error) {
 func findingKeys(findings []model.Finding) map[string]struct{} {
 	keys := make(map[string]struct{}, len(findings))
 	for _, finding := range findings {
-		keys[evolvecore.FindingKey(finding)] = struct{}{}
+		keys[model.FindingKey(finding)] = struct{}{}
 	}
 	return keys
 }

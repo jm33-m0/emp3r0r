@@ -12,11 +12,9 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 // pipelineTool reports the resolved beacon, producer, payload module, carrier,
@@ -24,7 +22,7 @@ import (
 // argument the host can fill.
 func (e *evolver) pipelineTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        evolvecore.ToolPipeline,
+		Name:        model.ToolPipeline,
 		Description: "Report the resolved payload pipeline: the current run objective, configured stages, beacon runtime/kind/source, the active producer and the input kind it accepts, the payload module, the carrier that will be detonated, which stages are editable, and the next legal tool call. Call this before building; do not guess defaults.",
 		Prompt:      "Show the resolved payload pipeline and the next call.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
@@ -34,7 +32,7 @@ func (e *evolver) pipelineTool() tool.CoreTool {
 		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
 			kind := e.cfg.AgentKind
 			if kind == "" {
-				kind = buildkit.BeaconKindFromType(e.cfg.AgentType)
+				kind = workspace.BeaconKindFromType(e.cfg.AgentType)
 			}
 			beacon := map[string]any{
 				"runtime":    e.cfg.AgentRuntime,
@@ -56,12 +54,12 @@ func (e *evolver) pipelineTool() tool.CoreTool {
 			payloadModule := map[string]any{
 				"module": e.cfg.Module, "editable": true, "carrier": e.cfg.Module,
 			}
-			next := map[string]any{"tool": evolvecore.ToolRoundEvaluate, "reason": "the pipeline is ready; RoundEvaluate measures the round's candidates"}
+			next := map[string]any{"tool": model.ToolRoundEvaluate, "reason": "the pipeline is ready; RoundEvaluate measures the round's candidates"}
 			switch {
 			case e.cfg.BuildAgent != nil && (strings.TrimSpace(e.agentArtifact) == "" || e.agentSourceDirty.Load()):
-				next = map[string]any{"tool": evolvecore.ToolBuildBeacon, "reason": "build the beacon from the editable source"}
+				next = map[string]any{"tool": model.ToolBuildBeacon, "reason": "build the beacon from the editable source"}
 			case requiresShellcode && e.cfg.BuildAgent != nil && (strings.TrimSpace(shellcode) == "" || e.agentNeedsWrap.Load()):
-				next = map[string]any{"tool": evolvecore.ToolBuildShellcode, "reason": "wrap the active beacon"}
+				next = map[string]any{"tool": model.ToolBuildShellcode, "reason": "wrap the active beacon"}
 			}
 			out := map[string]any{
 				"objective":      e.roundObjective(),
@@ -104,7 +102,7 @@ func (e *evolver) editableStages() []string {
 // payload-side build failure.
 func (e *evolver) buildPayloadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        evolvecore.ToolBuildPayload,
+		Name:        model.ToolBuildPayload,
 		Description: "Rebuild the payload module with the active shellcode and return the carrier artifact without detonating it. Use it to check a payload-side source or build-option change before RoundEvaluate. The host fills only the options the module declares; build options are set with BuildOptions.",
 		Prompt:      "Build the payload module with the active shellcode.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
@@ -151,22 +149,22 @@ func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build payload: %w\n%s", err, model.ClipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 8000))
 	}
-	payloads := artifacts.ParseGeneratedPayloads(buildLog)
+	payloads := model.ParseGeneratedPayloads(buildLog)
 	if len(payloads) == 0 {
 		return nil, fmt.Errorf("payload build did not report a generated payload")
 	}
-	artifact, err := artifacts.InspectArtifact(payloads[len(payloads)-1].Path)
+	artifact, err := model.InspectArtifact(payloads[len(payloads)-1].Path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect carrier: %w", err)
 	}
 	if requiresShellcode || strings.TrimSpace(shellcode) != "" {
-		if err := evolvecore.EnsurePayloadPreserved(shellcode, artifact); err != nil {
+		if err := model.EnsurePayloadPreserved(shellcode, artifact); err != nil {
 			return nil, err
 		}
 	}
-	var peIssues []pe.PEIssue
+	var peIssues []analysis.PEIssue
 	if artifact.Kind == "pe" {
-		validation, validateErr := pe.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
+		validation, validateErr := analysis.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
 		if validateErr != nil {
 			return nil, fmt.Errorf("validate PE: %w", validateErr)
 		}
@@ -183,7 +181,7 @@ func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
 		"size":           artifact.Size,
 		"runnable":       true,
 		"message":        "the payload module is built; RoundEvaluate measures the round's candidates",
-		"next":           map[string]any{"tool": evolvecore.ToolRoundEvaluate, "reason": "measure the round's candidates"},
+		"next":           map[string]any{"tool": model.ToolRoundEvaluate, "reason": "measure the round's candidates"},
 	}
 	if len(peIssues) > 0 {
 		out["pe_issues"] = peIssues

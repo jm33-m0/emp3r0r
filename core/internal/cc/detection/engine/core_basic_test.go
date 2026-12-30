@@ -15,8 +15,8 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/util"
@@ -86,7 +86,7 @@ func TestPendingAgentStateForcesRotation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
 			e := &evolver{
-				shellcode: "fresh.bin",
+
 				cfg: EvolveConfig{
 					LoopID: "loop", Module: "loader_windows",
 					BuildAgent: func(AgentBuildOptions) (*AgentBuildResult, error) {
@@ -94,7 +94,7 @@ func TestPendingAgentStateForcesRotation(t *testing.T) {
 						return nil, errors.New("stop after rotation")
 					},
 				},
-				logf: func(logging.Class, string, ...any) {},
+				logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: "fresh.bin"},
 			}
 			tc.setup(e)
 			if err := e.ensureFreshAgent(context.Background()); err == nil {
@@ -144,7 +144,7 @@ func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
 	writePayloadFile(t, pico)
 
 	e := &evolver{
-		shellcode: oldShellcode,
+
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
 			AgentType: builder.PayloadTypeWindowsPICO, AgentKind: builder.BeaconKindPICO,
@@ -160,7 +160,7 @@ func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
 				}, nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode},
 	}
 
 	result, err := e.buildBeaconTool().Call(context.Background(),
@@ -256,12 +256,10 @@ func TestRotateAgentPICOWithoutProducer(t *testing.T) {
 				}, nil
 			},
 		},
-		logf:                      func(logging.Class, string, ...any) {},
-		shellcode:                 oldShellcode,
-		shellcodeGenerated:        true,
-		initialShellcodeGenerated: true,
-		agentArtifact:             oldArtifact,
-		expectedAgentUUID:         "old-uuid",
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
+			shellcodeGenerated:        true,
+			initialShellcodeGenerated: true,
+			agentArtifact:             oldArtifact}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
 	}
 	e.testedShellcodes.Store(oldShellcode, struct{}{})
 	e.testedAgentUUIDs.Store("old-uuid", struct{}{})
@@ -342,8 +340,7 @@ func TestRotateAgentAgentOnlyModuleWithoutProducer(t *testing.T) {
 				}, nil
 			},
 		},
-		logf:          func(logging.Class, string, ...any) {},
-		agentArtifact: oldArtifact,
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{agentArtifact: oldArtifact},
 	}
 	if err := e.ensureFreshAgent(context.Background()); err != nil {
 		t.Fatalf("agent-only rotation failed without producer: %v", err)
@@ -368,7 +365,7 @@ func TestRestoreLiveChampionUsesBaselineBeforeFirstRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := sourceRoot{Name: "loader_windows", Dir: moduleDir, Writable: true}
-	rec, err := gitstore.NewRecorder(dir, "loop", []sourceRoot{root}, func(logging.Class, string, ...any) {})
+	rec, err := workspace.NewRecorder(dir, "loop", []sourceRoot{root}, func(logging.Class, string, ...any) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,9 +438,9 @@ func TestEnsureFreshAgentReusesOperatorShellcode(t *testing.T) {
 	raw := filepath.Join(t.TempDir(), "raw.bin")
 	writePayloadFile(t, raw)
 	e := &evolver{
-		shellcode: raw,
-		cfg:       EvolveConfig{LoopID: "loop", Module: "loader_windows"},
-		logf:      func(logging.Class, string, ...any) {},
+
+		cfg:  EvolveConfig{LoopID: "loop", Module: "loader_windows"},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: raw},
 	}
 	e.testedShellcodes.Store(raw, struct{}{})
 	if err := e.ensureFreshAgent(context.Background()); err != nil {
@@ -466,8 +463,7 @@ func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
 	writePayloadFile(t, outside)
 
 	e := &evolver{
-		shellcode:     oldShellcode,
-		agentArtifact: oldArtifact,
+
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
 			AgentType: builder.PayloadTypeWindowsDLL, AgentKind: builder.BeaconKindDLL,
@@ -480,7 +476,8 @@ func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
 				}, nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
+			agentArtifact: oldArtifact},
 	}
 
 	result, err := e.buildBeaconTool().Call(context.Background(),
@@ -503,15 +500,11 @@ func TestCleanupAgentArtifactPreservesBaselineShellcode(t *testing.T) {
 	dir := t.TempDir()
 	payload := filepath.Join(dir, "pico.bin")
 	writePayloadFile(t, payload)
-	summary, err := json.Marshal(cycleSummary{Shellcode: payload})
-	if err != nil {
-		t.Fatal(err)
-	}
 	e := &evolver{
-		cfg:           EvolveConfig{StoreRoot: filepath.Join(dir, "detection")},
-		agentArtifact: filepath.Join(dir, "other.pico.bin"),
-		bestEDR:       &Cycle{Summary: string(summary)},
-		logf:          func(logging.Class, string, ...any) {},
+		cfg: EvolveConfig{StoreRoot: filepath.Join(dir, "detection")},
+
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{agentArtifact: filepath.Join(dir, "other.pico.bin"),
+			preservedShellcode: payload},
 	}
 	e.cleanupAgentArtifact(payload)
 	if _, err := os.Stat(payload); err != nil {
@@ -666,8 +659,8 @@ func newGuestToolTestEvolver(t *testing.T, guest GuestRunner) *evolver {
 			LoopID: "loop", StoreRoot: store,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		guest: guest,
-		logf:  func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: guest},
 	}
 	return e
 }
@@ -798,14 +791,14 @@ func TestFindAgentMatchesUUIDOnly(t *testing.T) {
 func TestVerificationToolsRejectUntrustedTargets(t *testing.T) {
 	audits := make([]string, 0, 2)
 	e := &evolver{
-		expectedAgentUUID: "loop-uuid",
+
 		cfg: EvolveConfig{
 			Verify: &stubVerifyOps{},
 			Audit: func(action, target, detail string) {
 				audits = append(audits, action+" "+target+" "+detail)
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "loop-uuid"},
 	}
 
 	result, err := e.runModuleTool().Call(context.Background(),
@@ -831,7 +824,7 @@ func TestVerificationToolsRejectUntrustedTargets(t *testing.T) {
 func TestVerificationToolsGatedWhenUnconfigured(t *testing.T) {
 	audits := make([]string, 0, 3)
 	e := &evolver{
-		expectedAgentUUID: "should-not-run",
+
 		cfg: EvolveConfig{
 			Module:    "loader_windows",
 			ModuleDir: t.TempDir(),
@@ -839,7 +832,7 @@ func TestVerificationToolsGatedWhenUnconfigured(t *testing.T) {
 				audits = append(audits, action+" "+target+" "+detail)
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "should-not-run"},
 	}
 	e.roots = e.sourceRoots()
 
@@ -880,7 +873,7 @@ func TestVerificationToolsDelegateWhenConfigured(t *testing.T) {
 	ops := &stubVerifyOps{}
 	audits := make([]string, 0, 3)
 	e := &evolver{
-		expectedAgentUUID: "owned-uuid-1",
+
 		cfg: EvolveConfig{
 			Module:    "loader_windows",
 			ModuleDir: t.TempDir(),
@@ -892,7 +885,7 @@ func TestVerificationToolsDelegateWhenConfigured(t *testing.T) {
 				audits = append(audits, action+" "+target+" "+detail)
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "owned-uuid-1"},
 	}
 	e.roots = e.sourceRoots()
 
@@ -1202,25 +1195,6 @@ func TestBuildOptionsProducerPersistence(t *testing.T) {
 	merged := e.mergeProducerOptions("crystal_pack", map[string]string{"link_options": "+shatter"})
 	if merged["link_options"] != "+shatter" {
 		t.Fatalf("per-call option did not override: %+v", merged)
-	}
-}
-
-func TestSummaryBuildOptionsRestoresState(t *testing.T) {
-	e := newBuildOptionTestEvolver(t)
-	e.replaceBuildOptions(map[string]string{"format": "dll"})
-	e.replaceProducerOptions("crystal_pack", map[string]string{"link_options": "+shatter"})
-	e.activeProducer = "crystal_pack"
-	summary := cycleSummary{
-		BuildOptions:    map[string]string{"format": "exe", "smw": "off"},
-		Producer:        "crystal_pack",
-		ProducerOptions: map[string]string{"link_options": "+mutate"},
-	}
-	e.summaryBuildOptions(&summary)
-	if got := e.buildOptionsSnapshot(); got["format"] != "exe" || got["smw"] != "off" {
-		t.Fatalf("build options = %+v", got)
-	}
-	if got := e.activeProducerOptions()["link_options"]; got != "+mutate" {
-		t.Fatalf("producer options = %q", got)
 	}
 }
 

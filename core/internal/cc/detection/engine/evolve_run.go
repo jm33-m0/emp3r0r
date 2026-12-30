@@ -8,24 +8,19 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
-
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	detprovider "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/provider"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 // RunEvolve builds a baseline artifact, then lets a Norma agent drive the
 // iteration. Bulk feedback, builds, and telemetry stay in SQLite; the model
 // context carries instructions and bounded tool results only.
 func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
-	if err := report.NormalizeEvolveConfig(&cfg); err != nil {
+	if err := NormalizeEvolveConfig(&cfg); err != nil {
 		return nil, err
 	}
 	provider, model, err := resolveEvolveProvider(cfg)
@@ -96,7 +91,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	return &EvolveResult{
 		LoopID: cfg.LoopID, BaseLoopID: e.baseLoopID, Attempt: e.attempt,
 		GlobalCycles: e.usedRounds(), SourceTreeHash: e.sourceTreeHash,
-		Answer: encoded, Report: report, Cycles: e.cycles,
+		Answer: encoded, Report: report,
 		PayloadVerified: verified, AgentOnlineSeen: e.agentSeenOnline.Load(),
 		ExpectedAgentUUID: e.expectedAgentUUID, TokenUsage: usage,
 	}, nil
@@ -134,16 +129,16 @@ func openEvolveLoop(cfg EvolveConfig) (*Loop, error) {
 
 func newEvolverFromConfig(cfg EvolveConfig, loop *Loop) *evolver {
 	e := &evolver{
-		cfg: cfg, loop: loop, db: loop.Telemetry, logf: cfg.Logf, shellcode: cfg.Shellcode,
-		agentArtifact:             strings.TrimSpace(cfg.InitialAgentArtifact),
-		initialShellcodeGenerated: cfg.InitialShellcodeGenerated,
-		shellcodeGenerated:        cfg.InitialShellcodeGenerated,
-		activeProducer:            strings.ToLower(strings.TrimSpace(cfg.InitialProducer)),
-		expectedAgentUUID:         strings.TrimSpace(cfg.ExpectedAgentUUID),
-		agentGlibc:                strings.TrimSpace(cfg.AgentGlibc),
-		agentDynload:              strings.TrimSpace(cfg.AgentDynload),
-		agentLibc:                 strings.TrimSpace(cfg.AgentLibc),
-		agentResolver:             strings.ToLower(strings.TrimSpace(cfg.AgentResolver)),
+		cfg: cfg, loop: loop, db: loop.Telemetry, logf: cfg.Logf, artifactState: artifactState{shellcode: cfg.Shellcode,
+			agentArtifact:             strings.TrimSpace(cfg.InitialAgentArtifact),
+			initialShellcodeGenerated: cfg.InitialShellcodeGenerated,
+			shellcodeGenerated:        cfg.InitialShellcodeGenerated,
+			activeProducer:            strings.ToLower(strings.TrimSpace(cfg.InitialProducer)),
+
+			agentGlibc:    strings.TrimSpace(cfg.AgentGlibc),
+			agentDynload:  strings.TrimSpace(cfg.AgentDynload),
+			agentLibc:     strings.TrimSpace(cfg.AgentLibc),
+			agentResolver: strings.ToLower(strings.TrimSpace(cfg.AgentResolver))}, verifyState: verifyState{expectedAgentUUID: strings.TrimSpace(cfg.ExpectedAgentUUID)},
 	}
 	if e.logf == nil {
 		e.logf = func(logging.Class, string, ...any) {}
@@ -155,7 +150,7 @@ func newEvolverFromConfig(cfg EvolveConfig, loop *Loop) *evolver {
 	return e
 }
 
-func openEvolveGuest(cfg EvolveConfig) (sandbox.GuestRunner, func(), error) {
+func openEvolveGuest(cfg EvolveConfig) (model.GuestRunner, func(), error) {
 	switch {
 	case cfg.GuestRunner != nil:
 		return cfg.GuestRunner, func() { _ = cfg.GuestRunner.Close() }, nil
@@ -194,14 +189,14 @@ func (e *evolver) initAttempt(ctx context.Context) error {
 }
 
 func (e *evolver) initGitRecorder(ctx context.Context) error {
-	recorder, gitErr := func() (*gitstore.Recorder, error) {
+	recorder, gitErr := func() (*workspace.Recorder, error) {
 		var allRoots []model.SourceRoot
 		if e.roots != nil {
 			for _, name := range e.roots.Names {
 				allRoots = append(allRoots, e.roots.Roots[name])
 			}
 		}
-		return gitstore.NewRecorder(e.cfg.StoreRoot, e.baseLoopID, allRoots, e.logf)
+		return workspace.NewRecorder(e.cfg.StoreRoot, e.baseLoopID, allRoots, e.logf)
 	}()
 	if gitErr != nil {
 		return gitErr
@@ -240,15 +235,6 @@ func (e *evolver) checkRoundBudget(iterations int) error {
 }
 
 func (e *evolver) backfillLoopMemory(ctx context.Context) {
-	stats, backfillErr := loopmem.BackfillLoopMemory(ctx, e.db, nil, false, e.logf)
-	if backfillErr != nil {
-		e.logClass(logging.ClassWarning, "loop memory backfill: %v", backfillErr)
-		return
-	}
-	if stats.Recorded > 0 {
-		e.log("loop memory: backfilled %d historical observations from %d recorded cycles",
-			stats.Recorded, stats.Cycles)
-	}
 	if repaired, err := e.memory().BackfillChampionCombinations(ctx); err != nil {
 		e.logClass(logging.ClassWarning, "loop memory: backfill champion combinations: %v", err)
 	} else if repaired > 0 {
@@ -269,7 +255,7 @@ func (e *evolver) logEvolveStart(cfg EvolveConfig, model string) {
 }
 
 func wrapEvolveProvider(provider llm.Provider, logf func(logging.Class, string, ...any)) llm.Provider {
-	provider = detprovider.NewResilientProvider(provider, logf)
+	provider = NewResilientProvider(provider, logf)
 	return &loggingProvider{next: provider, logf: logf}
 }
 
@@ -327,17 +313,6 @@ func (e *evolver) completeAnswer(ctx context.Context, cfg EvolveConfig, coord *c
 	if e.sourceTreeHash != "" {
 		answer["source_tree_hash"] = e.sourceTreeHash
 	}
-	lastGood := e.lastExecuting
-	if lastGood == nil {
-		lastGood = e.priorLastGood
-	}
-	if lastGood != nil {
-		answer["last_executing_payload"] = lastGood.PayloadKey
-	}
-	if lastVerified := evolvecore.LastVerifiedCycle(e.recentCycles(0)); lastVerified != nil {
-		answer["last_verified_payload"] = lastVerified.PayloadKey
-	}
-	answer["cycles"] = e.cycles
 	return answer
 }
 
@@ -450,14 +425,14 @@ func (e *evolver) evaluateFinalPayload(ctx context.Context, cfg EvolveConfig) (v
 func (e *evolver) publishEvolveOutputs(ctx context.Context, cfg EvolveConfig, answer map[string]any, encoded []byte) (string, error) {
 	edits, _ := e.db.LoopEdits(ctx, cfg.LoopID)
 	report := e.loopReport(ctx, answer, edits)
-	reportPath, reportErr := evolvecore.WriteLoopReport(cfg.StoreRoot, cfg.LoopID, report)
+	reportPath, reportErr := model.WriteLoopReport(cfg.StoreRoot, cfg.LoopID, report)
 	if reportErr != nil {
 		e.logClass(logging.ClassError, "write report: %v", reportErr)
 	} else {
 		e.logClass(logging.ClassAnswer, "final report: %s", reportPath)
 	}
 	summary := e.loopSummary(ctx, answer, edits)
-	if summaryPath, summaryErr := evolvecore.WriteLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
+	if summaryPath, summaryErr := model.WriteLoopSummary(cfg.StoreRoot, cfg.LoopID, summary); summaryErr != nil {
 		e.logClass(logging.ClassError, "write executive summary: %v", summaryErr)
 	} else {
 		e.logClass(logging.ClassAnswer, "executive summary: %s", summaryPath)
@@ -470,4 +445,90 @@ func (e *evolver) publishEvolveOutputs(ctx context.Context, cfg EvolveConfig, an
 		return "", fmt.Errorf("save loop result: %w", err)
 	}
 	return report, nil
+}
+
+// persistPartial records whatever answer and rounds exist when the loop exits
+// without a final answer, so a canceled operator session keeps its report.
+func (e *evolver) persistPartial() {
+	if e == nil || e.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if e.git != nil {
+		if _, gitErr := e.git.CommitAll(ctx, "partial"); gitErr != nil {
+			e.logClass(logging.ClassWarning, "git partial commit: %v", gitErr)
+		}
+	}
+	answer := map[string]any{}
+	for key, value := range e.lastAnswer {
+		answer[key] = value
+	}
+	if summary := report.AnswerString(answer, "summary"); summary == "" {
+		answer["summary"] = "the detection loop stopped before returning a final answer"
+	}
+	if _, ok := answer["residual"]; !ok {
+		answer["residual"] = []string{"the loop stopped before the final JSON object; inspect the last round"}
+	}
+	answer["parse_error"] = "partial result: the loop stopped before the final answer"
+	answer["loop_id"] = e.cfg.LoopID
+	answer["base_loop_id"] = e.baseLoopID
+	answer["attempt"] = e.attempt
+	answer["global_cycles"] = e.usedRounds()
+	answer["token_usage"] = e.usage.Snapshot(e.cfg.Pricing)
+	if e.sourceTreeHash != "" {
+		answer["source_tree_hash"] = e.sourceTreeHash
+	}
+	encoded, err := json.Marshal(answer)
+	if err != nil {
+		return
+	}
+	edits, _ := e.db.LoopEdits(ctx, e.cfg.LoopID)
+	rendered := e.loopReport(ctx, answer, edits)
+	if reportPath, reportErr := model.WriteLoopReport(e.cfg.StoreRoot, e.cfg.LoopID, rendered); reportErr == nil {
+		e.logClass(logging.ClassWarning, "partial report saved: %s", reportPath)
+	}
+	summary := e.loopSummary(ctx, answer, edits)
+	if summaryPath, summaryErr := model.WriteLoopSummary(e.cfg.StoreRoot, e.cfg.LoopID, summary); summaryErr == nil {
+		e.logClass(logging.ClassWarning, "partial executive summary saved: %s", summaryPath)
+	}
+	if _, err := e.db.SQL().ExecContext(ctx, `
+		INSERT INTO loop_results(loop_id, answer, report, created_at) VALUES(?, ?, ?, ?)
+		ON CONFLICT(loop_id) DO UPDATE SET answer = excluded.answer, report = excluded.report, created_at = excluded.created_at`,
+		e.cfg.LoopID, string(encoded), rendered, time.Now().UTC().UnixMilli()); err != nil {
+		e.logClass(logging.ClassError, "save partial result: %v", err)
+	}
+}
+
+// progressLoop emits a heartbeat so a long model session does not look stuck.
+// It reads only atomics, so it cannot race the loop's mutable dossier state.
+func (e *evolver) progressLoop(ctx context.Context, done <-chan struct{}) {
+	ticker := time.NewTicker(model.DefaultProgressInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+			e.logClass(logging.ClassProgress, "%s", e.progressSummary())
+		}
+	}
+}
+
+// progressSummary renders the heartbeat fields, including the token-cost
+// estimate. It is separate so the display can be tested without a ticker.
+func (e *evolver) progressSummary() string {
+	reason := "none"
+	if value := e.lastReason.Load(); value != nil {
+		reason = model.HeaderOrNone(value.(string))
+	}
+	usage := e.usage.Snapshot(e.cfg.Pricing)
+	return fmt.Sprintf(
+		"[progress] elapsed=%s rounds=%d/%d tools=%d sessions=%d in=%d out=%d cache_read=%d cache_write=%d cost=%s reason=%s",
+		time.Since(e.started).Round(time.Second), e.usedRounds(), e.cfg.Iterations,
+		e.toolCalls.Load(), e.sessions.Load(), usage.Input, usage.Output,
+		usage.CacheRead, usage.CacheWrite, model.CostLabel(usage),
+		reason)
 }

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"io"
 	"mime/multipart"
 	"net"
@@ -24,6 +25,16 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
+
+var ErrSandboxUnreachable = errors.New("sandbox unreachable")
+
+const MaxFetchedEDRProfiles = maxFetchedEDRProfiles
+
+func IsSandboxInfrastructureError(err error) bool {
+	return isSandboxInfrastructureError(err)
+}
+
+func BoolInt(value bool) int { return boolInt(value) }
 
 const (
 	// DefaultSandboxURL is the local LitterBox HTTP API.
@@ -300,31 +311,31 @@ func (c *Client) Probe(ctx context.Context) Health {
 }
 
 // Upload streams one artifact to the sandbox without an execution window override.
-func (c *Client) Upload(ctx context.Context, path string) (Upload, error) {
+func (c *Client) Upload(ctx context.Context, path string) (model.Upload, error) {
 	return c.UploadWithTimeout(ctx, path, 0)
 }
 
 // UploadWithTimeout streams one artifact to the sandbox and records a default
 // execution window on the upload. A positive execTimeout is applied by
 // LitterBox to later analyses unless a per-analysis timeout overrides it.
-func (c *Client) UploadWithTimeout(ctx context.Context, path string, execTimeout time.Duration) (Upload, error) {
+func (c *Client) UploadWithTimeout(ctx context.Context, path string, execTimeout time.Duration) (model.Upload, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return Upload{}, fmt.Errorf("open artifact: %w", err)
+		return model.Upload{}, fmt.Errorf("open artifact: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		return Upload{}, fmt.Errorf("stat artifact: %w", err)
+		return model.Upload{}, fmt.Errorf("stat artifact: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return Upload{}, fmt.Errorf("artifact is not a regular file")
+		return model.Upload{}, fmt.Errorf("artifact is not a regular file")
 	}
 	if info.Size() <= 0 {
-		return Upload{}, fmt.Errorf("artifact is empty")
+		return model.Upload{}, fmt.Errorf("artifact is empty")
 	}
 	if info.Size() > maxUploadBytes {
-		return Upload{}, fmt.Errorf("artifact exceeds the %d byte sandbox limit", maxUploadBytes)
+		return model.Upload{}, fmt.Errorf("artifact exceeds the %d byte sandbox limit", maxUploadBytes)
 	}
 	name := filepath.Base(path)
 	if filepath.Ext(name) == "" {
@@ -355,7 +366,7 @@ func (c *Client) UploadWithTimeout(ctx context.Context, path string, execTimeout
 	if err != nil {
 		pr.CloseWithError(err)
 		<-done
-		return Upload{}, err
+		return model.Upload{}, err
 	}
 	<-done
 	var response struct {
@@ -371,12 +382,12 @@ func (c *Client) UploadWithTimeout(ctx context.Context, path string, execTimeout
 		} `json:"file_info"`
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
-		return Upload{}, fmt.Errorf("decode sandbox upload: %w", err)
+		return model.Upload{}, fmt.Errorf("decode sandbox upload: %w", err)
 	}
 	if response.FileInfo.MD5 == "" {
-		return Upload{}, errors.New("sandbox upload returned no MD5")
+		return model.Upload{}, errors.New("sandbox upload returned no MD5")
 	}
-	upload := Upload{
+	upload := model.Upload{
 		MD5:    response.FileInfo.MD5,
 		SHA256: response.FileInfo.SHA256,
 		Name:   response.FileInfo.Name,
@@ -441,19 +452,19 @@ func analysisExecTimeoutSeconds(execTimeout time.Duration) int {
 
 // Analyze runs a passive (static) or active (dynamic) analysis and returns the
 // saved result block.
-func (c *Client) Analyze(ctx context.Context, md5 string, kind StageKind, wait bool, args []string) (json.RawMessage, error) {
+func (c *Client) Analyze(ctx context.Context, md5 string, kind model.StageKind, wait bool, args []string) (json.RawMessage, error) {
 	return c.AnalyzeWithTimeout(ctx, md5, kind, wait, args, 0)
 }
 
 // AnalyzeWithTimeout runs an analysis with an explicit sandbox runtime window.
 // A positive execTimeout overrides LitterBox's profile/config execution window.
-func (c *Client) AnalyzeWithTimeout(ctx context.Context, md5 string, kind StageKind, wait bool, args []string, execTimeout time.Duration) (json.RawMessage, error) {
-	if kind != StageStatic && kind != StageDynamic {
+func (c *Client) AnalyzeWithTimeout(ctx context.Context, md5 string, kind model.StageKind, wait bool, args []string, execTimeout time.Duration) (json.RawMessage, error) {
+	if kind != model.StageStatic && kind != model.StageDynamic {
 		return nil, fmt.Errorf("unsupported analysis kind %q", kind)
 	}
 	path := fmt.Sprintf("/analyze/%s/%s?wait=%d", kind, url.PathEscape(md5), boolInt(wait))
 	var body io.Reader
-	if kind == StageDynamic {
+	if kind == model.StageDynamic {
 		var err error
 		body, err = analysisArgsBody(args, execTimeout)
 		if err != nil {
@@ -464,7 +475,7 @@ func (c *Client) AnalyzeWithTimeout(ctx context.Context, md5 string, kind StageK
 	if err != nil {
 		return nil, err
 	}
-	if kind == StageDynamic {
+	if kind == model.StageDynamic {
 		// The dynamic endpoint also persists results; read the saved copy so
 		// every stage returns the same shape.
 		return c.Results(ctx, kind, md5)
@@ -490,7 +501,7 @@ func (c *Client) AnalyzeWithTimeout(ctx context.Context, md5 string, kind StageK
 }
 
 // Results returns one saved result block.
-func (c *Client) Results(ctx context.Context, kind StageKind, md5 string) (json.RawMessage, error) {
+func (c *Client) Results(ctx context.Context, kind model.StageKind, md5 string) (json.RawMessage, error) {
 	path := fmt.Sprintf("/api/results/%s/%s", kind, url.PathEscape(md5))
 	data, _, err := c.do(ctx, http.MethodGet, path, "", nil)
 	if err != nil {
@@ -584,14 +595,14 @@ func (c *Client) FetchResults(ctx context.Context, md5 string, static, dynamic j
 }
 
 // Risk returns the aggregate detection assessment.
-func (c *Client) Risk(ctx context.Context, md5 string) (Risk, error) {
+func (c *Client) Risk(ctx context.Context, md5 string) (model.Risk, error) {
 	data, _, err := c.do(ctx, http.MethodGet, "/api/results/risk/"+url.PathEscape(md5), "", nil)
 	if err != nil {
-		return Risk{}, err
+		return model.Risk{}, err
 	}
-	var risk Risk
+	var risk model.Risk
 	if err := json.Unmarshal(data, &risk); err != nil {
-		return Risk{}, fmt.Errorf("decode risk assessment: %w", err)
+		return model.Risk{}, fmt.Errorf("decode risk assessment: %w", err)
 	}
 	return risk, nil
 }

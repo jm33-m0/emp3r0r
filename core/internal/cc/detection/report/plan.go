@@ -4,13 +4,13 @@ import (
 	"fmt"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
 func StageNames(stages []string) []string {
-	seen, _ := evolvecore.StageSet(stages)
+	seen, _ := model.StageSet(stages)
 	var out []string
 	for _, name := range []string{string(model.StageStatic), string(model.StageDynamic), string(model.StageEDR)} {
 		if seen[name] {

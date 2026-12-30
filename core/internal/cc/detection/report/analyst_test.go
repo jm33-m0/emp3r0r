@@ -13,8 +13,8 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 type scriptedProvider struct{ answer string }
@@ -43,10 +43,10 @@ func TestAnalystPathStaysInsideModuleDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "build.sh"), []byte("#!/bin/sh\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sourcetree.AnalystPath(root, "../secret.c"); err == nil {
+	if _, err := workspace.AnalystPath(root, "../secret.c"); err == nil {
 		t.Fatal("escaping path accepted")
 	}
-	if _, err := sourcetree.AnalystPath(root, "build.sh"); err != nil {
+	if _, err := workspace.AnalystPath(root, "build.sh"); err != nil {
 		t.Fatalf("valid path rejected: %v", err)
 	}
 }

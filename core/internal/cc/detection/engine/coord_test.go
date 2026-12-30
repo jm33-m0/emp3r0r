@@ -35,12 +35,10 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cycle := range []Cycle{
-		{LoopID: "loop", Iteration: 1, PayloadID: payloadID, Execution: executionVerified, Executed: true},
-		{LoopID: "loop", Iteration: 2, PayloadID: payloadID, Execution: executionOffline},
-		{LoopID: "loop-r1", Iteration: 1, PayloadID: payloadID, Execution: executionVerified, Executed: true},
-	} {
-		if _, err := db.SaveCycle(ctx, cycle); err != nil {
+	for i, verdict := range []string{"baseline", "accepted", "neutral"} {
+		if err := db.SaveRound(ctx, RoundRecord{
+			LoopID: "loop", Round: i + 1, Verdict: verdict,
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -67,12 +65,6 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 	if e.globalUsed != 3 {
 		t.Fatalf("globalUsed = %d, want 3", e.globalUsed)
 	}
-	if e.priorLastGood == nil || e.priorLastGood.LoopID != "loop-r1" {
-		t.Fatalf("priorLastGood = %+v, want last verified r1 cycle", e.priorLastGood)
-	}
-	if e.lastExecuting != e.priorLastGood {
-		t.Fatalf("resumed baseline = %+v, want prior last good", e.lastExecuting)
-	}
 	if got := answerString(e.priorAnswer, "summary"); got != "prior summary" {
 		t.Fatalf("prior summary = %q", got)
 	}
@@ -89,7 +81,6 @@ func TestLoadAttemptStateCarriesPriorAttempt(t *testing.T) {
 		"rounds used: 3 of 20 global",
 		"prior attempt summary: prior summary",
 		"pending revert: loader_windows/build.sh",
-		"attempt 1 cycle 2 (global 2)",
 	} {
 		if !strings.Contains(dossier, want) {
 			t.Fatalf("dossier missing %q:\n%s", want, dossier)
@@ -120,9 +111,8 @@ func TestSourceTreeHashTracksEditableSource(t *testing.T) {
 // --- evolve_coordinator_test.go ---
 func TestWorkerToolPartition(t *testing.T) {
 	e := &evolver{
-		cfg:   EvolveConfig{Module: "loader_windows", ModuleDir: t.TempDir(), Verify: &stubVerifyOps{}},
-		logf:  func(logging.Class, string, ...any) {},
-		guest: &fakeGuestRunner{},
+		cfg:  EvolveConfig{Module: "loader_windows", ModuleDir: t.TempDir(), Verify: &stubVerifyOps{}},
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
 	if err != nil {
@@ -515,8 +505,7 @@ func TestDebuggerPolicyNormalization(t *testing.T) {
 
 func TestProducerSwapUnavailableWithoutSecondProducer(t *testing.T) {
 	e := &evolver{
-		cfg:            EvolveConfig{ProducerDirs: map[string]string{"donut": "/tmp/donut"}},
-		activeProducer: "donut",
+		cfg: EvolveConfig{ProducerDirs: map[string]string{"donut": "/tmp/donut"}}, artifactState: artifactState{activeProducer: "donut"},
 	}
 	c := &coordinator{e: e}
 	if !c.ProducerSwapUnavailable("producer-swap") {
@@ -551,8 +540,7 @@ func TestRotationAgentTypeFollowsProducer(t *testing.T) {
 				"crystal_pack": writeProducerModuleConfig(t, "crystal_pack", "dll"),
 				"donut":        writeProducerModuleConfig(t, "donut", "input"),
 			},
-		},
-		activeProducer: "crystal_pack",
+		}, artifactState: artifactState{activeProducer: "crystal_pack"},
 	}
 	if got := e.rotationAgentType(); got != "windows_dll" {
 		t.Fatalf("crystal_pack rotation type = %q, want windows_dll", got)
@@ -629,50 +617,6 @@ func TestEditorInfrastructureFailuresStopTheLoop(t *testing.T) {
 	}
 }
 
-func TestRetainedStateBriefNamesTheKeptSource(t *testing.T) {
-	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	ctx := context.Background()
-	res, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:kept', 'kept', 'loader_windows', 'payload_kept')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payloadID, _ := res.LastInsertId()
-	if err := db.SaveEdit(ctx, EditRecord{
-		LoopID: "loop-kept", Iteration: 9, Module: "loader_windows", File: "build.sh",
-		Old: "raw", New: "b64", Reason: "base64 container lowers .rdata entropy", Kind: EditKindModel,
-		PayloadID: payloadID,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.SQL().Exec(`UPDATE loop_edits SET next_payload_id = ? WHERE loop_id = 'loop-kept'`, payloadID); err != nil {
-		t.Fatal(err)
-	}
-	summary, _ := json.Marshal(cycleSummary{
-		Execution: executionBlocked, MLScore: 0.627, Mechanism: "producer", Technique: "packed-payload-entropy",
-	})
-	kept := &Cycle{ID: 9, Iteration: 9, PayloadKey: "sha256:kept", Summary: string(summary), Execution: executionBlocked}
-	e := &evolver{
-		cfg:              EvolveConfig{LoopID: "loop-kept", Stages: []string{"edr"}},
-		db:               db,
-		logf:             func(logging.Class, string, ...any) {},
-		bestEDR:          kept,
-		bestEDRScore:     0.627,
-		retainedBaseline: kept,
-	}
-	c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
-	brief := c.RetainedStateBrief()
-	for _, want := range []string{"Retained source", "best endpoint source", "cycle 9", "0.627", "build.sh", "entropy"} {
-		if !strings.Contains(brief, want) {
-			t.Fatalf("brief is missing %q:\n%s", want, brief)
-		}
-	}
-}
-
 func TestSanitizeCandidateDiagnosisForgetsContaminatedAgent(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -710,9 +654,8 @@ func TestSanitizeCandidateDiagnosisForgetsContaminatedAgent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			verify := &stubVerifyOps{offline: tc.offline}
 			e := &evolver{
-				cfg:               EvolveConfig{Verify: verify},
-				logf:              func(logging.Class, string, ...any) {},
-				expectedAgentUUID: tc.uuid,
+				cfg:  EvolveConfig{Verify: verify},
+				logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: tc.uuid},
 			}
 			c := newCoordinator(e, &roleScriptProvider{}, "scripted", "")
 			diag := debugDiagnosis{Cause: "pre-execution AV block", AgentOnlineAfter: tc.reportedOnline}
@@ -745,11 +688,7 @@ func TestPersistPartialReport(t *testing.T) {
 		baseLoopID: "loop",
 		attempt:    1,
 		lastAnswer: map[string]any{"summary": "partial summary"},
-		cycles: []Cycle{{
-			LoopID: "loop", Iteration: 1, PayloadID: 1,
-			Summary: `{"mechanism":"self-load"}`,
-		}},
-		logf: func(logging.Class, string, ...any) {},
+		logf:       func(logging.Class, string, ...any) {},
 	}
 	e.persistPartial()
 	report, err := os.ReadFile(filepath.Join(store, "reports", "loop.md"))
@@ -943,67 +882,6 @@ func TestFinalPayloadVerifiedTreatsLiveCheckInAsHealthy(t *testing.T) {
 	}
 }
 
-func TestFindingRegressionPrefersMediumReduction(t *testing.T) {
-	base := findingCounts{
-		High: 1, Medium: 16, Static: 0, Total: 39,
-		DetectionHigh: 1, DetectionMedium: 16, StableTotal: 39,
-	}
-	cases := []struct {
-		name    string
-		current findingCounts
-		want    bool
-	}{
-		{"medium reduction with more low findings", findingCounts{High: 1, Medium: 15, Static: 0, Total: 60, DetectionHigh: 1, DetectionMedium: 15, StableTotal: 60}, false},
-		// One design produced 12, 12, 15, and 17 detection mediums across four
-		// verified runs, so a one- or two-finding move is drift, not an effect.
-		{"one medium more is inside the noise band", findingCounts{High: 1, Medium: 17, Static: 0, Total: 39, DetectionHigh: 1, DetectionMedium: 17, StableTotal: 39}, false},
-		{"two mediums more is inside the noise band", findingCounts{High: 1, Medium: 18, Static: 0, Total: 41, DetectionHigh: 1, DetectionMedium: 18, StableTotal: 41}, false},
-		{"six mediums more exceeds the noise band", findingCounts{High: 1, Medium: 22, Static: 0, Total: 45, DetectionHigh: 1, DetectionMedium: 22, StableTotal: 45}, true},
-		{"equal medium and more total is inside the band", findingCounts{High: 1, Medium: 16, Static: 0, Total: 40, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 40}, false},
-		{"equal medium and equal total", findingCounts{High: 1, Medium: 16, Static: 0, Total: 39, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 39}, false},
-		{"context medium increase is not progress", findingCounts{High: 1, Medium: 20, Static: 0, Total: 45, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 39}, false},
-		{"new static high signature", findingCounts{High: 2, Medium: 0, Static: 1, Total: 0, DetectionHigh: 1, HygieneHigh: 1, HygieneStatic: 1, StableTotal: 2}, true},
-		// A removed high outranks a medium increase, as it did in the run this
-		// band was calibrated from: hygiene high 1 -> 0 with two new mediums.
-		{"removed high outweighs two new mediums", findingCounts{High: 0, Medium: 18, Static: 0, Total: 27, DetectionHigh: 0, DetectionMedium: 18, StableTotal: 18}, false},
-		{"new high is a regression even with fewer mediums", findingCounts{High: 2, Medium: 10, Static: 0, Total: 20, DetectionHigh: 2, DetectionMedium: 10, StableTotal: 20}, true},
-		{"new static signature is a regression", findingCounts{High: 1, Medium: 16, Static: 1, Total: 40, DetectionHigh: 1, DetectionMedium: 16, StableTotal: 40}, true},
-	}
-	for _, tc := range cases {
-		if got := findingRegression(base, tc.current); got != tc.want {
-			t.Errorf("%s: findingRegression = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-func TestVerdictChangeDecidesRegression(t *testing.T) {
-	// The real loop-20261122-124851 shape: cycle 20 carried one Defender
-	// verdict (also counted as a detection high) with fewer mediums; cycle 21
-	// removed the verdict and gained six detection mediums.
-	withVerdict := findingCounts{
-		High: 1, Medium: 9, Static: 0, Total: 12,
-		DetectionHigh: 1, DetectionMedium: 6, HygieneMedium: 3, StableTotal: 11,
-		Verdicts: 1,
-	}
-	withoutVerdict := findingCounts{
-		High: 0, Medium: 16, Static: 0, Total: 18,
-		DetectionHigh: 0, DetectionMedium: 12, HygieneMedium: 3, StableTotal: 16,
-	}
-	if findingRegression(withVerdict, withoutVerdict) {
-		t.Fatal("removing a verdict was treated as a regression because the medium count rose")
-	}
-	if !findingRegression(withoutVerdict, withVerdict) {
-		t.Fatal("gaining a verdict was not a regression")
-	}
-	// A new detection high still wins over a removed verdict.
-	newHigh := withoutVerdict
-	newHigh.High = 2
-	newHigh.DetectionHigh = 2
-	if !findingRegression(withVerdict, newHigh) {
-		t.Fatal("a new detection high was accepted because the verdict count fell")
-	}
-}
-
 func TestRegionFindingKeyIgnoresBaseAddress(t *testing.T) {
 	previous := Finding{
 		Rule: "moneta/abnormal-private-executable-memory", Severity: "medium",
@@ -1049,92 +927,6 @@ func TestRegionSizeClassRoundsToPages(t *testing.T) {
 	}
 	if got := regionSizeClass(0); got != 0 {
 		t.Fatalf("zero size = 0x%x", got)
-	}
-}
-
-// TestGateKeepsRelabelledRegion pins the cycle 26/27 shape: the same producer
-// region was reported by one analyzer as modified code and the medium count
-// moved by one inside the band. A relabelled region is not a regression.
-func TestGateKeepsRelabelledRegion(t *testing.T) {
-	previous := findingCounts{
-		High: 1, Medium: 7, Static: 2, Total: 16,
-		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
-		StableTotal: 16,
-		Keys:        keySet([]string{"moneta/modified-code|producer inner PICO|0x66000"}),
-	}
-	current := findingCounts{
-		High: 1, Medium: 8, Static: 2, Total: 17,
-		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
-		StableTotal: 17,
-		Keys:        keySet([]string{"moneta/modified-code|loader outer PICO|0x65000"}),
-	}
-	if findingRegression(previous, current) {
-		t.Fatal("a relabelled and resized region was judged on the count drift it caused")
-	}
-}
-
-// TestGateTreatsNewRegionAsRegression keeps the identity check from making the
-// gate blind: a region the baseline never had is a regression even when the
-// weighted score moved by less than the noise band.
-func TestGateTreatsNewRegionAsRegression(t *testing.T) {
-	previous := findingCounts{
-		High: 1, Medium: 7, Static: 2, Total: 16,
-		DetectionHigh: 1, DetectionMedium: 7, HygieneMedium: 3, HygieneStatic: 2,
-		StableTotal: 16,
-		Keys:        keySet([]string{"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000"}),
-	}
-	current := findingCounts{
-		High: 1, Medium: 8, Static: 2, Total: 17,
-		DetectionHigh: 1, DetectionMedium: 8, HygieneMedium: 3, HygieneStatic: 2,
-		StableTotal: 17,
-		Keys: keySet([]string{
-			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
-			"moneta/modified-code|producer inner PICO|0x66000",
-		}),
-	}
-	if !findingRegression(previous, current) {
-		t.Fatal("a new attributed region was accepted as drift")
-	}
-}
-
-// TestGateSwappedRegionFallsBackToCounts keeps a swap from being decided by
-// identity alone: replacing two regions with one is left to the weighted score.
-func TestGateSwappedRegionFallsBackToCounts(t *testing.T) {
-	previous := findingCounts{
-		DetectionMedium: 7, HygieneMedium: 3, StableTotal: 12,
-		Keys: keySet([]string{
-			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x64000",
-			"patriot/private-executable-memory|loader outer PICO|0x64000",
-		}),
-	}
-	current := findingCounts{
-		DetectionMedium: 13, HygieneMedium: 3, StableTotal: 16,
-		Keys: keySet([]string{
-			"moneta/abnormal-mapped-executable-memory|loader outer PICO|0x65000",
-		}),
-	}
-	if !findingRegression(previous, current) {
-		t.Fatal("a swap with six more mediums exceeded the band and must regress")
-	}
-	// The same swap with two fewer mediums is progress, not a regression.
-	better := current
-	better.DetectionMedium = 5
-	if findingRegression(previous, better) {
-		t.Fatal("a swap with fewer mediums was a regression")
-	}
-}
-
-// TestGateWithoutIdentitiesKeepsCountBehaviour keeps a resumed loop from an
-// older summary working: no persisted identities means the counts decide.
-func TestGateWithoutIdentitiesKeepsCountBehaviour(t *testing.T) {
-	previous := findingCounts{DetectionMedium: 7, StableTotal: 10}
-	current := findingCounts{DetectionMedium: 8, StableTotal: 11}
-	if findingRegression(previous, current) {
-		t.Fatal("a one-medium drift without identities was a regression")
-	}
-	current.DetectionMedium = 13
-	if !findingRegression(previous, current) {
-		t.Fatal("a six-medium drift without identities was not a regression")
 	}
 }
 

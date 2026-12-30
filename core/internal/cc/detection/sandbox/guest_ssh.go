@@ -19,7 +19,6 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/guestdebug"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -30,59 +29,22 @@ const (
 	MaxGuestStagedBytes   = 64 << 20
 )
 
-// GuestExclusionStatus reports the debug staging exclusion after verification.
-type GuestExclusionStatus struct {
-	Path    string `json:"path"`
-	Present bool   `json:"present"`
-	Added   bool   `json:"added"`
-}
-
-// GuestExecResult is one bounded command result.
-type GuestExecResult struct {
-	ExitCode  int    `json:"exit_code"`
-	Stdout    string `json:"stdout"`
-	Stderr    string `json:"stderr,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	Duration  int64  `json:"duration_ms"`
-}
-
-// GuestRunner is the sandbox guest command and file surface. The debugger
-// worker is the only role that receives it.
-type GuestRunner interface {
-	Exec(ctx context.Context, command string, timeout time.Duration) (GuestExecResult, error)
-	ReadFile(ctx context.Context, path string, offset, limit int64) ([]byte, error)
-	EnsureExclusion(ctx context.Context) (GuestExclusionStatus, error)
-	Close() error
-}
-
-// GuestFileTransfer reports one SFTP transfer between the host and the guest.
-type GuestFileTransfer struct {
-	LocalPath string `json:"local_path,omitempty"`
-	GuestPath string `json:"guest_path"`
-	Bytes     int64  `json:"bytes"`
-}
-
-// GuestFileTransferrer is the optional SFTP surface implemented by GuestSSH.
-// Lighter guest runners used by unit tests do not have to implement it.
-type GuestFileTransferrer interface {
-	UploadFile(ctx context.Context, localPath, guestPath string) (GuestFileTransfer, error)
-	DownloadFile(ctx context.Context, guestPath, localPath string) (GuestFileTransfer, error)
-}
+// model.GuestExclusionStatus reports the debug staging exclusion after verification.
 
 type GuestSSH struct {
-	cfg GuestSSHConfig
+	cfg model.GuestSSHConfig
 
 	conn atomic.Pointer[ssh.Client]
 }
 
-func NewGuestSSH(cfg GuestSSHConfig, storeRoot string) (*GuestSSH, error) {
+func NewGuestSSH(cfg model.GuestSSHConfig, storeRoot string) (*GuestSSH, error) {
 	if err := cfg.Normalize(storeRoot); err != nil {
 		return nil, err
 	}
 	return &GuestSSH{cfg: cfg}, nil
 }
 
-func NewGuestSSHUnchecked(cfg GuestSSHConfig) *GuestSSH {
+func NewGuestSSHUnchecked(cfg model.GuestSSHConfig) *GuestSSH {
 	return &GuestSSH{cfg: cfg}
 }
 
@@ -114,7 +76,7 @@ func (g *GuestSSH) connect(ctx context.Context) (*ssh.Client, error) {
 	}
 	timeout := g.cfg.Timeout
 	if timeout <= 0 {
-		timeout = DefaultGuestSSHTimeout
+		timeout = model.DefaultGuestSSHTimeout
 	}
 	config := &ssh.ClientConfig{
 		User:    g.cfg.User,
@@ -237,19 +199,19 @@ func (g *GuestSSH) rememberHostKey(fingerprint string) error {
 	return file.Sync()
 }
 
-func (g *GuestSSH) Exec(ctx context.Context, command string, timeout time.Duration) (GuestExecResult, error) {
+func (g *GuestSSH) Exec(ctx context.Context, command string, timeout time.Duration) (model.GuestExecResult, error) {
 	return g.exec(ctx, command, timeout)
 }
 
 // exec is the single command path. Commands run inside the PID-namespaced
 // sandbox guest; the only host-side credential is the SSH key.
-func (g *GuestSSH) exec(ctx context.Context, command string, timeout time.Duration) (GuestExecResult, error) {
+func (g *GuestSSH) exec(ctx context.Context, command string, timeout time.Duration) (model.GuestExecResult, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
-		return GuestExecResult{}, fmt.Errorf("guest command is empty")
+		return model.GuestExecResult{}, fmt.Errorf("guest command is empty")
 	}
 	if len(command) > maxGuestCommand {
-		return GuestExecResult{}, fmt.Errorf("guest command exceeds %d bytes", maxGuestCommand)
+		return model.GuestExecResult{}, fmt.Errorf("guest command exceeds %d bytes", maxGuestCommand)
 	}
 	if timeout <= 0 {
 		timeout = g.cfg.Timeout
@@ -258,12 +220,12 @@ func (g *GuestSSH) exec(ctx context.Context, command string, timeout time.Durati
 	defer cancel()
 	client, err := g.client(commandCtx)
 	if err != nil {
-		return GuestExecResult{}, err
+		return model.GuestExecResult{}, err
 	}
 	session, err := client.NewSession()
 	if err != nil {
 		g.dropConn()
-		return GuestExecResult{}, fmt.Errorf("open guest session: %w", err)
+		return model.GuestExecResult{}, fmt.Errorf("open guest session: %w", err)
 	}
 	defer func() { _ = session.Close() }()
 	stdout := &limitedWriter{limit: g.cfg.MaxOutput}
@@ -274,9 +236,9 @@ func (g *GuestSSH) exec(ctx context.Context, command string, timeout time.Durati
 	done := make(chan error, 1)
 	remoteCommand := command
 	if g.cfg.Platform == model.PlatformWindows {
-		remoteCommand = guestdebug.WindowsCommand(command)
+		remoteCommand = WindowsCommand(command)
 	} else {
-		remoteCommand = "bash -lc " + guestdebug.ShellQuote(command)
+		remoteCommand = "bash -lc " + ShellQuote(command)
 	}
 	go func() {
 		done <- session.Run(remoteCommand)
@@ -289,9 +251,9 @@ func (g *GuestSSH) exec(ctx context.Context, command string, timeout time.Durati
 		// not wait for it. The buffered result channel lets the goroutine finish
 		// without leaking.
 		_ = session.Close()
-		return GuestExecResult{}, fmt.Errorf("guest command timed out after %s", timeout)
+		return model.GuestExecResult{}, fmt.Errorf("guest command timed out after %s", timeout)
 	}
-	result := GuestExecResult{
+	result := model.GuestExecResult{
 		Stdout:    sanitize.SanitizeText(stdout.String()),
 		Stderr:    sanitize.SanitizeText(stderr.String()),
 		Truncated: stdout.truncated || stderr.truncated,
@@ -323,9 +285,9 @@ func (g *GuestSSH) ReadFile(ctx context.Context, path string, offset, limit int6
 	var script string
 	if g.cfg.Platform == model.PlatformWindows {
 		script = fmt.Sprintf(`$p='%s'; $fs=[IO.File]::OpenRead($p); try { $fs.Seek(%d,'Begin') | Out-Null; $buf=New-Object byte[] %d; $n=$fs.Read($buf,0,%d) } finally { $fs.Close() }; [Convert]::ToBase64String($buf,0,$n)`,
-			guestdebug.StringsQuote(path), offset, limit, limit)
+			StringsQuote(path), offset, limit, limit)
 	} else {
-		script = fmt.Sprintf("dd if=%s bs=1 skip=%d count=%d 2>/dev/null | base64 -w0", guestdebug.ShellQuote(path), offset, limit)
+		script = fmt.Sprintf("dd if=%s bs=1 skip=%d count=%d 2>/dev/null | base64 -w0", ShellQuote(path), offset, limit)
 	}
 	result, err := g.Exec(ctx, script, 0)
 	if err != nil {
@@ -373,30 +335,30 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 
 func (w *limitedWriter) String() string { return w.buf.String() }
 
-func (g *GuestSSH) EnsureExclusion(ctx context.Context) (GuestExclusionStatus, error) {
+func (g *GuestSSH) EnsureExclusion(ctx context.Context) (model.GuestExclusionStatus, error) {
 	path := g.cfg.StageDir()
 	if g.cfg.Platform == model.PlatformLinux {
-		script := fmt.Sprintf("mkdir -p -- %s && test -d %s", guestdebug.ShellQuote(path), guestdebug.ShellQuote(path))
+		script := fmt.Sprintf("mkdir -p -- %s && test -d %s", ShellQuote(path), ShellQuote(path))
 		result, err := g.exec(ctx, script, 0)
 		if err != nil {
-			return GuestExclusionStatus{Path: path}, err
+			return model.GuestExclusionStatus{Path: path}, err
 		}
 		if result.ExitCode != 0 {
-			return GuestExclusionStatus{Path: path}, fmt.Errorf("create guest staging directory: %s", model.ClipUTF8(result.Stderr, 400))
+			return model.GuestExclusionStatus{Path: path}, fmt.Errorf("create guest staging directory: %s", model.ClipUTF8(result.Stderr, 400))
 		}
-		return GuestExclusionStatus{Path: path, Present: true}, nil
+		return model.GuestExclusionStatus{Path: path, Present: true}, nil
 	}
-	script := fmt.Sprintf(`$p='%s'; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }; $before=@((Get-MpPreference).ExclusionPath); $present=($before -contains $p); $added=$false; if (-not $present) { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; $added=$true; $present=@((Get-MpPreference).ExclusionPath) -contains $p }; [pscustomobject]@{path=$p;present=$present;added=$added} | ConvertTo-Json -Compress`, guestdebug.StringsQuote(path))
+	script := fmt.Sprintf(`$p='%s'; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }; $before=@((Get-MpPreference).ExclusionPath); $present=($before -contains $p); $added=$false; if (-not $present) { Add-MpPreference -ExclusionPath $p -ErrorAction Stop; $added=$true; $present=@((Get-MpPreference).ExclusionPath) -contains $p }; [pscustomobject]@{path=$p;present=$present;added=$added} | ConvertTo-Json -Compress`, StringsQuote(path))
 	result, err := g.exec(ctx, script, 0)
 	if err != nil {
-		return GuestExclusionStatus{Path: path}, err
+		return model.GuestExclusionStatus{Path: path}, err
 	}
 	if result.ExitCode != 0 {
-		return GuestExclusionStatus{Path: path}, fmt.Errorf("verify guest exclusion: %s", model.ClipUTF8(result.Stderr, 400))
+		return model.GuestExclusionStatus{Path: path}, fmt.Errorf("verify guest exclusion: %s", model.ClipUTF8(result.Stderr, 400))
 	}
-	var status GuestExclusionStatus
+	var status model.GuestExclusionStatus
 	if err := json.Unmarshal([]byte(strings.TrimSpace(result.Stdout)), &status); err != nil {
-		return GuestExclusionStatus{Path: path}, fmt.Errorf("decode exclusion status: %w", err)
+		return model.GuestExclusionStatus{Path: path}, fmt.Errorf("decode exclusion status: %w", err)
 	}
 	if !status.Present {
 		return status, fmt.Errorf("guest exclusion %s is not present after the update", path)
@@ -420,7 +382,7 @@ type GuestDebugRun struct {
 }
 
 // GuestDebugRunner is the optional guest surface for staging and launching one
-// host artifact. It stays optional so lighter GuestRunner fakes keep working.
+// host artifact. It stays optional so lighter model.GuestRunner fakes keep working.
 type GuestDebugRunner interface {
 	DebugRun(ctx context.Context, localPath string) (GuestDebugRun, error)
 }
@@ -435,7 +397,7 @@ func (g *GuestSSH) stageGuestFile(ctx context.Context, localPath, remotePath str
 // /C:/dir/file.
 func guestSFTPPath(path, platform string) string {
 	path = strings.TrimSpace(path)
-	if platform == guestdebug.PlatformLinux {
+	if platform == PlatformLinux {
 		return path
 	}
 	path = strings.ReplaceAll(path, `\`, "/")
@@ -462,10 +424,10 @@ func ValidateGuestTransferPath(path, platform string) error {
 	if len(path) > 4096 {
 		return fmt.Errorf("guest path is too long")
 	}
-	if hasTraversalPath(path) {
+	if model.HasTraversalPath(path) {
 		return fmt.Errorf("guest path must not contain traversal segments")
 	}
-	if platform == guestdebug.PlatformLinux {
+	if platform == PlatformLinux {
 		if !strings.HasPrefix(path, "/") || strings.Contains(path, `\`) {
 			return fmt.Errorf("guest path must be an absolute Linux path")
 		}
@@ -510,7 +472,7 @@ func (g *GuestSSH) withSFTP(ctx context.Context, timeout time.Duration, fn func(
 		timeout = g.cfg.Timeout
 	}
 	if timeout <= 0 {
-		timeout = DefaultGuestSSHTimeout
+		timeout = model.DefaultGuestSSHTimeout
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -578,27 +540,27 @@ func (g *GuestSSH) withSFTP(ctx context.Context, timeout time.Duration, fn func(
 }
 
 // UploadFile streams a local file to the guest over SFTP.
-func (g *GuestSSH) UploadFile(ctx context.Context, localPath, guestPath string) (GuestFileTransfer, error) {
+func (g *GuestSSH) UploadFile(ctx context.Context, localPath, guestPath string) (model.GuestFileTransfer, error) {
 	localPath = strings.TrimSpace(localPath)
 	if localPath == "" {
-		return GuestFileTransfer{}, fmt.Errorf("local path is empty")
+		return model.GuestFileTransfer{}, fmt.Errorf("local path is empty")
 	}
 	platform := g.cfg.Platform
 	if platform == "" {
-		platform = guestdebug.PlatformWindows
+		platform = PlatformWindows
 	}
 	if err := ValidateGuestTransferPath(guestPath, platform); err != nil {
-		return GuestFileTransfer{}, err
+		return model.GuestFileTransfer{}, err
 	}
 	info, err := os.Lstat(localPath)
 	if err != nil {
-		return GuestFileTransfer{}, fmt.Errorf("stat local file: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("stat local file: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return GuestFileTransfer{}, fmt.Errorf("local path must be a regular file")
+		return model.GuestFileTransfer{}, fmt.Errorf("local path must be a regular file")
 	}
 	if info.Size() < 0 || info.Size() > MaxGuestStagedBytes {
-		return GuestFileTransfer{}, fmt.Errorf("local file size %d is out of bounds", info.Size())
+		return model.GuestFileTransfer{}, fmt.Errorf("local file size %d is out of bounds", info.Size())
 	}
 	remoteSFTPPath := guestSFTPPath(guestPath, platform)
 	var written int64
@@ -636,7 +598,7 @@ func (g *GuestSSH) UploadFile(ctx context.Context, localPath, guestPath string) 
 			_ = client.Remove(remoteSFTPPath)
 			return fmt.Errorf("local file exceeds %d bytes", MaxGuestStagedBytes)
 		}
-		if platform == guestdebug.PlatformLinux {
+		if platform == PlatformLinux {
 			if chmodErr := client.Chmod(remoteSFTPPath, 0o700); chmodErr != nil {
 				_ = client.Remove(remoteSFTPPath)
 				return fmt.Errorf("set guest file mode: %w", chmodErr)
@@ -645,32 +607,32 @@ func (g *GuestSSH) UploadFile(ctx context.Context, localPath, guestPath string) 
 		return nil
 	})
 	if err != nil {
-		return GuestFileTransfer{}, fmt.Errorf("upload guest file: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("upload guest file: %w", err)
 	}
-	return GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
+	return model.GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
 }
 
 // DownloadFile streams a guest file to the host over SFTP.
-func (g *GuestSSH) DownloadFile(ctx context.Context, guestPath, localPath string) (GuestFileTransfer, error) {
+func (g *GuestSSH) DownloadFile(ctx context.Context, guestPath, localPath string) (model.GuestFileTransfer, error) {
 	localPath = strings.TrimSpace(localPath)
 	if localPath == "" {
-		return GuestFileTransfer{}, fmt.Errorf("local path is empty")
+		return model.GuestFileTransfer{}, fmt.Errorf("local path is empty")
 	}
 	platform := g.cfg.Platform
 	if platform == "" {
-		platform = guestdebug.PlatformWindows
+		platform = PlatformWindows
 	}
 	if err := ValidateGuestTransferPath(guestPath, platform); err != nil {
-		return GuestFileTransfer{}, err
+		return model.GuestFileTransfer{}, err
 	}
 	remoteSFTPPath := guestSFTPPath(guestPath, platform)
 	dir := filepath.Dir(localPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return GuestFileTransfer{}, fmt.Errorf("create local download directory: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("create local download directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, "")
 	if err != nil {
-		return GuestFileTransfer{}, fmt.Errorf("create local temp file: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("create local temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
@@ -708,12 +670,12 @@ func (g *GuestSSH) DownloadFile(ctx context.Context, guestPath, localPath string
 	})
 	if err != nil {
 		_ = tmp.Close()
-		return GuestFileTransfer{}, fmt.Errorf("download guest file: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("download guest file: %w", err)
 	}
 	if err := os.Rename(tmpName, localPath); err != nil {
-		return GuestFileTransfer{}, fmt.Errorf("install local file: %w", err)
+		return model.GuestFileTransfer{}, fmt.Errorf("install local file: %w", err)
 	}
-	return GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
+	return model.GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
 }
 
 // DebugRun uploads the local artifact into the guest exclusion directory and
@@ -735,10 +697,10 @@ func (g *GuestSSH) DebugRun(ctx context.Context, localPath string) (GuestDebugRu
 	}
 	platform := g.cfg.Platform
 	if platform == "" {
-		platform = guestdebug.PlatformWindows
+		platform = PlatformWindows
 	}
 	stageDir := g.cfg.StageDir()
-	remotePath, err := guestdebug.RemotePath(stageDir, guestdebug.StagedName(localPath, digest, platform), platform)
+	remotePath, err := RemotePath(stageDir, StagedName(localPath, digest, platform), platform)
 	if err != nil {
 		return GuestDebugRun{}, err
 	}
@@ -751,20 +713,20 @@ func (g *GuestSSH) DebugRun(ctx context.Context, localPath string) (GuestDebugRu
 	}
 	var (
 		script string
-		result GuestExecResult
-		state  guestdebug.RunState
+		result model.GuestExecResult
+		state  RunState
 	)
-	if platform == guestdebug.PlatformWindows {
-		script = guestdebug.WindowsRunScript(remotePath, stageDir)
+	if platform == PlatformWindows {
+		script = WindowsRunScript(remotePath, stageDir)
 		result, err = g.Exec(ctx, script, 20*time.Second)
 		if err == nil {
-			state, err = guestdebug.ParseWindowsRun(result.Stdout)
+			state, err = ParseWindowsRun(result.Stdout)
 		}
 	} else {
-		script = guestdebug.LinuxRunCommand(remotePath, stageDir)
+		script = LinuxRunCommand(remotePath, stageDir)
 		result, err = g.Exec(ctx, script, 20*time.Second)
 		if err == nil {
-			state, err = guestdebug.ParseLinuxRun(result.Stdout)
+			state, err = ParseLinuxRun(result.Stdout)
 		}
 	}
 	if err != nil {

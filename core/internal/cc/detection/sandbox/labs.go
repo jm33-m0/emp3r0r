@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // LabConfig is one sandbox endpoint. The Windows and Linux entries coexist;
@@ -48,7 +48,7 @@ func DefaultLabs() LabsConfig {
 // otherwise the file lives under the operator detection directory.
 func LabsPath(storeRoot string) string {
 	if value := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_LABS")); value != "" {
-		return pathutil.ExpandHomePath(value)
+		return model.ExpandHomePath(value)
 	}
 	if strings.TrimSpace(storeRoot) == "" {
 		return ""
@@ -123,7 +123,7 @@ func (l LabsConfig) ForPlatform(platform string) LabConfig {
 
 // GuestConfig converts a lab entry into the guest debugger configuration for
 // the selected platform. An entry without guest SSH returns nil.
-func (l LabConfig) GuestConfig(platform string) (*GuestSSHConfig, error) {
+func (l LabConfig) GuestConfig(platform string) (*model.GuestSSHConfig, error) {
 	endpoint := strings.TrimSpace(l.GuestSSH)
 	key := strings.TrimSpace(l.GuestSSHKey)
 	if endpoint == "" && key == "" {
@@ -132,14 +132,14 @@ func (l LabConfig) GuestConfig(platform string) (*GuestSSHConfig, error) {
 	if endpoint == "" || key == "" {
 		return nil, fmt.Errorf("guest SSH requires both guest_ssh and guest_ssh_key in labs.json")
 	}
-	user, host, port, err := ParseGuestSSHEndpoint(endpoint)
+	user, host, port, err := model.ParseGuestSSHEndpoint(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	return &GuestSSHConfig{
-		Platform: platform, Host: host, Port: port, User: user, KeyPath: pathutil.ExpandHomePath(key),
+	return &model.GuestSSHConfig{
+		Platform: platform, Host: host, Port: port, User: user, KeyPath: model.ExpandHomePath(key),
 		ExcludePath:    strings.TrimSpace(l.GuestSSHExclude),
-		KnownHostsPath: pathutil.ExpandHomePath(l.GuestSSHKnownHosts),
+		KnownHostsPath: model.ExpandHomePath(l.GuestSSHKnownHosts),
 		Fingerprint:    strings.TrimSpace(l.GuestSSHFingerprint),
 		Insecure:       l.GuestSSHInsecure,
 	}, nil

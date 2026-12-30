@@ -8,9 +8,9 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
 )
 
@@ -81,16 +81,16 @@ func observeRunTimeouts(execTimeout time.Duration) (stageTimeout, edrTimeout, ru
 // cycle path and the round path share it, so a round candidate is measured
 // exactly like the payload the loop would have shipped.
 func (e *evolver) observeArtifact(ctx context.Context, artifact model.Artifact, iteration int, h hypothesis,
-	peValidation pe.PEValidation, shellcode string,
+	peValidation analysis.PEValidation, shellcode string,
 ) (artifactObservation, error) {
 	return e.observeArtifactWithOptions(ctx, artifact, iteration, h, peValidation, shellcode, e.cfg.SandboxExecTimeout, false)
 }
 
 func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model.Artifact, iteration int, h hypothesis,
-	peValidation pe.PEValidation, shellcode string, execTimeout time.Duration, deferRuntimeVerify bool,
+	peValidation analysis.PEValidation, shellcode string, execTimeout time.Duration, deferRuntimeVerify bool,
 ) (artifactObservation, error) {
 	observation := artifactObservation{}
-	static, dynamic, edr, err := evolvecore.ParseEvolveStages(e.cfg.Stages)
+	static, dynamic, edr, err := model.ParseEvolveStages(e.cfg.Stages)
 	if err != nil {
 		return observation, err
 	}
@@ -118,7 +118,7 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 	// the outer context before the stage can report its own result.
 	stageTimeout, edrTimeout, runBudget := observeRunTimeouts(execTimeout)
 	runCtx, cancel := context.WithTimeout(ctx, runBudget)
-	run, runErr := e.loop.RunPlan(runCtx, plan, evolvecore.RunOptions{
+	run, runErr := e.loop.RunPlan(runCtx, plan, model.RunOptions{
 		Static: static, Dynamic: dynamic, EDR: edr, ApproveExecution: true,
 		Timeout: stageTimeout, EDRTimeout: edrTimeout,
 		SandboxExecTimeout: execTimeout, ParentKey: parentKey,
@@ -136,12 +136,12 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 	observation.Run = run
 	if runErr != nil {
 		if sandbox.IsSandboxInfrastructureError(runErr) {
-			return observation, fmt.Errorf("%w: detection run %s: %w (%s)", sandbox.ErrSandboxUnreachable, evolvecore.HeaderOrNone(run.ID), runErr, evolvecore.RunDiagnostics(run))
+			return observation, fmt.Errorf("%w: detection run %s: %w (%s)", sandbox.ErrSandboxUnreachable, model.HeaderOrNone(run.ID), runErr, model.RunDiagnostics(run))
 		}
-		return observation, fmt.Errorf("detection run %s: %w (%s)", evolvecore.HeaderOrNone(run.ID), runErr, evolvecore.RunDiagnostics(run))
+		return observation, fmt.Errorf("detection run %s: %w (%s)", model.HeaderOrNone(run.ID), runErr, model.RunDiagnostics(run))
 	}
 	if run.Telemetry == nil {
-		return observation, fmt.Errorf("detection run %s produced no telemetry: %s", evolvecore.HeaderOrNone(run.ID), evolvecore.RunDiagnostics(run))
+		return observation, fmt.Errorf("detection run %s produced no telemetry: %s", model.HeaderOrNone(run.ID), model.RunDiagnostics(run))
 	}
 	// An unattributed trace is still usable evidence: the model sees the
 	// attribution finding and the run notes, and can query the stored events.
@@ -151,21 +151,21 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 		if e.platform() == platformLinux {
 			e.logClass(logging.ClassWarning,
 				"run %s has no payload process; keeping trace %d (%d events) for the model",
-				evolvecore.HeaderOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
+				model.HeaderOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
 		} else {
 			e.logClass(logging.ClassWarning,
 				"run %s has no payload PEB; keeping trace %d (%d events) for the model",
-				evolvecore.HeaderOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
+				model.HeaderOrNone(run.ID), run.Telemetry.TraceID, run.Telemetry.Events)
 		}
 	}
 	feedback := analysis.BuildFeedback(run)
 	feedback.Findings = append(feedback.Findings, peValidation.Findings()...)
-	evolvecore.AttributeFindingOwners(feedback.Findings, shellcode)
+	model.AttributeFindingOwners(feedback.Findings, shellcode)
 	analysis.SortFindings(feedback.Findings)
 	observation.Feedback = feedback
 	if (dynamic || edr) && !run.Executed {
 		return observation, fmt.Errorf("dynamic or EDR stages were selected but the sandbox did not execute the artifact: %s",
-			evolvecore.RunDiagnostics(run))
+			model.RunDiagnostics(run))
 	}
 	if run.Telemetry != nil {
 		observation.TraceID = run.Telemetry.TraceID

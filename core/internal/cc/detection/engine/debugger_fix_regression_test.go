@@ -18,10 +18,9 @@ import (
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -40,7 +39,7 @@ func TestAdoptDebugFixCommitsOntoChampionMovesRefAndBlocksStaleRoundPromotion(t 
 		t.Fatal(err)
 	}
 	baseSHA := baseHash.String()
-	if err := rec.MoveRef(root, gitstore.ChampionBranch, baseSHA); err != nil {
+	if err := rec.MoveRef(root, workspace.ChampionBranch, baseSHA); err != nil {
 		t.Fatal(err)
 	}
 
@@ -138,7 +137,7 @@ func TestAdoptDebugFixCommitsOntoChampionMovesRefAndBlocksStaleRoundPromotion(t 
 	if parent.Hash.String() != baseSHA {
 		t.Fatalf("fix commit parent = %s, want champion base %s (not drifted HEAD %s)", parent.Hash, baseSHA, driftedSHA)
 	}
-	champRef, err := repo.Reference(plumbing.NewBranchReferenceName(gitstore.ChampionBranch), true)
+	champRef, err := repo.Reference(plumbing.NewBranchReferenceName(workspace.ChampionBranch), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +181,7 @@ func TestAdoptDebugFixCommitsNonModuleWritableRootAndInvalidatesChampion(t *test
 
 	modRoot := sourceRoot{Name: "mod", Dir: modDir, Writable: true}
 	agentRoot := sourceRoot{Name: "c_agent", Dir: agentDir, Writable: true}
-	rec, err := gitstore.NewRecorder(t.TempDir(), loopID, []sourceRoot{modRoot, agentRoot}, nil)
+	rec, err := workspace.NewRecorder(t.TempDir(), loopID, []sourceRoot{modRoot, agentRoot}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +196,10 @@ func TestAdoptDebugFixCommitsNonModuleWritableRootAndInvalidatesChampion(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.MoveRef(modRoot, gitstore.ChampionBranch, modBase.String()); err != nil {
+	if err := rec.MoveRef(modRoot, workspace.ChampionBranch, modBase.String()); err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.MoveRef(agentRoot, gitstore.ChampionBranch, agentBase.String()); err != nil {
+	if err := rec.MoveRef(agentRoot, workspace.ChampionBranch, agentBase.String()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -246,7 +245,7 @@ func TestAdoptDebugFixCommitsNonModuleWritableRootAndInvalidatesChampion(t *test
 
 	// Verify c_agent champion branch contains the fix.
 	outAgent := t.TempDir()
-	if err := rec.MaterializeCommit(ctx, agentRoot, gitstore.ChampionBranch, outAgent); err != nil {
+	if err := rec.MaterializeCommit(ctx, agentRoot, workspace.ChampionBranch, outAgent); err != nil {
 		t.Fatalf("materialize c_agent champion: %v", err)
 	}
 	if body, err := os.ReadFile(filepath.Join(outAgent, "agent.c")); err != nil || string(body) != "agent crash fix\n" {
@@ -335,8 +334,8 @@ func TestCoordinatorDebugRollsBackAllWritableRootsOnFailure(t *testing.T) {
 				},
 				db:    db,
 				roots: trees,
-				guest: &fakeGuestRunner{},
-				logf:  func(logging.Class, string, ...any) {},
+
+				logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 			}
 			c := newCoordinator(e, tc.provider(modDir, agentDir, cancel), "scripted", "")
 			_, err = c.Debug(ctx, debugRequest{Trigger: "offline", Targets: []debugTarget{{Name: "cand", Artifact: "/tmp/a.exe"}}})
@@ -461,9 +460,9 @@ func TestRoleDebugEditorLabelModelProviderAndBuildCounters(t *testing.T) {
 	// PostToolUse hook counts BuildPayload, BuildBeacon, and BuildShellcode during debug editing.
 	var readCalls atomic.Int32
 	for _, toolName := range []string{
-		evolvecore.ToolBuildPayload,
-		evolvecore.ToolBuildBeacon,
-		evolvecore.ToolBuildShellcode,
+		model.ToolBuildPayload,
+		model.ToolBuildBeacon,
+		model.ToolBuildShellcode,
 	} {
 		before := e.debuggerBuilds.Load()
 		_ = e.evolveRolesPostToolUseHook(roleDebugEditor, &readCalls)(t.Context(), hook.Event{
@@ -498,10 +497,10 @@ func TestAfterRoundClearsStaleLastDiagnosis(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &evolver{
-		cfg:   EvolveConfig{LoopID: "loop-clear", Module: "mod", ModuleDir: t.TempDir(), StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate},
-		db:    db,
-		guest: &fakeGuestRunner{},
-		logf:  func(logging.Class, string, ...any) {},
+		cfg: EvolveConfig{LoopID: "loop-clear", Module: "mod", ModuleDir: t.TempDir(), StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyCandidate},
+		db:  db,
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
 	c.LastDiagnosis = &debugDiagnosis{

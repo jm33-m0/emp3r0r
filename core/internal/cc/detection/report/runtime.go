@@ -85,3 +85,12 @@ func runtimeVerificationFromAnswer(answer map[string]any) *model.RuntimeVerifica
 	}
 	return &verification
 }
+
+func markdownCell(text string) string {
+	text = sanitize.SanitizeOneLine(text)
+	text = strings.ReplaceAll(text, "|", "\\|")
+	if text == "" {
+		return "—"
+	}
+	return text
+}

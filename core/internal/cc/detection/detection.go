@@ -4,42 +4,39 @@ package detection
 
 import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/elastic"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/engine"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/usage"
 )
 
 type (
-	AgentBuildOptions       = buildkit.AgentBuildOptions
-	AgentBuildResult        = buildkit.AgentBuildResult
+	AgentBuildOptions       = model.AgentBuildOptions
+	AgentBuildResult        = model.AgentBuildResult
 	Analyst                 = report.Analyst
 	Artifact                = model.Artifact
-	BeaconPlan              = buildkit.BeaconPlan
-	ElasticRuleHit          = elastic.RuleHit
-	ElasticRulesDB          = elastic.DB
-	ElasticRulesSyncOptions = elastic.SyncOptions
-	ElasticRulesSyncStats   = elastic.SyncStats
-	EvolveConfig            = evolvecore.EvolveConfig
-	EvolveResult            = evolvecore.EvolveResult
+	BeaconPlan              = model.BeaconPlan
+	ElasticRuleHit          = knowledge.RuleHit
+	ElasticRulesDB          = knowledge.DB
+	ElasticRulesSyncOptions = knowledge.SyncOptions
+	ElasticRulesSyncStats   = knowledge.SyncStats
+	EvolveConfig            = model.EvolveConfig
+	EvolveResult            = model.EvolveResult
 	Feedback                = analysis.Feedback
 	Finding                 = model.Finding
-	GeneratedPayload        = artifacts.GeneratedPayload
-	GuestExecResult         = sandbox.GuestExecResult
-	GuestExclusionStatus    = sandbox.GuestExclusionStatus
-	GuestRunner             = sandbox.GuestRunner
-	GuestSSHConfig          = sandbox.GuestSSHConfig
+	GeneratedPayload        = model.GeneratedPayload
+	GuestExecResult         = model.GuestExecResult
+	GuestExclusionStatus    = model.GuestExclusionStatus
+	GuestRunner             = model.GuestRunner
+	GuestSSHConfig          = model.GuestSSHConfig
 	Health                  = sandbox.Health
 	ImportOptions           = telemetry.ImportOptions
 	KnowledgeDB             = knowledge.KnowledgeDB
@@ -54,20 +51,19 @@ type (
 	LabsConfig              = sandbox.LabsConfig
 	Loop                    = engine.Loop
 	LoopConfig              = engine.LoopConfig
-	LoopMemoryBackfillStats = loopmem.LoopMemoryBackfillStats
-	OperatorPromptQueue     = promptqueue.OperatorPromptQueue
+	OperatorPromptQueue     = model.OperatorPromptQueue
 	Payload                 = telemetry.Payload
 	PayloadDiff             = telemetry.PayloadDiff
 	PendingStage            = analysis.PendingStage
 	Plan                    = model.Plan
-	ProducerConfig          = buildkit.ProducerConfig
-	ProtectionsSyncOptions  = elastic.ProtectionsOptions
+	ProducerConfig          = workspace.ProducerConfig
+	ProtectionsSyncOptions  = knowledge.ProtectionsOptions
 	QueryResult             = model.QueryResult
 	Request                 = sandbox.Request
 	Risk                    = model.Risk
-	RoleUsage               = usage.RoleBreakdown
+	RoleUsage               = model.RoleBreakdown
 	Run                     = model.Run
-	RunOptions              = evolvecore.RunOptions
+	RunOptions              = model.RunOptions
 	RunSummary              = model.RunSummary
 	SandboxHTTPError        = sandbox.SandboxHTTPError
 	SandboxPlan             = model.SandboxPlan
@@ -83,13 +79,13 @@ type (
 	TelemetryRun            = model.TelemetryRun
 	TelemetryStats          = model.TelemetryStats
 	TelemetryTrace          = model.TelemetryTrace
-	TokenPricing            = usage.Pricing
-	TokenUsage              = usage.Usage
+	TokenPricing            = model.Pricing
+	TokenUsage              = model.Usage
 	Upload                  = model.Upload
-	VerifyAgentStatus       = evolvecore.VerifyAgentStatus
-	VerifyCommand           = evolvecore.VerifyCommand
-	VerifyOps               = evolvecore.VerifyOps
-	VerifyResult            = evolvecore.VerifyResult
+	VerifyAgentStatus       = model.VerifyAgentStatus
+	VerifyCommand           = model.VerifyCommand
+	VerifyOps               = model.VerifyOps
+	VerifyResult            = model.VerifyResult
 )
 
 const (
@@ -98,8 +94,8 @@ const (
 	DefaultVerifyModule        = engine.DefaultVerifyModule
 	PayloadVerifyTimeout       = engine.PayloadVerifyTimeout
 	RuntimeProbeTimeout        = engine.RuntimeProbeTimeout
-	VerifyKindBuiltin          = evolvecore.VerifyKindBuiltin
-	VerifyKindModule           = evolvecore.VerifyKindModule
+	VerifyKindBuiltin          = model.VerifyKindBuiltin
+	VerifyKindModule           = model.VerifyKindModule
 	StageDynamic               = model.StageDynamic
 	StageEDR                   = model.StageEDR
 	StageStatic                = model.StageStatic
@@ -107,63 +103,62 @@ const (
 )
 
 var (
-	AgentSpoofProvider       = buildkit.AgentSpoofProvider
-	EffectiveAgentResolver   = buildkit.EffectiveAgentResolver
-	ValidateAgentResolver    = buildkit.ValidateAgentResolver
+	AgentSpoofProvider       = workspace.AgentSpoofProvider
+	EffectiveAgentResolver   = workspace.EffectiveAgentResolver
+	ValidateAgentResolver    = workspace.ValidateAgentResolver
 	AgentSummary             = engine.AgentSummary
-	BackfillLoopMemory       = loopmem.BackfillLoopMemory
-	BeaconKindFromType       = buildkit.BeaconKindFromType
-	BuildBeaconArtifact      = buildkit.BuildBeaconArtifact
+	BeaconKindFromType       = workspace.BeaconKindFromType
+	BuildBeaconArtifact      = workspace.BuildBeaconArtifact
 	BuildFeedback            = analysis.BuildFeedback
 	ConfiguredAnalyst        = report.ConfiguredAnalyst
 	Covered                  = sandbox.Covered
-	DefaultAgentSourceDir    = pathutil.DefaultAgentSourceDir
-	DefaultProducerDirs      = buildkit.DefaultProducerDirs
-	DefaultReadRoots         = sourcetree.DefaultReadRoots
-	MergeReadRoots           = sourcetree.MergeReadRoots
+	DefaultAgentSourceDir    = model.DefaultAgentSourceDir
+	DefaultProducerDirs      = workspace.DefaultProducerDirs
+	DefaultReadRoots         = workspace.DefaultReadRoots
+	MergeReadRoots           = workspace.MergeReadRoots
 	DefaultRunOptions        = engine.DefaultRunOptions
 	DetectionModules         = engine.DetectionModules
-	ElasticRulesPath         = elastic.ElasticRulesPath
+	ElasticRulesPath         = knowledge.ElasticRulesPath
 	ErrRoundBudgetExhausted  = engine.ErrRoundBudgetExhausted
-	ExpandHomePath           = pathutil.ExpandHomePath
+	ExpandHomePath           = model.ExpandHomePath
 	FetchTelemetry           = telemetry.FetchTelemetry
 	FindAgentByUUID          = engine.FindAgentByUUID
-	InspectArtifact          = artifacts.InspectArtifact
+	InspectArtifact          = model.InspectArtifact
 	KnowledgePath            = knowledge.KnowledgePath
 	LoadLabs                 = sandbox.LoadLabs
-	LoadProducer             = buildkit.LoadProducer
+	LoadProducer             = workspace.LoadProducer
 	LoopReport               = report.LoopReport
 	ModelConfigured          = report.ModelConfigured
 	ModuleCovered            = engine.ModuleCovered
 	ModuleRequiresShellcode  = engine.ModuleRequiresShellcode
-	ModuleNameForDir         = evolvecore.ModuleNameForDir
+	ModuleNameForDir         = model.ModuleNameForDir
 	NewLoop                  = engine.NewLoop
-	NewOperatorPromptQueue   = promptqueue.NewOperatorPromptQueue
-	OpenElasticRulesDB       = elastic.OpenElasticRulesDB
+	NewOperatorPromptQueue   = model.NewOperatorPromptQueue
+	OpenElasticRulesDB       = knowledge.OpenElasticRulesDB
 	OpenKnowledgeDB          = knowledge.OpenKnowledgeDB
 	OpenTelemetryDB          = telemetry.OpenTelemetryDB
-	ParseGeneratedPayloads   = artifacts.ParseGeneratedPayloads
-	ParseGuestSSHEndpoint    = sandbox.ParseGuestSSHEndpoint
-	ParseProducerDirs        = buildkit.ParseProducerDirs
+	ParseGeneratedPayloads   = model.ParseGeneratedPayloads
+	ParseGuestSSHEndpoint    = model.ParseGuestSSHEndpoint
+	ParseProducerDirs        = workspace.ParseProducerDirs
 	PlatformForModule        = model.PlatformForModule
-	PlatformForModuleDir     = evolvecore.PlatformForModuleDir
-	ProducerAccepts          = buildkit.ProducerAccepts
-	ProducerAvailable        = buildkit.ProducerAvailable
-	ProducerNames            = buildkit.ProducerNames
-	ProducerShellcodeExt     = buildkit.ProducerShellcodeExt
+	PlatformForModuleDir     = model.PlatformForModuleDir
+	ProducerAccepts          = workspace.ProducerAccepts
+	ProducerAvailable        = workspace.ProducerAvailable
+	ProducerNames            = workspace.ProducerNames
+	ProducerShellcodeExt     = workspace.ProducerShellcodeExt
 	RedactAnalysis           = engine.RedactAnalysis
-	ResolveBeacon            = buildkit.ResolveBeacon
-	ResolveLoopBeacon        = buildkit.ResolveLoopBeacon
+	ResolveBeacon            = workspace.ResolveBeacon
+	ResolveLoopBeacon        = workspace.ResolveLoopBeacon
 	RunEvolve                = engine.RunEvolve
 	SanitizeFeedback         = analysis.SanitizeFeedback
 	SanitizeRisk             = analysis.SanitizeRisk
 	SanitizeTelemetryTrace   = analysis.SanitizeTelemetryTrace
-	SoleProducer             = buildkit.SoleProducer
-	SyncElasticRules         = elastic.SyncElasticRules
+	SoleProducer             = workspace.SoleProducer
+	SyncElasticRules         = knowledge.SyncElasticRules
 	SyncKnowledge            = knowledge.SyncKnowledge
-	SyncProtectionsArtifacts = elastic.SyncProtectionsArtifacts
-	ValidateModuleOptions    = evolvecore.ValidateModuleOptions
+	SyncProtectionsArtifacts = knowledge.SyncProtectionsArtifacts
+	ValidateModuleOptions    = model.ValidateModuleOptions
 	ValidateProducerInput    = engine.ValidateProducerInput
-	ValidateStages           = evolvecore.ValidateStages
-	WrapWithProducer         = buildkit.WrapWithProducer
+	ValidateStages           = model.ValidateStages
+	WrapWithProducer         = workspace.WrapWithProducer
 )

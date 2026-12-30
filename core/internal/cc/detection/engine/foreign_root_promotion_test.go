@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/prompts"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
@@ -41,7 +41,7 @@ func TestForeignRootPromotionPersistsAgentEditsAndAvoidsOptionPoisoning(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
+	rec, err := workspace.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestForeignRootPromotionPersistsAgentEditsAndAvoidsOptionPoisoning(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.MoveRef(modRoot, gitstore.ChampionBranch, baseModHash.String()); err != nil {
+	if err := rec.MoveRef(modRoot, workspace.ChampionBranch, baseModHash.String()); err != nil {
 		t.Fatal(err)
 	}
 	baseAgentHash, err := rec.ResolveCommit(agentRoot, "HEAD")
@@ -156,7 +156,7 @@ func TestForeignRootPromotionPersistsAgentEditsAndAvoidsOptionPoisoning(t *testi
 	if !e.agentSourceDirty.Load() {
 		t.Fatal("expected agentSourceDirty=true after promoting c_agent change")
 	}
-	promotedAgentHash, err := rec.ResolveCommit(agentRoot, gitstore.ChampionBranch)
+	promotedAgentHash, err := rec.ResolveCommit(agentRoot, workspace.ChampionBranch)
 	if err != nil {
 		t.Fatalf("resolve c_agent champion ref: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestForeignRootPromotionPersistsAgentEditsAndAvoidsOptionPoisoning(t *testi
 	if got := readFileString(t, filepath.Join(agentDir, "src/sleepmask.c")); got != fixedSleepmask {
 		t.Fatalf("c_agent after rejecting round 3 = %q, want promoted round 2 %q", got, fixedSleepmask)
 	}
-	afterRejectHash, err := rec.ResolveCommit(agentRoot, gitstore.ChampionBranch)
+	afterRejectHash, err := rec.ResolveCommit(agentRoot, workspace.ChampionBranch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestMultiRootCAgentTraitsComposeIsolateAndPromoteSelectively(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
+	rec, err := workspace.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestMultiRootCAgentTraitsComposeIsolateAndPromoteSelectively(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rec.MoveRef(modRoot, gitstore.ChampionBranch, baseModHash.String()); err != nil {
+	if err := rec.MoveRef(modRoot, workspace.ChampionBranch, baseModHash.String()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -530,7 +530,7 @@ func TestMultiRootMixedLoaderAndAgentTraitsPromoteAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
+	rec, err := workspace.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +539,7 @@ func TestMultiRootMixedLoaderAndAgentTraitsPromoteAtomically(t *testing.T) {
 	}
 	baseModHash, _ := rec.ResolveCommit(modRoot, "HEAD")
 	baseAgentHash, _ := rec.ResolveCommit(agentRoot, "HEAD")
-	_ = rec.MoveRef(modRoot, gitstore.ChampionBranch, baseModHash.String())
+	_ = rec.MoveRef(modRoot, workspace.ChampionBranch, baseModHash.String())
 
 	db, err := OpenTelemetryDB(filepath.Join(storeRoot, "telemetry.db"))
 	if err != nil {
@@ -625,8 +625,8 @@ func TestMultiRootMixedLoaderAndAgentTraitsPromoteAtomically(t *testing.T) {
 	if got := readFileString(t, filepath.Join(agentDir, "agent.c")); got != "int agent_v = 2;\n" {
 		t.Fatalf("live agent.c = %q, want promoted v2", got)
 	}
-	newModHash, _ := rec.ResolveCommit(modRoot, gitstore.ChampionBranch)
-	newAgentHash, _ := rec.ResolveCommit(agentRoot, gitstore.ChampionBranch)
+	newModHash, _ := rec.ResolveCommit(modRoot, workspace.ChampionBranch)
+	newAgentHash, _ := rec.ResolveCommit(agentRoot, workspace.ChampionBranch)
 	if newModHash == baseModHash || newAgentHash == baseAgentHash {
 		t.Fatalf("expected both champion refs to advance: mod=%s->%s agent=%s->%s", baseModHash, newModHash, baseAgentHash, newAgentHash)
 	}
@@ -657,7 +657,7 @@ func TestForeignRootAuditEdgeCasesAndFastFailBeforeBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot, prodRoot}, nil)
+	rec, err := workspace.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot, agentRoot, prodRoot}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,7 +665,7 @@ func TestForeignRootAuditEdgeCasesAndFastFailBeforeBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseModHash, _ := rec.ResolveCommit(modRoot, "HEAD")
-	_ = rec.MoveRef(modRoot, gitstore.ChampionBranch, baseModHash.String())
+	_ = rec.MoveRef(modRoot, workspace.ChampionBranch, baseModHash.String())
 
 	db, err := OpenTelemetryDB(filepath.Join(storeRoot, "telemetry.db"))
 	if err != nil {
@@ -675,10 +675,10 @@ func TestForeignRootAuditEdgeCasesAndFastFailBeforeBuild(t *testing.T) {
 
 	buildCalls := 0
 	e := &evolver{
-		db:             db,
-		git:            rec,
-		roots:          roots,
-		activeProducer: "crystal_pack",
+		db:    db,
+		git:   rec,
+		roots: roots,
+
 		cfg: EvolveConfig{
 			LoopID: loopID, Module: module, ModuleDir: modDir,
 			AgentSourceDir: agentDir,
@@ -690,7 +690,7 @@ func TestForeignRootAuditEdgeCasesAndFastFailBeforeBuild(t *testing.T) {
 				return "", fmt.Errorf("build should not have run")
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{activeProducer: "crystal_pack"},
 	}
 	champOpts := map[string]string{"format": "exe", "inject": "self", "smw": "on"}
 	e.replaceBuildOptions(champOpts)
@@ -764,10 +764,10 @@ func TestForeignRootAuditEdgeCasesAndFastFailBeforeBuild(t *testing.T) {
 	}
 
 	// 6. Prompts no longer falsely claim agent/producer edits cannot be composed or measured.
-	if strings.Contains(prompts.RoundEditorRules, "cannot be measured this round") {
+	if strings.Contains(RoundEditorRules, "cannot be measured this round") {
 		t.Fatal("RoundEditorRules still claims agent/producer edits cannot be measured")
 	}
-	if strings.Contains(prompts.RoundPlannerRules, "cannot be composed as a trait") {
+	if strings.Contains(RoundPlannerRules, "cannot be composed as a trait") {
 		t.Fatal("RoundPlannerRules still claims agent/producer edits cannot be composed as a trait")
 	}
 }

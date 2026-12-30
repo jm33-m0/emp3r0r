@@ -17,8 +17,8 @@ func TestRuntimeVerificationRunsBuiltinModuleAndReconnectProbes(t *testing.T) {
 			Stages: []string{"dynamic"},
 			Verify: ops,
 		},
-		runtimeReconnectWait: -1,
-		logf:                 func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{runtimeReconnectWait: -1},
 	}
 	status := &VerifyAgentStatus{
 		ExpectedAgent: "loop-uuid",
@@ -59,8 +59,8 @@ func TestRuntimeVerificationFailureReportsFirstCheckAndCleansUp(t *testing.T) {
 			Stages: []string{"dynamic"},
 			Verify: ops,
 		},
-		runtimeReconnectWait: -1,
-		logf:                 func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{runtimeReconnectWait: -1},
 	}
 	status := &VerifyAgentStatus{
 		ExpectedAgent: "loop-uuid",
@@ -104,9 +104,9 @@ func TestFinalVerificationRuntimeIsInformationalNonGating(t *testing.T) {
 					Stages: []string{"dynamic"},
 					Verify: ops,
 				},
-				expectedAgentUUID:    "loop-uuid",
-				runtimeReconnectWait: -1,
-				logf:                 func(logging.Class, string, ...any) {},
+
+				logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "loop-uuid",
+					runtimeReconnectWait: -1},
 			}
 			answer := map[string]any{}
 			e.applyFinalVerification(context.Background(), e.cfg, nil, answer)

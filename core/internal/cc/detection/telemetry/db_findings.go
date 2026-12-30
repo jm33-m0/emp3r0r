@@ -48,21 +48,15 @@ func (t *TelemetryDB) RuleObserved(ctx context.Context, loopID, rule string) (bo
 					SELECT e.trace_pk FROM loop_evaluations e
 					JOIN loop_candidates c ON c.id = e.candidate_id
 					WHERE c.loop_id = ? AND e.trace_pk > 0
-					UNION
-					SELECT lc.trace_id FROM loop_cycles lc
-					WHERE lc.loop_id = ? AND lc.trace_id IS NOT NULL AND lc.trace_id > 0
 				)
 				OR f.payload_id IN (
-					SELECT lc.payload_id FROM loop_cycles lc
-					WHERE lc.loop_id = ? AND lc.payload_id > 0
-					UNION
 					SELECT p.id FROM payloads p
 					JOIN loop_evaluations e ON p.sha256 = REPLACE(e.artifact_sha256, 'sha256:', '')
 					JOIN loop_candidates c ON c.id = e.candidate_id
 					WHERE c.loop_id = ? AND e.artifact_sha256 != ''
 				)
 			  )
-			LIMIT 1`, pattern, pattern, loopID, loopID, loopID, loopID).Scan(&found)
+			LIMIT 1`, pattern, pattern, loopID, loopID).Scan(&found)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -71,24 +65,18 @@ func (t *TelemetryDB) RuleObserved(ctx context.Context, loopID, rule string) (bo
 }
 
 // LatestLoopTraceID returns the newest trace id recorded for loopID across
-// round evaluations and cycle rows.
+// round evaluations.
 func (t *TelemetryDB) LatestLoopTraceID(ctx context.Context, loopID string) (int64, error) {
 	if t == nil || t.db == nil || strings.TrimSpace(loopID) == "" {
 		return 0, nil
 	}
 	var tracePK int64
 	err := t.db.QueryRowContext(ctx, `
-		SELECT trace_pk FROM (
-			SELECT e.trace_pk AS trace_pk, e.created_at AS created_at, e.id AS row_id
-			FROM loop_evaluations e
-			JOIN loop_candidates c ON c.id = e.candidate_id
-			WHERE c.loop_id = ? AND e.trace_pk > 0
-			UNION ALL
-			SELECT lc.trace_id AS trace_pk, lc.created_at AS created_at, lc.id AS row_id
-			FROM loop_cycles lc
-			WHERE lc.loop_id = ? AND lc.trace_id IS NOT NULL AND lc.trace_id > 0
-		)
-		ORDER BY created_at DESC, row_id DESC LIMIT 1`, loopID, loopID).Scan(&tracePK)
+		SELECT e.trace_pk
+		FROM loop_evaluations e
+		JOIN loop_candidates c ON c.id = e.candidate_id
+		WHERE c.loop_id = ? AND e.trace_pk > 0
+		ORDER BY e.created_at DESC, e.id DESC LIMIT 1`, loopID).Scan(&tracePK)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

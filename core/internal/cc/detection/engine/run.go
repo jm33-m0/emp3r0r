@@ -9,10 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/store"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 )
 
@@ -20,7 +19,7 @@ const dllRunEntry = "Run"
 
 const (
 	// maxStageResultBytes bounds one persisted sandbox result.
-	maxStageResultBytes = evolvecore.MaxStageResultBytes
+	maxStageResultBytes = model.MaxStageResultBytes
 	// defaultStageTimeout bounds one waited static or dynamic analysis.
 	defaultStageTimeout = 10 * time.Minute
 	// defaultEDRTimeout bounds EDR alert correlation. A detection-rule cycle
@@ -32,15 +31,15 @@ const (
 )
 
 // DefaultRunOptions runs every passive stage.
-func DefaultRunOptions() evolvecore.RunOptions {
-	return evolvecore.RunOptions{Static: true}
+func DefaultRunOptions() model.RunOptions {
+	return model.RunOptions{Static: true}
 }
 
-func runOptionsAnySelected(o evolvecore.RunOptions) bool { return o.Static || o.Dynamic || o.EDR }
+func runOptionsAnySelected(o model.RunOptions) bool { return o.Static || o.Dynamic || o.EDR }
 
 // RunPlan executes the selected stages of a plan. Passive stages run by
 // default; an executing stage is skipped unless ApproveExecution is set.
-func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts evolvecore.RunOptions) (model.Run, error) {
+func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts model.RunOptions) (model.Run, error) {
 	opts, err := runPlanNormalizeOptions(opts)
 	if err != nil {
 		return model.Run{}, err
@@ -48,7 +47,7 @@ func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts evolvecore.Run
 	opts = runOptionsWithDLLArgs(opts, plan.Artifact)
 	client := l.ClientFor(plan.Platform)
 	run := model.Run{
-		ID:        store.NewRunID(plan.Module, plan.Artifact.SHA256),
+		ID:        sandbox.NewRunID(plan.Module, plan.Artifact.SHA256),
 		Module:    plan.Module,
 		Plan:      plan,
 		StartedAt: time.Now().UTC(),
@@ -98,7 +97,7 @@ func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts evolvecore.Run
 
 // withDLLArgs supplies the loader_windows DLL entry point when a dynamic or
 // EDR run targets a DLL and the caller did not specify arguments explicitly.
-func runOptionsWithDLLArgs(o evolvecore.RunOptions, artifact model.Artifact) evolvecore.RunOptions {
+func runOptionsWithDLLArgs(o model.RunOptions, artifact model.Artifact) model.RunOptions {
 	if !o.Dynamic && !o.EDR || len(o.Args) > 0 {
 		return o
 	}
@@ -111,12 +110,12 @@ func runOptionsWithDLLArgs(o evolvecore.RunOptions, artifact model.Artifact) evo
 	return o
 }
 
-func runPlanNormalizeOptions(opts evolvecore.RunOptions) (evolvecore.RunOptions, error) {
+func runPlanNormalizeOptions(opts model.RunOptions) (model.RunOptions, error) {
 	if !runOptionsAnySelected(opts) {
 		opts.Static = true
 	}
 	if opts.Dynamic && opts.EDR {
-		return evolvecore.RunOptions{}, evolvecore.ErrStageConflict
+		return model.RunOptions{}, model.ErrStageConflict
 	}
 	if opts.SandboxExecTimeout < 0 {
 		opts.SandboxExecTimeout = 0
@@ -143,7 +142,7 @@ func runPlanNormalizeOptions(opts evolvecore.RunOptions) (evolvecore.RunOptions,
 	return opts, nil
 }
 
-func runPlanSelectStages(plan model.Plan, opts evolvecore.RunOptions, run *model.Run) []model.Stage {
+func runPlanSelectStages(plan model.Plan, opts model.RunOptions, run *model.Run) []model.Stage {
 	selected := make([]model.Stage, 0, len(plan.Stages))
 	for _, stage := range plan.Stages {
 		if !stageSelected(stage, opts) {
@@ -184,7 +183,7 @@ type runPlanAnalysisCache struct {
 	staticDone, dynamicDone bool
 }
 
-func runPlanExecuteStages(ctx context.Context, client *sandbox.Client, md5 string, selected []model.Stage, opts evolvecore.RunOptions, run *model.Run, cache *runPlanAnalysisCache) error {
+func runPlanExecuteStages(ctx context.Context, client *sandbox.Client, md5 string, selected []model.Stage, opts model.RunOptions, run *model.Run, cache *runPlanAnalysisCache) error {
 	for _, stage := range selected {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -204,7 +203,7 @@ func runPlanExecuteStages(ctx context.Context, client *sandbox.Client, md5 strin
 			continue
 		}
 		result.Status = "completed"
-		result.Raw = evolvecore.TrimRaw(raw)
+		result.Raw = model.TrimRaw(raw)
 		if stage.Kind == model.StageDynamic || stage.Kind == model.StageEDR {
 			run.Executed = true
 		}
@@ -213,7 +212,7 @@ func runPlanExecuteStages(ctx context.Context, client *sandbox.Client, md5 strin
 	return nil
 }
 
-func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *sandbox.Client, md5 string, stage model.Stage, opts evolvecore.RunOptions) (json.RawMessage, error) {
+func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *sandbox.Client, md5 string, stage model.Stage, opts model.RunOptions) (json.RawMessage, error) {
 	switch stage.Kind {
 	case model.StageStatic:
 		if !c.staticDone {
@@ -243,14 +242,14 @@ func (c *runPlanAnalysisCache) analyzeStage(ctx context.Context, client *sandbox
 
 func runPlanFetchMetadata(ctx context.Context, client *sandbox.Client, md5 string, run *model.Run) {
 	if info, err := client.Info(ctx, md5); err == nil {
-		run.Info = evolvecore.TrimRaw(info)
+		run.Info = model.TrimRaw(info)
 	}
 	if risk, err := client.Risk(ctx, md5); err == nil {
 		run.Risk = risk
 	}
 }
 
-func (l *Loop) runPlanImportTelemetry(ctx context.Context, client *sandbox.Client, md5 string, opts evolvecore.RunOptions, plan model.Plan, run *model.Run, cache runPlanAnalysisCache) {
+func (l *Loop) runPlanImportTelemetry(ctx context.Context, client *sandbox.Client, md5 string, opts model.RunOptions, plan model.Plan, run *model.Run, cache runPlanAnalysisCache) {
 	if l.Telemetry == nil {
 		return
 	}
@@ -278,7 +277,7 @@ func (l *Loop) runPlanImportTelemetry(ctx context.Context, client *sandbox.Clien
 	l.runPlanAttachTelemetry(ctx, run, plan, trace)
 }
 
-func runPlanFilterTelemetryResults(results *sandbox.SandboxResults, opts evolvecore.RunOptions, cache runPlanAnalysisCache) {
+func runPlanFilterTelemetryResults(results *sandbox.SandboxResults, opts model.RunOptions, cache runPlanAnalysisCache) {
 	if !opts.Dynamic || !cache.dynamicDone || cache.dynamicErr != nil {
 		results.Dynamic = nil
 	}
@@ -327,7 +326,7 @@ func (l *Loop) runPlanAttachTelemetry(ctx context.Context, run *model.Run, plan 
 	}
 }
 
-func stageSelected(stage model.Stage, opts evolvecore.RunOptions) bool {
+func stageSelected(stage model.Stage, opts model.RunOptions) bool {
 	switch stage.Kind {
 	case model.StageStatic:
 		return opts.Static

@@ -18,9 +18,9 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
@@ -246,10 +246,10 @@ func TestCheckExecutionUsesAgentStatus(t *testing.T) {
 	ctx := context.Background()
 
 	e := &evolver{
-		cfg:                   EvolveConfig{Stages: []string{"dynamic"}, Verify: &stubVerifyOps{}},
-		expectedAgentUUID:     "loop-uuid",
-		executionCheckTimeout: time.Millisecond,
-		logf:                  noop,
+		cfg: EvolveConfig{Stages: []string{"dynamic"}, Verify: &stubVerifyOps{}},
+
+		logf: noop, verifyState: verifyState{expectedAgentUUID: "loop-uuid",
+			executionCheckTimeout: time.Millisecond},
 	}
 	execution, online, network := e.checkExecution(ctx, 0, true, nil, false)
 	if execution != executionVerified || online == nil || !*online || network != 0 {
@@ -431,12 +431,10 @@ func TestEnsureFreshAgentRotatesAndCleansOldFiles(t *testing.T) {
 			},
 			Verify: verify,
 		},
-		logf:                      func(logging.Class, string, ...any) {},
-		shellcode:                 oldShellcode,
-		agentArtifact:             oldArtifact,
-		initialShellcodeGenerated: true,
-		activeProducer:            "donut",
-		expectedAgentUUID:         "old-uuid",
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
+			agentArtifact:             oldArtifact,
+			initialShellcodeGenerated: true,
+			activeProducer:            "donut"}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
 	}
 	e.testedShellcodes.Store(oldShellcode, struct{}{})
 	e.testedAgentUUIDs.Store("old-uuid", struct{}{})
@@ -469,8 +467,7 @@ func TestEnsureFreshAgentRotatesAndCleansOldFiles(t *testing.T) {
 
 func TestCheckExecutionHonorsOnlineLatch(t *testing.T) {
 	e := &evolver{
-		cfg:               EvolveConfig{Verify: &stubVerifyOps{offline: true}},
-		expectedAgentUUID: "11111111-1111-1111-1111-111111111111",
+		cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, verifyState: verifyState{expectedAgentUUID: "11111111-1111-1111-1111-111111111111"},
 	}
 	var seen atomic.Bool
 	seen.Store(true)
@@ -486,10 +483,10 @@ func TestCheckExecutionHonorsOnlineLatch(t *testing.T) {
 func TestCheckExecutionReportsEDRBlockWithoutPolling(t *testing.T) {
 	noop := func(logging.Class, string, ...any) {}
 	e := &evolver{
-		cfg:                   EvolveConfig{Verify: &stubVerifyOps{offline: true}},
-		expectedAgentUUID:     "11111111-1111-1111-1111-111111111111",
-		executionCheckTimeout: time.Hour,
-		logf:                  noop,
+		cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}},
+
+		logf: noop, verifyState: verifyState{expectedAgentUUID: "11111111-1111-1111-1111-111111111111",
+			executionCheckTimeout: time.Hour},
 	}
 	start := time.Now()
 	state, online, _ := e.checkExecution(context.Background(), 0, true, nil, true)
@@ -501,37 +498,6 @@ func TestCheckExecutionReportsEDRBlockWithoutPolling(t *testing.T) {
 	}
 	if e.agentSeenOnline.Load() || e.payloadSeenOnline.Load() {
 		t.Fatal("a blocked payload was recorded as online")
-	}
-}
-
-func TestRenderLoopReport(t *testing.T) {
-	answer := map[string]any{
-		"loop_id":         "loop-test",
-		"summary":         "removed the verdict",
-		"verdicts_before": []any{"Behavior:Win32/Test.A"},
-		"verdicts_after":  []any{},
-		"residual":        []any{".rdata entropy is inherent"},
-		"git_dir":         "/tmp/git/loop-test",
-		"git_heads":       map[string]string{"loader_windows": "0123456789abcdef0123456789abcdef01234567"},
-	}
-	cycles := []Cycle{{
-		LoopID: "loop-test", Iteration: 1, PayloadID: 1,
-		PayloadKey: "sha256:abcdef0123456789", Score: 10, Level: "Low",
-		Findings: 3, Verdicts: 1, TraceID: 4,
-		Summary: `{"payload_table":"payload_abcdef0123456789"}`,
-	}}
-	report := RenderLoopReport(answer, cycles, []EditRecord{{
-		File: "build.sh", Reason: "switch the default process",
-	}})
-	for _, want := range []string{
-		"# Detection loop `loop-test`", "## Outcome", "removed the verdict",
-		"## Findings status", "build.sh", "switch the default process",
-		"## Cycles", "payload_abcdef0123456789", "## Residual findings",
-		"## Source history", "loader_windows",
-	} {
-		if !strings.Contains(report, want) {
-			t.Fatalf("report missing %q:\n%s", want, report)
-		}
 	}
 }
 
@@ -928,7 +894,7 @@ func TestBuildShellcodeRunsProducerAndSwapsShellcode(t *testing.T) {
 	}
 	moduleDir := t.TempDir()
 	e := &evolver{
-		agentArtifact: seedExe,
+
 		cfg: EvolveConfig{
 			LoopID: "loop-test", Module: "loader_windows", ModuleDir: moduleDir,
 			Shellcode: shellcode, StoreRoot: t.TempDir(),
@@ -945,7 +911,7 @@ func TestBuildShellcodeRunsProducerAndSwapsShellcode(t *testing.T) {
 				return fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", out, len(body)), nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{agentArtifact: seedExe},
 	}
 	e.roots = e.sourceRoots()
 	tool := e.buildShellcodeTool()
@@ -1185,56 +1151,6 @@ func TestRestoreSourceFileRollsBackEdit(t *testing.T) {
 	}
 }
 
-func TestDossierCarriesMechanismAndEditReasons(t *testing.T) {
-	dir := t.TempDir()
-	roots, err := newSourceRoots("loader_windows", sourceRoot{Name: "loader_windows", Dir: dir, Writable: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := &evolver{
-		cfg:       EvolveConfig{LoopID: "loop-test", Iterations: 12, ModuleDir: dir},
-		roots:     roots,
-		shellcode: "agent.exe.bin",
-		cycles: []Cycle{{
-			LoopID: "loop-test", Iteration: 1, Score: 40, Level: "Medium", Findings: 5,
-			Summary: `{"mechanism":"self-load","note":"load the blob in-process",` +
-				`"edits":[{"module":"loader_windows","file":"loader.c","reason":"replace remote injection with self-load"}]}`,
-		}},
-	}
-	dossier := e.dossier()
-	for _, want := range []string{"mechanism=self-load", "tested: load the blob in-process", "replace remote injection with self-load"} {
-		if !strings.Contains(dossier, want) {
-			t.Fatalf("dossier missing %q:\n%s", want, dossier)
-		}
-	}
-}
-
-func TestRenderLoopSummaryIsCompact(t *testing.T) {
-	answer := map[string]any{
-		"loop_id":   "loop-test",
-		"summary":   "Moved the loader to self-load and removed the cross-process findings.",
-		"mechanism": "self-load",
-		"residual":  []any{"Donutloader YARA in the embedded blob"},
-	}
-	cycles := []Cycle{
-		{Iteration: 1, Score: 87.52, Findings: 57},
-		{Iteration: 2, Score: 40.1, Findings: 50},
-	}
-	edits := []EditRecord{{Module: "loader_windows", File: "loader.c", Reason: "replace remote injection"}}
-	out := RenderLoopSummary(answer, cycles, edits)
-	for _, want := range []string{"**Model-reported mechanism (unverified):** `self-load`", "| High findings | 0 | 0 | 0 |", "| Static findings | 0 | 0 | 0 |", "| Total findings | 57 | 50 | -7 |", "loader_windows/loader.c", "Donutloader YARA"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("summary missing %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "## Cycles") {
-		t.Fatalf("executive summary includes the full cycle table:\n%s", out)
-	}
-	if len(out) > 2500 {
-		t.Fatalf("executive summary is not compact: %d bytes", len(out))
-	}
-}
-
 func TestBuildBeaconBuildsArtifactWithoutShellcode(t *testing.T) {
 	dir := t.TempDir()
 	shellcode := filepath.Join(dir, "agent.exe.bin")
@@ -1243,7 +1159,7 @@ func TestBuildBeaconBuildsArtifactWithoutShellcode(t *testing.T) {
 	}
 	artifact := filepath.Join(dir, "agent.dll")
 	e := &evolver{
-		shellcode: shellcode,
+
 		cfg: EvolveConfig{
 			LoopID: "loop-test", Module: "loader_windows", ModuleDir: dir,
 			Shellcode: shellcode, StoreRoot: t.TempDir(),
@@ -1260,7 +1176,7 @@ func TestBuildBeaconBuildsArtifactWithoutShellcode(t *testing.T) {
 				return &AgentBuildResult{ArtifactPath: artifact, Type: opts.Type, Arch: opts.Arch}, nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: shellcode},
 	}
 	e.roots = e.sourceRoots()
 	e.agentSourceDirty.Store(true)
@@ -1350,7 +1266,6 @@ func TestEditSourceHasNoPerCycleCap(t *testing.T) {
 		cfg:   EvolveConfig{LoopID: "loop", Module: "loader_windows", ModuleDir: dir, Iterations: 20},
 		db:    db,
 		roots: roots,
-		last:  &Cycle{PayloadID: 1},
 		logf:  func(logging.Class, string, ...any) {},
 	}
 	for i := 0; i < 13; i++ {
@@ -1442,38 +1357,6 @@ func TestEditsForPayloadIncludesModule(t *testing.T) {
 	}
 	if len(edits) != 1 || edits[0].Module != "crystal_pack" {
 		t.Fatalf("edits = %+v, want module crystal_pack", edits)
-	}
-}
-
-func TestSaveCycleKeepsSummaryJSON(t *testing.T) {
-	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.SQL().Exec(`INSERT INTO payloads(payload_key, sha256, module, table_name)
-		VALUES('sha256:summary', 'summary', 'loader_windows', 'payload_summary')`); err != nil {
-		t.Fatal(err)
-	}
-	summary, err := json.Marshal(map[string]any{"build_tail": []string{strings.Repeat("x", 5000)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.SaveCycle(context.Background(), Cycle{
-		LoopID: "loop", Iteration: 1, PayloadKey: "sha256:summary", Summary: string(summary),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	cycles, err := db.CyclesForLoop(context.Background(), "loop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cycles) != 1 {
-		t.Fatalf("cycles = %d", len(cycles))
-	}
-	var got map[string]any
-	if err := json.Unmarshal([]byte(cycles[0].Summary), &got); err != nil {
-		t.Fatalf("stored summary is not JSON: %v", err)
 	}
 }
 
@@ -1578,94 +1461,11 @@ func TestProducerBuildFailureIsMarked(t *testing.T) {
 				return "compile error", errors.New("compile failed")
 			},
 		},
-		logf:      func(logging.Class, string, ...any) {},
-		shellcode: filepath.Join(payloadDir, "agent.exe"),
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: filepath.Join(payloadDir, "agent.exe")},
 	}
 	e.agentArtifact = filepath.Join(payloadDir, "agent.exe")
 	if _, _, _, err := e.buildShellcodeWithProducer(context.Background(), "donut", nil, "test"); !errors.Is(err, errBuildFailed) {
 		t.Fatalf("error = %v, want errBuildFailed", err)
-	}
-}
-
-func TestReportMapsBaselineFindingsToChanges(t *testing.T) {
-	baseline, _ := json.Marshal(cycleSummary{
-		TopFindings: []string{"high defender/verdict Behavior:Win32/Test.A"},
-	})
-	changed, _ := json.Marshal(cycleSummary{
-		Mechanism:   "module-stomp",
-		Note:        "self-load the loader",
-		TopFindings: []string{"medium analyzer/private-exec UNSET"},
-		BuildTail:   []string{"pack: 100 bytes base64-encoded into 200 bytes"},
-		Edits: []EditRecord{{
-			Module: "loader_windows", File: "loader.c", Reason: "replace remote injection",
-		}},
-	})
-	cycles := []Cycle{
-		{Iteration: 1, PayloadKey: "sha256:one", Execution: executionVerified, Summary: string(baseline)},
-		{Iteration: 2, PayloadKey: "sha256:two", Execution: executionVerified, Summary: string(changed)},
-	}
-	answer := map[string]any{"loop_id": "loop-map", "summary": "changed the loader"}
-	report := RenderLoopReport(answer, cycles, nil)
-	for _, want := range []string{
-		"## Finding-to-change map",
-		"Behavior:Win32/Test.A",
-		"not in final top findings",
-		"First absent in cycle 2",
-		"artifact log",
-		"base64-encoded",
-		"loader_windows/loader.c",
-		"New top findings in the final cycle",
-		"private-exec UNSET",
-		"capped at eight",
-	} {
-		if !strings.Contains(report, want) {
-			t.Fatalf("report missing %q:\n%s", want, report)
-		}
-	}
-	for _, unwanted := range []string{"module-stomp", "self-load the loader"} {
-		if strings.Contains(report, unwanted) {
-			t.Fatalf("report credits the planner hypothesis %q:\n%s", unwanted, report)
-		}
-	}
-	summary := RenderLoopSummary(answer, cycles, nil)
-	if !strings.Contains(summary, "## Finding-to-change map") || !strings.Contains(summary, "Behavior:Win32/Test.A") {
-		t.Fatalf("summary lacks the finding map:\n%s", summary)
-	}
-	if strings.Contains(summary, "## Cycles") {
-		t.Fatalf("summary includes the full cycle table:\n%s", summary)
-	}
-}
-
-func TestReportUsesLastExecutingPayloadAfterRejectedCycle(t *testing.T) {
-	baseline, _ := json.Marshal(cycleSummary{HighFindings: 1, MediumFindings: 14, TopFindings: []string{"high .rdata"}})
-	good, _ := json.Marshal(cycleSummary{HighFindings: 1, MediumFindings: 13, TopFindings: []string{"high .rdata"}})
-	worse, _ := json.Marshal(cycleSummary{HighFindings: 1, MediumFindings: 15, TopFindings: []string{"high .rdata"}})
-	cycles := []Cycle{
-		{Iteration: 1, PayloadKey: "sha256:base", Findings: 44, Execution: executionVerified, Summary: string(baseline)},
-		{Iteration: 2, PayloadKey: "sha256:good", Findings: 42, Execution: executionVerified, Summary: string(good)},
-		{Iteration: 3, PayloadKey: "sha256:worse", Findings: 44, Execution: executionVerified, Summary: string(worse)},
-	}
-	answer := map[string]any{
-		"loop_id":                "loop-final",
-		"summary":                "stopped",
-		"last_executing_payload": "sha256:good",
-	}
-	report := RenderLoopReport(answer, cycles, nil)
-	for _, want := range []string{
-		"| Total findings | 44 | 42 | -2 |",
-		"Final payload: `good` (high=1, medium=13, static=0, total=42",
-		"The last attempted cycle (3) checked in but did not replace the finding baseline",
-	} {
-		if !strings.Contains(report, want) {
-			t.Fatalf("report missing %q:\n%s", want, report)
-		}
-	}
-	summary := RenderLoopSummary(answer, cycles, nil)
-	if !strings.Contains(summary, "| Total findings | 44 | 42 | -2 |") {
-		t.Fatalf("summary does not use the last executing payload:\n%s", summary)
-	}
-	if strings.Contains(summary, "44 → 44") {
-		t.Fatalf("summary shows the rejected cycle as final:\n%s", summary)
 	}
 }
 
@@ -2537,7 +2337,7 @@ func TestReplayCommitAppliesRecordedTree(t *testing.T) {
 		}
 	}
 	roots := []model.SourceRoot{{Name: "loader_windows", Dir: moduleDir, Writable: true}}
-	prior, err := gitstore.NewRecorder(storeRoot, "loop-prior", roots, func(logging.Class, string, ...any) {})
+	prior, err := workspace.NewRecorder(storeRoot, "loop-prior", roots, func(logging.Class, string, ...any) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2566,7 +2366,7 @@ func TestReplayCommitAppliesRecordedTree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(moduleDir, "old.c"), []byte("int old(void){return 0;}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	current, err := gitstore.NewRecorder(storeRoot, "loop-current", roots, func(logging.Class, string, ...any) {})
+	current, err := workspace.NewRecorder(storeRoot, "loop-current", roots, func(logging.Class, string, ...any) {})
 	if err != nil {
 		t.Fatal(err)
 	}

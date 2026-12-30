@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,10 +21,9 @@ import (
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -565,12 +565,12 @@ func TestBuildRoundCandidateSwapsAndRestoresLiveSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &evolver{
-		cfg:       EvolveConfig{Module: "mod", ModuleDir: live, StoreRoot: store, LoopID: loopID},
-		db:        db,
-		roots:     roots,
-		shellcode: shellcode,
-		loop:      &Loop{Store: NewStore(store)},
-		logf:      func(logging.Class, string, ...any) {},
+		cfg:   EvolveConfig{Module: "mod", ModuleDir: live, StoreRoot: store, LoopID: loopID},
+		db:    db,
+		roots: roots,
+
+		loop: &Loop{Store: NewStore(store)},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: shellcode},
 	}
 	sawCandidate := false
 	e.cfg.Build = func(dir string, _ map[string]string) (string, error) {
@@ -1144,7 +1144,7 @@ func TestEditorSnapshotRestoresForeignRootEdits(t *testing.T) {
 }
 
 func TestSnapshotRoundStateRestoresChampionOptionsNotEditorDrift(t *testing.T) {
-	e := &evolver{activeProducer: "crystal_pack"}
+	e := &evolver{artifactState: artifactState{activeProducer: "crystal_pack"}}
 	champion := ChampionState{
 		Measured:        true,
 		BuildOptions:    map[string]string{"inject": "self"},
@@ -1467,14 +1467,14 @@ func TestEachDetonationBuildsUnderAFreshIdentity(t *testing.T) {
 }
 
 func TestEnsureFreshAgentRefusesReuseWithoutBuilder(t *testing.T) {
-	e := &evolver{shellcode: "agent.bin", expectedAgentUUID: "uuid-1"}
+	e := &evolver{artifactState: artifactState{shellcode: "agent.bin"}, verifyState: verifyState{expectedAgentUUID: "uuid-1"}}
 	e.testedShellcodes.Store("agent.bin", struct{}{})
 	e.testedAgentUUIDs.Store("uuid-1", struct{}{})
 	err := e.ensureFreshAgent(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "no agent builder") {
 		t.Fatalf("ensureFreshAgent error = %v, want a refusal to reuse the identity", err)
 	}
-	fresh := &evolver{shellcode: "fresh.bin", expectedAgentUUID: "uuid-2"}
+	fresh := &evolver{artifactState: artifactState{shellcode: "fresh.bin"}, verifyState: verifyState{expectedAgentUUID: "uuid-2"}}
 	if err := fresh.ensureFreshAgent(context.Background()); err != nil {
 		t.Fatalf("fresh identity was rejected: %v", err)
 	}
@@ -2683,7 +2683,7 @@ func TestPlanRetriesUndecidedRoundEvenAtIterationLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	modRoot := model.SourceRoot{Name: "mod", Dir: moduleDir, Writable: true}
-	rec, err := gitstore.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot}, func(logging.Class, string, ...any) {})
+	rec, err := workspace.NewRecorder(storeRoot, loopID, []model.SourceRoot{modRoot}, func(logging.Class, string, ...any) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2722,7 +2722,7 @@ func TestPlanRetriesUndecidedRoundEvenAtIterationLimit(t *testing.T) {
 			// and Plan() MUST retry even though usedRounds() == Iterations.
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(stopJSON)}},
 			// Turn 3 (retry attempt 1): calls RoundDecision to keep current champion.
-			toolUseMessage("decide-1", evolvecore.ToolRoundDecision, map[string]any{
+			toolUseMessage("decide-1", model.ToolRoundDecision, map[string]any{
 				"champion": 0, "rationale": "keep current champion on final round",
 			}),
 			// Turn 4: returns valid stop JSON.
@@ -3562,22 +3562,22 @@ func TestRoundFindingsScoreUsesFindingsBandAndCoverageParity(t *testing.T) {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.60,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "alpha":
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.30,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "beta":
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.56,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			default: // gamma: lower score only because falco failed
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.30,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
 				}, nil
 			}
 		})
@@ -3632,7 +3632,7 @@ func TestRoundFindingsScoreAcceptsHighConfidenceImprovement(t *testing.T) {
 			}
 			return model.CandidateEvaluation{
 				Model: scoreModelFindingsDetection, Score: score,
-				Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: cov,
+				Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: cov,
 			}, nil
 		})
 	defer func() { _ = db.Close() }()
@@ -3677,12 +3677,12 @@ func TestRoundEDRSigmaNotPollutedByOtherScoreModel(t *testing.T) {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
 					Model: "endpointpe-v4-model", Score: 0.94,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true,
+					Execution: model.ExecutionBlocked, DetectionHigh: true,
 				}, nil
 			case "alpha":
 				return model.CandidateEvaluation{
 					Model: "endpointpe-v4-model", Score: 0.84,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true,
+					Execution: model.ExecutionBlocked, DetectionHigh: true,
 				}, nil
 			default: // beta bypassed ML onto findings/detection with wide replicate jitter
 				score := 0.85
@@ -3691,7 +3691,7 @@ func TestRoundEDRSigmaNotPollutedByOtherScoreModel(t *testing.T) {
 				}
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: score,
-					Execution: evolvecore.ExecutionVerified, Verified: true,
+					Execution: model.ExecutionVerified, Verified: true,
 				}, nil
 			}
 		})
@@ -3731,12 +3731,12 @@ func TestRoundNoisySiblingDoesNotBlockDeterministicImprovement(t *testing.T) {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.682,
-					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+					Execution: model.ExecutionVerified, Verified: true, DetectionHigh: true,
 				}, nil
 			case "alpha": // deterministic -0.113 win
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 0.569,
-					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+					Execution: model.ExecutionVerified, Verified: true, DetectionHigh: true,
 				}, nil
 			case "beta": // flaky sibling spiking from intermittent HSB critical
 				score := 0.569
@@ -3745,7 +3745,7 @@ func TestRoundNoisySiblingDoesNotBlockDeterministicImprovement(t *testing.T) {
 				}
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: score,
-					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+					Execution: model.ExecutionVerified, Verified: true, DetectionHigh: true,
 				}, nil
 			default: // gamma: own spread (0.50, 0.70 -> median 0.60, sigma 0.10, band 0.141) must still stay neutral
 				score := 0.500
@@ -3754,7 +3754,7 @@ func TestRoundNoisySiblingDoesNotBlockDeterministicImprovement(t *testing.T) {
 				}
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: score,
-					Execution: evolvecore.ExecutionVerified, Verified: true, DetectionHigh: true,
+					Execution: model.ExecutionVerified, Verified: true, DetectionHigh: true,
 				}, nil
 			}
 		})
@@ -3796,7 +3796,7 @@ func TestRoundCrossModelTierTransition(t *testing.T) {
 		func(_ context.Context, _ Candidate, _ string) (CandidateEvaluation, error) {
 			return model.CandidateEvaluation{
 				Model: scoreModelFindingsHygiene, Score: 3.0,
-				Execution: evolvecore.ExecutionVerified, Verified: true,
+				Execution: model.ExecutionVerified, Verified: true,
 			}, nil
 		})
 	defer func() { _ = db.Close() }()
@@ -3804,7 +3804,7 @@ func TestRoundCrossModelTierTransition(t *testing.T) {
 	champion := model.ChampionState{
 		LoopID: loopID, CommitSHA: base, Measured: true,
 		Score: 0.80, ScoreModel: "endpointpe-v4-model",
-		Execution: evolvecore.ExecutionBlocked, High: true,
+		Execution: model.ExecutionBlocked, High: true,
 	}
 	if err := db.SetChampion(ctx, champion); err != nil {
 		t.Fatal(err)
@@ -3853,23 +3853,23 @@ func TestRoundCleanCandidateAccepted(t *testing.T) {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
 					Model: "endpointpe-v4-model", Score: 0.85,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "alpha":
 				// Clean verified run: zero ML verdicts, zero findings, preserved coverage.
 				return model.CandidateEvaluation{
-					Execution: evolvecore.ExecutionVerified, Verified: true,
+					Execution: model.ExecutionVerified, Verified: true,
 					DetectionHigh: false, Coverage: fullCov,
 				}, nil
 			case "beta":
 				// Verified run that still triggered an unscored high detection.
 				return model.CandidateEvaluation{
-					Execution: evolvecore.ExecutionVerified, Verified: true,
+					Execution: model.ExecutionVerified, Verified: true,
 					DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			default: // gamma: zero findings only because elastic failed
 				return model.CandidateEvaluation{
-					Execution: evolvecore.ExecutionVerified, Verified: true,
+					Execution: model.ExecutionVerified, Verified: true,
 					DetectionHigh: false, Coverage: degradedCov,
 				}, nil
 			}
@@ -3922,36 +3922,36 @@ func TestRoundReplicateDegradedCoverageNotMasked(t *testing.T) {
 			case baselineCandidateName:
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 8.0,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			case "alpha":
 				// Replicate 1 full (8.0), replicate 2 degraded (4.0) -> median 6.0.
 				if n == 1 {
 					return model.CandidateEvaluation{
 						Model: scoreModelFindingsDetection, Score: 8.0,
-						Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+						Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 					}, nil
 				}
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 4.0,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
 				}, nil
 			case "beta":
 				// Replicate 1 degraded (4.0), replicate 2 full (8.0) -> median 6.0.
 				if n == 1 {
 					return model.CandidateEvaluation{
 						Model: scoreModelFindingsDetection, Score: 4.0,
-						Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
+						Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: degradedCov,
 					}, nil
 				}
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 8.0,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			default: // gamma: both replicates full (4.0)
 				return model.CandidateEvaluation{
 					Model: scoreModelFindingsDetection, Score: 4.0,
-					Execution: evolvecore.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
+					Execution: model.ExecutionBlocked, DetectionHigh: true, Coverage: fullCov,
 				}, nil
 			}
 		})
@@ -4287,7 +4287,7 @@ func TestMemoryHighDoesNotSetDetectionHighOrRejectRealWorldProgress(t *testing.T
 		{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
 		{Stage: model.StageDynamic, Tool: "pe_sieve", Severity: "high", Rule: "pe_sieve/implanted-shc", RegionBase: "0x1000"},
 	}
-	counts := evolvecore.CountFindings(findings)
+	counts := analysis.CountFindings(findings)
 	if counts.DetectionHigh != 0 {
 		t.Fatalf("DetectionHigh = %d, want 0 for memory-scanner-only highs", counts.DetectionHigh)
 	}

@@ -9,11 +9,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 )
 
@@ -35,12 +33,12 @@ type TraitSpec struct {
 // LoopWorkDir is the scratch root for a loop's trait, candidate, and champion
 // worktrees.
 func LoopWorkDir(storeRoot, loopID string, parts ...string) string {
-	return filepath.Join(append([]string{storeRoot, "worktrees", pathutil.SanitizeName(loopID)}, parts...)...)
+	return filepath.Join(append([]string{storeRoot, "worktrees", model.SanitizeName(loopID)}, parts...)...)
 }
 
 // TraitExtraction commits the live tree's edits as one trait per declaration.
 type TraitExtraction struct {
-	Rec  *gitstore.Recorder
+	Rec  *workspace.Recorder
 	Root model.SourceRoot
 	// Roots lists every writable source root this round may extract traits from
 	// (including Root). When empty, extraction operates on Root alone.
@@ -75,7 +73,7 @@ func ValidateTraitSpecs(specs []TraitSpec) error {
 	owners := map[string]string{}
 	for _, spec := range specs {
 		name := strings.TrimSpace(spec.Name)
-		if !sourcetree.SourceRootName.MatchString(name) {
+		if !workspace.SourceRootName.MatchString(name) {
 			return fmt.Errorf("trait name %q must be a short lowercase slug", spec.Name)
 		}
 		if _, dup := names[name]; dup {
@@ -102,7 +100,7 @@ func ValidateTraitSpecs(specs []TraitSpec) error {
 			return fmt.Errorf("trait %q note is %d bytes; the maximum is %d", name, len(spec.Note), model.MaxTraitNote)
 		}
 		for _, file := range spec.Files {
-			rel := pathutil.SourceRelPath(file)
+			rel := model.SourceRelPath(file)
 			if rel == "" || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
 				return fmt.Errorf("trait %q declares unsafe path %q", name, file)
 			}
@@ -177,7 +175,7 @@ func (x TraitExtraction) rootBaseSHA(root model.SourceRoot) (string, error) {
 	if x.Rec == nil {
 		return "", fmt.Errorf("base commit unavailable for %s", root.Name)
 	}
-	if hash, err := x.Rec.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+	if hash, err := x.Rec.ResolveCommit(root, workspace.ChampionBranch); err == nil {
 		return hash.String(), nil
 	}
 	hash, err := x.Rec.ResolveCommit(root, "HEAD")
@@ -226,7 +224,7 @@ func (x TraitExtraction) changedFilesByRoot(ctx context.Context, roots []model.S
 }
 
 func (x TraitExtraction) resolveTraitFile(raw string, roots []model.SourceRoot, changedSets map[string]map[string]struct{}) (model.SourceRoot, string, error) {
-	rel := pathutil.SourceRelPath(raw)
+	rel := model.SourceRelPath(raw)
 	if len(roots) <= 1 {
 		return roots[0], rel, nil
 	}
@@ -420,7 +418,7 @@ func declaredTraitFileOwners(specs []TraitSpec) map[string]string {
 	declared := make(map[string]string, len(specs))
 	for _, spec := range specs {
 		for _, file := range spec.Files {
-			declared[pathutil.SourceRelPath(file)] = spec.Name
+			declared[model.SourceRelPath(file)] = spec.Name
 		}
 	}
 	return declared
@@ -439,8 +437,8 @@ func (x TraitExtraction) CheckShadowedBuildOptions() error {
 		liveDir = x.Root.Dir
 	}
 	baseline := LoopWorkDir(x.StoreRoot, x.LoopID, "baseline")
-	before, errBeforeOpts := evolvecore.ModuleOptions(baseline, x.Root.Name)
-	after, errAfterOpts := evolvecore.ModuleOptions(liveDir, x.Root.Name)
+	before, errBeforeOpts := model.ModuleOptions(baseline, x.Root.Name)
+	after, errAfterOpts := model.ModuleOptions(liveDir, x.Root.Name)
 	if errBeforeOpts == nil && errAfterOpts == nil {
 		for name, active := range x.BuildOptions {
 			key := strings.ToLower(strings.TrimSpace(name))
@@ -561,7 +559,7 @@ func (x TraitExtraction) traitRootHint(spec TraitSpec) string {
 		return ""
 	}
 	for _, file := range spec.Files {
-		rel := pathutil.SourceRelPath(file)
+		rel := model.SourceRelPath(file)
 		if name := x.RootHint(rel); name != "" {
 			return fmt.Sprintf("; %s lives in the %s source root, which a round cannot compose", rel, name)
 		}
@@ -593,8 +591,8 @@ func (x TraitExtraction) extractTrait(ctx context.Context, item resolvedTraitSpe
 	if kind == "" {
 		kind = model.TraitKindSourcePatch
 	}
-	commit, err := x.Rec.CommitTrait(ctx, root, gitstore.TraitBranch(name).String(), dir, baseSHA,
-		gitstore.TraitCommitMessage(name, spec.Note), item.files)
+	commit, err := x.Rec.CommitTrait(ctx, root, workspace.TraitBranch(name).String(), dir, baseSHA,
+		workspace.TraitCommitMessage(name, spec.Note), item.files)
 	if err != nil {
 		return model.Trait{}, fmt.Errorf("commit trait %s: %w", name, err)
 	}
@@ -614,7 +612,7 @@ func (x TraitExtraction) extractTrait(ctx context.Context, item resolvedTraitSpe
 		Round:       x.Round,
 		BaseCommit:  baseSHA,
 		CommitSHA:   commit,
-		Branch:      gitstore.TraitBranch(name).String(),
+		Branch:      workspace.TraitBranch(name).String(),
 	}
 	id, err := x.Store.SaveTrait(ctx, trait)
 	if err != nil {
@@ -628,7 +626,7 @@ func (x TraitExtraction) extractTrait(ctx context.Context, item resolvedTraitSpe
 // worktree. A declared file missing from the live tree is a deletion.
 func copyDeclaredFiles(liveDir, traitDir, name string, files []string) error {
 	for _, file := range files {
-		rel := pathutil.SourceRelPath(file)
+		rel := model.SourceRelPath(file)
 		source := filepath.Join(liveDir, filepath.FromSlash(rel))
 		target := filepath.Join(traitDir, filepath.FromSlash(rel))
 		if _, err := os.Stat(source); err != nil {
@@ -640,7 +638,7 @@ func copyDeclaredFiles(liveDir, traitDir, name string, files []string) error {
 			}
 			continue
 		}
-		if err := sourcetree.CopySourceFile(source, target); err != nil {
+		if err := workspace.CopySourceFile(source, target); err != nil {
 			return fmt.Errorf("trait %s: copy %s: %w", name, rel, err)
 		}
 	}
@@ -660,14 +658,14 @@ func TraitByName(traits []model.Trait, name string) (model.Trait, bool) {
 // PlanRoundCandidates proposes every single trait and every pair. Single
 // traits expose an effect on their own; pairs expose an effect that only
 // appears when techniques are combined.
-func PlanRoundCandidates(traits []model.Trait) []evolvecore.PlannedCandidate {
-	var planned []evolvecore.PlannedCandidate
+func PlanRoundCandidates(traits []model.Trait) []model.PlannedCandidate {
+	var planned []model.PlannedCandidate
 	for _, trait := range traits {
-		planned = append(planned, evolvecore.PlannedCandidate{Name: trait.Name, Traits: []string{trait.Name}})
+		planned = append(planned, model.PlannedCandidate{Name: trait.Name, Traits: []string{trait.Name}})
 	}
 	for i := 0; i < len(traits); i++ {
 		for j := i + 1; j < len(traits); j++ {
-			planned = append(planned, evolvecore.PlannedCandidate{
+			planned = append(planned, model.PlannedCandidate{
 				Name:   traits[i].Name + "+" + traits[j].Name,
 				Traits: []string{traits[i].Name, traits[j].Name},
 			})
@@ -679,7 +677,7 @@ func PlanRoundCandidates(traits []model.Trait) []evolvecore.PlannedCandidate {
 func cleanTraitFiles(files []string) []string {
 	out := make([]string, 0, len(files))
 	for _, file := range files {
-		if rel := pathutil.SourceRelPath(file); rel != "" {
+		if rel := model.SourceRelPath(file); rel != "" {
 			out = append(out, rel)
 		}
 	}
@@ -690,7 +688,7 @@ func cleanTraitFiles(files []string) []string {
 // deletions. Only files WalkSourceFiles considers source are compared.
 func changedSourceFiles(baseDir, liveDir string) ([]string, error) {
 	before := map[string]string{}
-	err := pathutil.WalkSourceFiles(baseDir, func(rel, path string) error {
+	err := model.WalkSourceFiles(baseDir, func(rel, path string) error {
 		digest, err := model.FileDigest(path)
 		if err != nil {
 			return fmt.Errorf("digest %s: %w", path, err)
@@ -702,7 +700,7 @@ func changedSourceFiles(baseDir, liveDir string) ([]string, error) {
 		return nil, fmt.Errorf("hash base tree: %w", err)
 	}
 	var changed []string
-	err = pathutil.WalkSourceFiles(liveDir, func(rel, path string) error {
+	err = model.WalkSourceFiles(liveDir, func(rel, path string) error {
 		digest, err := model.FileDigest(path)
 		if err != nil {
 			return fmt.Errorf("digest %s: %w", path, err)

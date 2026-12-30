@@ -12,10 +12,10 @@ import (
 	"strings"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 // roundRetainedReference carries the champion's pre-round measurement so a
@@ -41,7 +41,7 @@ func (r *Engine) validateRun() error {
 
 // roundFirstPlanOptions returns the option set the round's planned candidates
 // share. An empty plan leaves the champion's own options untouched.
-func roundFirstPlanOptions(planned []evolvecore.PlannedCandidate) (buildOpts, producerOpts map[string]string, agentType string) {
+func roundFirstPlanOptions(planned []model.PlannedCandidate) (buildOpts, producerOpts map[string]string, agentType string) {
 	if len(planned) > 0 {
 		buildOpts = planned[0].BuildOptions
 		producerOpts = planned[0].ProducerOptions
@@ -53,7 +53,7 @@ func roundFirstPlanOptions(planned []evolvecore.PlannedCandidate) (buildOpts, pr
 // measureBaseline measures the champion's own source when the round has no
 // usable score reference, or when the planned option set drifted away from the
 // one the retained score was measured under.
-func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) (model.ChampionState, bool, *model.TelemetryCoverage, error) {
+func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, planned []model.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) (model.ChampionState, bool, *model.TelemetryCoverage, error) {
 	baselineHigh := base.High
 	if len(planned) == 1 && isOptionPlan(planned[0]) {
 		// The option candidate is measured against the retained champion
@@ -77,7 +77,7 @@ func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, 
 		base.ScoreModel = ""
 		result.Champion = base
 	}
-	baselinePlan := evolvecore.PlannedCandidate{
+	baselinePlan := model.PlannedCandidate{
 		Name:            model.BaselineCandidateName,
 		BuildOptions:    buildOpts,
 		ProducerOptions: producerOpts,
@@ -99,7 +99,7 @@ func (r *Engine) measureBaseline(ctx context.Context, base model.ChampionState, 
 	return base, baselineHigh, baseline.Coverage, nil
 }
 
-func (r *Engine) evaluatePlanned(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) error {
+func (r *Engine) evaluatePlanned(ctx context.Context, base model.ChampionState, planned []model.PlannedCandidate, foreignRoots []model.SourceRoot, result *model.RoundResult) error {
 	for i, plan := range planned {
 		if len(plan.Traits) == 0 {
 			if !isOptionPlan(plan) {
@@ -221,7 +221,7 @@ func (r *Engine) candidateAcceptanceBand(candidate model.CandidateResult, class 
 	if sameModel {
 		refScore = class.refScore
 	}
-	return AcceptanceBandForScore(pairSigma, r.Replicates, candModel, refScore)
+	return analysis.AcceptanceBandForScore(pairSigma, r.Replicates, candModel, refScore)
 }
 
 func (r *Engine) classifyRound(ctx context.Context, result *model.RoundResult, class roundClassification) error {
@@ -233,7 +233,7 @@ func (r *Engine) classifyRound(ctx context.Context, result *model.RoundResult, c
 	refScore := roundReferenceScore(class, baseModel)
 	sigma, baseSpread, hasBase := roundSummarySigma(result.Candidates, roundModel)
 	result.Sigma = sigma
-	result.Band = AcceptanceBandForScore(result.Sigma, r.Replicates, roundModel, refScore)
+	result.Band = analysis.AcceptanceBandForScore(result.Sigma, r.Replicates, roundModel, refScore)
 	class.band = result.Band
 	class.baseSpread = baseSpread
 	class.hasBaseSpread = hasBase
@@ -286,7 +286,7 @@ func (r *Engine) roundCandidateVerdict(candidate *model.CandidateResult, class r
 		// There is no score reference: the first candidate that yields a
 		// real score establishes it.
 		return classifyUnreferenced(*candidate)
-	case r.RequireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != evolvecore.ExecutionStatic:
+	case r.RequireUsableExecution && !candidate.Verified && !candidate.Blocked() && candidate.Execution != model.ExecutionStatic:
 		// An offline run with a better EDR verdict is inconclusive, not a
 		// rejection: the candidate debugger gets it and repairs execution so
 		// the clean result can be re-measured. Only an offline run whose
@@ -301,9 +301,9 @@ func (r *Engine) roundCandidateVerdict(candidate *model.CandidateResult, class r
 		// findings (tier 0); an unscored blocked or coverage-degraded run
 		// stays neutral unless a fresh detection decides otherwise.
 		clean := !candidate.DetectionHigh &&
-			(candidate.Verified || candidate.Execution == evolvecore.ExecutionStatic) &&
+			(candidate.Verified || candidate.Execution == model.ExecutionStatic) &&
 			(model.ScoreTier(base.ScoreModel) > 0 || base.Score > 0) &&
-			coverageSufficientForComparison(class.baseCoverage, candidate.Coverage)
+			analysis.CoverageSufficientForComparison(class.baseCoverage, candidate.Coverage)
 		return classifyUnscored(candidate.NewDetectionHigh, clean)
 	case base.ScoreModel != "" && candidate.ScoreModel != "" && base.ScoreModel != candidate.ScoreModel:
 		// Never compare numeric values across different score models; judge
@@ -314,7 +314,7 @@ func (r *Engine) roundCandidateVerdict(candidate *model.CandidateResult, class r
 		case candidate.NewDetectionHigh || candTier > baseTier:
 			return model.CandidateVerdictRejected
 		case candTier < baseTier:
-			if IsFindingsScoreModel(candidate.ScoreModel) && !coverageSufficientForComparison(class.baseCoverage, candidate.Coverage) {
+			if analysis.IsFindingsScoreModel(candidate.ScoreModel) && !analysis.CoverageSufficientForComparison(class.baseCoverage, candidate.Coverage) {
 				return model.CandidateVerdictNeutral
 			}
 			return model.CandidateVerdictAccepted
@@ -333,8 +333,8 @@ func (r *Engine) roundCandidateVerdict(candidate *model.CandidateResult, class r
 		verdict := model.ClassifyCandidate(refScore, candidate.Summary.Median, class.band,
 			candidate.NewDetectionHigh)
 		if verdict == model.CandidateVerdictAccepted &&
-			IsFindingsScoreModel(candidate.ScoreModel) &&
-			!coverageSufficientForComparison(class.baseCoverage, candidate.Coverage) {
+			analysis.IsFindingsScoreModel(candidate.ScoreModel) &&
+			!analysis.CoverageSufficientForComparison(class.baseCoverage, candidate.Coverage) {
 			verdict = model.CandidateVerdictNeutral
 		}
 		return verdict
@@ -368,7 +368,7 @@ func applyChampionMeasurement(state *model.ChampionState, measurement model.Cand
 }
 
 // roundCandidateFromPlan builds the candidate row from one planned trait set.
-func roundCandidateFromPlan(loopID string, round int, baseCommit string, plan evolvecore.PlannedCandidate) model.Candidate {
+func roundCandidateFromPlan(loopID string, round int, baseCommit string, plan model.PlannedCandidate) model.Candidate {
 	return model.Candidate{
 		LoopID:          loopID,
 		Name:            plan.Name,
@@ -387,11 +387,11 @@ func roundCandidateFromPlan(loopID string, round int, baseCommit string, plan ev
 
 type resolvedPlanTrait struct {
 	root   string
-	trait  gitstore.ComposedTrait
+	trait  workspace.ComposedTrait
 	stored model.Trait
 }
 
-func (r *Engine) participatingForeignRoots(ctx context.Context, planned []evolvecore.PlannedCandidate) ([]model.SourceRoot, error) {
+func (r *Engine) participatingForeignRoots(ctx context.Context, planned []model.PlannedCandidate) ([]model.SourceRoot, error) {
 	seen := map[string]model.SourceRoot{}
 	for _, plan := range planned {
 		for _, name := range plan.Traits {
@@ -428,7 +428,7 @@ func (r *Engine) participatingForeignRoots(ctx context.Context, planned []evolve
 	return out, nil
 }
 
-func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedCandidate, candidate *model.Candidate) ([]resolvedPlanTrait, error) {
+func (r *Engine) resolvePlanTraits(ctx context.Context, plan model.PlannedCandidate, candidate *model.Candidate) ([]resolvedPlanTrait, error) {
 	traits := make([]resolvedPlanTrait, 0, len(plan.Traits))
 	for _, name := range plan.Traits {
 		trait, ok, err := r.Store.TraitByName(ctx, r.LoopID, name)
@@ -447,7 +447,7 @@ func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedC
 		}
 		traits = append(traits, resolvedPlanTrait{
 			root:   rootName,
-			trait:  gitstore.ComposedTrait{Name: trait.Name, Commit: trait.CommitSHA},
+			trait:  workspace.ComposedTrait{Name: trait.Name, Commit: trait.CommitSHA},
 			stored: trait,
 		})
 		candidate.TraitIDs = append(candidate.TraitIDs, trait.ID)
@@ -459,12 +459,12 @@ func (r *Engine) resolvePlanTraits(ctx context.Context, plan evolvecore.PlannedC
 // composeEvaluateCandidate resolves the planned traits, composes the candidate
 // tree across every participating writable source root, and hashes it. A
 // conflict returns the invalid candidate result instead of an error.
-func (r *Engine) composeEvaluateCandidate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, foreignRoots []model.SourceRoot, candidate *model.Candidate) (string, map[string]string, model.CandidateResult, bool, error) {
+func (r *Engine) composeEvaluateCandidate(ctx context.Context, base model.ChampionState, plan model.PlannedCandidate, dirName string, foreignRoots []model.SourceRoot, candidate *model.Candidate) (string, map[string]string, model.CandidateResult, bool, error) {
 	resolved, err := r.resolvePlanTraits(ctx, plan, candidate)
 	if err != nil {
 		return "", nil, model.CandidateResult{}, false, err
 	}
-	byRoot := make(map[string][]gitstore.ComposedTrait, len(foreignRoots)+1)
+	byRoot := make(map[string][]workspace.ComposedTrait, len(foreignRoots)+1)
 	for _, item := range resolved {
 		byRoot[item.root] = append(byRoot[item.root], item.trait)
 	}
@@ -639,9 +639,9 @@ func (s *roundReplicateStats) candidateResult(candidate model.Candidate) model.C
 		Replicates:       append([]model.CandidateReplicate(nil), s.replicates...),
 	}
 	if scoreModel != "" {
-		result.Coverage = intersectCoverage(s.coveragesByModel[scoreModel])
+		result.Coverage = analysis.IntersectCoverage(s.coveragesByModel[scoreModel])
 	} else {
-		result.Coverage = intersectCoverage(s.allCoverages)
+		result.Coverage = analysis.IntersectCoverage(s.allCoverages)
 	}
 	return result
 }
@@ -728,7 +728,7 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 
 		artifact, evaluation, buildErr, err := runAttempt(useExtended)
 		if buildErr == nil && err == nil && !useExtended &&
-			evaluation.Execution == evolvecore.ExecutionVerified && (evaluation.RuntimeDeferred || !evaluation.Verified) {
+			evaluation.Execution == model.ExecutionVerified && (evaluation.RuntimeDeferred || !evaluation.Verified) {
 			// The candidate checked in under the sandbox's default window while
 			// runtime verification was held off. Promote it to the extended
 			// window with a fresh identity and full informational runtime probes.
@@ -787,7 +787,7 @@ func (r *Engine) executeReplicates(ctx context.Context, candidate *model.Candida
 			}
 		}
 		stats.record(evaluation, recordedArtifact)
-		if evaluation.Verified || evaluation.Execution == evolvecore.ExecutionVerified {
+		if evaluation.Verified || evaluation.Execution == model.ExecutionVerified {
 			useExtended = true
 		}
 	}
@@ -840,7 +840,7 @@ func (r *Engine) applyKeepDecision(ctx context.Context, base model.ChampionState
 				}
 				return base, fmt.Errorf(
 					"candidate %d (%s) %s against the champion's %.3f and was classified %s; pass champion=%d to move the champion",
-					accepted.Candidate.ID, evolvecore.HeaderOrNone(accepted.Candidate.Name),
+					accepted.Candidate.ID, model.HeaderOrNone(accepted.Candidate.Name),
 					candLabel, base.Score, accepted.Verdict, accepted.Candidate.ID)
 			}
 		}
@@ -884,7 +884,7 @@ func (r *Engine) applyBaselineDecision(ctx context.Context, base model.ChampionS
 	state.Requires = ExecutionRequires(base, result)
 	if chosen.Summary.N > 0 && model.BaselineComparable(state, chosen.Candidate) {
 		applyChampionMeasurement(&state, chosen)
-		if state.Execution == evolvecore.ExecutionVerified {
+		if state.Execution == model.ExecutionVerified {
 			state.Requires = nil
 		}
 	}
@@ -912,7 +912,7 @@ func (r *Engine) applyOptionDecision(ctx context.Context, base model.ChampionSta
 	state.High = chosen.DetectionHigh
 	state.BuildOptions = maps.Clone(chosen.Candidate.BuildOptions)
 	state.ProducerOptions = maps.Clone(chosen.Candidate.ProducerOptions)
-	if chosen.Execution == evolvecore.ExecutionVerified {
+	if chosen.Execution == model.ExecutionVerified {
 		state.Requires = nil
 	}
 	return r.CommitDecision(ctx, base, state, result, record, traitNameSet(decision.Drop), string(chosen.Verdict), chosen.Candidate.ID)
@@ -940,7 +940,7 @@ func (r *Engine) applyPromotionDecision(ctx context.Context, base model.Champion
 	if err := checkDecisionTraits(result, chosen, decision, r.decisionTraitNames(ctx)); err != nil {
 		return base, err
 	}
-	if chosen.Execution != evolvecore.ExecutionVerified {
+	if chosen.Execution != model.ExecutionVerified {
 		if missing := model.PruneRequires(base.Requires, chosen.Candidate.TraitNames); len(missing) > 0 {
 			return base, fmt.Errorf("candidate %d omits execution prerequisite(s) %s; compose them with the runtime trait", chosen.Candidate.ID, strings.Join(missing, ", "))
 		}
@@ -957,7 +957,7 @@ func (r *Engine) applyPromotionDecision(ctx context.Context, base model.Champion
 	droppedNames := traitNameSet(decision.Drop)
 	carry := roundCarryTraits(base, result, carried, droppedNames)
 	var requires []string
-	if chosen.Execution == evolvecore.ExecutionBlocked {
+	if chosen.Execution == model.ExecutionBlocked {
 		nextBase := base
 		nextBase.Traits = carried
 		nextBase.Execution = chosen.Execution
@@ -987,7 +987,7 @@ func (r *Engine) applyPromotionDecision(ctx context.Context, base model.Champion
 }
 
 func (r *Engine) composeChampionMove(ctx context.Context, base model.ChampionState, result model.RoundResult, chosen model.CandidateResult) (string, error) {
-	byRoot := map[string][]gitstore.ComposedTrait{}
+	byRoot := map[string][]workspace.ComposedTrait{}
 	commitsByRoot := map[string][]string{}
 	namesByRoot := map[string][]string{}
 	for i, name := range chosen.Candidate.TraitNames {
@@ -1004,7 +1004,7 @@ func (r *Engine) composeChampionMove(ctx context.Context, base model.ChampionSta
 				commit = strings.TrimSpace(stored.CommitSHA)
 			}
 		}
-		byRoot[rootName] = append(byRoot[rootName], gitstore.ComposedTrait{Name: name, Commit: commit})
+		byRoot[rootName] = append(byRoot[rootName], workspace.ComposedTrait{Name: name, Commit: commit})
 		commitsByRoot[rootName] = append(commitsByRoot[rootName], commit)
 		namesByRoot[rootName] = append(namesByRoot[rootName], name)
 	}
@@ -1060,7 +1060,7 @@ func (r *Engine) composeChampionMove(ctx context.Context, base model.ChampionSta
 		if err != nil {
 			return "", err
 		}
-		if err := r.Rec.MoveRef(move.root, gitstore.ChampionBranch, commit); err != nil {
+		if err := r.Rec.MoveRef(move.root, workspace.ChampionBranch, commit); err != nil {
 			return "", err
 		}
 		if move.root.Name == r.Root.Name {

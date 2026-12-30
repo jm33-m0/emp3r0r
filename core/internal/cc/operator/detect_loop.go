@@ -156,7 +156,6 @@ Set the model through the environment:
 		ElasticRulesSyncCmd(),
 		detectLoopStartCmd(),
 		detectLoopListCmd(),
-		detectLoopMemoryBackfillCmd(),
 		detectLoopResumeCmd(),
 		detectLoopStopCmd(),
 		detectLoopPromptCmd(),
@@ -286,55 +285,6 @@ func detectLoopListCmd() *cobra.Command {
 	return cmd
 }
 
-// detectLoopMemoryBackfillCmd rebuilds loop memory for historical cycles.
-// Cycles recorded before blocked outcomes and verified wins were stored have
-// no evidence row, so a planner cannot query their recipe. The backfill
-// replays each loop through the execution-gate state machine and records the
-// observations it would have stored. It is idempotent; --dry-run reports the
-// scope without writing.
-func detectLoopMemoryBackfillCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:     "memory-backfill [loop-id...]",
-		Aliases: []string{"backfill-memory"},
-		Short:   "Reconstruct loop memory for historical cycles that were never recorded",
-		Long: `Reconstruct loop memory for historical cycles that were never recorded.
-
-Cycles from older builds stored no technique memory: a blocked cycle that
-lowered the endpoint malware score and a verified cycle whose baseline was
-blocked were both discarded. This command replays every cycle in iteration
-order through the same execution gate the detection loop uses and stores the
-observation, including the exact source edits, so a planner can query the
-proven recipe instead of rediscovering it. With no arguments it scans every
-loop in the telemetry database. The pass is idempotent: a cycle that already
-has memory evidence is never recorded twice.`,
-		Example: "detect_loop memory-backfill\ndetect_loop memory-backfill loop-20261209-024135\ndetect_loop memory-backfill --dry-run",
-		Args:    cobra.ArbitraryArgs,
-		Run: func(cmd *cobra.Command, args []string) {
-			db, err := detection.OpenTelemetryDB(filepath.Join(live.EmpWorkSpace, "detection", "telemetry.db"))
-			if err != nil {
-				logging.Errorf("detect_loop memory-backfill: %v", err)
-				return
-			}
-			defer func() { _ = db.Close() }()
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			stats, err := detection.BackfillLoopMemory(context.Background(), db, args, dryRun, nil)
-			if err != nil {
-				logging.Errorf("detect_loop memory-backfill: %v", err)
-				return
-			}
-			if dryRun {
-				cmd.Printf("dry run: %d loop(s), %d cycle(s), %d eligible, %d already recorded\n",
-					stats.Loops, stats.Cycles, stats.Eligible, stats.AlreadyIn)
-				return
-			}
-			cmd.Printf("backfilled %d observation(s) from %d cycle(s) across %d loop(s); %d already recorded, %d not recordable\n",
-				stats.Recorded, stats.Cycles, stats.Loops, stats.AlreadyIn, stats.Skipped)
-		},
-	}
-	cmd.Flags().Bool("dry-run", false, "Report what would be recorded without writing")
-	return cmd
-}
-
 func detectLoopResumeCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:     "resume <loop-id>",
@@ -431,7 +381,7 @@ func detectLoopResumeCmd() *cobra.Command {
 				return
 			}
 			currentID := fmt.Sprintf("%s-r%d", baseID, nextAttempt)
-			if resumeRoundBudgetExhausted(baseID, currentID, nextAttempt, opts.Iterations) {
+			if resumeRoundBudgetExhausted(baseID, opts.Iterations) {
 				logging.Errorf("detect_loop resume: loop %s has used its round budget (%d); start a new loop", baseID, opts.Iterations)
 				return
 			}
@@ -503,7 +453,7 @@ func detectLoopResumeCmd() *cobra.Command {
 // resumeRoundBudgetExhausted checks the saved round budget before generating a
 // new agent and shellcode. RunEvolve performs the same check later; doing it
 // here avoids touching the builder and C2 for a resumed loop that cannot run.
-func resumeRoundBudgetExhausted(baseID, currentID string, attempt, total int) bool {
+func resumeRoundBudgetExhausted(baseID string, total int) bool {
 	if total <= 0 || strings.TrimSpace(baseID) == "" {
 		return false
 	}
@@ -512,11 +462,11 @@ func resumeRoundBudgetExhausted(baseID, currentID string, attempt, total int) bo
 		return false
 	}
 	defer func() { _ = db.Close() }()
-	cycles, err := db.CyclesForLogicalLoop(context.Background(), baseID, currentID, attempt)
+	rounds, err := db.RoundsForLogicalLoop(context.Background(), baseID)
 	if err != nil {
 		return false
 	}
-	return len(cycles) >= total
+	return len(rounds) >= total
 }
 
 func fileExists(path string) bool {
@@ -738,44 +688,18 @@ func resolveDetectLoopBeacon(opts detectLoopOptions) (detection.BeaconPlan, erro
 // every non-empty saved option for a resumed Windows loop.
 func validateDetectLoopBuildOptions(opts detectLoopOptions, changed func(string) bool) error {
 	values := map[string]string{}
-	for _, name := range []string{"format", "inject", "smw", "process"} {
+	for name, raw := range map[string]string{
+		"format":  opts.Format,
+		"inject":  opts.Inject,
+		"smw":     opts.SMW,
+		"process": opts.Process,
+	} {
 		if changed != nil && !changed(name) {
 			continue
 		}
-		var value string
-		switch name {
-		case "format":
-			value = opts.Format
-		case "inject":
-			value = opts.Inject
-		case "smw":
-			value = opts.SMW
-		case "process":
-			value = opts.Process
-		}
-		if value = strings.TrimSpace(value); value != "" {
-			values[name] = value
-		}
+		values[name] = raw
 	}
-	if len(values) == 0 {
-		return nil
-	}
-	platform := strings.ToLower(strings.TrimSpace(opts.Platform))
-	if platform == "" {
-		platform = detection.PlatformForModuleDir(opts.Module, opts.ModuleDir)
-	}
-	if platform == "linux" {
-		if format, ok := values["format"]; ok && !strings.EqualFold(format, "executable") {
-			return fmt.Errorf("%s always builds format=executable; remove --format", opts.Module)
-		}
-	}
-	if err := detection.ValidateModuleOptions(opts.ModuleDir, opts.Module, values); err != nil {
-		if platform == "windows" && strings.EqualFold(values["format"], "pico") {
-			return fmt.Errorf("--format selects the loader host container, not the agent format; use --agent-type windows_pico for a direct PICO agent: %w", err)
-		}
-		return err
-	}
-	return nil
+	return detection.ValidateLoopBuildOptions(opts.ModuleDir, opts.Module, opts.Platform, values, "--format", "--agent-type windows_pico")
 }
 
 func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
@@ -855,23 +779,12 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		opts.CC = strings.TrimSpace(live.GetRuntimeConfig().CCAddress)
 	}
 
-	if opts.Module == "" && opts.ModuleDir != "" {
-		opts.Module = detection.ModuleNameForDir(opts.ModuleDir)
-	}
-	opts.Module = strings.ToLower(strings.TrimSpace(opts.Module))
-	if opts.Module == "" {
-		if modules := detection.DetectionModules(); len(modules) == 1 {
-			opts.Module = modules[0]
-		}
-	}
-	if opts.Module == "" {
-		logging.Errorf("detect_loop: pass --module or a module directory whose manifest declares a detection module")
+	module, err := detection.ResolveLoopModule(opts.Module, opts.ModuleDir)
+	if err != nil {
+		logging.Errorf("detect_loop: %v", err)
 		return
 	}
-	if !detection.ModuleCovered(opts.Module, opts.ModuleDir) {
-		logging.Errorf("detect_loop: module %q is not covered by the detection loop", opts.Module)
-		return
-	}
+	opts.Module = module
 	if opts.ModuleDir == "" {
 		if mod, ok := def.GetModule(opts.Module); ok && mod != nil {
 			opts.ModuleDir = mod.Path

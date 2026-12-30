@@ -12,19 +12,13 @@ import (
 
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
-	detusage "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/usage"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -121,7 +115,7 @@ func roundViewOf(result model.RoundResult) roundView {
 // planned candidate, and returns the table for the planner's decision.
 func (e *evolver) roundEvaluateTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolRoundEvaluate,
+		Name: model.ToolRoundEvaluate,
 		Description: "Measure one round of detection candidates. Edit any configured writable source root (the payload module, agent source root, or producer root) once, then declare each " +
 			"technique as a trait with the exact files it owns (one writable source root per trait; link cross-root dependencies with requires). Every changed file must belong to exactly one trait. " +
 			"The host validates the declared traits, preflights the edited live source build (a build failure reverts the live source to the champion and ends this editor session without consuming the round), " +
@@ -183,7 +177,7 @@ func (e *evolver) roundEvaluateRun(ctx context.Context, raw json.RawMessage, _ *
 	var args roundEvaluateArgs
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
-			msg := fmt.Sprintf("invalid %s arguments: %v", evolvecore.ToolRoundEvaluate, err)
+			msg := fmt.Sprintf("invalid %s arguments: %v", model.ToolRoundEvaluate, err)
 			e.setEvaluateRejection(msg, false)
 			return tool.Errorf(msg), nil
 		}
@@ -316,7 +310,7 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 		return toolFailure(err), false
 	}
 	if ok {
-		msg := fmt.Sprintf("round %d was measured but never decided; return your result so the planner can call %s first", pending, evolvecore.ToolRoundDecision)
+		msg := fmt.Sprintf("round %d was measured but never decided; return your result so the planner can call %s first", pending, model.ToolRoundDecision)
 		e.setEvaluateRejection(msg, true)
 		return tool.Errorf(msg), false
 	}
@@ -417,7 +411,7 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 	// attempt starts from the champion instead of grinding on a broken tree.
 	if _, err := e.buildPayload(ctx); err != nil {
 		buildErr := fmt.Errorf("%w: preflight build failed before the round was allocated; fix the source and call %s again (this call did not consume the round): %v",
-			evolvecore.ErrBuildFailed, evolvecore.ToolRoundEvaluate, err)
+			model.ErrBuildFailed, model.ToolRoundEvaluate, err)
 		if ctx.Err() == nil && e.abortEditorBuild(ctx, buildErr) {
 			buildErr = fmt.Errorf("%w; the host restored the live source from the champion and ended this editor session", buildErr)
 		}
@@ -479,7 +473,7 @@ func (e *evolver) executeRoundEvaluate(ctx context.Context, args roundEvaluateAr
 	return e.roundEvaluateResult(ctx, result)
 }
 
-func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root model.SourceRoot, champion model.ChampionState, args roundEvaluateArgs) ([]evolvecore.PlannedCandidate, tool.Result, bool) {
+func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root model.SourceRoot, champion model.ChampionState, args roundEvaluateArgs) ([]model.PlannedCandidate, tool.Result, bool) {
 	if len(args.Traits) == 0 {
 		if requires := model.PruneRequires(champion.Requires, champion.Traits); len(requires) > 0 {
 			return nil, tool.Errorf("traitless round cannot omit the champion's execution prerequisite traits (" + strings.Join(requires, ", ") + "); include them as source traits in this round"), false
@@ -498,7 +492,7 @@ func (e *evolver) prepareRoundCandidates(ctx context.Context, round int, root mo
 		if e.hasSessionForeignChange(ctx, root) || (e.sessionPayloadUpdated.Load() && !buildChanged && !producerChanged) {
 			name = model.ExternalSourceCandidateName
 		}
-		return []evolvecore.PlannedCandidate{{Name: name}}, tool.Result{}, true
+		return []model.PlannedCandidate{{Name: name}}, tool.Result{}, true
 	}
 	args.Traits = applyChampionRequires(champion, args.Traits)
 	traits, err := e.extractRoundTraits(ctx, round, root, champion, args.Traits)
@@ -545,14 +539,14 @@ func (e *evolver) extractRoundTraits(ctx context.Context, round int, root model.
 	}).Extract(ctx, specs)
 }
 
-func planRoundEvaluateCandidates(traits []model.Trait, specs []rounds.TraitSpec, requested [][]string) ([]evolvecore.PlannedCandidate, tool.Result, bool) {
+func planRoundEvaluateCandidates(traits []model.Trait, specs []rounds.TraitSpec, requested [][]string) ([]model.PlannedCandidate, tool.Result, bool) {
 	requires := traitRequirements(specs)
 	generated := len(requested) == 0
 	planned := roundCandidatePlans(traits, requested)
 	if generated {
 		planned = appendRequiredTuplePlans(traits, planned, requires)
 	}
-	valid := make([]evolvecore.PlannedCandidate, 0, len(planned))
+	valid := make([]model.PlannedCandidate, 0, len(planned))
 	for _, plan := range planned {
 		for _, name := range plan.Traits {
 			if _, ok := rounds.TraitByName(traits, name); !ok {
@@ -577,7 +571,7 @@ func planRoundEvaluateCandidates(traits []model.Trait, specs []rounds.TraitSpec,
 
 // appendRequiredTuplePlans adds prerequisite-closed tuples when generated
 // singles and pairs are too small to satisfy multi-trait prerequisites.
-func appendRequiredTuplePlans(traits []model.Trait, planned []evolvecore.PlannedCandidate, requires map[string][]string) []evolvecore.PlannedCandidate {
+func appendRequiredTuplePlans(traits []model.Trait, planned []model.PlannedCandidate, requires map[string][]string) []model.PlannedCandidate {
 	if len(requires) == 0 {
 		return planned
 	}
@@ -599,7 +593,7 @@ func appendRequiredTuplePlans(traits []model.Trait, planned []evolvecore.Planned
 			break
 		}
 		seen[key] = struct{}{}
-		planned = append(planned, evolvecore.PlannedCandidate{Name: strings.Join(closed, "+"), Traits: closed})
+		planned = append(planned, model.PlannedCandidate{Name: strings.Join(closed, "+"), Traits: closed})
 	}
 	return planned
 }
@@ -632,19 +626,19 @@ func closeTraitRequirements(traits []model.Trait, seed []string, requires map[st
 	return ordered
 }
 
-func roundCandidatePlans(traits []model.Trait, requested [][]string) []evolvecore.PlannedCandidate {
+func roundCandidatePlans(traits []model.Trait, requested [][]string) []model.PlannedCandidate {
 	if len(requested) == 0 {
 		return rounds.PlanRoundCandidates(traits)
 	}
 	seen := make(map[string]struct{}, len(requested))
-	planned := make([]evolvecore.PlannedCandidate, 0, len(requested))
+	planned := make([]model.PlannedCandidate, 0, len(requested))
 	for _, set := range requested {
 		key := model.TraitSetKey(set)
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-		planned = append(planned, evolvecore.PlannedCandidate{Name: strings.Join(set, "+"), Traits: set})
+		planned = append(planned, model.PlannedCandidate{Name: strings.Join(set, "+"), Traits: set})
 	}
 	return planned
 }
@@ -679,8 +673,8 @@ func missingTraitRequirement(names []string, requires map[string][]string) (stri
 
 // pinRoundBuildIdentity pins the build identity every candidate in this round
 // shares, so the design key names the artifact and not just the tree.
-func (e *evolver) pinRoundBuildIdentity(planned []evolvecore.PlannedCandidate) {
-	identity := evolvecore.PlannedCandidate{
+func (e *evolver) pinRoundBuildIdentity(planned []model.PlannedCandidate) {
+	identity := model.PlannedCandidate{
 		BuildOptions: e.buildOptionsSnapshot(), ProducerOptions: e.activeProducerOptions(),
 		AgentType: e.cfg.AgentType,
 	}
@@ -714,7 +708,7 @@ func (e *evolver) roundEvaluateResult(ctx context.Context, result model.RoundRes
 // roundDecisionTool applies the planner's keep/drop decision to the champion.
 func (e *evolver) roundDecisionTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolRoundDecision,
+		Name: model.ToolRoundDecision,
 		Description: "Apply the decision for the last measured round. Pass the candidate id that becomes the champion " +
 			"(0 keeps the current one), and list which traits survive and which do not. The host moves the champion " +
 			"commit on every writable source root the chosen candidate modifies and makes the live source match it. " +
@@ -920,7 +914,7 @@ func (e *evolver) snapshotSourceDir(name, dir string) (foreignRoot, bool) {
 		e.logClass(logging.ClassWarning, "create round backup directory: %v", err)
 		return foreignRoot{}, false
 	}
-	backupDir, err := os.MkdirTemp(base, pathutil.SanitizeName(name)+"-*")
+	backupDir, err := os.MkdirTemp(base, model.SanitizeName(name)+"-*")
 	if err != nil {
 		e.logClass(logging.ClassWarning, "create snapshot %s before round: %v", name, err)
 		return foreignRoot{}, false
@@ -948,12 +942,12 @@ func (e *evolver) restoreForeignRoots(foreign []foreignRoot) {
 		if err != nil {
 			continue
 		}
-		beforeHash, _ := sourcetree.HashSourceDir(root.Dir)
+		beforeHash, _ := workspace.HashSourceDir(root.Dir)
 		if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
 			e.logClass(logging.ClassWarning, "restore %s source after round: %v", backup.name, err)
 			continue
 		}
-		afterHash, _ := sourcetree.HashSourceDir(root.Dir)
+		afterHash, _ := workspace.HashSourceDir(root.Dir)
 		if beforeHash != afterHash {
 			e.markForeignRootChanged(root)
 		}
@@ -995,14 +989,14 @@ func (e *evolver) ensureForeignChampionRef(root model.SourceRoot) (string, bool,
 	if e == nil || e.git == nil {
 		return "", false, nil
 	}
-	if commit, err := e.git.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+	if commit, err := e.git.ResolveCommit(root, workspace.ChampionBranch); err == nil {
 		return commit.String(), true, nil
 	}
 	head, err := e.git.ResolveCommit(root, "HEAD")
 	if err != nil {
 		return "", false, nil
 	}
-	if err := e.git.MoveRef(root, gitstore.ChampionBranch, head.String()); err != nil {
+	if err := e.git.MoveRef(root, workspace.ChampionBranch, head.String()); err != nil {
 		return "", false, fmt.Errorf("init champion ref (%s): %w", root.Name, err)
 	}
 	return head.String(), true, nil
@@ -1032,7 +1026,7 @@ func (e *evolver) hasForeignRootChanges(ctx context.Context, primary model.Sourc
 		if !other.Writable || other.Name == primary.Name {
 			continue
 		}
-		ref := gitstore.ChampionBranch
+		ref := workspace.ChampionBranch
 		if _, err := e.git.ResolveCommit(other, ref); err != nil {
 			if _, headErr := e.git.ResolveCommit(other, "HEAD"); headErr != nil {
 				continue
@@ -1045,9 +1039,9 @@ func (e *evolver) hasForeignRootChanges(ctx context.Context, primary model.Sourc
 			_ = os.RemoveAll(baselineDir)
 			continue
 		}
-		baseHash, err1 := sourcetree.HashSourceDir(baselineDir)
+		baseHash, err1 := workspace.HashSourceDir(baselineDir)
 		_ = os.RemoveAll(baselineDir)
-		liveHash, err2 := sourcetree.HashSourceDir(other.Dir)
+		liveHash, err2 := workspace.HashSourceDir(other.Dir)
 		if err1 == nil && err2 == nil && baseHash != liveHash {
 			return true
 		}
@@ -1141,19 +1135,19 @@ func (e *evolver) promoteRoundForeignRoots(ctx context.Context, round int, prima
 		if err != nil {
 			continue
 		}
-		if err := e.git.MoveRef(other, gitstore.ChampionBranch, commit.String()); err != nil {
+		if err := e.git.MoveRef(other, workspace.ChampionBranch, commit.String()); err != nil {
 			return promoted, fmt.Errorf("promote champion ref (%s): %w", other.Name, err)
 		}
 		if err := e.git.TagRound(other, round, commit.String()); err != nil {
 			return promoted, fmt.Errorf("tag round %d (%s): %w", round, other.Name, err)
 		}
 		promoted = append(promoted, other.Name)
-		e.logClass(logging.ClassEdit, "promoted %s source to champion %s (round %d)", other.Name, pathutil.ShortSHA(commit.String()), round)
+		e.logClass(logging.ClassEdit, "promoted %s source to champion %s (round %d)", other.Name, model.ShortSHA(commit.String()), round)
 	}
 	return promoted, nil
 }
 
-type roundPlateauState = evolvecore.RoundPlateauState
+type roundPlateauState = model.RoundPlateauState
 
 func (e *evolver) roundPlateauState(ctx context.Context) roundPlateauState {
 	var st roundPlateauState
@@ -1233,7 +1227,7 @@ func (e *evolver) recentRoundsBrief(ctx context.Context) string {
 		if rows.Scan(&round, &mechanism, &verdict, &score) != nil {
 			return ""
 		}
-		line := fmt.Sprintf("- round %d %s: %s", round, evolvecore.HeaderOrNone(mechanism), evolvecore.HeaderOrNone(verdict))
+		line := fmt.Sprintf("- round %d %s: %s", round, model.HeaderOrNone(mechanism), model.HeaderOrNone(verdict))
 		if score > 0 {
 			line += fmt.Sprintf(" (score %.3f)", score)
 		}
@@ -1250,18 +1244,18 @@ func (e *evolver) recentRoundsBrief(ctx context.Context) string {
 // planner stops cycling incremental tweaks and pivots structurally.
 func (e *evolver) plateauBrief(ctx context.Context) string {
 	st := e.roundPlateauState(ctx)
-	if st.RoundsSincePromotion < evolvecore.PlateauWarningRounds || !st.HasChampion {
+	if st.RoundsSincePromotion < model.PlateauWarningRounds || !st.HasChampion {
 		return ""
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plateau status: %d consecutive round(s) since the last champion promotion (%d verified execution(s) in this loop).",
 		st.RoundsSincePromotion, st.VerifiedCount)
 	if st.Champion.Measured {
-		fmt.Fprintf(&b, "\n- Champion %s: score %.3f", pathutil.ShortSHA(st.Champion.CommitSHA), st.Champion.Score)
+		fmt.Fprintf(&b, "\n- Champion %s: score %.3f", model.ShortSHA(st.Champion.CommitSHA), st.Champion.Score)
 		if st.ChampionThreshold > 0 {
 			fmt.Fprintf(&b, " vs threshold %.3f (gap %+.3f)", st.ChampionThreshold, st.Champion.Score-st.ChampionThreshold)
 		}
-		fmt.Fprintf(&b, ", execution %s", evolvecore.HeaderOrNone(st.Champion.Execution))
+		fmt.Fprintf(&b, ", execution %s", model.HeaderOrNone(st.Champion.Execution))
 		if strings.TrimSpace(st.Champion.ScoreModel) != "" {
 			fmt.Fprintf(&b, ", model %s", st.Champion.ScoreModel)
 		}
@@ -1288,7 +1282,7 @@ func (e *evolver) isTechniqueInLiveSource(ctx context.Context, slug string) (str
 	if e == nil || e.db == nil || e.db.SQL() == nil || strings.TrimSpace(e.cfg.ModuleDir) == "" {
 		return "", false
 	}
-	slug = loopmem.MemoryTraitSlug(slug)
+	slug = knowledge.MemoryTraitSlug(slug)
 	if slug == "" {
 		return "", false
 	}
@@ -1316,7 +1310,7 @@ func (e *evolver) isTechniqueInLiveSource(ctx context.Context, slug string) (str
 		if len(examples) == 0 {
 			continue
 		}
-		if e.memory().MemoryTechniqueAlreadyInLiveSource(evolvecore.MemoryTechnique{ID: r.id, Name: r.name, Examples: examples}) {
+		if e.memory().MemoryTechniqueAlreadyInLiveSource(model.MemoryTechnique{ID: r.id, Name: r.name, Examples: examples}) {
 			files := make([]string, 0, len(examples))
 			for _, ex := range examples {
 				if ex.File != "" {
@@ -1390,7 +1384,7 @@ func (e *evolver) championBrief(ctx context.Context) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Champion %s %s%s; traits: %s%s\n",
-		pathutil.ShortSHA(champion.CommitSHA), score, meta, evolvecore.HeaderOrNone(strings.Join(traits, ", ")), carry)
+		model.ShortSHA(champion.CommitSHA), score, meta, model.HeaderOrNone(strings.Join(traits, ", ")), carry)
 	if len(traits) > 0 {
 		var details []string
 		for _, name := range traits {
@@ -1429,11 +1423,11 @@ func (e *evolver) roundTableBrief(ctx context.Context) string {
 			fmt.Fprintf(&b, "Round %d is measured and undecided (band %.3f):\n", view.Round, view.Band)
 			for _, candidate := range view.Candidates {
 				fmt.Fprintf(&b, "- id=%d %s traits=%s score=%s range=%.3f-%.3f scans=%d verdict=%s execution=%s state=%s\n",
-					candidate.ID, evolvecore.HeaderOrNone(candidate.Name),
-					evolvecore.HeaderOrNone(strings.Join(candidate.Traits, "+")),
+					candidate.ID, model.HeaderOrNone(candidate.Name),
+					model.HeaderOrNone(strings.Join(candidate.Traits, "+")),
 					candidateScoreLabel(candidate), candidate.Low, candidate.High,
-					candidate.Scans, evolvecore.HeaderOrNone(candidate.Verdict), evolvecore.HeaderOrNone(candidate.Execution),
-					evolvecore.HeaderOrNone(candidate.State))
+					candidate.Scans, model.HeaderOrNone(candidate.Verdict), model.HeaderOrNone(candidate.Execution),
+					model.HeaderOrNone(candidate.State))
 				if candidate.Reason != "" {
 					fmt.Fprintf(&b, "  reason: %s\n", analysis.Clip(sanitize.SanitizeOneLine(candidate.Reason), 300))
 				}
@@ -1457,7 +1451,7 @@ func (e *evolver) loopReport(ctx context.Context, answer map[string]any, edits [
 			return e.roundsReportBody(ctx, answer, edits)
 		}
 	}
-	return report.RenderLoopReport(answer, e.cycles, edits)
+	return report.RenderLoopReport(answer, edits)
 }
 
 // loopSummary renders the executive summary for the same two cases.
@@ -1467,7 +1461,7 @@ func (e *evolver) loopSummary(ctx context.Context, answer map[string]any, edits 
 			return e.roundsSummaryBody(ctx, answer)
 		}
 	}
-	return report.RenderLoopSummary(answer, e.cycles, edits)
+	return report.RenderLoopSummary(answer, edits)
 }
 
 // roundsReportBody renders a loop that measured rounds. Unlike the cycle
@@ -1553,8 +1547,8 @@ func (e *evolver) roundsSummaryBody(ctx context.Context, answer map[string]any) 
 	fmt.Fprintf(&b, "| Verified executions | %d/%d |\n", verified, total)
 	if err == nil && hasChampion && champion.CommitSHA != "" {
 		fmt.Fprintf(&b, "| Champion | `%s`, %s, execution %s, detection high %s |\n",
-			pathutil.ShortSHA(champion.CommitSHA), championScoreLabel(champion),
-			evolvecore.HeaderOrNone(champion.Execution), yesNoLabel(champion.High))
+			model.ShortSHA(champion.CommitSHA), championScoreLabel(champion),
+			model.HeaderOrNone(champion.Execution), yesNoLabel(champion.High))
 	}
 	if traits := acceptedTraitNames(ctx, e); len(traits) > 0 {
 		fmt.Fprintf(&b, "| Winning edits | %s |\n", report.InlineCodeList(traits))
@@ -1571,8 +1565,8 @@ func (e *evolver) roundsSummaryBody(ctx context.Context, answer map[string]any) 
 	}
 	fmt.Fprintf(&b, "| Scanner coverage | %s |\n", label)
 	if usage, ok := report.TokenUsageFromAnswer(answer); ok {
-		fmt.Fprintf(&b, "| Tokens | %s in / %s out |\n", detusage.FormatTokenCount(usage.Input), detusage.FormatTokenCount(usage.Output))
-		fmt.Fprintf(&b, "| Estimated cost | %s |\n", detusage.CostLabel(usage))
+		fmt.Fprintf(&b, "| Tokens | %s in / %s out |\n", model.FormatTokenCount(usage.Input), model.FormatTokenCount(usage.Output))
+		fmt.Fprintf(&b, "| Estimated cost | %s |\n", model.CostLabel(usage))
 	}
 	if label == "none recorded" || strings.Contains(label, "incomplete") {
 		fmt.Fprintf(&b, "\n> Finding counts are not a clean result: scanner coverage is %s.\n", label)
@@ -1604,7 +1598,7 @@ func (e *evolver) renderRoundCoverage(b *strings.Builder, ctx context.Context, c
 	if len(coverage.Analyzers) > 0 {
 		b.WriteString("| Analyzer | Status |\n| --- | --- |\n")
 		for _, name := range slices.Sorted(maps.Keys(coverage.Analyzers)) {
-			fmt.Fprintf(b, "| `%s` | %s |\n", sanitize.SanitizeOneLine(name), evolvecore.HeaderOrNone(sanitize.SanitizeOneLine(coverage.Analyzers[name])))
+			fmt.Fprintf(b, "| `%s` | %s |\n", sanitize.SanitizeOneLine(name), model.HeaderOrNone(sanitize.SanitizeOneLine(coverage.Analyzers[name])))
 		}
 		b.WriteString("\n")
 	}
@@ -1672,7 +1666,7 @@ func coverageHasMemoryScanner(coverage *model.TelemetryCoverage) bool {
 		return false
 	}
 	for name, status := range coverage.Analyzers {
-		if matches(name) && rounds.AnalyzerStatusDelivered(status) {
+		if matches(name) && analysis.AnalyzerStatusDelivered(status) {
 			return true
 		}
 	}
@@ -1754,7 +1748,7 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 		baselineExecution = baseline.Execution
 		baselineHigh = baseline.DetectionHigh
 	}
-	fmt.Fprintf(b, "| Execution | %s | %s |\n", evolvecore.HeaderOrNone(baselineExecution), evolvecore.HeaderOrNone(final.Execution))
+	fmt.Fprintf(b, "| Execution | %s | %s |\n", model.HeaderOrNone(baselineExecution), model.HeaderOrNone(final.Execution))
 	fmt.Fprintf(b, "| Detection high | %s | %s |\n", yesNoLabel(baselineHigh), yesNoLabel(final.DetectionHigh))
 	if len(traits) > 0 {
 		if final.DetectionHigh {
@@ -1767,7 +1761,7 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 	analyzer := analyzerFindings(finalEval.Findings)
 	if len(analyzer) > 0 {
 		b.WriteString("### LitterBox analyzer findings (final payload)\n\n")
-		for _, line := range evolvecore.LimitStrings(analyzer, 8) {
+		for _, line := range model.LimitStrings(analyzer, 8) {
 			fmt.Fprintf(b, "- %s\n", analysis.Clip(sanitize.SanitizeOneLine(line), 240))
 		}
 		b.WriteString("\n")
@@ -1781,9 +1775,9 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 	b.WriteString("### EDR detection\n\n")
 	if baseline != nil {
 		fmt.Fprintf(b, "- Baseline: %s; execution %s, detection high %s.\n",
-			highFindingSummary(baseline.Findings), evolvecore.HeaderOrNone(baseline.Execution), yesNoLabel(baselineHigh))
+			highFindingSummary(baseline.Findings), model.HeaderOrNone(baseline.Execution), yesNoLabel(baselineHigh))
 	}
-	fmt.Fprintf(b, "- Final: execution %s, detection high %s", evolvecore.HeaderOrNone(final.Execution), yesNoLabel(final.DetectionHigh))
+	fmt.Fprintf(b, "- Final: execution %s, detection high %s", model.HeaderOrNone(final.Execution), yesNoLabel(final.DetectionHigh))
 	if finalEval.Model == "" {
 		b.WriteString("; the endpoint raised no malware-prevention verdict")
 	} else {
@@ -1817,7 +1811,7 @@ func (e *evolver) renderWinningEdits(b *strings.Builder, ctx context.Context, ed
 		accepted++
 		fmt.Fprintf(b, "### `%s` (round %d)\n\n", trait.Name, trait.Round)
 		if trait.CommitSHA != "" {
-			fmt.Fprintf(b, "- Commit: `%s`\n", pathutil.ShortSHA(trait.CommitSHA))
+			fmt.Fprintf(b, "- Commit: `%s`\n", model.ShortSHA(trait.CommitSHA))
 		}
 		if len(trait.Files) > 0 {
 			fmt.Fprintf(b, "- Files: %s\n", report.InlineCodeList(trait.Files))
@@ -1940,4 +1934,157 @@ func findingRule(finding string) string {
 		return ""
 	}
 	return fields[1]
+}
+
+// roundReportLoopID names the loop the report belongs to.
+func roundReportLoopID(answer map[string]any, fallback string) string {
+	loopID := report.AnswerString(answer, "loop_id")
+	if loopID == "" {
+		loopID = fallback
+	}
+	return loopID
+}
+
+// writeRoundReportOutcome writes the report title and the model-reported
+// outcome, including the parse error when the answer was not JSON.
+func writeRoundReportOutcome(b *strings.Builder, answer map[string]any, loopID string) {
+	fmt.Fprintf(b, "# Detection loop `%s`\n\n", loopID)
+
+	summary := report.AnswerString(answer, "summary")
+	if summary == "" {
+		summary = "The agent did not return a final summary."
+	}
+	fmt.Fprintf(b, "## Outcome (model-reported)\n\n%s\n\n", summary)
+	if parseErr := report.AnswerString(answer, "parse_error"); parseErr != "" {
+		fmt.Fprintf(b, "> The agent's final text was not the requested JSON object: %s\n\n", parseErr)
+	}
+}
+
+// writeRoundReportChampion names the retained commit and its measured state.
+func writeRoundReportChampion(b *strings.Builder, champion model.ChampionState, valid bool) {
+	if !valid {
+		return
+	}
+	fmt.Fprintf(b, "**Champion:** `%s`, %s, execution %s, detection high %s, traits: %s.\n\n",
+		model.ShortSHA(champion.CommitSHA), championScoreLabel(champion),
+		model.HeaderOrNone(champion.Execution), yesNoLabel(champion.High),
+		model.HeaderOrNone(strings.Join(champion.Traits, ", ")))
+	if len(champion.Findings) > 0 {
+		b.WriteString("Champion findings:\n\n")
+		for _, finding := range model.LimitStrings(champion.Findings, 6) {
+			fmt.Fprintf(b, "- %s\n", analysis.Clip(sanitize.SanitizeOneLine(finding), 240))
+		}
+		b.WriteString("\n")
+	}
+}
+
+// loadRoundResults decodes every persisted round that can still be read.
+func (e *evolver) loadRoundResults(ctx context.Context, rounds []model.RoundRecord) []model.RoundResult {
+	loaded := make([]model.RoundResult, 0, len(rounds))
+	for _, round := range rounds {
+		result, err := e.db.LoadRound(ctx, e.roundLoopID(), round.Round)
+		if err != nil {
+			continue
+		}
+		loaded = append(loaded, result)
+	}
+	return loaded
+}
+
+func writeRoundReportRoundsTable(b *strings.Builder, rounds []model.RoundRecord) {
+	b.WriteString("## Rounds\n\n")
+	b.WriteString("| Round | Verdict | Champion candidate | Decision |\n| ---: | --- | ---: | --- |\n")
+	for _, round := range rounds {
+		champ := "—"
+		if round.ChampionCandidate > 0 {
+			champ = fmt.Sprintf("%d", round.ChampionCandidate)
+		}
+		fmt.Fprintf(b, "| %d | %s | %s | %s |\n", round.Round, model.HeaderOrNone(round.Verdict), champ,
+			analysis.Clip(sanitize.SanitizeOneLine(round.Decision), 200))
+	}
+	b.WriteString("\n")
+}
+
+// writeRoundReportCandidatesTable renders every measured candidate and collects
+// the per-candidate finding lines shown below the table.
+func (e *evolver) writeRoundReportCandidatesTable(ctx context.Context, b *strings.Builder, loadedRounds []model.RoundResult) (total, verified int, findingLines []string) {
+	b.WriteString("## Candidates\n\n")
+	b.WriteString("| Round | Candidate | Traits | Score | Mem | Verdict | Execution | Runtime | Verified | High | Findings | Coverage |\n")
+	b.WriteString("| ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
+	for _, result := range loadedRounds {
+		for _, candidate := range result.Candidates {
+			total++
+			if candidate.Verified {
+				verified++
+			}
+			score := "unmeasured"
+			if candidate.Summary.N > 0 {
+				score = fmt.Sprintf("%.3f", candidate.Summary.Median)
+			}
+			mem := "—"
+			if candidate.MemoryScore > 0 {
+				mem = fmt.Sprintf("%.3f", candidate.MemoryScore)
+			}
+			runtimeLabel := model.HeaderOrNone(candidate.RuntimeSummary)
+			evaluations, _ := e.db.Evaluations(ctx, candidate.Candidate.ID)
+			var coverage *model.TelemetryCoverage
+			if len(evaluations) > 0 {
+				coverage = evaluations[len(evaluations)-1].Coverage
+			}
+			fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s |\n",
+				result.Round, model.HeaderOrNone(candidate.Candidate.Name),
+				model.HeaderOrNone(strings.Join(candidate.Candidate.TraitNames, "+")),
+				score, mem, model.HeaderOrNone(string(candidate.Verdict)), model.HeaderOrNone(candidate.Execution),
+				runtimeLabel, yesNoLabel(candidate.Verified), yesNoLabel(candidate.DetectionHigh),
+				len(candidate.Findings), coverageLabel(coverage))
+			if len(candidate.Findings) > 0 {
+				findingLines = append(findingLines, fmt.Sprintf("- `%s` (round %d): %s",
+					model.HeaderOrNone(candidate.Candidate.Name), result.Round,
+					analysis.Clip(strings.Join(model.LimitStrings(candidate.Findings, 4), "; "), 600)))
+			}
+		}
+	}
+	b.WriteString("\n")
+	return total, verified, findingLines
+}
+
+func writeRoundReportFindingLines(b *strings.Builder, findingLines []string, total, verified int) {
+	b.WriteString("Finding columns list only the analyzers that ran. When coverage is incomplete or no memory scanner is delivered, a zero count is a coverage gap, not a clean result.\n\n")
+	if len(findingLines) > 0 {
+		b.WriteString("Findings per candidate:\n\n")
+		for _, line := range findingLines {
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(b, "Measured candidates: %d; verified executions: %d.\n\n", total, verified)
+}
+
+func writeRoundReportTraits(b *strings.Builder, traits []model.Trait) {
+	if len(traits) == 0 {
+		return
+	}
+	b.WriteString("## Traits\n\n")
+	for _, trait := range traits {
+		note := ""
+		if strings.TrimSpace(trait.Note) != "" {
+			note = " — " + analysis.Clip(sanitize.SanitizeOneLine(trait.Note), 200)
+		}
+		fmt.Fprintf(b, "- `%s` (%s, %s): %s, commit `%s`%s\n",
+			trait.Name, model.HeaderOrNone(trait.Kind), model.HeaderOrNone(trait.EffectClass),
+			model.HeaderOrNone(trait.Status), model.ShortSHA(trait.CommitSHA), note)
+	}
+	b.WriteString("\n")
+}
+
+func writeRoundReportResiduals(b *strings.Builder, answer map[string]any) {
+	residual := report.AnswerStrings(answer, "residual")
+	if len(residual) == 0 {
+		return
+	}
+	b.WriteString("## Residuals\n\n")
+	for _, item := range model.LimitStrings(residual, 6) {
+		fmt.Fprintf(b, "- %s\n", report.ClipProse(item, 220))
+	}
+	b.WriteString("\n")
 }

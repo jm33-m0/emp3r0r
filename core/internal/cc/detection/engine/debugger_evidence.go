@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evidence"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
@@ -14,22 +13,22 @@ import (
 )
 
 const (
-	debuggerEvidenceCrash           = evidence.KindCrash
-	debuggerEvidenceEDR             = evidence.KindEDR
-	debuggerEvidenceNoProcess       = evidence.KindNoProcess
-	debuggerEvidenceConnectivity    = evidence.KindConnectivity
-	debuggerEvidenceGuestInspection = evidence.KindGuestInspection
+	debuggerEvidenceCrash           = model.KindCrash
+	debuggerEvidenceEDR             = model.KindEDR
+	debuggerEvidenceNoProcess       = model.KindNoProcess
+	debuggerEvidenceConnectivity    = model.KindConnectivity
+	debuggerEvidenceGuestInspection = model.KindGuestInspection
 )
 
 type (
-	debuggerEvidence      = evidence.Evidence
-	debuggerGuestExchange = evidence.Exchange
+	debuggerEvidence      = model.Evidence
+	debuggerGuestExchange = model.Exchange
 )
 
 var citedElasticRulePattern = regexp.MustCompile(`(?i)(?:behavior:|\brule(?:[\s_]+id)?\s*[:=]?\s*)([0-9a-f]{8})`)
 
 func parseDebuggerEvidence(value any) *debuggerEvidence {
-	return evidence.Parse(value)
+	return model.Parse(value)
 }
 
 func (e *evolver) resetDebuggerEvidence() {
@@ -49,7 +48,7 @@ func (e *evolver) recordDebuggerGuestExchange(command, output string) {
 	if command == "" {
 		return
 	}
-	output = evidence.DecodeGuestExecOutput(output)
+	output = model.DecodeGuestExecOutput(output)
 	e.debuggerMu.Lock()
 	e.debuggerGuest = append(e.debuggerGuest, debuggerGuestExchange{
 		Command: model.ClipUTF8(command, 4000),
@@ -174,9 +173,6 @@ func (c *coordinator) DebuggerFindings(ctx context.Context, req debugRequest) []
 			}
 			addTrace(tracePK)
 		}
-		if recent := e.recentCycles(1); len(recent) > 0 {
-			addTrace(recent[len(recent)-1].TraceID)
-		}
 	}
 	var findings []model.Finding
 	for _, tracePK := range traceIDs {
@@ -239,13 +235,13 @@ func findingPreventionEvidence(finding model.Finding) bool {
 }
 
 func validatePreventionDiagnosis(diag debugDiagnosis, preventionObserved bool) error {
-	return evidence.ValidatePrevention(evidence.Diagnosis{
+	return model.ValidatePrevention(model.Diagnosis{
 		DebuggerEvidence: diag.DebuggerEvidence, SourceFixRequired: diag.SourceFixRequired,
 	}, preventionObserved)
 }
 
 func validateDebuggerEvidence(diag debugDiagnosis, exchanges []debuggerGuestExchange, preventionObserved bool) error {
-	return evidence.Validate(evidence.Diagnosis{
+	return model.Validate(model.Diagnosis{
 		DebuggerEvidence: diag.DebuggerEvidence, SourceFixRequired: diag.SourceFixRequired,
 	}, exchanges, preventionObserved)
 }

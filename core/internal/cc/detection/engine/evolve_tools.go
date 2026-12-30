@@ -15,18 +15,15 @@ import (
 
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
-
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -57,7 +54,7 @@ func (e *evolver) buildShellcodeTool() tool.CoreTool {
 		producerDescription = "Producer module name: malasada."
 	}
 	return tool.Build(tool.Spec{
-		Name:        evolvecore.ToolBuildShellcode,
+		Name:        model.ToolBuildShellcode,
 		Description: description,
 		Prompt:      "Build shellcode with a producer module.",
 		Schema: map[string]any{
@@ -181,7 +178,7 @@ func validateProducerPathOption(name, value, baseDir string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s %q is not a regular file", name, value)
 	}
-	if err := pathutil.EnsureWithin(baseDir, abs); err != nil {
+	if err := model.EnsureWithin(baseDir, abs); err != nil {
 		return fmt.Errorf("%s %q is outside the operator payload directory", name, value)
 	}
 	return nil
@@ -216,14 +213,14 @@ func (e *evolver) producerInput(producer, inputName, value string) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("resolve payload directory: %w", err)
 	}
-	if err := pathutil.EnsureWithin(base, abs); err != nil {
+	if err := model.EnsureWithin(base, abs); err != nil {
 		return "", fmt.Errorf("input %q is outside the operator payload directory", input)
 	}
 	return abs, nil
 }
 
 func producerArtifact(buildLog, want string) (model.Artifact, error) {
-	payloads := artifacts.ParseGeneratedPayloads(buildLog)
+	payloads := model.ParseGeneratedPayloads(buildLog)
 	wantAbs, _ := filepath.Abs(want)
 	reported := false
 	for _, payload := range payloads {
@@ -241,7 +238,7 @@ func producerArtifact(buildLog, want string) (model.Artifact, error) {
 	if !reported {
 		return model.Artifact{}, fmt.Errorf("producer did not report %s as its generated payload", want)
 	}
-	artifact, err := artifacts.InspectArtifact(wantAbs)
+	artifact, err := model.InspectArtifact(wantAbs)
 	if err != nil {
 		return model.Artifact{}, err
 	}
@@ -297,7 +294,7 @@ func beaconArtifactKind(path string) string {
 // producerAcceptsKinds reads the beacon kinds a producer module declares in
 // its manifest. A producer without a declaration accepts any input.
 func producerAcceptsKinds(producer string) []string {
-	dir, ok := buildkit.ProducerForName(producer)
+	dir, ok := workspace.ProducerForName(producer)
 	if !ok {
 		return nil
 	}
@@ -360,7 +357,7 @@ func (e *evolver) saveShellcode(ctx context.Context, producer string, artifact m
 			return err
 		}
 	}
-	e.logClass(logging.ClassEdit, "shellcode: %s %s (%d bytes) note=%s", producer, pathutil.ShortSHA(artifact.SHA256), artifact.Size, analysis.Clip(sanitize.SanitizeOneLine(note), 200))
+	e.logClass(logging.ClassEdit, "shellcode: %s %s (%d bytes) note=%s", producer, model.ShortSHA(artifact.SHA256), artifact.Size, analysis.Clip(sanitize.SanitizeOneLine(note), 200))
 	return nil
 }
 
@@ -387,7 +384,7 @@ func lastLines(text string, n int) []string {
 // the selected one. It is the rollback path when a redesign regresses.
 func (e *evolver) revertPayloadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolRevertPayload,
+		Name: model.ToolRevertPayload,
 		Description: "Undo every recorded source edit made after the selected payload, restoring the source and producer " +
 			"state that produced it, including that payload's build and producer options. Use it after a round regresses before trying another hypothesis. Then plan the next round.",
 		Prompt: "Revert source edits to an earlier payload.",
@@ -456,18 +453,12 @@ func (e *evolver) revertToPayload(ctx context.Context, payloadKey string) (int, 
 		return 0, false, err
 	}
 	payloadKey = payload.Key
-	id := payload.ID
-	target, err := e.cycleSummaryForPayload(ctx, payloadKey)
+	edits, err := e.loadRevertEdits(ctx, payload.ID)
 	if err != nil {
 		return 0, false, err
 	}
-	edits, err := e.loadRevertEdits(ctx, id)
-	if err != nil {
-		return 0, false, err
-	}
-	optionsChanged := target != nil && e.buildOptionsChangedFrom(*target)
 	if len(edits) == 0 {
-		return e.revertWithoutEdits(target, optionsChanged, payloadKey)
+		return 0, false, fmt.Errorf("no recorded edits were made after payload %q", payloadKey)
 	}
 	if len(edits) > maxRevertEdits {
 		return 0, false, fmt.Errorf("more than %d edits were made after payload %q; revert in smaller steps", maxRevertEdits, payloadKey)
@@ -476,26 +467,7 @@ func (e *evolver) revertToPayload(ctx context.Context, payloadKey string) (int, 
 	if err != nil {
 		return 0, false, err
 	}
-	if target != nil {
-		e.summaryBuildOptions(target)
-	}
-	return reverted, optionsChanged, nil
-}
-
-// cycleSummaryForPayload returns the summary of the newest cycle that produced
-// a payload, so a revert restores the build state that ran it.
-func (e *evolver) cycleSummaryForPayload(ctx context.Context, payloadKey string) (*cycleSummary, error) {
-	cycles, err := e.db.CyclesForPayload(ctx, payloadKey)
-	if err != nil {
-		return nil, err
-	}
-	for i := len(cycles) - 1; i >= 0; i-- {
-		var summary cycleSummary
-		if json.Unmarshal([]byte(cycles[i].Summary), &summary) == nil {
-			return &summary, nil
-		}
-	}
-	return nil, nil
+	return reverted, false, nil
 }
 
 func scanRevertEdits(rows *sql.Rows) ([]revertEdit, error) {
@@ -541,7 +513,7 @@ func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, labe
 
 func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolKnowledgeSearch,
+		Name: model.ToolKnowledgeSearch,
 		Description: "Search the offline offensive-security reference cache (maldev, edrdev, redteam, amsi, " +
 			"staticanalysis, vulndrivers, crystalstardust, com, lsass, defender, mynotebook). Query with two or " +
 			"three concrete tokens: the mechanism plus the exact detector, API, event, or analyzer. Title and " +
@@ -590,7 +562,7 @@ func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 
 func (e *evolver) elasticRuleSearchTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolElasticRule,
+		Name: model.ToolElasticRule,
 		Description: "Search the offline cache of public Elastic detection and endpoint-protection rules: SIEM rules, " +
 			"Elastic Defend behavior prevention rules, YARA signatures, and ransomware artifacts. Use the EDR alert's rule_id, title, " +
 			"process, image, or API when an alert fires. The result gives the rule kind, name, severity, MITRE " +
@@ -648,7 +620,7 @@ func (e *evolver) elasticRuleSearchTool() tool.CoreTool {
 
 func (e *evolver) knowledgeReadTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolKnowledgeRead,
+		Name: model.ToolKnowledgeRead,
 		Description: "Read one cached document by document_ref from KnowledgeSearch. Start with summary. When the " +
 			"summary names the detector or API under test, read content for implementation and telemetry detail; " +
 			"content is cached only for documents synced with --content. If content is not cached, the summary is " +
@@ -699,7 +671,7 @@ func (e *evolver) knowledgeReadTool() tool.CoreTool {
 
 func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolKnowledgeStats,
+		Name: model.ToolKnowledgeStats,
 		Description: "Return cache coverage by notebook: document counts, summaries, and full-content counts. " +
 			"Use it before searching when the right notebook or content coverage is unclear.",
 		Prompt:     "Check which notebooks and content are cached.",
@@ -764,7 +736,7 @@ func (e *evolver) knowledgeStatsTool() tool.CoreTool {
 
 func (e *evolver) knowledgeListTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolKnowledgeList,
+		Name: model.ToolKnowledgeList,
 		Description: "List cached document references, titles, URLs, and whether summary or content is available. " +
 			"Optionally filter by notebook. Use KnowledgeRead only on the selected documents.",
 		Prompt: "List cached documents when search terms are not yet clear.",
@@ -828,4 +800,223 @@ func (e *evolver) knowledgeListTool() tool.CoreTool {
 			return tool.Text(string(data)), nil
 		},
 	})
+}
+
+// producerBuildPlan is the validated input for one producer build.
+type producerBuildPlan struct {
+	cfg       workspace.ProducerConfig
+	input     string
+	inputName string
+	flags     map[string]string
+}
+
+func validateProducerSuppliedOptions(producer string, declared def.ModOptions, supplied map[string]string) (map[string]string, error) {
+	flags := map[string]string{}
+	for name, value := range supplied {
+		opt, ok := declared[name]
+		if !ok || opt == nil {
+			return nil, fmt.Errorf("%s has no option %q; available: %s", producer, name, producerOptionNames(declared))
+		}
+		if opt.Internal {
+			return nil, fmt.Errorf("%s option %q is filled in by the C2", producer, name)
+		}
+		if err := modconfig.ValidateOption(opt, value); err != nil {
+			return nil, fmt.Errorf("%s option %q: %w", producer, name, err)
+		}
+		flags[name] = value
+	}
+	return flags, nil
+}
+
+func validateProducerRequiredOptions(producer string, declared def.ModOptions, flags map[string]string, deferred string) error {
+	for name, opt := range declared {
+		if opt == nil || opt.Internal || !opt.Required {
+			continue
+		}
+		// The input parameter is resolved by the host, not the model, so its
+		// required check runs after producerInput fills it.
+		if name == deferred {
+			continue
+		}
+		if strings.TrimSpace(flags[name]) == "" {
+			return fmt.Errorf("%s requires option %q", producer, name)
+		}
+	}
+	return nil
+}
+
+func (e *evolver) planProducerBuild(producerName string, supplied map[string]string) (producerBuildPlan, error) {
+	cfg, err := workspace.LoadProducer(e.cfg.ProducerDirs, producerName)
+	if err != nil {
+		return producerBuildPlan{}, err
+	}
+	producer, inputName := cfg.Name, cfg.InputName
+	supplied = e.mergeProducerOptions(producer, supplied)
+	if value, ok := supplied[inputName]; ok && strings.TrimSpace(value) != "" {
+		return producerBuildPlan{}, fmt.Errorf("%s input is host-filled from the active beacon artifact; call BuildBeacon first", producer)
+	}
+	flags, err := validateProducerOptions(producer, cfg.Options, supplied, inputName)
+	if err != nil {
+		return producerBuildPlan{}, err
+	}
+	payloadDir, err := filepath.Abs(e.payloadDir())
+	if err != nil {
+		return producerBuildPlan{}, fmt.Errorf("resolve payload directory: %w", err)
+	}
+	for name, value := range flags {
+		if err := validateProducerPathOption(name, value, payloadDir); err != nil {
+			return producerBuildPlan{}, err
+		}
+	}
+	input, err := e.producerInput(producer, inputName, flags[inputName])
+	if err != nil {
+		return producerBuildPlan{}, err
+	}
+	if _, err := producerInputKind(producer, input); err != nil {
+		return producerBuildPlan{}, err
+	}
+	flags[inputName] = input
+	return producerBuildPlan{cfg: cfg, input: input, inputName: inputName, flags: flags}, nil
+}
+
+func (e *evolver) nextProducerOutputPath(producer string) (string, error) {
+	e.shellSeq++
+	outDir := filepath.Join(e.cfg.StoreRoot, "shellcode", model.SanitizeName(e.cfg.LoopID))
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return "", fmt.Errorf("create shellcode directory: %w", err)
+	}
+	return filepath.Join(outDir, fmt.Sprintf("%s-%d.bin", producer, e.shellSeq)), nil
+}
+
+func (e *evolver) runProducerBuild(cfg workspace.ProducerConfig, flags map[string]string) (string, error) {
+	build := e.cfg.BuildProducer
+	if build == nil {
+		build = modules.BuildLocalModuleAt
+	}
+	buildLog, buildErr := build(cfg.Dir, cfg.Name, flags)
+	if len(buildLog) > maxEvolveBuildLog {
+		buildLog = buildLog[:maxEvolveBuildLog] + "\n[build log truncated]\n"
+	}
+	e.logClass(logging.ClassBuild, "%s", buildLog)
+	if buildErr != nil {
+		return buildLog, fmt.Errorf("%w: producer %s build failed: %w", model.ErrBuildFailed, cfg.Name, buildErr)
+	}
+	return buildLog, nil
+}
+
+func (e *evolver) validateProducerArtifact(producer, output, buildLog string) (model.Artifact, error) {
+	artifact, err := producerArtifact(buildLog, output)
+	if err != nil {
+		return model.Artifact{}, fmt.Errorf("%w: producer %s: %w", model.ErrBuildFailed, producer, err)
+	}
+	if artifact.Size < minAgentShellcodeBytes {
+		return model.Artifact{}, fmt.Errorf("%w: producer output is only %d bytes; a real agent shellcode is larger", model.ErrBuildFailed, artifact.Size)
+	}
+	if err := model.EnsureWithin(filepath.Join(e.cfg.StoreRoot, "shellcode"), artifact.Path); err != nil {
+		return model.Artifact{}, fmt.Errorf("%w: producer output escapes the detection store", model.ErrBuildFailed)
+	}
+	return artifact, nil
+}
+
+func (e *evolver) activateProducerShellcode(producer, inputName string, flags map[string]string, input, artifactPath string) {
+	e.rememberProducerOptions(producer, flags, inputName)
+	oldShellcode := e.shellcode
+	e.shellcode = artifactPath
+	e.shellcodeGenerated = true
+	e.cleanupShellcode(oldShellcode)
+	e.activeProducer = producer
+	e.recordBuiltProducerTreeHash(producer)
+	e.sessionPayloadUpdated.Store(true)
+	e.setDebugBuiltArtifact(artifactPath)
+	if e.agentArtifact != "" && workspace.SameSourceDir(input, e.agentArtifact) {
+		e.agentNeedsWrap.Store(false)
+	}
+}
+
+// resolveRevertPayload accepts the same identifiers as InspectFeedback and
+// ComparePayloads: payload key, artifact SHA, git commit SHA, candidate ID, or
+// candidate name.
+func (e *evolver) resolveRevertPayload(ctx context.Context, ref string) (telemetry.Payload, error) {
+	if e == nil || e.db == nil {
+		return telemetry.Payload{}, fmt.Errorf("telemetry store is unavailable")
+	}
+	p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), ref)
+	if err != nil {
+		return telemetry.Payload{}, err
+	}
+	if p.ID == 0 {
+		return telemetry.Payload{}, fmt.Errorf("payload %q is not recorded", ref)
+	}
+	return p, nil
+}
+
+func (e *evolver) loadRevertEdits(ctx context.Context, payloadID int64) ([]revertEdit, error) {
+	base, pattern := e.revertLoopFilter()
+	rows, err := e.db.SQL().QueryContext(ctx, `
+		SELECT id, COALESCE(module, ''), file, old, new, created FROM loop_edits
+		WHERE (loop_id = ? OR loop_id LIKE ?) AND next_payload_id IS NOT NULL AND next_payload_id > ? AND reverted = 0
+		ORDER BY id DESC LIMIT ?`, base, pattern, payloadID, maxRevertEdits+1)
+	if err != nil {
+		return nil, fmt.Errorf("read edit history: %w", err)
+	}
+	edits, err := scanRevertEdits(rows)
+	if err != nil {
+		return nil, err
+	}
+	return edits, nil
+}
+
+func revertEditWrite(root model.SourceRoot, item revertEdit) (sourceWrite, error) {
+	switch {
+	case item.created:
+		path, err := workspace.RemoveCreatedSourceFile(root, item.file, item.new)
+		if err != nil {
+			return sourceWrite{}, fmt.Errorf("revert %s/%s: %w", root.Name, item.file, err)
+		}
+		return sourceWrite{Path: path}, nil
+	case item.old != "" && item.new == "":
+		write, err := workspace.CreateSourceFile(root, item.file, item.old)
+		if err != nil {
+			return sourceWrite{}, fmt.Errorf("revert %s/%s: %w", root.Name, item.file, err)
+		}
+		return write, nil
+	default:
+		write, err := workspace.WriteSourceFile(root, item.file, item.new, item.old)
+		if err != nil {
+			return sourceWrite{}, fmt.Errorf("revert %s/%s: %w", root.Name, item.file, err)
+		}
+		return write, nil
+	}
+}
+
+func rollbackRevertWrite(item revertEdit, write sourceWrite) error {
+	switch {
+	case item.created:
+		if restoreErr := os.WriteFile(write.Path, []byte(item.new), 0o644); restoreErr != nil {
+			return fmt.Errorf("recreate %s failed: %v", item.file, restoreErr)
+		}
+	case item.old != "" && item.new == "":
+		if removeErr := os.Remove(write.Path); removeErr != nil {
+			return fmt.Errorf("remove %s failed: %v", item.file, removeErr)
+		}
+	default:
+		if restoreErr := workspace.RestoreSourceFile(write.Path, write.Original); restoreErr != nil {
+			return fmt.Errorf("restore %s failed: %v", item.file, restoreErr)
+		}
+	}
+	return nil
+}
+
+func (e *evolver) saveRevertEdit(ctx context.Context, root model.SourceRoot, item revertEdit, write sourceWrite, label string) error {
+	if err := e.db.SaveEdit(ctx, model.EditRecord{
+		LoopID: e.cfg.LoopID, Iteration: e.iteration(),
+		Module: root.Name, File: item.file, Old: item.new, New: item.old,
+		Reason: "revert to payload " + label, Kind: model.EditKindRestore,
+	}); err != nil {
+		if rollbackErr := rollbackRevertWrite(item, write); rollbackErr != nil {
+			return fmt.Errorf("save revert: %w (%v)", err, rollbackErr)
+		}
+		return fmt.Errorf("save revert: %w", err)
+	}
+	return nil
 }

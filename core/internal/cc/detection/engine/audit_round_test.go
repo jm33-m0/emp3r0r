@@ -336,10 +336,9 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 			Verify:    &stubVerifyOps{},
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:                db,
-		guest:             guest,
-		expectedAgentUUID: "guest-repair-agent",
-		logf:              func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "guest-repair-agent"}, debugState: debugState{guest: guest},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 7, Name: "import-table", Traits: []string{"import-table"},
@@ -396,10 +395,9 @@ func TestDebuggerContinuesUntilBeaconOnlineAfterOfflineAnswer(t *testing.T) {
 			Verify:    &stubVerifyOps{},
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:                db,
-		guest:             guest,
-		expectedAgentUUID: "forced-continuation-agent",
-		logf:              func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "forced-continuation-agent"}, debugState: debugState{guest: guest},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 12, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
@@ -448,10 +446,9 @@ func TestDebuggerContinuesAfterTurnBudgetCheckpoint(t *testing.T) {
 			Verify: &stubVerifyOps{},
 			Guest:  &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:                db,
-		guest:             &fakeGuestRunner{},
-		expectedAgentUUID: "budget-checkpoint-agent",
-		logf:              func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "budget-checkpoint-agent"}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	e.setDebugTargets([]debugTarget{{CandidateID: 1, Name: "offline", Execution: executionOffline, Artifact: "/tmp/a.exe"}})
 	command := "Get-Process candidate"
@@ -479,7 +476,7 @@ func TestDebuggerContinuesAfterTurnBudgetCheckpoint(t *testing.T) {
 }
 
 func TestConfirmDebuggerFixRequiresHostOnlineWhenVerifyEnabled(t *testing.T) {
-	e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, expectedAgentUUID: "offline-agent"}
+	e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, verifyState: verifyState{expectedAgentUUID: "offline-agent"}}
 	c := &coordinator{e: e}
 	diag := &debugDiagnosis{SourceFixRequired: true}
 	err := c.confirmDebuggerFix(context.Background(), diag)
@@ -493,7 +490,7 @@ func TestConfirmDebuggerFixRequiresHostOnlineWhenVerifyEnabled(t *testing.T) {
 
 func TestConfirmDebuggerFixAllowsObservedEDRPreventionAndDisabledVerify(t *testing.T) {
 	t.Run("observed edr_prevention passes while offline", func(t *testing.T) {
-		e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, expectedAgentUUID: "offline-agent"}
+		e := &evolver{cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}}, verifyState: verifyState{expectedAgentUUID: "offline-agent"}}
 		c := &coordinator{e: e}
 		diag := &debugDiagnosis{
 			SourceFixRequired: false,
@@ -505,7 +502,7 @@ func TestConfirmDebuggerFixAllowsObservedEDRPreventionAndDisabledVerify(t *testi
 	})
 
 	t.Run("disabled verify allows guest-side diagnosis", func(t *testing.T) {
-		e := &evolver{cfg: EvolveConfig{}, expectedAgentUUID: "agent-1"}
+		e := &evolver{cfg: EvolveConfig{}, verifyState: verifyState{expectedAgentUUID: "agent-1"}}
 		c := &coordinator{e: e}
 		diag := &debugDiagnosis{SourceFixRequired: false, AgentOnlineAfter: false}
 		if err := c.confirmDebuggerFix(context.Background(), diag); err != nil {
@@ -549,9 +546,8 @@ func TestDebuggerForgetsStaleOnlineAgentBeforeCandidatePass(t *testing.T) {
 			RetryBase: time.Millisecond, Verify: verify,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		guest:             guest,
-		expectedAgentUUID: "sibling-verified-uuid",
-		logf:              func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "sibling-verified-uuid"}, debugState: debugState{guest: guest},
 	}
 	command := "Get-Process candidate"
 	offlineJSON := `{"cause":"stale check-in must not pass","evidence":["checked"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"confidence":"high"}`
@@ -600,9 +596,8 @@ func TestDebugRunForgetsPriorPinnedAgentBeforeLaunch(t *testing.T) {
 			LoopID: "loop-tofu-reset", StoreRoot: t.TempDir(), Verify: verify,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		guest:             guest,
-		expectedAgentUUID: "pinned-debug-uuid",
-		logf:              func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "pinned-debug-uuid"}, debugState: debugState{guest: guest},
 	}
 	e.runtimeResults.Store("pinned-debug-uuid", &model.RuntimeVerification{Verified: true})
 	e.setDebugBuiltArtifact("/tmp/rebuilt.exe")
@@ -646,13 +641,12 @@ func TestDebugRunTreatsAgentNotFoundAsExpectedAbsence(t *testing.T) {
 			LoopID: "loop-tofu-not-found", StoreRoot: t.TempDir(), Verify: verify,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		guest:             &fakeGuestRunner{},
-		expectedAgentUUID: "unregistered-debug-uuid",
+
 		logf: func(class logging.Class, format string, args ...any) {
 			if class == logging.ClassWarning {
 				warnings = append(warnings, fmt.Sprintf(format, args...))
 			}
-		},
+		}, verifyState: verifyState{expectedAgentUUID: "unregistered-debug-uuid"}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	e.setDebugBuiltArtifact("/tmp/rebuilt.exe")
 
@@ -781,7 +775,7 @@ func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *test
 
 	// DebuggerBriefIntro accurately distinguishes internal-host system, public-host system, and default doh.
 	renderBrief := func(cfg EvolveConfig) string {
-		c := &coordinator{e: &evolver{cfg: cfg, agentResolver: strings.ToLower(strings.TrimSpace(cfg.AgentResolver))}}
+		c := &coordinator{e: &evolver{cfg: cfg, artifactState: artifactState{agentResolver: strings.ToLower(strings.TrimSpace(cfg.AgentResolver))}}}
 		var w coordinatorBriefBuilder
 		c.DebuggerBriefIntro(&w, debugRequest{Trigger: "offline"})
 		return w.string()
@@ -805,8 +799,8 @@ func TestPreToolUseDoesNotResetDebugEditorBudgetWhenBlocked(t *testing.T) {
 	e := &evolver{
 		cfg:   EvolveConfig{Module: "mod", ModuleDir: dir, StoreRoot: t.TempDir()},
 		roots: mustRoots(t, dir),
-		guest: &fakeGuestRunner{},
-		logf:  func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	e.workerBudgetFor(roleDebugEditor).readOnlyCalls.Store(editorReadBudget)
 	e.deadlineHit.Store(true)
@@ -830,9 +824,9 @@ func TestDebuggerSessionCheckpointHonorsOperatorPrompt(t *testing.T) {
 			LoopID: "loop-op-prompt", StoreRoot: t.TempDir(), DebuggerTurns: 1,
 			RetryBase: time.Millisecond, ToolIdleTimeout: time.Minute, SessionTimeout: time.Minute,
 		},
-		guest:           &fakeGuestRunner{},
+
 		operatorPrompts: queue,
-		logf:            func(logging.Class, string, ...any) {},
+		logf:            func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	var calls atomic.Int32
 	prov := &callbackScriptProvider{
@@ -874,10 +868,9 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 			Verify:    &stubVerifyOps{},
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:                db,
-		guest:             guest,
-		expectedAgentUUID: "retry-repair-agent",
-		logf:              func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "retry-repair-agent"}, debugState: debugState{guest: guest},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 9, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
@@ -925,9 +918,9 @@ func TestAfterRoundWithoutOfflineTargetsSkipsDebugger(t *testing.T) {
 			RetryBase: time.Millisecond,
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:    db,
-		guest: &fakeGuestRunner{},
-		logf:  func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
 	if err := c.AfterRound(ctx); err != nil {
@@ -949,8 +942,8 @@ func TestDebuggerToolsPartitionForCrashFix(t *testing.T) {
 			BuildAgent: func(AgentBuildOptions) (*AgentBuildResult, error) { return nil, nil },
 		},
 		roots: mustRoots(t, moduleDir),
-		guest: &fakeGuestRunner{},
-		logf:  func(logging.Class, string, ...any) {},
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	names := func(role evolveRole) map[string]bool {
 		out := map[string]bool{}
@@ -1003,9 +996,9 @@ func TestAfterRoundSkipsCandidateDebuggerForFinalPolicy(t *testing.T) {
 			LoopID: "loop", StoreRoot: t.TempDir(), DebuggerPolicy: debuggerPolicyFinal,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 		},
-		db:    db,
-		guest: &fakeGuestRunner{},
-		logf:  func(logging.Class, string, ...any) {},
+		db: db,
+
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	e.setDebugTargets([]debugTarget{{CandidateID: 1, Name: "offline", Execution: executionOffline, Artifact: "/tmp/a"}})
 	c := newCoordinator(e, scriptedProvider{answer: `{"cause":"unexpected"}`}, "scripted", "")
@@ -1239,8 +1232,8 @@ func TestDebuggerFixesCrashWithEditorSubagentAndDebugRun(t *testing.T) {
 			Build: build,
 			Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "sandbox", ExcludePath: guestStageDir},
 		},
-		db: db, roots: roots, guest: guest,
-		logf: func(_ logging.Class, format string, args ...any) { t.Logf(format, args...) },
+		db: db, roots: roots,
+		logf: func(_ logging.Class, format string, args ...any) { t.Logf(format, args...) }, debugState: debugState{guest: guest},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 7, Name: "candidate", Traits: []string{"t"},
@@ -1356,8 +1349,8 @@ func TestDebuggerRejectsSourceFixClaimWithoutEditorAndDebugRun(t *testing.T) {
 			RetryBase: time.Millisecond,
 			Guest:     &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "sandbox", ExcludePath: guestStageDir},
 		},
-		db: db, guest: guest,
-		logf: func(logging.Class, string, ...any) {},
+		db:   db,
+		logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: guest},
 	}
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 3, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.bin",
@@ -2038,11 +2031,10 @@ func TestApplyOptionDecisionUnscoredAndRestoreOptions(t *testing.T) {
 	}
 	// restoreLiveChampion must restore options when Candidate > 0 even if Measured == false.
 	e := &evolver{
-		cfg:            EvolveConfig{LoopID: loopID, Module: "loader_windows", ModuleDir: t.TempDir(), StoreRoot: engine.StoreRoot},
-		db:             db,
-		git:            engine.Rec,
-		roots:          &sourceRoots{Roots: map[string]sourceRoot{"loader_windows": engine.Root}, Names: []string{"loader_windows"}},
-		activeProducer: "crystal_pack",
+		cfg:   EvolveConfig{LoopID: loopID, Module: "loader_windows", ModuleDir: t.TempDir(), StoreRoot: engine.StoreRoot},
+		db:    db,
+		git:   engine.Rec,
+		roots: &sourceRoots{Roots: map[string]sourceRoot{"loader_windows": engine.Root}, Names: []string{"loader_windows"}}, artifactState: artifactState{activeProducer: "crystal_pack"},
 	}
 	e.replaceBuildOptions(map[string]string{"inject": "apc"})
 	if err := e.restoreLiveChampion(ctx); err != nil {
@@ -2099,9 +2091,12 @@ func TestCycleHistoryViewNullFindingsSummaryObjectAndVerdicts(t *testing.T) {
 	if verdicts != 1 {
 		t.Fatalf("verdicts = %d, want 1", verdicts)
 	}
-	var summary cycleSummary
+	var summary struct {
+		Execution string  `json:"execution"`
+		MLScore   float64 `json:"ml_score"`
+	}
 	if err := json.Unmarshal([]byte(summaryRaw), &summary); err != nil {
-		t.Fatalf("cycle_history summary is not a cycleSummary JSON object (%q): %v", summaryRaw, err)
+		t.Fatalf("cycle_history summary is not a JSON object (%q): %v", summaryRaw, err)
 	}
 	if summary.Execution != executionBlocked || summary.MLScore != 0.75 {
 		t.Fatalf("decoded summary = %+v", summary)
@@ -2438,8 +2433,8 @@ func TestCoordinatorDebugBoundsRetriesAndStopsOnExhaustedToolBudget(t *testing.T
 				DebuggerPolicy: debuggerPolicyCandidate, RetryBase: time.Millisecond,
 				Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 			},
-			guest: guest,
-			logf:  func(logging.Class, string, ...any) {},
+
+			logf: func(logging.Class, string, ...any) {}, debugState: debugState{guest: guest},
 		}
 		var calls atomic.Int32
 		provider := &countingScriptProvider{
@@ -2471,9 +2466,8 @@ func TestCoordinatorDebugBoundsRetriesAndStopsOnExhaustedToolBudget(t *testing.T
 				Verify: &stubVerifyOps{offline: true},
 				Guest:  &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: guestStageDir},
 			},
-			guest:             guest,
-			expectedAgentUUID: "still-offline-uuid",
-			logf:              func(logging.Class, string, ...any) {},
+
+			logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "still-offline-uuid"}, debugState: debugState{guest: guest},
 		}
 		command := "Get-Process candidate"
 		offlineJSON := `{"cause":"still offline","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"low"}`

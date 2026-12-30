@@ -18,55 +18,45 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/elastic"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
-	detusage "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/usage"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
 const (
-	maxEvolveBuildLog       = evolvecore.MaxEvolveBuildLog
-	debuggerPolicyCandidate = evolvecore.DebuggerPolicyCandidate
-	debuggerPolicyFinal     = evolvecore.DebuggerPolicyFinal
-	debuggerPolicyOff       = evolvecore.DebuggerPolicyOff
+	maxEvolveBuildLog       = model.MaxEvolveBuildLog
+	debuggerPolicyCandidate = model.DebuggerPolicyCandidate
+	debuggerPolicyFinal     = model.DebuggerPolicyFinal
+	debuggerPolicyOff       = model.DebuggerPolicyOff
 	// minAgentShellcodeBytes rejects a tiny blob that no real Go agent could
 	// have produced. It catches a build that drops the payload to reduce
 	// detections.
-	minAgentShellcodeBytes = evolvecore.MinAgentShellcodeBytes
+	minAgentShellcodeBytes = model.MinAgentShellcodeBytes
 )
 
 // Execution states recorded for every cycle. A dynamic cycle is valid only
 // when its generated agent checked in on the C2; the analyzer score of a
 // payload that never ran says nothing about evasion.
 const (
-	executionVerified   = evolvecore.ExecutionVerified
-	executionOffline    = evolvecore.ExecutionOffline
-	executionUnverified = evolvecore.ExecutionUnverified
-	executionStatic     = evolvecore.ExecutionStatic
+	executionVerified   = model.ExecutionVerified
+	executionOffline    = model.ExecutionOffline
+	executionUnverified = model.ExecutionUnverified
+	executionStatic     = model.ExecutionStatic
 	// executionBlocked means the EDR saw the payload and stopped it before it
 	// could run. That is a detection result, not an execution failure: the
 	// guest debugger has nothing to repair.
-	executionBlocked = evolvecore.ExecutionBlocked
+	executionBlocked = model.ExecutionBlocked
 )
 
-type EvolveConfig = evolvecore.EvolveConfig
+type EvolveConfig = model.EvolveConfig
 
 const (
 	platformWindows = model.PlatformWindows
@@ -79,7 +69,7 @@ func PlatformForModule(module string) string { return model.PlatformForModule(mo
 // PlatformForModuleDir derives the platform from the source manifest when the
 // module is not in the installed registry.
 func PlatformForModuleDir(module, dir string) string {
-	if mod, err := evolvecore.ReadModuleConfig(dir, module); err == nil {
+	if mod, err := model.ReadModuleConfig(dir, module); err == nil {
 		return model.PlatformForManifest(mod)
 	}
 	return model.PlatformForModule(module)
@@ -88,7 +78,7 @@ func PlatformForModuleDir(module, dir string) string {
 // ModuleCovered reports whether the module declares detection support in its
 // source manifest, falling back to the installed registry.
 func ModuleCovered(module, dir string) bool {
-	if mod, err := evolvecore.ReadModuleConfig(dir, module); err == nil {
+	if mod, err := model.ReadModuleConfig(dir, module); err == nil {
 		return mod.Detection
 	}
 	return sandbox.Covered(module)
@@ -117,7 +107,7 @@ func (e *evolver) moduleConfig() *def.ModuleConfig {
 		return nil
 	}
 	e.moduleCfgOnce.Do(func() {
-		mod, err := evolvecore.ReadModuleConfig(e.cfg.ModuleDir, e.cfg.Module)
+		mod, err := model.ReadModuleConfig(e.cfg.ModuleDir, e.cfg.Module)
 		if err != nil {
 			if e.logf != nil {
 				e.logClass(logging.ClassWarning, "module config: %v", err)
@@ -136,7 +126,7 @@ func (e *evolver) activeProducerHelp() string {
 	if name == "" {
 		return ""
 	}
-	dir, ok := buildkit.ProducerForName(name)
+	dir, ok := workspace.ProducerForName(name)
 	if !ok {
 		return ""
 	}
@@ -182,9 +172,9 @@ func (e *evolver) moduleHasOption(name string) bool {
 
 // peValidationPolicy loads the module's preflight.pe contract. A module
 // without a preflight block gets structural validation only.
-func (e *evolver) peValidationPolicy() pe.PEValidationPolicy {
+func (e *evolver) peValidationPolicy() analysis.PEValidationPolicy {
 	if e == nil {
-		return pe.PEValidationPolicy{}
+		return analysis.PEValidationPolicy{}
 	}
 	e.pePolicyOnce.Do(func() {
 		if pe := e.modulePreflightPE(); pe != nil {
@@ -202,8 +192,8 @@ func (e *evolver) modulePreflightPE() *def.PEPreflight {
 	return mod.Preflight.PE
 }
 
-func peValidationPolicyFromPreflight(preflight *def.PEPreflight) pe.PEValidationPolicy {
-	return pe.PEValidationPolicy{
+func peValidationPolicyFromPreflight(preflight *def.PEPreflight) analysis.PEValidationPolicy {
+	return analysis.PEValidationPolicy{
 		RequireTimestamp:   preflight.RequireTimestamp,
 		RequireChecksum:    preflight.RequireChecksum,
 		RequireResources:   preflight.RequireResources,
@@ -211,187 +201,127 @@ func peValidationPolicyFromPreflight(preflight *def.PEPreflight) pe.PEValidation
 		RequireManifest:    preflight.RequireManifest,
 		ManifestLevel:      preflight.ManifestLevel,
 		MaxBase64Run:       preflight.MaxBase64Run,
-		Subsystem:          pe.SubsystemValue(preflight.Subsystem),
+		Subsystem:          analysis.SubsystemValue(preflight.Subsystem),
 		SubsystemRaw:       strings.TrimSpace(preflight.Subsystem),
 	}
 }
 
-type EvolveResult = evolvecore.EvolveResult
+type EvolveResult = model.EvolveResult
 
-type evolver struct {
-	cfg            EvolveConfig
-	loop           *Loop
-	db             *telemetry.TelemetryDB
-	logf           func(logging.Class, string, ...any)
-	iter           atomic.Int64
-	debugTargets   atomic.Pointer[[]evolvecore.DebugTarget]
-	roundMechanism atomic.Value
-	last           *model.Cycle
-	cycles         []model.Cycle
-	roots          *sourcetree.SourceRoots
-	shellcode      string
-	agentArtifact  string
-	// initialShellcodeGenerated records whether cfg.Shellcode was built by the
-	// loop, so rotation may delete the original file.
+// artifactState holds the active payload, shellcode, producer, build options,
+// and build-freshness latches for a detection loop.
+type artifactState struct {
+	shellcode                 string
+	agentArtifact             string
 	initialShellcodeGenerated bool
 	shellcodeGenerated        bool
 	activeProducer            string
-	expectedAgentUUID         string
 	agentGlibc                string
 	agentDynload              string
 	agentLibc                 string
 	agentResolver             string
-	// testedAgentUUIDs and testedShellcodes are sets shared with tool
-	// goroutines; sync.Map publishes immutable membership.
-	testedAgentUUIDs sync.Map
-	testedShellcodes sync.Map
-	// buildOpts holds the payload module's effective build flags for the next
-	// cycle; producerOpts holds each producer's non-path options, keyed by
-	// producer and option name. Both are copied into the cycle summary so a
-	// rollback restores the last executing build state.
-	buildOpts    sync.Map
-	producerOpts sync.Map
-	shellSeq     int
-	knowledge    *knowledge.KnowledgeDB
-	rules        *elastic.DB
-	rulesState   string
-	lastAnswer   map[string]any
-	// producerReads and producerQueries record the module-reading done before
-	// a PICO-contract edit. The map keys are "module|path" and "module".
-	producerReads   sync.Map
-	producerQueries sync.Map
-	operatorPrompts *promptqueue.OperatorPromptQueue
-	debuggerMu      sync.Mutex
-	debuggerGuest   []debuggerGuestExchange
-	lastExecuting   *model.Cycle
-	// bestEDR is the blocked cycle with the lowest endpoint malware score.
-	// The score is the real-world verdict, so a change that raises it is a
-	// regression even when static finding counts fall.
-	bestEDR      *model.Cycle
-	bestEDRScore float64
-	// lastComparable is the newest verified payload with complete analyzer
-	// coverage. Finding comparisons use it instead of an executing payload
-	// whose telemetry was incomplete.
-	lastComparable *model.Cycle
-	// lastComparison is the cycle the last verified cycle was compared with.
-	// The current cycle is already appended to e.cycles when the gate runs, so
-	// the memory recorder must use this value instead of scanning for a
-	// same-instrumentation cycle and finding the current cycle itself.
-	lastComparison *model.Cycle
-	// retainedBaseline is the payload whose source state the next cycle will
-	// edit. A score rollback restores an older payload, so a discarded cycle
-	// must not be the finding baseline for new-high detection.
-	retainedBaseline *model.Cycle
-	// executionCheckTimeout overrides PayloadVerifyTimeout in tests.
-	executionCheckTimeout time.Duration
-	// runtimeResults holds immutable *model.RuntimeVerification snapshots keyed
-	// by the payload's agent UUID. The watcher publishes them while the beacon
-	// is still alive; final verification reads the same gate result.
-	runtimeResults sync.Map
-	// runtimeReconnectWait and runtimeVerifyBudget override the runtime
-	// validation timing in tests. A negative reconnect wait disables the idle
-	// wait, and a zero budget uses defaultRuntimeVerifyBudget.
-	runtimeReconnectWait time.Duration
-	runtimeVerifyBudget  time.Duration
+	testedAgentUUIDs          sync.Map
+	testedShellcodes          sync.Map
+	buildOpts                 sync.Map
+	producerOpts              sync.Map
+	shellSeq                  int
+	producerReads             sync.Map
+	producerQueries           sync.Map
+	preservedShellcode        string
+	moduleCfgOnce             sync.Once
+	moduleCfg                 *def.ModuleConfig
+	pePolicyOnce              sync.Once
+	pePolicy                  analysis.PEValidationPolicy
+	agentSourceDirty          atomic.Bool
+	agentNeedsWrap            atomic.Bool
+	activeAgentSpoof          atomic.Value
+	builtAgentTreeHash        atomic.Value
+	builtProducerTreeHashes   sync.Map
+	sessionPayloadUpdated     atomic.Bool
+}
 
-	baseLoopID        string
-	attempt           int
-	globalUsed        int
-	priorCycles       []model.Cycle
-	priorAnswer       map[string]any
-	pendingEdits      []model.EditRecord
-	priorLastGood     *model.Cycle
-	priorSourceHash   string
-	sourceTreeHash    string
-	lastToolCall      atomic.Int64
-	activeTools       atomic.Int32
-	toolIdleMu        sync.Mutex
-	toolIdleCh        chan struct{}
-	deadlineHit       atomic.Bool
-	operatorInterrupt atomic.Bool
-	// preservedShellcode is the shellcode of the last payload whose agent
-	// checked in. Rotation must not delete it: the execution gate restores it
-	// when a later cycle never runs.
-	preservedShellcode string
-	lastReason         atomic.Value
-	usage              detusage.Tracker
-	// toolGate closes the race between a deadline cancelling a session and a
-	// tool starting in that same session, and guards active-tool busy timing.
-	toolGate      sync.Mutex
-	toolBusySince time.Time
-	toolBusyTotal time.Duration
-	started       time.Time
-	toolCalls     atomic.Int64
-	sessions      atomic.Int64
-	// agentSeenOnline is the loop-wide "any agent checked in" latch used for
-	// reporting and restart decisions.
-	agentSeenOnline atomic.Bool
-	// pePolicy is the module-declared PE preflight contract, loaded once so a
-	// source edit cannot loosen it mid-run.
-	moduleCfgOnce sync.Once
-	moduleCfg     *def.ModuleConfig
-	pePolicyOnce  sync.Once
-	pePolicy      pe.PEValidationPolicy
-	// payloadSeenOnline is scoped to the current payload. It is reset at the
-	// start of every cycle and on agent rotation, so a baseline or debugger
-	// relaunch cannot make a later failed payload look verified.
-	payloadSeenOnline atomic.Bool
-	// agentSourceDirty is set by a successful edit to the agent source root
-	// and cleared by BuildBeacon or rotation. A cycle must not reuse an
-	// agent artifact built before the edit.
-	agentSourceDirty atomic.Bool
-	// agentNeedsWrap is set when BuildBeacon builds a new artifact that is
-	// not yet wrapped into the active shellcode. A cycle must not reuse the
-	// previous shellcode while this is set.
-	agentNeedsWrap atomic.Bool
-	// activeAgentSpoof holds the spoof provider ("smw", "none", or "") used
-	// to build the currently active beacon/PICO artifact.
-	activeAgentSpoof atomic.Value
-	// builtAgentTreeHash holds the source-dir hash of the agent tree used to
-	// compile the currently active beacon/PICO artifact.
-	builtAgentTreeHash atomic.Value
-	// builtProducerTreeHashes maps producer root name -> source-dir hash used
-	// to wrap the currently active shellcode.
-	builtProducerTreeHashes sync.Map
-	// sessionPayloadUpdated is set when the active editor session rebuilds the
-	// beacon or shellcode producer artifact, allowing crash-fix rounds that
-	// change c_agent or producer code without payload-module traits.
-	sessionPayloadUpdated atomic.Bool
-	debuggerSourceEdits   atomic.Int32
-	debuggerBuilds        atomic.Int32
-	debuggerRunCalls      atomic.Int32
-	debuggerRunVerified   atomic.Bool
-	debugBuiltArtifact    atomic.Pointer[debugArtifactRef]
-	debugTargetArtifact   atomic.Pointer[debugArtifactRef]
-	providerForRole       func(evolveRole) llm.Provider
-	// guest is the debugger's sandbox surface. Nil when SSH is not configured.
-	guest sandbox.GuestRunner
-	// git records source commits in shadow repositories. Nil when disabled.
-	git *gitstore.Recorder
-	// sessionCycles counts completed RoundEvaluate calls in the current
-	// editor session; one plan produces one detonation.
-	sessionCycles atomic.Int32
-	// sessionEvaluateBlocked marks an unrecoverable RoundEvaluate rejection
-	// (such as an undecided prior round or exhausted round budget) that the
-	// editor cannot resolve in its own session.
-	sessionEvaluateBlocked atomic.Bool
-	// sessionEvaluateLastErr holds the most recent fixable RoundEvaluate
-	// rejection text so the stop hook gives accurate repair guidance.
-	sessionEvaluateLastErr atomic.Pointer[string]
-	// sessionEvaluateStopNudges bounds stop-hook retries after a fixable
-	// RoundEvaluate rejection so an infeasible plan cannot loop forever.
+// sessionGate coordinates worker sessions, tool concurrency/busy timers,
+// deadlines, read budgets, evaluate stop guards, and token usage.
+type sessionGate struct {
+	iter                      atomic.Int64
+	roundMechanism            atomic.Value
+	lastToolCall              atomic.Int64
+	activeTools               atomic.Int32
+	toolIdleMu                sync.Mutex
+	toolIdleCh                chan struct{}
+	deadlineHit               atomic.Bool
+	operatorInterrupt         atomic.Bool
+	lastReason                atomic.Value
+	usage                     model.Tracker
+	toolGate                  sync.Mutex
+	toolBusySince             time.Time
+	toolBusyTotal             time.Duration
+	started                   time.Time
+	toolCalls                 atomic.Int64
+	sessions                  atomic.Int64
+	sessionCycles             atomic.Int32
+	sessionEvaluateBlocked    atomic.Bool
+	sessionEvaluateLastErr    atomic.Pointer[string]
 	sessionEvaluateStopNudges atomic.Int32
-	// workerBudgets preserves a worker role's call counters across provider
-	// and infrastructure retries of the same logical step.
-	workerBudgets sync.Map
-	// workerMu guards the active worker session cancellation state so a fatal
-	// editor build failure can revert the live source and end the session.
-	workerMu    sync.Mutex
-	workerState *workerAbortState
+	workerBudgets             sync.Map
+	workerMu                  sync.Mutex
+	workerState               *workerAbortState
+}
+
+// verifyState tracks live C2 agent check-in latches and runtime probe snapshots.
+type verifyState struct {
+	expectedAgentUUID     string
+	agentSeenOnline       atomic.Bool
+	payloadSeenOnline     atomic.Bool
+	executionCheckTimeout time.Duration
+	runtimeResults        sync.Map
+	runtimeReconnectWait  time.Duration
+	runtimeVerifyBudget   time.Duration
+}
+
+// debugState holds the guest SSH/SFTP debugger handle, targets, and audit counters.
+type debugState struct {
+	guest               model.GuestRunner
+	debugTargets        atomic.Pointer[[]model.DebugTarget]
+	debuggerMu          sync.Mutex
+	debuggerGuest       []debuggerGuestExchange
+	debuggerSourceEdits atomic.Int32
+	debuggerBuilds      atomic.Int32
+	debuggerRunCalls    atomic.Int32
+	debuggerRunVerified atomic.Bool
+	debugBuiltArtifact  atomic.Pointer[debugArtifactRef]
+	debugTargetArtifact atomic.Pointer[debugArtifactRef]
+}
+
+type evolver struct {
+	cfg             EvolveConfig
+	loop            *Loop
+	db              *telemetry.TelemetryDB
+	roots           *workspace.SourceRoots
+	git             *workspace.Recorder
+	knowledge       *knowledge.KnowledgeDB
+	rules           *knowledge.DB
+	rulesState      string
+	operatorPrompts *model.OperatorPromptQueue
+	providerForRole func(evolveRole) llm.Provider
+	logf            func(logging.Class, string, ...any)
+
+	baseLoopID     string
+	attempt        int
+	globalUsed     int
+	priorAnswer    map[string]any
+	lastAnswer     map[string]any
+	pendingEdits   []model.EditRecord
+	sourceTreeHash string
+
+	artifactState
+	sessionGate
+	verifyState
+	debugState
 }
 
 func (e *evolver) dynamicEnabled() bool {
-	stages, err := evolvecore.StageSet(e.cfg.Stages)
+	stages, err := model.StageSet(e.cfg.Stages)
 	return err == nil && (stages[string(model.StageDynamic)] || stages["edr"])
 }
 
@@ -471,7 +401,7 @@ func (e *evolver) audit(action, target, detail string) {
 // SourceRoots builds the named source tree the model sees. The payload module
 // is editable; producer modules are editable because the loop must be able to
 // tune the shellcode producer; read roots are read-only build inputs.
-func (e *evolver) sourceRoots() *sourcetree.SourceRoots {
+func (e *evolver) sourceRoots() *workspace.SourceRoots {
 	roots := []model.SourceRoot{{Name: e.cfg.Module, Dir: e.cfg.ModuleDir, Writable: true}}
 	used := map[string]bool{e.cfg.Module: true}
 	if dir := strings.TrimSpace(e.cfg.AgentSourceDir); dir != "" {
@@ -480,7 +410,7 @@ func (e *evolver) sourceRoots() *sourcetree.SourceRoots {
 		used[name] = true
 	}
 	if e.platform() == platformWindows && strings.TrimSpace(e.cfg.AgentSourceDir) == "" {
-		if dir := pathutil.DefaultGoAgentSourceDir(e.cfg.ModuleDir); strings.TrimSpace(dir) != "" {
+		if dir := model.DefaultGoAgentSourceDir(e.cfg.ModuleDir); strings.TrimSpace(dir) != "" {
 			if info, err := os.Stat(dir); err == nil && info.IsDir() {
 				name := dependencyRootName("go_agent", used)
 				roots = append(roots, model.SourceRoot{Name: name, Dir: dir, Writable: true})
@@ -495,7 +425,7 @@ func (e *evolver) sourceRoots() *sourcetree.SourceRoots {
 	for _, dir := range e.cfg.ReadRoots {
 		duplicate := false
 		for _, existing := range roots {
-			if sourcetree.SameSourceDir(existing.Dir, dir) {
+			if workspace.SameSourceDir(existing.Dir, dir) {
 				duplicate = true
 				break
 			}
@@ -507,10 +437,10 @@ func (e *evolver) sourceRoots() *sourcetree.SourceRoots {
 		used[name] = true
 		roots = append(roots, model.SourceRoot{Name: name, Dir: dir})
 	}
-	trees, err := sourcetree.NewSourceRoots(e.cfg.Module, roots...)
+	trees, err := workspace.NewSourceRoots(e.cfg.Module, roots...)
 	if err != nil {
 		e.log("source roots: %v; falling back to the payload module", err)
-		fallback, _ := sourcetree.NewSourceRoots(e.cfg.Module, model.SourceRoot{Name: e.cfg.Module, Dir: e.cfg.ModuleDir, Writable: true})
+		fallback, _ := workspace.NewSourceRoots(e.cfg.Module, model.SourceRoot{Name: e.cfg.Module, Dir: e.cfg.ModuleDir, Writable: true})
 		return fallback
 	}
 	return trees
@@ -567,9 +497,9 @@ func (e *evolver) openElasticRules() {
 	if !e.edrSelected() {
 		return
 	}
-	path := elastic.ElasticRulesPath(e.cfg.StoreRoot)
+	path := knowledge.ElasticRulesPath(e.cfg.StoreRoot)
 	missing := "Elastic rules cache missing at " + path + "; run detect_loop elastic-rules-sync before relying on ElasticRuleSearch"
-	db, err := elastic.OpenElasticRulesDB(path, false)
+	db, err := knowledge.OpenElasticRulesDB(path, false)
 	if err != nil {
 		e.rulesState = missing
 		e.logClass(logging.ClassWarning, "%s: %v", missing, err)
@@ -606,7 +536,7 @@ func (e *evolver) agentSourceBrief() string {
 			if !root.Writable {
 				continue
 			}
-			if sourcetree.SameSourceDir(root.Dir, expected) {
+			if workspace.SameSourceDir(root.Dir, expected) {
 				return fmt.Sprintf("Agent source root: %s=%s (edit). Edit this root for agent behavior, declare traits against its files (using exact absolute paths or %s/<rel>) or call BuildBeacon and RoundEvaluate with no traits for a single external-source candidate.", name, root.Dir, name)
 			}
 		}
@@ -621,9 +551,9 @@ func (e *evolver) expectedAgentSourceDir() string {
 		return dir
 	}
 	if e.platform() == platformLinux {
-		return pathutil.DefaultAgentSourceDir(e.cfg.ModuleDir)
+		return model.DefaultAgentSourceDir(e.cfg.ModuleDir)
 	}
-	return pathutil.DefaultGoAgentSourceDir(e.cfg.ModuleDir)
+	return model.DefaultGoAgentSourceDir(e.cfg.ModuleDir)
 }
 
 // editTouchesAgentSource reports whether one source root is the agent tree.
@@ -631,7 +561,7 @@ func (e *evolver) expectedAgentSourceDir() string {
 // artifact.
 func (e *evolver) editTouchesAgentSource(root model.SourceRoot) bool {
 	expected := e.expectedAgentSourceDir()
-	return expected != "" && sourcetree.SameSourceDir(root.Dir, expected)
+	return expected != "" && workspace.SameSourceDir(root.Dir, expected)
 }
 
 func (e *evolver) toolBusyElapsedLocked(now time.Time) time.Duration {
@@ -661,7 +591,7 @@ func (e *evolver) recordBuiltAgentTreeHash() {
 	if dir == "" {
 		return
 	}
-	if hash, err := sourcetree.HashSourceDir(dir); err == nil && hash != "" {
+	if hash, err := workspace.HashSourceDir(dir); err == nil && hash != "" {
 		e.builtAgentTreeHash.Store(hash)
 	}
 }
@@ -684,7 +614,7 @@ func (e *evolver) recordBuiltProducerTreeHash(name string) {
 	if err != nil {
 		return
 	}
-	if hash, err := sourcetree.HashSourceDir(root.Dir); err == nil && hash != "" {
+	if hash, err := workspace.HashSourceDir(root.Dir); err == nil && hash != "" {
 		e.builtProducerTreeHashes.Store(root.Name, hash)
 	}
 }
@@ -827,20 +757,17 @@ func (e *evolver) backoff(ctx context.Context, attempt int, reason string) bool 
 }
 
 func (e *evolver) edrSelected() bool {
-	return e != nil && evolvecore.StageConfigured(e.cfg.Stages, string(model.StageEDR))
+	return e != nil && model.StageConfigured(e.cfg.Stages, string(model.StageEDR))
 }
 
-type (
-	hygieneFinding = evolvecore.HygieneFinding
-	cycleSummary   = evolvecore.CycleSummary
-)
+type hygieneFinding = model.HygieneFinding
 
 // hypothesis is the planner's testable claim for one cycle: the mechanism
 // under test, the concrete technique inside it, the note stored in loop
 // memory, and the falsifiable prediction. Technique is part of the identity
 // because a broad mechanism such as producer covers several independent
 // techniques with their own progress budgets.
-type hypothesis = evolvecore.Hypothesis
+type hypothesis = model.Hypothesis
 
 // knowledgeQuery builds a compact search from the champion's findings and the
 // planned mechanism. The host runs it before a planner session so the model
@@ -873,25 +800,6 @@ func (e *evolver) knowledgeQuery(mechanism string) string {
 		parts = append(parts, "offline")
 	}
 	return strings.Join(parts, " ")
-}
-
-// retainedFindingBaseline returns the payload whose findings are the valid
-// comparison for the source tree the next cycle edits. Fallbacks cover a
-// resumed attempt and older callers that did not set the explicit baseline.
-func (e *evolver) retainedFindingBaseline() *model.Cycle {
-	if e == nil {
-		return nil
-	}
-	if e.retainedBaseline != nil {
-		return e.retainedBaseline
-	}
-	if e.lastExecuting != nil {
-		return e.lastExecuting
-	}
-	if e.bestEDR != nil {
-		return e.bestEDR
-	}
-	return e.lastComparison
 }
 
 // hygieneSummary keeps the stable static findings and, after a clean
@@ -929,7 +837,7 @@ func hygieneSummaryFor(findings []model.Finding, includeScanner bool) []hygieneF
 			file := model.ClipUTF8(sanitize.SanitizeOneLine(filepath.ToSlash(source.File)), 200)
 			item.Source = fmt.Sprintf("%s:%d", file, source.Line)
 		}
-		key := evolvecore.HygieneKey(item)
+		key := model.HygieneKey(item)
 		if _, ok := seen[key]; ok {
 			return false
 		}
@@ -961,140 +869,6 @@ func hygieneSummaryFor(findings []model.Finding, includeScanner bool) []hygieneF
 	}
 	return out
 }
-
-func formatHygiene(item hygieneFinding) string {
-	parts := make([]string, 0, 3)
-	if item.Severity != "" {
-		parts = append(parts, item.Severity)
-	}
-	if item.Rule != "" {
-		parts = append(parts, item.Rule)
-	}
-	parts = append(parts, item.Indicator)
-	line := strings.Join(parts, " ")
-	if item.Source != "" {
-		line += " (" + item.Source + ")"
-	}
-	return model.ClipUTF8(line, 300)
-}
-
-// hygieneBacklog reads the stable static findings from the payload later
-// cycles restore to, not from a rejected attempt whose state was discarded.
-func (e *evolver) hygieneBacklog() []hygieneFinding {
-	cycle := e.lastExecuting
-	if cycle == nil {
-		return nil
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-		return nil
-	}
-	return summary.Hygiene
-}
-
-func (e *evolver) hygieneLines() []string {
-	items := e.hygieneBacklog()
-	out := make([]string, 0, len(items))
-	for i, item := range items {
-		if i >= 8 {
-			break
-		}
-		out = append(out, formatHygiene(item))
-	}
-	return out
-}
-
-// comparisonBaseline returns the newest payload whose findings can be
-// compared. An executing payload with a coverage gap is still the restore
-// target, but it cannot reset the finding baseline.
-func (e *evolver) comparisonBaseline() *model.Cycle {
-	if e.lastComparable != nil {
-		return e.lastComparable
-	}
-	cycle := e.lastExecuting
-	if cycle == nil {
-		return nil
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) == nil && !evolvecore.CoverageComplete(summary) {
-		return nil
-	}
-	return cycle
-}
-
-// comparisonBaselineFor returns the newest verified cycle with complete
-// coverage and the same delivered instrumentation as the current one. A cycle
-// that was held because its set was new becomes the comparison target as soon
-// as the set repeats, so a trade-off that removed findings is not thrown away
-// by restoring an older era.
-func (e *evolver) comparisonBaselineFor(current *model.Cycle, summary *cycleSummary) *model.Cycle {
-	if e == nil || summary == nil || summary.Telemetry == nil {
-		return e.comparisonBaseline()
-	}
-	for i := len(e.cycles) - 1; i >= 0; i-- {
-		cycle := &e.cycles[i]
-		if evolvecore.SameCycle(cycle, current) {
-			continue
-		}
-		if cycle.Execution != executionVerified {
-			continue
-		}
-		var prior cycleSummary
-		if json.Unmarshal([]byte(cycle.Summary), &prior) != nil || prior.Telemetry == nil || !evolvecore.CoverageComplete(prior) {
-			continue
-		}
-		if evolvecore.SameDelivered(&prior, summary) {
-			return cycle
-		}
-	}
-	return e.comparisonBaseline()
-}
-
-// memoryBaselineFor returns the previous cycle a verified run can learn from
-// when no verified comparison baseline exists. A blocked baseline is valid
-// evidence for which finding the edit removed; the regression gate still uses
-// only verified cycles.
-func (e *evolver) memoryBaselineFor(current *model.Cycle) *model.Cycle {
-	if e == nil || current == nil {
-		return nil
-	}
-	for i := len(e.cycles) - 1; i >= 0; i-- {
-		cycle := &e.cycles[i]
-		if evolvecore.SameCycle(cycle, current) {
-			continue
-		}
-		if cycle.Execution != executionVerified && cycle.Execution != executionBlocked {
-			continue
-		}
-		var summary cycleSummary
-		if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-			continue
-		}
-		if summary.Telemetry == nil || !evolvecore.CoverageComplete(summary) {
-			continue
-		}
-		return cycle
-	}
-	return nil
-}
-
-func (e *evolver) coverageHint() string {
-	cycle := e.lastExecuting
-	if cycle == nil {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil || evolvecore.CoverageComplete(summary) {
-		return ""
-	}
-	return fmt.Sprintf("Coverage gap in cycle %d: %s. Its finding counts are not comparable; fix the analyzer coverage or treat the residuals as unresolved.",
-		cycle.Iteration, analysis.Clip(strings.Join(summary.CoverageMissing, "; "), 600))
-}
-
-// findingCounts is the metric the loop optimizes: real verdicts, high-severity
-// findings, static signature hits, and the total for a secondary comparison.
-// Sandbox risk scores are not part of this tuple.
-type findingCounts = evolvecore.FindingCounts
 
 // finalPayloadVerified treats a check-in from the current payload as healthy
 // even when the verification BOF produced no output. LitterBox kills the
@@ -1231,17 +1005,7 @@ func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic boo
 	return executionOffline, &online, network
 }
 
-const (
-	gateUnchanged          = evolvecore.GateUnchanged
-	gateExecuting          = evolvecore.GateExecuting
-	gateBlocked            = evolvecore.GateBlocked
-	gateRestore            = evolvecore.GateRestore
-	gateRegressed          = evolvecore.GateRegressed
-	gateScoreProgress      = evolvecore.GateScoreProgress
-	gateScoreRegressed     = evolvecore.GateScoreRegressed
-	gateDetectionRegressed = evolvecore.GateDetectionRegressed
-	edrScoreEpsilon        = evolvecore.EDRScoreEpsilon
-)
+const edrScoreEpsilon = model.EDRScoreEpsilon
 
 // setPreservedShellcode records the shellcode that belongs to the payload the
 // execution or score gate can restore. Rotation keeps it so a rollback can
@@ -1273,7 +1037,7 @@ func (e *evolver) executionHint() string {
 }
 
 // roundState is the retained state the round objective and stop logic read.
-type roundState = evolvecore.RoundState
+type roundState = model.RoundState
 
 // loadRoundState reads the champion and the decision it may still owe.
 func (e *evolver) loadRoundState(ctx context.Context) roundState {
@@ -1379,7 +1143,7 @@ func (e *evolver) roundObjective() string {
 		return firstRound
 	}
 	champion := state.Champion
-	rows := strings.Join(evolvecore.LimitStrings(state.Reducible, 4), "; ")
+	rows := strings.Join(model.LimitStrings(state.Reducible, 4), "; ")
 	if champion.Execution == executionVerified && !champion.High {
 		if rows == "" {
 			return "Stop: the retained source executed and its agent checked in, no detection high is recorded, and no actionable finding remains. No endpoint score exists because no malware-prevention alert fired."
@@ -1503,7 +1267,7 @@ func (e *evolver) verifyEnabled() bool {
 
 func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolInspectFeedback,
+		Name: model.ToolInspectFeedback,
 		Description: "Return the stored feedback for a payload or run: high/static finding counts, top findings " +
 			"with source locations, pending stages, telemetry trace, and edits that produced it. The sandbox score is informational. Full feedback stays in SQLite.",
 		Prompt: "Inspect stored detection feedback.",
@@ -1571,7 +1335,7 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 
 func (e *evolver) payloadsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        evolvecore.ToolPayloads,
+		Name:        model.ToolPayloads,
 		Description: "List recent payloads with their per-payload SQLite view name, artifact hash, high/static finding counts, verdict count, parent payload, and the sandbox score for reference.",
 		Prompt:      "List payloads.",
 		Schema: map[string]any{
@@ -1602,7 +1366,7 @@ func (e *evolver) payloadsTool() tool.CoreTool {
 
 func (e *evolver) comparePayloadsTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolComparePayloads,
+		Name: model.ToolComparePayloads,
 		Description: "Diff two payloads' per-payload telemetry views. Returns the largest added and removed " +
 			"event signatures, which shows what the source edit changed. Omit from/to to compare the current payload with its parent.",
 		Prompt: "Compare payload telemetry.",
@@ -1671,11 +1435,11 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 
 func (e *evolver) editSourceTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolEditSource,
+		Name: model.ToolEditSource,
 		Description: "Replace one exact string in a source file inside a writable root, or create a new file by passing an empty old_string. " +
 			"file must be an exact absolute path inside a writable source root from SourceList, SourceTree, SourceSearch, or the brief. " +
 			"Set replace_all to replace every occurrence. For whole-file writes, multi-edit patches, or deletion use SourceWrite, SourceMultiEdit, or SourceDelete. " +
-			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next " + evolvecore.ToolRoundEvaluate + ".",
+			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next " + model.ToolRoundEvaluate + ".",
 		Prompt: "Apply one source edit or create one source file using its exact absolute path.",
 		Schema: map[string]any{
 			"type": "object",
@@ -1736,7 +1500,7 @@ type producerContract struct {
 }
 
 func (e *evolver) producerContract(module string) producerContract {
-	dir, ok := buildkit.ProducerForName(module)
+	dir, ok := workspace.ProducerForName(module)
 	if !ok {
 		return producerContract{}
 	}
@@ -1803,7 +1567,7 @@ func (e *evolver) requireProducerContract(module, file string) error {
 // producerContractQuery reports whether a knowledge query satisfies a
 // producer's declared contract tokens.
 func producerContractQuery(module, query string) bool {
-	dir, ok := buildkit.ProducerForName(module)
+	dir, ok := workspace.ProducerForName(module)
 	if !ok {
 		return false
 	}
@@ -1836,7 +1600,7 @@ func (e *evolver) producerForQuery(query string) string {
 	return ""
 }
 
-type editResult = evolvecore.EditResult
+type editResult = model.EditResult
 
 func (e *evolver) applyEdit(ctx context.Context, root model.SourceRoot, file, oldText, newText, reason string, replaceAll bool) (editResult, error) {
 	if newText == "" {
@@ -1844,8 +1608,8 @@ func (e *evolver) applyEdit(ctx context.Context, root model.SourceRoot, file, ol
 	}
 	creating := oldText == ""
 	if creating {
-		if len(newText) > sourcetree.MaxSourceFileBytes {
-			return editResult{}, fmt.Errorf("new file exceeds the %d byte source bound", sourcetree.MaxSourceFileBytes)
+		if len(newText) > workspace.MaxSourceFileBytes {
+			return editResult{}, fmt.Errorf("new file exceeds the %d byte source bound", workspace.MaxSourceFileBytes)
 		}
 	} else {
 		if oldText == newText {
@@ -1855,15 +1619,15 @@ func (e *evolver) applyEdit(ctx context.Context, root model.SourceRoot, file, ol
 			return editResult{}, fmt.Errorf("edit text exceeds 16 KiB")
 		}
 	}
-	if token := sourcetree.IntroducesForbiddenLoaderMechanism(oldText, newText); token != "" {
+	if token := workspace.IntroducesForbiddenLoaderMechanism(oldText, newText); token != "" {
 		return editResult{}, fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
 	}
 	var updated sourceWrite
 	var err error
 	if creating {
-		updated, err = sourcetree.CreateSourceFile(root, file, newText)
+		updated, err = workspace.CreateSourceFile(root, file, newText)
 	} else {
-		updated, err = sourcetree.WriteSourceFileCount(root, file, oldText, newText, replaceAll)
+		updated, err = workspace.WriteSourceFileCount(root, file, oldText, newText, replaceAll)
 	}
 	if err != nil {
 		return editResult{}, err
@@ -1883,7 +1647,7 @@ func (e *evolver) recordSourceEdit(ctx context.Context, root model.SourceRoot, f
 			if removeErr := os.Remove(updated.Path); removeErr != nil {
 				return editResult{}, fmt.Errorf("save edit: %w (remove %s failed: %v)", err, file, removeErr)
 			}
-		} else if restoreErr := sourcetree.RestoreSourceFile(updated.Path, updated.Original); restoreErr != nil {
+		} else if restoreErr := workspace.RestoreSourceFile(updated.Path, updated.Original); restoreErr != nil {
 			return editResult{}, fmt.Errorf("save edit: %w (restore %s failed: %v)", err, file, restoreErr)
 		}
 		return editResult{}, fmt.Errorf("save edit: %w", err)
@@ -1892,9 +1656,9 @@ func (e *evolver) recordSourceEdit(ctx context.Context, root model.SourceRoot, f
 	if e.editTouchesAgentSource(root) {
 		e.agentSourceDirty.Store(true)
 	}
-	message := "edit applied; call " + evolvecore.ToolRoundEvaluate + " to rebuild and detonate"
+	message := "edit applied; call " + model.ToolRoundEvaluate + " to rebuild and detonate"
 	if created {
-		message = "file created; call " + evolvecore.ToolRoundEvaluate + " to rebuild and detonate"
+		message = "file created; call " + model.ToolRoundEvaluate + " to rebuild and detonate"
 	}
 	return editResult{
 		Module: root.Name, File: file, Line: updated.Line, Bytes: len(updated.Updated),
@@ -1904,7 +1668,7 @@ func (e *evolver) recordSourceEdit(ctx context.Context, root model.SourceRoot, f
 
 // sourceWrite records one atomic source replacement and the file state it
 // replaced, so a failed database record can be rolled back.
-type sourceWrite = evolvecore.SourceWrite
+type sourceWrite = model.SourceWrite
 
 // --- feedback helpers ------------------------------------------------------
 
@@ -1942,7 +1706,7 @@ func (e *evolver) loadFeedback(ctx context.Context, runID, payloadKey string) (j
 
 func feedbackSummary(feedback analysis.Feedback, runID, payloadKey string, edits []model.EditRecord) map[string]any {
 	analysis.SanitizeFeedback(&feedback)
-	counts := evolvecore.CountFindings(feedback.Findings)
+	counts := analysis.CountFindings(feedback.Findings)
 	out := map[string]any{
 		"run_id": runID, "payload_key": payloadKey,
 		"findings": len(feedback.Findings), "high_findings": counts.High,
@@ -2116,4 +1880,177 @@ func (p *loggingProvider) flushTool() {
 	}
 	p.toolName = ""
 	p.tool.Reset()
+}
+
+// memory returns a LoopMemory store bound to this evolver's telemetry database
+// and live state callbacks.
+func (e *evolver) memory() *knowledge.Store {
+	if e == nil {
+		return nil
+	}
+	return &knowledge.Store{
+		DB:               e.db,
+		Cfg:              e.cfg,
+		RoundLoopIDFn:    e.roundLoopID,
+		CurrentMechanism: e.currentRoundMechanism,
+		EdrSelectedFn:    e.edrSelected,
+		LogClassFn:       e.logClass,
+		LoadRoundStateFn: e.loadRoundState,
+		RoundPlateauFn:   e.roundPlateauState,
+	}
+}
+
+func (e *evolver) setDebugTargets(targets []model.DebugTarget) {
+	if len(targets) == 0 {
+		e.debugTargets.Store(nil)
+		return
+	}
+	e.debugTargets.Store(&targets)
+}
+
+func (e *evolver) takeDebugTargets() []model.DebugTarget {
+	pending := e.debugTargets.Swap(nil)
+	if pending == nil {
+		return nil
+	}
+	return *pending
+}
+
+func (e *evolver) recordProducerRead(module, rel string) {
+	if e == nil {
+		return
+	}
+	e.producerReads.Store(module+"|"+strings.ToLower(rel), struct{}{})
+}
+
+func (e *evolver) signatureArtifact(ctx context.Context) (string, error) {
+	iteration := e.iteration()
+	if record, ok, err := e.db.BuildForIteration(ctx, e.cfg.LoopID, iteration); err == nil && ok && strings.TrimSpace(record.Artifact) != "" {
+		return record.Artifact, nil
+	}
+	if artifact, err := e.db.LatestArtifactForLoop(ctx, e.roundLoopID(), iteration); err == nil && strings.TrimSpace(artifact) != "" {
+		return artifact, nil
+	}
+	if artifact, _ := e.debugArtifact(); strings.TrimSpace(artifact) != "" {
+		if info, err := os.Stat(artifact); err == nil && !info.IsDir() {
+			return artifact, nil
+		}
+	}
+	return "", fmt.Errorf("no build artifact for cycle %d", iteration)
+}
+
+func (e *evolver) mechanismCatalogBrief() string {
+	return model.CatalogBriefForPipeline(e.platform(), e.hasProducerPipeline())
+}
+
+func (e *evolver) mechanismSpecFor(name string) model.Spec {
+	spec := model.Specs[model.Normalize(name)]
+	if spec.Name != "producer" && spec.Name != "producer-swap" {
+		return spec
+	}
+	cfg, err := workspace.LoadProducer(e.cfg.ProducerDirs, e.activeProducer)
+	if err != nil {
+		return spec
+	}
+	spec.Constraints = append(append([]string(nil), spec.Constraints...), fmt.Sprintf("active producer %s declares input option %q", cfg.Name, cfg.InputName))
+	if e.platform() == platformLinux {
+		spec.Constraints = append(spec.Constraints, "this producer takes the C agent shared object and emits raw PIC for stager_linux")
+	} else if cfg.InputName == "dll" {
+		spec.Constraints = append(spec.Constraints, "this producer requires kind=dll")
+	} else {
+		spec.Constraints = append(spec.Constraints, "this producer takes a PE input; keep the agent kind compatible")
+	}
+	return spec
+}
+
+func (e *evolver) mechanismBrief(name string) string {
+	if e.platform() == platformLinux {
+		switch model.Normalize(name) {
+		case "build-flags":
+			return "Selected mechanism: build-flags (layer stager)\n" +
+				"Change one declared stager_linux option set instead of its source.\n" +
+				"Constraints: format and agent-pic are host-owned; transport, unpacker, mask, dynload-mode, hash-style, ECH, and supervision are design choices. Keep format=executable.\n" +
+				"Signals to inspect: build log options, ELF structure/strings, process/file/network events, Falco rules, agent check-in.\n" +
+				"Verification: the cycle summary records the new options and the expected UUID checks in."
+		case "static-hygiene":
+			return "Selected mechanism: static-hygiene (layer hygiene)\n" +
+				"Remove ELF, YARA, string, or section surface the static analyzers report.\n" +
+				"Constraints: fix the build or source; do not pad or add random bytes to dilute entropy. A static hygiene change does not fix an execution failure.\n" +
+				"Signals to inspect: elf/* findings, YARA matches, suspicious strings, section/permission layout.\n" +
+				"Verification: the targeted static finding disappears without a new high finding or an execution regression."
+		}
+	}
+	spec := e.mechanismSpecFor(name)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Selected mechanism: %s (layer %s)\n", spec.Name, spec.Layer)
+	fmt.Fprintf(&b, "%s\n", spec.Summary)
+	if len(spec.Constraints) > 0 {
+		fmt.Fprintf(&b, "Constraints: %s\n", strings.Join(spec.Constraints, " "))
+	}
+	if len(spec.Signals) > 0 {
+		fmt.Fprintf(&b, "Signals to inspect: %s\n", strings.Join(spec.Signals, ", "))
+	}
+	fmt.Fprintf(&b, "Verification: %s\n", spec.Verification)
+	return b.String()
+}
+
+func (e *evolver) producerSwapHelp(name string) string {
+	if e.platform() == platformLinux {
+		return "Linux uses the malasada producer; call BuildBeacon then BuildShellcode producer=malasada, then mechanism=producer"
+	}
+	cfg, err := workspace.LoadProducer(e.cfg.ProducerDirs, name)
+	if err != nil {
+		return err.Error()
+	}
+	name, input := cfg.Name, cfg.InputName
+	if input == "dll" {
+		return fmt.Sprintf("%s needs BuildBeacon kind=dll, then BuildShellcode producer=%s, then mechanism=producer-swap", name, name)
+	}
+	kind := "dll"
+	if input == "exe" {
+		kind = "exe"
+	}
+	return fmt.Sprintf("%s needs BuildBeacon kind=%s, then BuildShellcode producer=%s, then mechanism=producer-swap", name, kind, name)
+}
+
+func (e *evolver) producerRequiresDLL(name string) bool {
+	return e.producerAgentType(name) == "windows_dll"
+}
+
+func (e *evolver) producerAgentType(name string) string {
+	cfg, err := workspace.LoadProducer(e.cfg.ProducerDirs, name)
+	if err != nil {
+		return ""
+	}
+	return model.BeaconPayloadTypeForInput(e.platform(), cfg.InputName)
+}
+
+func (e *evolver) searchKnowledge(ctx context.Context, query, notebook string, limit int) []knowledge.KnowledgeHit {
+	if limit <= 0 || limit > knowledge.MaxKnowledgeHits {
+		limit = 10
+	}
+	notebook = strings.ToLower(strings.TrimSpace(notebook))
+	var hits []knowledge.KnowledgeHit
+	if notebook == "" || notebook == "methodology" {
+		hits = knowledge.MethodologySearchFor(query, limit, e.platform())
+	}
+	if e.knowledge != nil && notebook != "methodology" {
+		external, err := e.knowledge.Search(ctx, query, notebook, limit)
+		if err == nil {
+			hits = append(hits, external...)
+		}
+	}
+	seen := make(map[string]bool, len(hits))
+	merged := hits[:0]
+	for _, hit := range hits {
+		if hit.DocRef == "" || seen[hit.DocRef] {
+			continue
+		}
+		seen[hit.DocRef] = true
+		merged = append(merged, hit)
+		if len(merged) == limit {
+			break
+		}
+	}
+	return merged
 }

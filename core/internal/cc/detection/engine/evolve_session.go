@@ -18,10 +18,8 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/compactor"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
 )
 
@@ -105,7 +103,7 @@ func (c *coordinator) NewWorkerSession(role evolveRole) *workerSession {
 		MaxTokens:              maxWorkerTokens,
 		EscalateMaxTokens:      true,
 		DisableBackgroundTasks: true,
-		Compactor:              compactor.NewWorkerCompactor(c.Provider, maxWorkerTokens),
+		Compactor:              NewWorkerCompactor(c.Provider, maxWorkerTokens),
 		Settlement:             c.SettlementFor(role),
 		OnWarn:                 func(line string) { e.logf(logging.ClassWarning, "%s: %s", role.Label(), line) },
 	}
@@ -170,10 +168,10 @@ func (e *evolver) abortEditorBuild(ctx context.Context, cause error) bool {
 		return false
 	}
 	state.aborted = true
-	if errors.Is(cause, evolvecore.ErrBuildFailed) {
+	if errors.Is(cause, model.ErrBuildFailed) {
 		state.err = cause
 	} else {
-		state.err = fmt.Errorf("%w: %v", evolvecore.ErrBuildFailed, cause)
+		state.err = fmt.Errorf("%w: %v", model.ErrBuildFailed, cause)
 	}
 	cancel := state.cancel
 	e.workerMu.Unlock()
@@ -239,7 +237,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		}
 		e.recordWorkerUsage(ws.role, result)
 		e.logClass(logging.ClassLine, "%s session ended: reason=%s turns=%d in=%d out=%d cache_read=%d cache_write=%d",
-			ws.role.Label(), evolvecore.HeaderOrNone(string(result.reason)), result.turns,
+			ws.role.Label(), model.HeaderOrNone(string(result.reason)), result.turns,
 			result.usage.InputTokens, result.usage.OutputTokens,
 			result.usage.CacheReadTokens, result.usage.CacheWriteTokens)
 
@@ -291,7 +289,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		if err == nil && result.err == nil && ws.role == roleDebugger && (result.reason == harness.ReasonMaxTurns || result.reason == harness.ReasonTimeout) {
 			if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 				e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.Label())
-				prompt = promptqueue.FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
+				prompt = model.FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
 				continue
 			}
 			return result, nil
@@ -299,7 +297,7 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		if err == nil && !result.empty() && result.err == nil {
 			if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
 				e.logClass(logging.ClassWarning, "%s: operator prompt received; redirecting the session", ws.role.Label())
-				prompt = promptqueue.FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
+				prompt = model.FormatOperatorPrompts(prompts) + "\n\n" + resume("operator")
 				continue
 			}
 			return result, nil
@@ -326,10 +324,10 @@ func (ws *workerSession) run(ctx context.Context, prompt string, resume func(rea
 		emptyTurns++
 		if emptyTurns > maxEmptyTurns {
 			return result, fmt.Errorf("%w: %s returned %s with no text and no tool call",
-				errWorkerEmpty, ws.role.Label(), evolvecore.HeaderOrNone(string(result.reason)))
+				errWorkerEmpty, ws.role.Label(), model.HeaderOrNone(string(result.reason)))
 		}
 		e.logClass(logging.ClassWarning,
-			"%s: empty model turn (%s); asking for the required output", ws.role.Label(), evolvecore.HeaderOrNone(string(result.reason)))
+			"%s: empty model turn (%s); asking for the required output", ws.role.Label(), model.HeaderOrNone(string(result.reason)))
 		prompt = resume("empty")
 	}
 }
@@ -364,7 +362,7 @@ func (c *coordinator) InterruptOnOperatorPrompt(done <-chan struct{}, cancel con
 			return
 		}
 		select {
-		case prompts <- promptqueue.FormatOperatorPrompts(drained):
+		case prompts <- model.FormatOperatorPrompts(drained):
 		default:
 		}
 		c.CancelOnToolsIdle(done, cancel)
@@ -479,12 +477,12 @@ func (c *coordinator) SettlementFor(role evolveRole) *harness.Settlement {
 	switch role {
 	case rolePlanner:
 		return &harness.Settlement{
-			Prompt:   "The planner budget is exhausted. If a measured round is undecided, call " + evolvecore.ToolRoundDecision + " first, then return exactly one planner JSON object now: action=test or action=stop. Do not call read-only tools.",
+			Prompt:   "The planner budget is exhausted. If a measured round is undecided, call " + model.ToolRoundDecision + " first, then return exactly one planner JSON object now: action=test or action=stop. Do not call read-only tools.",
 			MaxTurns: 2, DisabledTools: readOnlyToolNames(),
 		}
 	case roleEditor:
 		return &harness.Settlement{
-			Prompt:   "The editor budget is exhausted. Apply the remaining edit with EditSource now and call " + evolvecore.ToolRoundEvaluate + " exactly once. If you cannot, return the result JSON. Do not read more files.",
+			Prompt:   "The editor budget is exhausted. Apply the remaining edit with EditSource now and call " + model.ToolRoundEvaluate + " exactly once. If you cannot, return the result JSON. Do not read more files.",
 			MaxTurns: 2, DisabledTools: readOnlyToolNames(),
 		}
 	case roleDebugger:
@@ -505,7 +503,7 @@ func (c *coordinator) TranscriptStore() *transcript.Store {
 	if root == "" {
 		return nil
 	}
-	name := pathutil.SanitizeName(e.cfg.LoopID)
+	name := model.SanitizeName(e.cfg.LoopID)
 	if name == "" {
 		name = "loop"
 	}
@@ -530,11 +528,11 @@ func (e *evolver) recordWorkerUsage(role evolveRole, result workerResult) {
 // the guest. The editor and planner lose these at the settlement boundary.
 func readOnlyToolNames() []string {
 	return []string{
-		evolvecore.ToolSourceList, evolvecore.ToolSourceRead, evolvecore.ToolSourceSearch, evolvecore.ToolTelemetryQuery,
-		evolvecore.ToolInspectFeedback, evolvecore.ToolPayloads, evolvecore.ToolComparePayloads, evolvecore.ToolGitHistory,
-		evolvecore.ToolKnowledgeSearch, evolvecore.ToolKnowledgeRead, evolvecore.ToolKnowledgeStats, evolvecore.ToolKnowledgeList,
-		evolvecore.ToolElasticRule, evolvecore.ToolSignatureLocate, evolvecore.ToolSignatureDivide,
-		evolvecore.ToolAgentStatus,
+		model.ToolSourceList, model.ToolSourceRead, model.ToolSourceSearch, model.ToolTelemetryQuery,
+		model.ToolInspectFeedback, model.ToolPayloads, model.ToolComparePayloads, model.ToolGitHistory,
+		model.ToolKnowledgeSearch, model.ToolKnowledgeRead, model.ToolKnowledgeStats, model.ToolKnowledgeList,
+		model.ToolElasticRule, model.ToolSignatureLocate, model.ToolSignatureDivide,
+		model.ToolAgentStatus,
 	}
 }
 

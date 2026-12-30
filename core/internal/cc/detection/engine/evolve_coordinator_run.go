@@ -12,11 +12,11 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 func (c *coordinator) Run(ctx context.Context) (map[string]any, error) {
@@ -129,7 +129,7 @@ func (c *coordinator) ObjectiveMetFinal(ctx context.Context) map[string]any {
 	e := c.e
 	summary := "the retained champion executed and its agent checked in, no detection high is recorded, and no reducible finding remains"
 	if state := e.loadRoundState(ctx); state.HasChampion && strings.TrimSpace(state.Champion.CommitSHA) != "" {
-		summary = fmt.Sprintf("champion %s %s", pathutil.ShortSHA(state.Champion.CommitSHA), summary)
+		summary = fmt.Sprintf("champion %s %s", model.ShortSHA(state.Champion.CommitSHA), summary)
 	}
 	final := map[string]any{
 		"summary":  summary,
@@ -203,7 +203,7 @@ func (c *coordinator) TestPlanEditError(ctx context.Context, plan plannerPlan, e
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if errors.Is(err, evolvecore.ErrBuildFailed) && c.BuildRetries < maxBuildRetries {
+	if errors.Is(err, model.ErrBuildFailed) && c.BuildRetries < maxBuildRetries {
 		c.BuildRetries++
 		c.EditorFailures = 0
 		c.EditorNote = "The previous edit failed to build. The host restored the live source from the champion. Reapply a change that compiles, or choose a different fix; never resubmit the same change against a broken tree."
@@ -238,7 +238,7 @@ func (c *coordinator) TestPlanEditError(ctx context.Context, plan plannerPlan, e
 func (c *coordinator) FinishTestPlan(ctx context.Context, before int) (map[string]any, error) {
 	e := c.e
 	if e.iteration() == before {
-		c.LastEditorError = "the editor returned without a completed " + evolvecore.ToolRoundEvaluate
+		c.LastEditorError = "the editor returned without a completed " + model.ToolRoundEvaluate
 		c.EditorFailures++
 		e.logClass(logging.ClassWarning, "editor worker: %s", c.LastEditorError)
 		if c.EditorFailures >= maxEditorFailures {
@@ -294,7 +294,7 @@ func (c *coordinator) Plan(ctx context.Context) (plannerPlan, error) {
 			parseErr = c.ValidatePlannerPlan(ctx, plan)
 		}
 		if parseErr == nil {
-			e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, evolvecore.HeaderOrNone(plan.Mechanism), evolvecore.HeaderOrNone(plan.Technique))
+			e.logClass(logging.ClassCycle, "planner: action=%s mechanism=%s technique=%s", plan.Action, model.HeaderOrNone(plan.Mechanism), model.HeaderOrNone(plan.Technique))
 			return plan, nil
 		}
 		e.logClass(logging.ClassWarning, "planner answer was rejected: %v", parseErr)
@@ -332,7 +332,7 @@ func (c *coordinator) AcceptStopOnDeepPlateau(ctx context.Context) bool {
 	if state.Undecided > 0 {
 		return false
 	}
-	return e.roundPlateauState(ctx).RoundsSincePromotion >= evolvecore.PlateauDeepRounds
+	return e.roundPlateauState(ctx).RoundsSincePromotion >= model.PlateauDeepRounds
 }
 
 func (c *coordinator) ValidatePlannerPlan(ctx context.Context, plan plannerPlan) error {
@@ -347,7 +347,7 @@ func (c *coordinator) ValidatePlannerPlan(ctx context.Context, plan plannerPlan)
 			when = "before stopping"
 		}
 		return fmt.Errorf("round %d was measured and is undecided; call %s with champion, keep/drop traits, and rationale %s",
-			round, evolvecore.ToolRoundDecision, when)
+			round, model.ToolRoundDecision, when)
 	}
 	if plan.Action != "test" {
 		return nil
@@ -388,7 +388,7 @@ func (c *coordinator) ValidateOptionPlan(ctx context.Context, plan plannerPlan) 
 	}
 	if measuredChampion && champion.Execution == executionBlocked && model.IsEndpointMLScoreModel(champion.ScoreModel) && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
 		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
-			evolvecore.FormatBuildOptions(buildOpts))
+			model.FormatBuildOptions(buildOpts))
 	}
 	return nil
 }
@@ -478,7 +478,7 @@ func (c *coordinator) ValidateRedundantPlan(ctx context.Context, plan plannerPla
 	if mech == "baseline" || mech == "build-flags" {
 		return nil
 	}
-	slug := loopmem.MemoryTraitSlug(plan.Technique)
+	slug := knowledge.MemoryTraitSlug(plan.Technique)
 	if slug == "" {
 		return nil
 	}
@@ -487,24 +487,24 @@ func (c *coordinator) ValidateRedundantPlan(ctx context.Context, plan plannerPla
 		return nil
 	}
 	for _, carried := range champion.Traits {
-		if loopmem.MemoryTraitSlug(carried) == slug {
-			return fmt.Errorf("technique %q is already carried by champion %s; propose a genuinely new technique", plan.Technique, pathutil.ShortSHA(champion.CommitSHA))
+		if knowledge.MemoryTraitSlug(carried) == slug {
+			return fmt.Errorf("technique %q is already carried by champion %s; propose a genuinely new technique", plan.Technique, model.ShortSHA(champion.CommitSHA))
 		}
 	}
 	if tested := e.memory().TestedSingleTraitsOnChampion(ctx, champion); len(tested) > 0 {
 		if rec, exists := tested[slug]; exists &&
 			(rec.Verdict == string(model.CandidateVerdictNeutral) || rec.Verdict == string(model.CandidateVerdictRejected)) {
 			return fmt.Errorf("technique %q was already measured on current champion %s in round %d (%s); do not repeat a no-op or rejected trait on the same champion",
-				plan.Technique, pathutil.ShortSHA(champion.CommitSHA), rec.Round, rec.Verdict)
+				plan.Technique, model.ShortSHA(champion.CommitSHA), rec.Round, rec.Verdict)
 		}
 	}
 	if bad, found := e.memory().KnownBadPlanMatch(ctx, plan.Technique, plan.Prediction, plan.EditorBrief); found {
 		return fmt.Errorf("plan %q mentions known-bad trait or component %q already measured as a regression in %s round %d (score %.3f); remove that component or choose a different lever",
-			plan.Technique, loopmem.MemoryTraitSlug(bad.Name), bad.LastLoop, bad.LastIteration, bad.LastMLScore)
+			plan.Technique, knowledge.MemoryTraitSlug(bad.Name), bad.LastLoop, bad.LastIteration, bad.LastMLScore)
 	}
 	if files, present := e.isTechniqueInLiveSource(ctx, slug); present {
 		return fmt.Errorf("technique %q is already present in the live champion source (%s); do not re-propose a trait already bundled in the champion",
-			plan.Technique, evolvecore.HeaderOrNone(files))
+			plan.Technique, model.HeaderOrNone(files))
 	}
 	return nil
 }
@@ -526,22 +526,22 @@ func (c *coordinator) ValidatePlateauPlan(ctx context.Context, plan plannerPlan)
 		targetBuild := mergePlanOptions(plateau.Champion.BuildOptions, plan.BuildOptions)
 		if runtimeOnlyBuildOptionChange(plateau.Champion.BuildOptions, targetBuild) {
 			return fmt.Errorf("champion %s is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
-				pathutil.ShortSHA(plateau.Champion.CommitSHA), evolvecore.FormatBuildOptions(targetBuild))
+				model.ShortSHA(plateau.Champion.CommitSHA), model.FormatBuildOptions(targetBuild))
 		}
 	}
-	if plateau.StaticMLBlocked && mech == "build-flags" && plateau.OptionRoundsOnChampion >= evolvecore.PlateauStaticOptionLimit {
+	if plateau.StaticMLBlocked && mech == "build-flags" && plateau.OptionRoundsOnChampion >= model.PlateauStaticOptionLimit {
 		narrative := strings.ToLower(plan.Technique + " " + plan.EditorBrief + " " + plan.Prediction)
 		if !strings.Contains(narrative, "format") && !strings.Contains(narrative, "dll") &&
 			!strings.Contains(narrative, "exe") && !strings.Contains(narrative, "service") {
 			return fmt.Errorf("champion %s is blocked statically by %s (score %.3f) and %d build-options rounds already failed to promote it; runtime-only build-flags (inject, smw, process) cannot clear a static PE block — pivot to a structural source or container-format change, or action=stop",
-				pathutil.ShortSHA(plateau.Champion.CommitSHA), evolvecore.HeaderOrNone(plateau.Champion.ScoreModel), plateau.Champion.Score, plateau.OptionRoundsOnChampion)
+				model.ShortSHA(plateau.Champion.CommitSHA), model.HeaderOrNone(plateau.Champion.ScoreModel), plateau.Champion.Score, plateau.OptionRoundsOnChampion)
 		}
 	}
-	if plateau.RoundsSincePromotion >= evolvecore.PlateauDeepRounds &&
-		plateau.ConsecutiveSameMechanism >= evolvecore.PlateauMechanismRepeatLimit &&
+	if plateau.RoundsSincePromotion >= model.PlateauDeepRounds &&
+		plateau.ConsecutiveSameMechanism >= model.PlateauMechanismRepeatLimit &&
 		mech != "" && mech == plateau.LastMechanism {
 		return fmt.Errorf("plateau guard: mechanism %q failed to promote champion %s in %d consecutive rounds (%d rounds since last promotion); switch to a different mechanism or return action=stop",
-			plan.Mechanism, pathutil.ShortSHA(plateau.Champion.CommitSHA), plateau.ConsecutiveSameMechanism, plateau.RoundsSincePromotion)
+			plan.Mechanism, model.ShortSHA(plateau.Champion.CommitSHA), plateau.ConsecutiveSameMechanism, plateau.RoundsSincePromotion)
 	}
 	return nil
 }
@@ -620,7 +620,7 @@ func (c *coordinator) Edit(ctx context.Context, plan plannerPlan) error {
 	e.logClass(logging.ClassAnswer, "%s", analysis.Clip(result.text, 6000))
 	if e.sessionCycles.Load() == 0 {
 		e.restoreEditorSource(ctx)
-		return fmt.Errorf("the editor returned without running %s", evolvecore.ToolRoundEvaluate)
+		return fmt.Errorf("the editor returned without running %s", model.ToolRoundEvaluate)
 	}
 	return nil
 }
@@ -634,7 +634,7 @@ var errDebuggerFixUnverified = errors.New("debugger fix is not verified")
 // carries none.
 type debugRequest struct {
 	Trigger string
-	Targets []evolvecore.DebugTarget
+	Targets []model.DebugTarget
 }
 
 func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagnosis, error) {
@@ -651,7 +651,7 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			break
 		}
 	}
-	beforeHashes := sourcetree.HashWritableRoots(e.roots)
+	beforeHashes := workspace.HashWritableRoots(e.roots)
 	beforeResolver := e.agentResolver
 	beforeCfgResolver := e.cfg.AgentResolver
 	backupDir, backupErr := os.MkdirTemp("", "detect-debug-backup-*")
@@ -674,7 +674,7 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		if keepLive {
 			return
 		}
-		if e.debuggerSourceEdits.Load() == 0 && sourcetree.WritableRootHashesEqual(beforeHashes, sourcetree.HashWritableRoots(e.roots)) {
+		if e.debuggerSourceEdits.Load() == 0 && workspace.WritableRootHashesEqual(beforeHashes, workspace.HashWritableRoots(e.roots)) {
 			return
 		}
 		if restoreErr := e.restoreLiveAfterFailedDebug(ctx, backupDir, savedRoots); restoreErr != nil {
@@ -734,7 +734,7 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 				c.SanitizeCandidateDiagnosis(ctx, &diag)
 			}
 			if e.debuggerSourceEdits.Load() > 0 {
-				changedRoots := sourcetree.ChangedWritableRoots(beforeHashes, sourcetree.HashWritableRoots(e.roots))
+				changedRoots := workspace.ChangedWritableRoots(beforeHashes, workspace.HashWritableRoots(e.roots))
 				if len(changedRoots) > 0 {
 					var traits []string
 					if len(req.Targets) > 0 {

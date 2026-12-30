@@ -7,10 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
@@ -21,7 +20,7 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := model.SourceRoot{Name: "loader", Dir: modDir, Writable: true}
-	rec, err := gitstore.NewRecorder(storeRoot, "loop-fix-decision", []model.SourceRoot{root}, nil)
+	rec, err := workspace.NewRecorder(storeRoot, "loop-fix-decision", []model.SourceRoot{root}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +64,7 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
-		CandidateID: baseID, Replicate: 0, Model: "endpointpe-v4-model", Score: 0.90, Execution: evolvecore.ExecutionBlocked,
+		CandidateID: baseID, Replicate: 0, Model: "endpointpe-v4-model", Score: 0.90, Execution: model.ExecutionBlocked,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +77,7 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
-		CandidateID: alphaID, Replicate: 0, Model: "endpointpe-v4-model", Score: 0.50, Execution: evolvecore.ExecutionVerified, Verified: true,
+		CandidateID: alphaID, Replicate: 0, Model: "endpointpe-v4-model", Score: 0.50, Execution: model.ExecutionVerified, Verified: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +95,7 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("CommitOnBase failed: changed=%v err=%v", changed, err)
 	}
-	if err := rec.MoveRef(root, gitstore.ChampionBranch, fixCommit); err != nil {
+	if err := rec.MoveRef(root, workspace.ChampionBranch, fixCommit); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SetChampion(ctx, model.ChampionState{

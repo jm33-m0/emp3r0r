@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 const sourceSniffBytes = 8 << 10
@@ -329,7 +329,7 @@ func jsonString(value any) string {
 
 func JSONString(value any) string { return jsonString(value) }
 
-func SkipSourceDir(name string) bool { return pathutil.SkipSourceDir(name) }
+func SkipSourceDir(name string) bool { return model.SkipSourceDir(name) }
 
 func ReadBoundedSource(path string) ([]byte, error) {
 	file, err := os.Open(path)
@@ -422,3 +422,116 @@ func actionableTelemetryRule(rule string) bool {
 }
 func skipSourceDir(name string) bool                { return SkipSourceDir(name) }
 func readBoundedSource(path string) ([]byte, error) { return ReadBoundedSource(path) }
+
+// Actionable helpers exported for the loop engine facade.
+var (
+	ActionableSeverity        = actionableSeverity
+	AnalyzerRule              = analyzerRule
+	BlockProfile              = blockProfile
+	AppendUnique              = appendUnique
+	CheckPlzThreat            = checkPlzThreat
+	ClassifyFinding           = classifyFinding
+	Clip                      = clip
+	DedupeFindings            = dedupeFindings
+	EDRBlockedExecution       = edrBlockedExecution
+	EDRDetection              = edrDetection
+	EDRMalwareVerdict         = edrMalwareVerdict
+	ElasticExecStatusFinding  = elasticExecStatusFinding
+	ElasticRiskScore          = elasticRiskScore
+	ElasticSeverity           = elasticSeverity
+	FindingPriority           = findingPriority
+	IsEDRDetection            = isEDRDetection
+	NewLocator                = newLocator
+	NewSourceIndex            = newSourceIndex
+	NormalizeSeverity         = normalizeSeverity
+	NumberValue               = numberValue
+	ParseCheckPlz             = parseCheckPlz
+	ParseDynamicResults       = parseDynamicResults
+	ParseEDRResults           = parseEDRResults
+	ParseGeneric              = parseGeneric
+	ParseHexRegion            = parseHexRegion
+	ParseInfo                 = parseInfo
+	ParseStatic               = parseStatic
+	PriorityBrief             = priorityBrief
+	SanitizeFindingText       = sanitizeFindingText
+	SanitizeLine              = sanitizeLine
+	SanitizeMultiline         = sanitizeMultiline
+	SanitizePayloadChange     = sanitizePayloadChange
+	SanitizeStrings           = sanitizeStrings
+	SanitizeTelemetryCoverage = sanitizeTelemetryCoverage
+	SeverityRank              = severityRank
+	SlugRule                  = slugRule
+	SortFindings              = sortFindings
+	StringField               = stringField
+	TelemetrySourceHint       = telemetrySourceHint
+)
+
+func (l *locator) Locate(indicator string) []SourceLocation {
+	return l.locate(indicator)
+}
+
+const MaxSourceFileBytes = maxSourceFileBytes
+
+// FindingCounts is the comparable finding count breakdown.
+type FindingCounts struct {
+	High            int
+	Medium          int
+	Static          int
+	Total           int
+	Verdicts        int
+	DetectionHigh   int
+	DetectionMedium int
+	HygieneHigh     int
+	HygieneMedium   int
+	MemoryHigh      int
+	MemoryMedium    int
+	HygieneStatic   int
+	StableTotal     int
+	Keys            map[string]struct{}
+}
+
+func CountFindings(findings []model.Finding) FindingCounts {
+	counts := FindingCounts{Total: len(findings)}
+	for _, finding := range findings {
+		severity := strings.ToLower(strings.TrimSpace(finding.Severity))
+		class := ClassifyFinding(finding)
+		switch severity {
+		case "critical", "high":
+			counts.High++
+			switch class {
+			case FindingDetection:
+				counts.DetectionHigh++
+			case FindingHygiene:
+				counts.HygieneHigh++
+			case FindingMemory:
+				counts.MemoryHigh++
+			}
+		case "medium":
+			counts.Medium++
+			switch class {
+			case FindingDetection:
+				counts.DetectionMedium++
+			case FindingHygiene:
+				counts.HygieneMedium++
+			case FindingMemory:
+				counts.MemoryMedium++
+			}
+		}
+		if finding.Stage == model.StageStatic {
+			counts.Static++
+		}
+		if class == FindingHygiene {
+			counts.HygieneStatic++
+		}
+		if class != FindingContext {
+			counts.StableTotal++
+		}
+		if (class == FindingDetection || class == FindingMemory) && finding.Owner != "" && finding.RegionSize > 0 {
+			if counts.Keys == nil {
+				counts.Keys = make(map[string]struct{})
+			}
+			counts.Keys[model.FindingKey(finding)] = struct{}{}
+		}
+	}
+	return counts
+}

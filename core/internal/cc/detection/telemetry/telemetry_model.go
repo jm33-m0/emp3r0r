@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // processInfo is the best-known identity of one PID in a trace. It is built
@@ -1465,7 +1465,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 			_ = traitLoopRows.Close()
 			return fmt.Errorf("scan trait commit loop: %w", err)
 		}
-		if valid := pathutil.NormalizeCommitSHA(commit); valid != "" {
+		if valid := model.NormalizeCommitSHA(commit); valid != "" {
 			loopID = strings.TrimSpace(loopID)
 			if loopID != "" {
 				commitLoopsBySHA[valid] = loopID
@@ -1523,7 +1523,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 					_ = traitRows.Close()
 					return fmt.Errorf("scan loop trait commit: %w", err)
 				}
-				if valid := pathutil.NormalizeCommitSHA(commit); valid != "" {
+				if valid := model.NormalizeCommitSHA(commit); valid != "" {
 					commits[strings.TrimSpace(name)] = valid
 				}
 			}
@@ -1543,7 +1543,7 @@ func backfillMemoryCommits(db *sql.DB) error {
 			if trait == "" {
 				continue
 			}
-			commit := pathutil.NormalizeCommitSHA(existing[trait])
+			commit := model.NormalizeCommitSHA(existing[trait])
 			if commit == "" {
 				commit = commits[trait]
 			}

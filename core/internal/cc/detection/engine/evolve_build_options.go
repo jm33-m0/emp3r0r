@@ -6,19 +6,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/def"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/def"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -87,7 +86,7 @@ func (e *evolver) moduleRequiresShellcode() bool {
 // ModuleRequiresShellcode reports whether a payload module declares a
 // shellcode (or Linux agent-pic) input. Agent-only modules do not.
 func ModuleRequiresShellcode(module, dir, platform string) bool {
-	return evolvecore.ModuleRequiresShellcode(module, dir, platform)
+	return model.ModuleRequiresShellcode(module, dir, platform)
 }
 
 // payloadBuildFlags layers the model-chosen options over the host-owned
@@ -95,7 +94,7 @@ func ModuleRequiresShellcode(module, dir, platform string) bool {
 // malformed option map cannot redirect a build.
 func (e *evolver) payloadBuildFlags(shellcode string, iteration int) map[string]string {
 	flags := map[string]string{}
-	declared, _ := evolvecore.ModuleOptions(e.cfg.ModuleDir, e.cfg.Module)
+	declared, _ := model.ModuleOptions(e.cfg.ModuleDir, e.cfg.Module)
 	for name, value := range e.buildOptionsSnapshot() {
 		if strings.TrimSpace(value) == "" {
 			continue
@@ -193,9 +192,9 @@ func (e *evolver) detonationArtifactPathFor(iteration int, format, sourceID stri
 		root = abs
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%d", e.cfg.LoopID, e.attempt)))
-	dir := filepath.Join(root, "artifacts", pathutil.SanitizeName(e.cfg.Module))
+	dir := filepath.Join(root, "artifacts", model.SanitizeName(e.cfg.Module))
 	name := fmt.Sprintf("sc-%s-%d", hex.EncodeToString(sum[:3]), iteration)
-	if id := pathutil.SanitizeName(strings.TrimSpace(sourceID)); id != "" && id != "module" {
+	if id := model.SanitizeName(strings.TrimSpace(sourceID)); id != "" && id != "module" {
 		// The token is the candidate's own worktree, so two builds in one
 		// round never share a file.
 		if room := artifactNameLimit - len(name) - len(ext) - 1; room > 0 {
@@ -336,7 +335,7 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	if !externalUpdated && strings.TrimSpace(champion.CommitSHA) != "" {
 		if round, dup := e.duplicateOptionRoundOnChampion(ctx, champion.CommitSHA, buildOpts, producerOpts); dup {
 			return fmt.Errorf("build-options set (%s) was already measured on champion %s in round %d; choose an untested option set or a source change",
-				evolvecore.FormatBuildOptions(buildOpts), pathutil.ShortSHA(champion.CommitSHA), round)
+				model.FormatBuildOptions(buildOpts), model.ShortSHA(champion.CommitSHA), round)
 		}
 	}
 	if !externalUpdated {
@@ -346,7 +345,7 @@ func (e *evolver) validateOptionOnlyRound(ctx context.Context) error {
 	}
 	if !externalUpdated && champion.Execution == executionBlocked && model.IsEndpointMLScoreModel(champion.ScoreModel) && runtimeOnlyBuildOptionChange(champion.BuildOptions, buildOpts) {
 		return fmt.Errorf("champion is blocked pre-execution by a static ML verdict; runtime-only build options (%s) cannot change the file verdict — change the file shape with source traits or a container format option set",
-			evolvecore.FormatBuildOptions(buildOpts))
+			model.FormatBuildOptions(buildOpts))
 	}
 	return nil
 }
@@ -388,8 +387,8 @@ func (e *evolver) knownBadOptionSetError(ctx context.Context, buildOpts, produce
 		return nil
 	}
 	return fmt.Errorf("%sbuild-options set (%s) was already measured as %s (score %.3f, %s) in %s round %d; choose an untested option set or a source change",
-		prefix, evolvecore.FormatBuildOptions(buildOpts), evolvecore.HeaderOrNone(outcome.Verdict), outcome.Score,
-		evolvecore.HeaderOrNone(outcome.Execution), outcome.LoopID, outcome.Round)
+		prefix, model.FormatBuildOptions(buildOpts), model.HeaderOrNone(outcome.Verdict), outcome.Score,
+		model.HeaderOrNone(outcome.Execution), outcome.LoopID, outcome.Round)
 }
 
 // runtimeOnlyBuildOptionChange reports an option change that leaves the
@@ -420,47 +419,6 @@ func (e *evolver) hostOwnedBuildOption(module string, declared def.ModOptions, n
 	return err == nil && name == input
 }
 
-func (e *evolver) summaryBuildOptions(summary *cycleSummary) {
-	if summary == nil {
-		return
-	}
-	if summary.BuildOptions != nil {
-		e.replaceBuildOptions(summary.BuildOptions)
-	}
-	if producer := strings.TrimSpace(summary.Producer); producer != "" && summary.ProducerOptions != nil {
-		// The host fills the input and output paths on every build. A stored
-		// copy must never point a rotation at a superseded agent or artifact.
-		opts := make(map[string]string, len(summary.ProducerOptions))
-		for name, value := range summary.ProducerOptions {
-			switch strings.ToLower(strings.TrimSpace(name)) {
-			case "input", "dll", "output":
-				continue
-			}
-			opts[name] = value
-		}
-		e.replaceProducerOptions(producer, opts)
-	}
-}
-
-// buildOptionsChangedFrom reports whether the current build state differs from
-// the options recorded by a cycle. A nil field means the cycle predates option
-// recording, so it is not compared.
-func (e *evolver) buildOptionsChangedFrom(summary cycleSummary) bool {
-	if summary.BuildOptions != nil && !mapsEqual(e.buildOptionsSnapshot(), summary.BuildOptions) {
-		return true
-	}
-	if summary.ProducerOptions != nil {
-		producer := strings.TrimSpace(summary.Producer)
-		if producer == "" {
-			producer = e.activeProducer
-		}
-		if !mapsEqual(e.producerOptionsSnapshot(producer), summary.ProducerOptions) {
-			return true
-		}
-	}
-	return false
-}
-
 func mapsEqual(left, right map[string]string) bool {
 	if len(left) != len(right) {
 		return false
@@ -476,7 +434,7 @@ func mapsEqual(left, right map[string]string) bool {
 // buildOptionChoiceBrief lists the enumerated payload build options so the
 // planner can name a value without a read tool.
 func (e *evolver) buildOptionChoiceBrief() string {
-	declared, err := evolvecore.ModuleOptions(e.cfg.ModuleDir, e.cfg.Module)
+	declared, err := model.ModuleOptions(e.cfg.ModuleDir, e.cfg.Module)
 	if err != nil {
 		return ""
 	}
@@ -510,7 +468,7 @@ func clipOptionText(text string, limit int) string {
 func (e *evolver) buildOptionsTool() tool.CoreTool {
 	description, moduleDescription := e.buildOptionsToolDescriptions()
 	return tool.Build(tool.Spec{
-		Name:        evolvecore.ToolBuildOptions,
+		Name:        model.ToolBuildOptions,
 		Description: description,
 		Prompt:      "List or change build options.",
 		Schema:      buildOptionsToolSchema(moduleDescription),
@@ -521,4 +479,234 @@ func (e *evolver) buildOptionsTool() tool.CoreTool {
 			return e.runBuildOptionsTool(ctx, raw)
 		},
 	})
+}
+
+type buildOptionsRequest struct {
+	Module  string            `json:"module"`
+	Options map[string]string `json:"options"`
+	Reset   []string          `json:"reset"`
+}
+
+func decodeBuildOptionsRequest(raw json.RawMessage) (buildOptionsRequest, error) {
+	var args buildOptionsRequest
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return buildOptionsRequest{}, err
+	}
+	return args, nil
+}
+
+func (e *evolver) resolveBuildOptionsTarget(moduleArg string) (string, def.ModOptions, bool, error) {
+	moduleName := strings.ToLower(strings.TrimSpace(moduleArg))
+	if moduleName == "" {
+		moduleName = e.cfg.Module
+	}
+	root, err := e.root(moduleName)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !root.Writable {
+		return "", nil, false, fmt.Errorf("source root %s is read-only", root.Name)
+	}
+	declared, err := model.ModuleOptions(root.Dir, moduleName)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return moduleName, declared, !strings.EqualFold(moduleName, e.cfg.Module), nil
+}
+
+func (e *evolver) deleteBuildOption(moduleName, name string, isProducer bool) {
+	if isProducer {
+		e.producerOpts.Delete(producerOptionKey(moduleName, name))
+		return
+	}
+	e.buildOpts.Delete(name)
+}
+
+func (e *evolver) storeBuildOption(moduleName, name, value string, isProducer bool) {
+	if isProducer {
+		e.producerOpts.Store(producerOptionKey(moduleName, name), value)
+		return
+	}
+	e.buildOpts.Store(name, value)
+}
+
+func (e *evolver) validateBuildOptionSets(moduleName string, declared def.ModOptions, options map[string]string) (map[string]string, error) {
+	validated := make(map[string]string, len(options))
+	for _, rawName := range slices.Sorted(maps.Keys(options)) {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name == "" {
+			continue
+		}
+		opt, ok := declared[name]
+		if !ok || opt == nil {
+			return nil, fmt.Errorf("%s has no build option %q; available: %s",
+				moduleName, name, producerOptionNames(declared))
+		}
+		if opt.Internal {
+			return nil, fmt.Errorf("%s option %q is filled in by the C2", moduleName, name)
+		}
+		if e.hostOwnedBuildOption(moduleName, declared, name) {
+			return nil, fmt.Errorf("%s option %q is filled in by the host", moduleName, name)
+		}
+		value := strings.TrimSpace(options[rawName])
+		if err := modconfig.ValidateOption(opt, value); err != nil {
+			return nil, fmt.Errorf("%s option %q: %w", moduleName, name, err)
+		}
+		validated[name] = value
+	}
+	return validated, nil
+}
+
+func (e *evolver) applyBuildOptionSets(moduleName string, declared def.ModOptions, options map[string]string, isProducer bool, current map[string]string) (bool, error) {
+	validated, err := e.validateBuildOptionSets(moduleName, declared, options)
+	if err != nil {
+		return false, err
+	}
+	changed := false
+	for name, value := range validated {
+		if value == "" {
+			e.deleteBuildOption(moduleName, name, isProducer)
+			delete(current, name)
+		} else {
+			e.storeBuildOption(moduleName, name, value, isProducer)
+			current[name] = value
+		}
+		changed = true
+	}
+	return changed, nil
+}
+
+func (e *evolver) applyBuildOptionResets(moduleName string, declared def.ModOptions, resets []string, isProducer bool, current map[string]string) (bool, error) {
+	changed := false
+	for _, name := range resets {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if _, ok := declared[name]; !ok {
+			return false, fmt.Errorf("%s has no build option %q; available: %s",
+				moduleName, name, producerOptionNames(declared))
+		}
+		e.deleteBuildOption(moduleName, name, isProducer)
+		delete(current, name)
+		changed = true
+	}
+	return changed, nil
+}
+
+func (e *evolver) buildOptionViews(moduleName string, declared def.ModOptions, current map[string]string, origin string) ([]optionView, []string) {
+	views := make([]optionView, 0, len(declared))
+	hostManaged := make([]string, 0, 3)
+	names := make([]string, 0, len(declared))
+	for name := range declared {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		opt := declared[name]
+		if opt == nil || opt.Internal {
+			continue
+		}
+		view := optionView{
+			Name:        name,
+			Default:     clipOptionText(opt.Val, 300),
+			Choices:     opt.Vals,
+			Description: clipOptionText(opt.Desc, 300),
+			Origin:      origin,
+		}
+		if value, ok := current[name]; ok {
+			view.Value = clipOptionText(value, 300)
+		} else {
+			view.Value = view.Default
+			view.Origin = "module-default"
+		}
+		if e.hostOwnedBuildOption(moduleName, declared, name) {
+			view.HostManaged = true
+			view.Origin = "host"
+			hostManaged = append(hostManaged, name)
+		}
+		views = append(views, view)
+	}
+	return views, hostManaged
+}
+
+func (e *evolver) buildOptionsToolDescriptions() (description, moduleDescription string) {
+	description = "List or change build options for the next build. Options are the parameters declared in the module's config.json; " +
+		"unknown names, invalid choices, and host-filled values are rejected. Module options change the host container, " +
+		"injection path, sacrificial process, or call-stack spoofing; producer options change the wrapper, for example Crystal Palace " +
+		"link options. Call with no options to list effective values and choices. `reset` removes an override so the module's own " +
+		"default applies. Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
+	moduleDescription = "Writable source root: the payload module (default), donut, or crystal_pack."
+	if e.platform() == platformLinux {
+		description = "List or change stager_linux build options. The module's config.json declares transport, unpacker, sleep mask, " +
+			"dynload mode, hash style, ECH, and supervision. format and agent-pic are host-owned: PenguinBox executes an ELF and the host " +
+			"embeds the generated C agent PIC. Call with no options to list effective values and choices; `reset` restores one default. " +
+			"Build options are not traits: they apply to the next round's candidate builds and are restored when the round ends."
+		moduleDescription = "Writable source root: the payload module (default) or malasada."
+	}
+	return description, moduleDescription
+}
+
+func buildOptionsToolSchema(moduleDescription string) map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"module": map[string]any{
+				"type":        "string",
+				"description": moduleDescription,
+			},
+			"options": map[string]any{
+				"type":                 "object",
+				"description":          "Build options to set for the next build; values are strings.",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
+			"reset": map[string]any{
+				"type":        "array",
+				"description": "Option names to remove so the module's own default applies.",
+				"items":       map[string]any{"type": "string"},
+			},
+		},
+	}
+}
+
+func (e *evolver) runBuildOptionsTool(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+	args, err := decodeBuildOptionsRequest(raw)
+	if err != nil {
+		return tool.Errorf("invalid arguments"), nil
+	}
+	moduleName, declared, isProducer, err := e.resolveBuildOptionsTarget(args.Module)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	current := e.buildOptionsSnapshot()
+	origin := "override"
+	if isProducer {
+		current = e.producerOptionsSnapshot(moduleName)
+	}
+	optionsChanged, err := e.applyBuildOptionSets(moduleName, declared, args.Options, isProducer, current)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	resetsChanged, err := e.applyBuildOptionResets(moduleName, declared, args.Reset, isProducer, current)
+	if err != nil {
+		return tool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	views, hostManaged := e.buildOptionViews(moduleName, declared, current, origin)
+	message := "these are the build options the next round's candidates use"
+	if optionsChanged || resetsChanged {
+		e.logClass(logging.ClassEdit, "build options %s: %s", moduleName, model.FormatBuildOptions(current))
+		message = "build options applied; the next round's candidates use them, and the round restores the previous values when it ends"
+	}
+	out := map[string]any{
+		"module":       moduleName,
+		"options":      current,
+		"available":    views,
+		"host_managed": hostManaged,
+		"message":      message,
+	}
+	if !isProducer && (optionsChanged || resetsChanged) {
+		if outcome, bad := e.memory().KnownBadOptionOutcome(ctx, e.buildOptionsSnapshot(), e.activeProducerOptions()); bad {
+			out["warning"] = fmt.Sprintf("this build-options set was already measured as %s (score %.3f) in %s round %d; a build-option-only round using it will be rejected",
+				model.HeaderOrNone(outcome.Verdict), outcome.Score, outcome.LoopID, outcome.Round)
+		}
+	}
+	data, _ := json.Marshal(out)
+	return tool.Text(string(data)), nil
 }

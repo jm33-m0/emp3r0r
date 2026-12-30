@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"sort"
 	"strings"
 	"time"
@@ -33,17 +34,17 @@ type Request struct {
 
 // BuildPlan derives the deterministic test plan from the module, artifact, and
 // sandbox capabilities. It performs no network calls and runs nothing.
-func BuildPlan(req Request, health Health) (Plan, error) {
+func BuildPlan(req Request, health Health) (model.Plan, error) {
 	module := strings.ToLower(strings.TrimSpace(req.Module))
 	if module == "" {
-		return Plan{}, fmt.Errorf("module is required")
+		return model.Plan{}, fmt.Errorf("module is required")
 	}
 	if strings.TrimSpace(req.ArtifactPath) == "" {
-		return Plan{}, fmt.Errorf("artifact path is required")
+		return model.Plan{}, fmt.Errorf("artifact path is required")
 	}
-	artifact, err := InspectArtifact(req.ArtifactPath)
+	artifact, err := model.InspectArtifact(req.ArtifactPath)
 	if err != nil {
-		return Plan{}, err
+		return model.Plan{}, err
 	}
 	platform := planPlatform(req.Platform, artifact.Kind)
 
@@ -70,8 +71,8 @@ func planPlatform(requested, artifactKind string) string {
 	return ""
 }
 
-func newSandboxPlan(req Request, module, platform string, artifact Artifact, health Health) Plan {
-	return Plan{
+func newSandboxPlan(req Request, module, platform string, artifact model.Artifact, health Health) model.Plan {
+	return model.Plan{
 		Version:        PlanVersion,
 		Module:         module,
 		ModuleDir:      req.ModuleDir,
@@ -79,7 +80,7 @@ func newSandboxPlan(req Request, module, platform string, artifact Artifact, hea
 		Platform:       platform,
 		Artifact:       artifact,
 		CreatedAt:      time.Now().UTC(),
-		Sandbox: SandboxPlan{
+		Sandbox: model.SandboxPlan{
 			URL:          health.URL,
 			Available:    health.Available,
 			StaticTools:  health.Tools("static"),
@@ -90,10 +91,10 @@ func newSandboxPlan(req Request, module, platform string, artifact Artifact, hea
 	}
 }
 
-func appendStaticStages(plan *Plan, health Health) {
+func appendStaticStages(plan *model.Plan, health Health) {
 	for _, tool := range plan.Sandbox.StaticTools {
-		plan.Stages = append(plan.Stages, Stage{
-			Kind:     StageStatic,
+		plan.Stages = append(plan.Stages, model.Stage{
+			Kind:     model.StageStatic,
 			Tool:     tool,
 			Executes: false,
 			Runnable: health.Available,
@@ -105,9 +106,9 @@ func appendStaticStages(plan *Plan, health Health) {
 	}
 }
 
-func appendDynamicStages(plan *Plan, health Health) {
+func appendDynamicStages(plan *model.Plan, health Health) {
 	for _, tool := range plan.Sandbox.DynamicTools {
-		stage := Stage{Kind: StageDynamic, Tool: tool, Executes: true, RequiresApproval: true}
+		stage := model.Stage{Kind: model.StageDynamic, Tool: tool, Executes: true, RequiresApproval: true}
 		switch {
 		case !health.Available:
 			stage.Reason = "sandbox is unreachable"
@@ -120,9 +121,9 @@ func appendDynamicStages(plan *Plan, health Health) {
 	}
 }
 
-func appendEDRStages(plan *Plan, health Health) {
+func appendEDRStages(plan *model.Plan, health Health) {
 	for _, profile := range plan.Sandbox.EDRProfiles {
-		stage := Stage{Kind: StageEDR, Tool: profile, Executes: true, RequiresApproval: true}
+		stage := model.Stage{Kind: model.StageEDR, Tool: profile, Executes: true, RequiresApproval: true}
 		switch {
 		case !health.Available:
 			stage.Reason = "sandbox is unreachable"
@@ -138,7 +139,7 @@ func appendEDRStages(plan *Plan, health Health) {
 	}
 }
 
-func appendPlanNotes(plan *Plan, health Health) {
+func appendPlanNotes(plan *model.Plan, health Health) {
 	if !health.Available {
 		plan.Notes = append(plan.Notes, "sandbox is unreachable; plan is saved and can run later")
 	}
@@ -151,7 +152,7 @@ func appendPlanNotes(plan *Plan, health Health) {
 	)
 }
 
-func staticStageReason(artifact Artifact, tool string) string {
+func staticStageReason(artifact model.Artifact, tool string) string {
 	if artifact.Kind == "pe" {
 		return ""
 	}

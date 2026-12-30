@@ -13,11 +13,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -46,7 +44,7 @@ func CandidateDirName(round, index int) string {
 	return fmt.Sprintf("r%d-c%d", round, index)
 }
 
-func isOptionPlan(plan evolvecore.PlannedCandidate) bool {
+func isOptionPlan(plan model.PlannedCandidate) bool {
 	return model.IsOptionTraitSet(plan.Name, plan.Traits) || model.IsExternalSourceTraitSet(plan.Name, plan.Traits)
 }
 
@@ -56,7 +54,7 @@ const maxDebugTargets = 4
 
 func isDebugTargetExecution(execution string) bool {
 	switch execution {
-	case evolvecore.ExecutionOffline, evolvecore.ExecutionUnverified:
+	case model.ExecutionOffline, model.ExecutionUnverified:
 		return true
 	default:
 		return false
@@ -70,7 +68,7 @@ func isDebugTargetExecution(execution string) bool {
 // offline target and no verified or accepted candidate, eligible high-detected
 // offline runs (prioritizing the baseline) still get a debugger pass so dynamic
 // telemetry findings recorded before check-in do not starve crash diagnosis.
-func OfflineDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
+func OfflineDebugTargets(result model.RoundResult) []model.DebugTarget {
 	if targets := collectPromisingDebugTargets(result); len(targets) > 0 {
 		return targets
 	}
@@ -82,15 +80,15 @@ func roundHasVerifiedOrAccepted(result model.RoundResult) bool {
 		if candidate.Candidate.State == model.CandidateStateInvalid {
 			continue
 		}
-		if candidate.Verified || candidate.Execution == evolvecore.ExecutionVerified || candidate.Verdict == model.CandidateVerdictAccepted {
+		if candidate.Verified || candidate.Execution == model.ExecutionVerified || candidate.Verdict == model.CandidateVerdictAccepted {
 			return true
 		}
 	}
 	return false
 }
 
-func makeDebugTarget(candidate model.CandidateResult, run model.CandidateReplicate) evolvecore.DebugTarget {
-	return evolvecore.DebugTarget{
+func makeDebugTarget(candidate model.CandidateResult, run model.CandidateReplicate) model.DebugTarget {
+	return model.DebugTarget{
 		CandidateID:        candidate.Candidate.ID,
 		Name:               candidate.Candidate.Name,
 		Traits:             append([]string(nil), candidate.Candidate.TraitNames...),
@@ -105,8 +103,8 @@ func makeDebugTarget(candidate model.CandidateResult, run model.CandidateReplica
 	}
 }
 
-func collectPromisingDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
-	targets := make([]evolvecore.DebugTarget, 0, maxDebugTargets)
+func collectPromisingDebugTargets(result model.RoundResult) []model.DebugTarget {
+	targets := make([]model.DebugTarget, 0, maxDebugTargets)
 	for _, candidate := range result.Candidates {
 		if len(targets) >= maxDebugTargets {
 			break
@@ -129,11 +127,11 @@ type fallbackDebugCandidate struct {
 	baseline  bool
 }
 
-func collectFallbackDebugTargets(result model.RoundResult) []evolvecore.DebugTarget {
+func collectFallbackDebugTargets(result model.RoundResult) []model.DebugTarget {
 	if roundHasVerifiedOrAccepted(result) {
 		return nil
 	}
-	allowNonBaseline := result.Champion.Execution != evolvecore.ExecutionVerified &&
+	allowNonBaseline := result.Champion.Execution != model.ExecutionVerified &&
 		(!result.Champion.Measured || result.Champion.High)
 	var picked []fallbackDebugCandidate
 	for _, candidate := range result.Candidates {
@@ -169,7 +167,7 @@ func collectFallbackDebugTargets(result model.RoundResult) []evolvecore.DebugTar
 	if len(picked) > maxDebugTargets {
 		picked = picked[:maxDebugTargets]
 	}
-	targets := make([]evolvecore.DebugTarget, 0, len(picked))
+	targets := make([]model.DebugTarget, 0, len(picked))
 	for _, item := range picked {
 		targets = append(targets, makeDebugTarget(item.candidate, item.run))
 	}
@@ -292,7 +290,7 @@ func fallbackOfflineReplicate(candidate model.CandidateResult, champion model.Ch
 	})
 }
 
-type CandidateIdentity = evolvecore.CandidateIdentity
+type CandidateIdentity = model.CandidateIdentity
 
 type (
 	CandidateBuildFunc    func(ctx context.Context, candidate model.Candidate, dir string) (string, error)
@@ -303,7 +301,7 @@ type (
 type Engine struct {
 	LoopID string
 	Round  int
-	Rec    *gitstore.Recorder
+	Rec    *workspace.Recorder
 	Root   model.SourceRoot
 	// Roots maps every writable source root (including Root) by name. When
 	// empty, the engine composes and promotes on Root alone.
@@ -346,7 +344,7 @@ func referenceMeasured(candidate model.CandidateResult, requireUsableExecution b
 		return true
 	}
 	switch candidate.Execution {
-	case evolvecore.ExecutionVerified, evolvecore.ExecutionBlocked, evolvecore.ExecutionStatic:
+	case model.ExecutionVerified, model.ExecutionBlocked, model.ExecutionStatic:
 		return true
 	}
 	return false
@@ -361,7 +359,7 @@ func classifyUnreferenced(candidate model.CandidateResult) model.CandidateVerdic
 		return model.CandidateVerdictNeutral
 	}
 	switch candidate.Execution {
-	case evolvecore.ExecutionVerified, evolvecore.ExecutionBlocked, evolvecore.ExecutionStatic:
+	case model.ExecutionVerified, model.ExecutionBlocked, model.ExecutionStatic:
 		return model.CandidateVerdictAccepted
 	}
 	if !candidate.DetectionHigh {
@@ -388,7 +386,7 @@ func classifyUnscored(newDetectionHigh, clean bool) model.CandidateVerdict {
 // Run composes and evaluates every planned candidate against the champion.
 // When the champion has no measured score yet, a baseline candidate (no
 // traits) is measured first so the round has a reference point.
-func (r *Engine) Run(ctx context.Context, base model.ChampionState, planned []evolvecore.PlannedCandidate) (model.RoundResult, error) {
+func (r *Engine) Run(ctx context.Context, base model.ChampionState, planned []model.PlannedCandidate) (model.RoundResult, error) {
 	var result model.RoundResult
 	if err := r.validateRun(); err != nil {
 		return result, err
@@ -428,7 +426,7 @@ func (r *Engine) Run(ctx context.Context, base model.ChampionState, planned []ev
 }
 
 // evaluate composes, builds, and detonates one candidate.
-func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan evolvecore.PlannedCandidate, dirName string, baseline bool, foreignRoots []model.SourceRoot) (model.CandidateResult, error) {
+func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan model.PlannedCandidate, dirName string, baseline bool, foreignRoots []model.SourceRoot) (model.CandidateResult, error) {
 	candidate := roundCandidateFromPlan(r.LoopID, r.Round, base.CommitSHA, plan)
 	dir, rootDirs, invalid, isInvalid, err := r.composeEvaluateCandidate(ctx, base, plan, dirName, foreignRoots, &candidate)
 	if err != nil {
@@ -438,7 +436,7 @@ func (r *Engine) evaluate(ctx context.Context, base model.ChampionState, plan ev
 		return invalid, nil
 	}
 	stats := newRoundReplicateStats()
-	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, rootDirs, stats, baseline && base.Execution == evolvecore.ExecutionVerified)
+	reason, invalidCandidate, err := r.executeReplicates(ctx, &candidate, dir, rootDirs, stats, baseline && base.Execution == model.ExecutionVerified)
 	if err != nil {
 		return model.CandidateResult{}, err
 	}
@@ -476,7 +474,7 @@ func (r *Engine) keepChampion(ctx context.Context, base model.ChampionState, res
 		referenceMeasured(baseline, r.RequireUsableExecution) &&
 		model.BaselineComparable(state, baseline.Candidate) {
 		applyChampionMeasurement(&state, baseline)
-		if state.Execution == evolvecore.ExecutionVerified {
+		if state.Execution == model.ExecutionVerified {
 			state.Requires = nil
 		}
 	}
@@ -613,8 +611,8 @@ func (r *Engine) applyTraitVerdicts(ctx context.Context, state *model.ChampionSt
 // would be stopped before it executes; these traits must be composed into the
 // next candidate until a verified candidate carries them.
 func ExecutionRequires(base model.ChampionState, result model.RoundResult) []string {
-	if base.Execution != evolvecore.ExecutionBlocked {
-		if base.Execution == evolvecore.ExecutionVerified {
+	if base.Execution != model.ExecutionBlocked {
+		if base.Execution == model.ExecutionVerified {
 			return nil
 		}
 		return model.PruneRequires(base.Requires, base.Traits)
@@ -626,14 +624,14 @@ func ExecutionRequires(base model.ChampionState, result model.RoundResult) []str
 			continue
 		}
 		switch candidate.Execution {
-		case evolvecore.ExecutionOffline, evolvecore.ExecutionUnverified, evolvecore.ExecutionVerified:
+		case model.ExecutionOffline, model.ExecutionUnverified, model.ExecutionVerified:
 		default:
 			continue
 		}
 		// Offline/unverified candidates only prove the static gate opened
 		// when they carry a real endpoint-model measurement. A findings-only
 		// fallback score (for example an unloadable image) is not evidence.
-		if candidate.Execution != evolvecore.ExecutionVerified && !model.IsEndpointMLScoreModel(candidate.ScoreModel) {
+		if candidate.Execution != model.ExecutionVerified && !model.IsEndpointMLScoreModel(candidate.ScoreModel) {
 			continue
 		}
 		traits := model.PruneRequires(candidate.Candidate.TraitNames, base.Traits)
@@ -715,7 +713,7 @@ func (r *Engine) ApplyDecision(ctx context.Context, result model.RoundResult, de
 	if baseSHA := strings.TrimSpace(base.CommitSHA); baseSHA != "" {
 		if candBase := strings.TrimSpace(chosen.Candidate.BaseCommit); candBase != "" && candBase != baseSHA {
 			return base, fmt.Errorf("candidate %d was measured against commit %s, but the champion is now %s; pass champion=0 to keep the updated champion and re-measure it in the next round",
-				chosen.Candidate.ID, pathutil.ShortSHA(candBase), pathutil.ShortSHA(baseSHA))
+				chosen.Candidate.ID, model.ShortSHA(candBase), model.ShortSHA(baseSHA))
 		}
 	}
 	if model.IsOptionCandidate(chosen.Candidate) || model.IsExternalSourceCandidate(chosen.Candidate) {
@@ -791,7 +789,7 @@ func (r *Engine) candidateDir(name string) string {
 }
 
 func (r *Engine) candidateRootDir(name, rootName string) string {
-	return filepath.Join(r.StoreRoot, "worktrees", pathutil.SanitizeName(r.LoopID), "candidates", pathutil.SanitizeName(name), pathutil.SanitizeName(rootName))
+	return filepath.Join(r.StoreRoot, "worktrees", model.SanitizeName(r.LoopID), "candidates", model.SanitizeName(name), model.SanitizeName(rootName))
 }
 
 func (r *Engine) rootByName(name string) (model.SourceRoot, bool) {
@@ -813,14 +811,14 @@ func (r *Engine) rootBaseSHA(root model.SourceRoot) (string, error) {
 			return sha, nil
 		}
 	}
-	if hash, err := r.Rec.ResolveCommit(root, gitstore.ChampionBranch); err == nil {
+	if hash, err := r.Rec.ResolveCommit(root, workspace.ChampionBranch); err == nil {
 		return hash.String(), nil
 	}
 	hash, err := r.Rec.ResolveCommit(root, "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("resolve base commit for %s: %w", root.Name, err)
 	}
-	if err := r.Rec.MoveRef(root, gitstore.ChampionBranch, hash.String()); err != nil {
+	if err := r.Rec.MoveRef(root, workspace.ChampionBranch, hash.String()); err != nil {
 		return "", fmt.Errorf("init champion ref (%s): %w", root.Name, err)
 	}
 	return hash.String(), nil
@@ -843,7 +841,7 @@ func (r *Engine) EnsureChampion(ctx context.Context, base model.ChampionState) (
 	if err != nil {
 		return base, err
 	}
-	if err := r.Rec.MoveRef(r.Root, gitstore.ChampionBranch, head.String()); err != nil {
+	if err := r.Rec.MoveRef(r.Root, workspace.ChampionBranch, head.String()); err != nil {
 		return base, err
 	}
 	state := model.ChampionState{LoopID: r.LoopID, Module: r.Root.Name, CommitSHA: head.String()}
@@ -867,7 +865,7 @@ func findCandidate(result model.RoundResult, id int64) (model.CandidateResult, b
 func hashSourceDir(dir string) (string, error) {
 	hash := sha256.New()
 	files := 0
-	err := pathutil.WalkSourceFiles(dir, func(rel, path string) error {
+	err := model.WalkSourceFiles(dir, func(rel, path string) error {
 		body, err := os.Open(path)
 		if err != nil {
 			return err

@@ -13,7 +13,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/runtimeprobe"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/operator"
 	"github.com/jm33-m0/emp3r0r/core/internal/def"
 	"github.com/jm33-m0/emp3r0r/core/internal/live"
@@ -362,32 +362,12 @@ func resolveDetectionAgentSourceDir(args detectionArgs, moduleDir, platform stri
 }
 
 func validateMCPDetectionBuildOptions(args detectionArgs, moduleDir, module, platform string) error {
-	values := map[string]string{}
-	for name, raw := range map[string]string{
+	return detection.ValidateLoopBuildOptions(moduleDir, module, platform, map[string]string{
 		"format":  args.Format,
 		"inject":  args.Inject,
 		"smw":     args.SMW,
 		"process": args.Process,
-	} {
-		if value := strings.TrimSpace(raw); value != "" {
-			values[name] = value
-		}
-	}
-	if len(values) == 0 {
-		return nil
-	}
-	if platform == "linux" {
-		if format, ok := values["format"]; ok && !strings.EqualFold(format, "executable") {
-			return fmt.Errorf("%s always builds format=executable; omit format", module)
-		}
-	}
-	if err := detection.ValidateModuleOptions(moduleDir, module, values); err != nil {
-		if platform == "windows" && strings.EqualFold(values["format"], "pico") {
-			return fmt.Errorf("format selects the loader host container, not the agent format; use agent_type=windows_pico for a direct PICO agent: %w", err)
-		}
-		return err
-	}
-	return nil
+	}, "format", "agent_type=windows_pico")
 }
 
 func (a *Actions) detectionPlan(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1023,23 +1003,11 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	if len(moduleDir) > maxDetectionArtifactPath {
 		return nil, fmt.Errorf("module_dir is too long")
 	}
-	module := strings.ToLower(strings.TrimSpace(args.Module))
-	if module == "" && strings.TrimSpace(moduleDir) != "" {
-		module = detection.ModuleNameForDir(moduleDir)
+	module, err := detection.ResolveLoopModule(args.Module, moduleDir)
+	if err != nil {
+		return nil, err
 	}
-	if module == "" {
-		if modules := detection.DetectionModules(); len(modules) == 1 {
-			module = modules[0]
-		}
-	}
-	if module == "" {
-		return nil, fmt.Errorf("module is required: pass module or a module_dir whose manifest declares a detection module")
-	}
-	if !detection.ModuleCovered(module, moduleDir) {
-		return nil, fmt.Errorf("module %q has no detection loop; detection modules: %s",
-			module, strings.Join(detection.DetectionModules(), ", "))
-	}
-	moduleDir, err := resolveMCPModuleDir(module, moduleDir)
+	moduleDir, err = resolveMCPModuleDir(module, moduleDir)
 	if err != nil {
 		return nil, err
 	}
@@ -1229,7 +1197,7 @@ func (a *Actions) detectionLoop(ctx context.Context, raw json.RawMessage) (any, 
 	_ = json.Unmarshal(result.Answer, &answer)
 	return map[string]any{
 		"loop_id": result.LoopID, "answer": answer, "report": result.Report,
-		"cycles": result.Cycles, "executed": true, "log_path": logPath,
+		"rounds": result.GlobalCycles, "executed": true, "log_path": logPath,
 		"note": "full feedback and per-payload telemetry are in SQLite; use detection_payloads, detection_compare, or detection_query",
 	}, nil
 }
@@ -1254,86 +1222,31 @@ type mcpVerifyOps struct {
 	allowed func(string) bool
 }
 
-func (v mcpVerifyOps) permits(uuid string) bool {
-	return v.allowed != nil && v.allowed(uuid)
+func (v mcpVerifyOps) ops() detection.C2VerifyOps {
+	return detection.C2VerifyOps{
+		Scoped:  true,
+		Allowed: v.allowed,
+		Forget: func(uuid string) error {
+			_, err := operator.ForgetAgent(uuid)
+			return err
+		},
+	}
 }
 
-func (v mcpVerifyOps) AgentStatus(_ context.Context, uuid string) (*detection.VerifyAgentStatus, error) {
-	if !v.permits(uuid) {
-		return nil, fmt.Errorf("agent %s is outside this loop", uuid)
-	}
-	agent, err := mcpAgentByUUID(uuid)
-	if err != nil {
-		return nil, err
-	}
-	return &detection.VerifyAgentStatus{
-		ExpectedAgent: uuid,
-		Online:        agent != nil,
-		Agent:         detection.AgentSummary(agent),
-	}, nil
+func (v mcpVerifyOps) AgentStatus(ctx context.Context, uuid string) (*detection.VerifyAgentStatus, error) {
+	return v.ops().AgentStatus(ctx, uuid)
 }
 
 func (v mcpVerifyOps) RunVerifyCommand(ctx context.Context, uuid string, command detection.VerifyCommand) (*detection.VerifyResult, error) {
-	if !v.permits(uuid) {
-		return nil, fmt.Errorf("agent %s is outside this loop", uuid)
-	}
-	agent, err := mcpAgentByUUID(uuid)
-	if err != nil {
-		return nil, err
-	}
-	if agent == nil {
-		return nil, fmt.Errorf("agent %s is not online; payload is not running", uuid)
-	}
-	output, jobID, runErr := runtimeprobe.Run(ctx, agent, command.Kind, command.Name, command.Flags, detection.RuntimeProbeTimeout)
-	result := &detection.VerifyResult{
-		Agent: detection.AgentSummary(agent), Kind: command.Kind, Name: command.Name,
-		Flags: command.Flags, JobID: jobID, Output: output,
-	}
-	if runErr != nil {
-		result.Message = runErr.Error()
-		return result, runErr
-	}
-	return result, nil
+	return v.ops().RunVerifyCommand(ctx, uuid, command)
 }
 
-func (v mcpVerifyOps) ForgetAgent(_ context.Context, uuid string) error {
-	if !v.permits(uuid) {
-		return fmt.Errorf("agent %s is outside this loop", uuid)
-	}
-	_, err := operator.ForgetAgent(uuid)
-	return err
-}
-
-func mcpAgentByUUID(uuid string) (*def.Emp3r0rAgent, error) {
-	agents, err := client.GetAgentList()
-	if err != nil {
-		return nil, err
-	}
-	return detection.FindAgentByUUID(agents, uuid), nil
+func (v mcpVerifyOps) ForgetAgent(ctx context.Context, uuid string) error {
+	return v.ops().ForgetAgent(ctx, uuid)
 }
 
 func mcpFinalVerify(ctx context.Context, uuid, _ string) (string, error) {
-	deadline := time.Now().Add(detection.PayloadVerifyTimeout)
-	for {
-		agent, err := mcpAgentByUUID(uuid)
-		if err != nil {
-			return "", err
-		}
-		if agent != nil {
-			// A live C2 entry is the health signal. LitterBox terminates the
-			// beacon at the capture boundary, so a BOF may never run; requiring
-			// one here would diverge from the CLI loop.
-			return fmt.Sprintf("agent %s is online", uuid), nil
-		}
-		if time.Now().After(deadline) {
-			return "", fmt.Errorf("agent %s did not come online within %s", uuid, detection.PayloadVerifyTimeout)
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
+	return detection.WaitForAgentOnline(ctx, uuid, detection.PayloadVerifyTimeout)
 }
 
 // buildDetectionAgent is the loop's rotation builder. The beacon stage

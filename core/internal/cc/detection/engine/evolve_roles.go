@@ -14,25 +14,24 @@ import (
 	"github.com/Autumn-27/norma/subagent"
 	"github.com/Autumn-27/norma/tool"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/mechanisms"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
-type evolveRole = evolvecore.EvolveRole
+type evolveRole = model.EvolveRole
 
 const (
-	rolePlanner     = evolvecore.RolePlanner
-	roleEditor      = evolvecore.RoleEditor
-	roleDebugger    = evolvecore.RoleDebugger
-	roleDebugEditor = evolvecore.RoleDebugEditor
+	rolePlanner     = model.RolePlanner
+	roleEditor      = model.RoleEditor
+	roleDebugger    = model.RoleDebugger
+	roleDebugEditor = model.RoleDebugEditor
 )
 
 // plannerPlan is the coordinator's instruction. The planner never mutates
@@ -74,10 +73,10 @@ type debugDiagnosis struct {
 // build tools and no detection or evasion surface.
 func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 	sourceTools := []tool.CoreTool{
-		sourcetree.SourceTreeTool(e.roots),
-		sourcetree.ModuleListTool(e.roots),
-		sourcetree.ModuleReadTool(e.roots, e.recordProducerRead),
-		sourcetree.ModuleSearchTool(e.roots),
+		workspace.SourceTreeTool(e.roots),
+		workspace.ModuleListTool(e.roots),
+		workspace.ModuleReadTool(e.roots, e.recordProducerRead),
+		workspace.ModuleSearchTool(e.roots),
 	}
 	if role == roleDebugEditor {
 		tools := append(sourceTools,
@@ -103,13 +102,13 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 		tools = append(tools, e.knowledgeStatsTool(), e.knowledgeListTool())
 	}
 	if e.edrSelected() && (role == rolePlanner || role == roleEditor) {
-		tools = append(tools, e.elasticRuleSearchTool(), sourcetree.SignatureLocateTool(e.rules, e.signatureArtifact))
+		tools = append(tools, e.elasticRuleSearchTool(), workspace.SignatureLocateTool(e.rules, e.signatureArtifact))
 	}
-	if (e.edrSelected() || evolvecore.StageConfigured(e.cfg.Stages, "static")) && (role == rolePlanner || role == roleEditor) {
-		tools = append(tools, sourcetree.SignatureDivideTool(e.loop.ClientFor(e.platform()), e.signatureArtifact))
+	if (e.edrSelected() || model.StageConfigured(e.cfg.Stages, "static")) && (role == rolePlanner || role == roleEditor) {
+		tools = append(tools, workspace.SignatureDivideTool(e.loop.ClientFor(e.platform()), e.signatureArtifact))
 	}
 	if e.git != nil {
-		tools = append(tools, sourcetree.GitHistoryTool(e.git, e.cfg.Module))
+		tools = append(tools, workspace.GitHistoryTool(e.git, e.cfg.Module))
 	}
 	switch role {
 	case rolePlanner:
@@ -250,14 +249,14 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 	// its tool calls never consume the debugger's guest budget.
 	plannerRead := e.cfg.PlannerReadBudget
 	if plannerRead == 0 {
-		plannerRead = evolvecore.PlannerReadBudget
+		plannerRead = model.PlannerReadBudget
 	}
 	editorRead := e.cfg.EditorReadBudget
-	if editorRead == 0 || (role == roleDebugEditor && editorRead == evolvecore.EditorReadBudget) {
+	if editorRead == 0 || (role == roleDebugEditor && editorRead == model.EditorReadBudget) {
 		if role == roleDebugEditor {
-			editorRead = evolvecore.DebugEditorReadBudget
+			editorRead = model.DebugEditorReadBudget
 		} else {
-			editorRead = evolvecore.EditorReadBudget
+			editorRead = model.EditorReadBudget
 		}
 	}
 	budget := e.workerBudgetFor(role)
@@ -276,7 +275,7 @@ func (e *evolver) hooksFor(role evolveRole) *hook.Registry {
 func (e *evolver) evolveRolesPromptHook() func(context.Context, hook.Event) hook.Result {
 	return func(_ context.Context, _ hook.Event) hook.Result {
 		if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
-			return hook.Result{AdditionalContext: promptqueue.FormatOperatorPrompts(prompts)}
+			return hook.Result{AdditionalContext: model.FormatOperatorPrompts(prompts)}
 		}
 		return hook.Result{}
 	}
@@ -328,7 +327,7 @@ func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plann
 		}
 	case roleEditor:
 		if editorRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(editorRead) {
-			return e.blockTool(role, toolName, "the editor read budget is exhausted; apply the edit with EditSource and call "+evolvecore.ToolRoundEvaluate+" now"), true
+			return e.blockTool(role, toolName, "the editor read budget is exhausted; apply the edit with EditSource and call "+model.ToolRoundEvaluate+" now"), true
 		}
 	case roleDebugEditor:
 		if editorRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(editorRead) {
@@ -360,14 +359,14 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 	return func(_ context.Context, event hook.Event) hook.Result {
 		if role == roleDebugEditor && !event.IsError {
 			switch event.ToolName {
-			case evolvecore.ToolEditSource, evolvecore.ToolSourceWrite, evolvecore.ToolSourceMultiEdit, evolvecore.ToolSourceDelete, evolvecore.ToolSourceMove:
+			case model.ToolEditSource, model.ToolSourceWrite, model.ToolSourceMultiEdit, model.ToolSourceDelete, model.ToolSourceMove:
 				e.debuggerSourceEdits.Add(1)
 				e.clearDebugBuiltArtifact()
-			case evolvecore.ToolBuildPayload, evolvecore.ToolBuildBeacon, evolvecore.ToolBuildShellcode:
+			case model.ToolBuildPayload, model.ToolBuildBeacon, model.ToolBuildShellcode:
 				e.debuggerBuilds.Add(1)
 			}
 		}
-		if role == roleDebugger && event.ToolName == evolvecore.ToolGuestSSH && !event.IsError {
+		if role == roleDebugger && event.ToolName == model.ToolGuestSSH && !event.IsError {
 			var args struct {
 				Action  string `json:"action"`
 				Command string `json:"command"`
@@ -435,7 +434,7 @@ func (e *evolver) evolveRolesStopHook(role evolveRole) func(context.Context, hoo
 		required := e.evolveRolesRequiredAnswer(ctx, role, event.Messages)
 		promptContext := ""
 		if prompts := e.takeOperatorPrompts(); len(prompts) > 0 {
-			promptContext = promptqueue.FormatOperatorPrompts(prompts)
+			promptContext = model.FormatOperatorPrompts(prompts)
 		}
 		switch {
 		case required != "" && promptContext != "":
@@ -457,18 +456,18 @@ func (e *evolver) evolveRolesRequiredAnswer(ctx context.Context, role evolveRole
 		if e.sessionCycles.Load() == 0 && !e.sessionEvaluateBlocked.Load() {
 			if lastErr := e.lastEvaluateError(); lastErr != "" {
 				if e.sessionEvaluateStopNudges.Add(1) <= maxEvaluateStopNudges {
-					required = "Your previous " + evolvecore.ToolRoundEvaluate + " call was rejected: " + lastErr + ". " +
-						"Fix the issue and call " + evolvecore.ToolRoundEvaluate + " again."
+					required = "Your previous " + model.ToolRoundEvaluate + " call was rejected: " + lastErr + ". " +
+						"Fix the issue and call " + model.ToolRoundEvaluate + " again."
 				}
 			} else {
-				required = "You have not called " + evolvecore.ToolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
-					"then call " + evolvecore.ToolRoundEvaluate + " exactly once. Do not end this session without it."
+				required = "You have not called " + model.ToolRoundEvaluate + ". Apply the remaining source edit with EditSource now, " +
+					"then call " + model.ToolRoundEvaluate + " exactly once. Do not end this session without it."
 			}
 		}
 	case rolePlanner:
 		if round, ok, err := e.hasUndecidedRound(ctx); err == nil && ok {
 			required = fmt.Sprintf("Round %d was measured and is undecided. Call %s with champion, keep/drop traits, and rationale first, then return one planner JSON object.",
-				round, evolvecore.ToolRoundDecision)
+				round, model.ToolRoundDecision)
 		} else if _, err := parsePlannerPlan(text); err != nil {
 			required = "Your answer is not the required planner JSON object (" + err.Error() + "). " +
 				"Return exactly one JSON object now: action=test or action=stop. Do not call read-only tools."
@@ -581,8 +580,8 @@ func parsePlannerPlan(text string) (plannerPlan, error) {
 // baseline cycle the host runs before any plan. It is derived once from the
 // catalog so a new mechanism needs no second list.
 var evolveMechanisms = func() map[string]bool {
-	out := make(map[string]bool, len(mechanisms.Specs)+1)
-	for name := range mechanisms.Specs {
+	out := make(map[string]bool, len(model.Specs)+1)
+	for name := range model.Specs {
 		out[name] = true
 	}
 	out["baseline"] = true

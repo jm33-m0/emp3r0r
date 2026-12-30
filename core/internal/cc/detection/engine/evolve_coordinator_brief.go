@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,11 +9,9 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
@@ -59,16 +56,16 @@ func (c *coordinator) PlannerBrief(ctx context.Context) string {
 
 func (c *coordinator) PlannerBriefIdentity(w *coordinatorBriefBuilder) {
 	e := c.e
-	w.printf("Loop ID: %s\nBase loop ID: %s\nAttempt: %d (%s)\n", e.cfg.LoopID, e.baseLoopID, e.attempt, evolvecore.AttemptLabel(e.attempt))
-	w.printf("Module: %s\nModule source: %s\nGoal: %s\n", e.cfg.Module, e.cfg.ModuleDir, evolvecore.HeaderOrNone(e.cfg.Goal))
-	w.printf("Agent C2: %s\nExpected agent UUID: %s\nAgent type: %s\n", evolvecore.HeaderOrNone(e.cfg.AgentCC), evolvecore.HeaderOrNone(e.expectedAgentUUID), evolvecore.HeaderOrNone(e.cfg.AgentType))
-	w.printf("Active shellcode: %s\nActive producer: %s\nSource roots: %s\n", e.shellcode, evolvecore.HeaderOrNone(e.activeProducer), e.roots.Describe())
+	w.printf("Loop ID: %s\nBase loop ID: %s\nAttempt: %d (%s)\n", e.cfg.LoopID, e.baseLoopID, e.attempt, model.AttemptLabel(e.attempt))
+	w.printf("Module: %s\nModule source: %s\nGoal: %s\n", e.cfg.Module, e.cfg.ModuleDir, model.HeaderOrNone(e.cfg.Goal))
+	w.printf("Agent C2: %s\nExpected agent UUID: %s\nAgent type: %s\n", model.HeaderOrNone(e.cfg.AgentCC), model.HeaderOrNone(e.expectedAgentUUID), model.HeaderOrNone(e.cfg.AgentType))
+	w.printf("Active shellcode: %s\nActive producer: %s\nSource roots: %s\n", e.shellcode, model.HeaderOrNone(e.activeProducer), e.roots.Describe())
 	if agentSource := e.agentSourceBrief(); agentSource != "" {
 		w.write(agentSource + "\n")
 	}
 	w.printf("Current build options: %s\nProducer options (%s): %s\n",
-		evolvecore.FormatBuildOptions(e.buildOptionsSnapshot()), evolvecore.HeaderOrNone(e.activeProducer),
-		evolvecore.FormatBuildOptions(e.activeProducerOptions()))
+		model.FormatBuildOptions(e.buildOptionsSnapshot()), model.HeaderOrNone(e.activeProducer),
+		model.FormatBuildOptions(e.activeProducerOptions()))
 	if choices := e.buildOptionChoiceBrief(); choices != "" {
 		w.printf("Build option choices: %s\n", choices)
 	}
@@ -76,16 +73,6 @@ func (c *coordinator) PlannerBriefIdentity(w *coordinatorBriefBuilder) {
 
 func (c *coordinator) PlannerBriefBuild(w *coordinatorBriefBuilder, objective string) {
 	e := c.e
-	if backlog := e.hygieneLines(); len(backlog) > 0 {
-		if strings.HasPrefix(objective, "Reduce the remaining static findings") {
-			w.write("Static hygiene backlog (this run's objective; deterministic items first, then high/medium scanner rows):\n")
-		} else {
-			w.write("Static backlog (not this run's objective; use an item only as evidence for the active detection):\n")
-		}
-		for _, item := range backlog {
-			w.printf("- %s\n", item)
-		}
-	}
 	if target := c.ProducerSwapTarget(); target != "" {
 		w.printf("Producer swap: %s is configured and not active; %s. A source edit of the active producer is mechanism=producer, not a swap.\n",
 			target, e.producerSwapHelp(target))
@@ -93,7 +80,7 @@ func (c *coordinator) PlannerBriefBuild(w *coordinatorBriefBuilder, objective st
 		w.write("Producer stage: none. This loop's active payload is already shellcode, so it has no shellcode producer; mechanism=producer and producer-swap are unavailable.\n")
 	} else {
 		w.printf("Producer swap: unavailable; configured producers are %s. No producer other than the active %s is configured, so mechanism=producer-swap cannot execute. Use mechanism=producer for a source edit of the active producer, or another available mechanism.\n",
-			strings.Join(e.producerNames(), ", "), evolvecore.HeaderOrNone(e.activeProducer))
+			strings.Join(e.producerNames(), ", "), model.HeaderOrNone(e.activeProducer))
 	}
 }
 
@@ -102,7 +89,6 @@ func (c *coordinator) PlannerBriefBudget(w *coordinatorBriefBuilder) {
 	w.printf("Round budget: %d total; %d used; %d remain\nStages: %s\n",
 		e.cfg.Iterations, e.usedRounds(), max(0, e.cfg.Iterations-e.usedRounds()), strings.Join(report.StageNames(e.cfg.Stages), ", "))
 	w.write(analysis.PriorityBrief(e.edrSelected()) + "\n")
-	w.write(c.RetainedStateBrief())
 	w.printf("Execution gate: %s\nKnowledge cache: %s\n", e.executionHint(), c.KnowledgeState)
 	if e.edrSelected() {
 		rules := e.rulesState
@@ -115,9 +101,6 @@ func (c *coordinator) PlannerBriefBudget(w *coordinatorBriefBuilder) {
 
 func (c *coordinator) PlannerBriefSignals(ctx context.Context, w *coordinatorBriefBuilder) {
 	e := c.e
-	if hint := e.coverageHint(); hint != "" {
-		w.write(hint + "\n")
-	}
 	if recent := e.recentRoundsBrief(ctx); recent != "" {
 		w.write(recent + "\n")
 	}
@@ -170,7 +153,7 @@ func (c *coordinator) PlannerBriefDiagnosis(w *coordinatorBriefBuilder) {
 		w.printf("  editor brief: %s\n", analysis.Clip(c.LastDiagnosis.EditorBrief, 800))
 	}
 	if len(c.LastDiagnosis.GuestActions) > 0 {
-		w.printf("  guest actions: %s\n", analysis.Clip(strings.Join(evolvecore.LimitStrings(c.LastDiagnosis.GuestActions, 8), "; "), 800))
+		w.printf("  guest actions: %s\n", analysis.Clip(strings.Join(model.LimitStrings(c.LastDiagnosis.GuestActions, 8), "; "), 800))
 		w.write("The debugger changed the guest; this round is debug-assisted, not a clean detection baseline. Plan a fresh round.\n")
 	}
 }
@@ -184,7 +167,7 @@ func (c *coordinator) PlannerBriefHistory(w *coordinatorBriefBuilder) {
 	prompts := e.takeOperatorPrompts()
 	if len(prompts) > 0 {
 		w.write("\n")
-		w.write(promptqueue.FormatOperatorPrompts(prompts))
+		w.write(model.FormatOperatorPrompts(prompts))
 	}
 }
 
@@ -272,46 +255,6 @@ func (c *coordinator) WriteExecutionPrerequisites(w *coordinatorBriefBuilder, gu
 	}
 }
 
-// retainedStateBrief names the payload whose source tree the next edit will
-// change. Without it the model reads "Baseline" (cycle 1) and believes every
-// earlier win was lost, then re-derives work the host already kept.
-func (c *coordinator) RetainedStateBrief() string {
-	e := c.e
-	retained := e.retainedFindingBaseline()
-	if retained == nil {
-		return ""
-	}
-	var summary cycleSummary
-	_ = json.Unmarshal([]byte(retained.Summary), &summary)
-	label := "retained source"
-	if e.bestEDR != nil && evolvecore.SameCycle(retained, e.bestEDR) {
-		label = "best endpoint source"
-	}
-	line := fmt.Sprintf("Retained source: %s from cycle %d (payload %s, execution %s",
-		label, retained.Iteration, evolvecore.HeaderOrNone(retained.PayloadKey), evolvecore.HeaderOrNone(summary.Execution))
-	if summary.MLScore > 0 {
-		line += fmt.Sprintf(", endpoint score %.3f", summary.MLScore)
-	}
-	line += "). Edit this tree; earlier wins it contains are already applied and must not be re-added."
-	var edits []string
-	if e.db != nil && retained.PayloadKey != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if records, err := e.db.EditsForPayload(ctx, retained.PayloadKey); err == nil {
-			for _, edit := range records {
-				if len(edits) >= 8 {
-					break
-				}
-				edits = append(edits, fmt.Sprintf("%s: %s", edit.File, analysis.Clip(sanitize.SanitizeOneLine(edit.Reason), 160)))
-			}
-		}
-	}
-	if len(edits) > 0 {
-		line += " Its edits: " + strings.Join(edits, "; ") + "."
-	}
-	return line + "\n"
-}
-
 func (c *coordinator) EditorBrief(plan plannerPlan) string {
 	e := c.e
 	w := &coordinatorBriefBuilder{}
@@ -322,7 +265,7 @@ func (c *coordinator) EditorBrief(plan plannerPlan) string {
 	c.EditorBriefGuidance(w, plan)
 	c.EditorBriefDossier(w)
 	w.printf("\nHost limits: %s read-only per plan; %d editor turns; %s decision window. The read budget is a total for the plan and is preserved across provider retries; edits and builds do not reset it. The host blocks a read only with an explicit read-budget error; do not assume the budget is exhausted and never edit from memory to save reads. Mutation, build, and cycle tools remain available.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
-	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error reverts the live source to the champion and ends this editor session without consuming the round. End with the required JSON object.", evolvecore.ToolRoundEvaluate)
+	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error reverts the live source to the champion and ends this editor session without consuming the round. End with the required JSON object.", model.ToolRoundEvaluate)
 	return w.string()
 }
 
@@ -331,16 +274,16 @@ func (c *coordinator) EditorBriefPlan(w *coordinatorBriefBuilder, plan plannerPl
 	w.printf("Execute this plan as the editor worker.\nLoop ID: %s (attempt %d)\n", e.cfg.LoopID, e.attempt)
 	if plan.Action != "" {
 		w.printf("Plan: action=%s mechanism=%s technique=%s\nPrediction: %s\nReason: %s\n",
-			plan.Action, evolvecore.HeaderOrNone(plan.Mechanism), evolvecore.HeaderOrNone(plan.Technique),
-			evolvecore.HeaderOrNone(plan.Prediction), evolvecore.HeaderOrNone(plan.Reason))
+			plan.Action, model.HeaderOrNone(plan.Mechanism), model.HeaderOrNone(plan.Technique),
+			model.HeaderOrNone(plan.Prediction), model.HeaderOrNone(plan.Reason))
 		if plan.EditorBrief != "" {
 			w.printf("Editor brief: %s\n", plan.EditorBrief)
 		}
 		if len(plan.BuildOptions) > 0 {
-			w.printf("Planned build options: %s\n", evolvecore.FormatBuildOptions(plan.BuildOptions))
+			w.printf("Planned build options: %s\n", model.FormatBuildOptions(plan.BuildOptions))
 		}
 		if len(plan.ProducerOptions) > 0 {
-			w.printf("Planned producer options: %s\n", evolvecore.FormatBuildOptions(plan.ProducerOptions))
+			w.printf("Planned producer options: %s\n", model.FormatBuildOptions(plan.ProducerOptions))
 		}
 	} else {
 		w.write("Plan: continue the current hypothesis from the dossier.\n")
@@ -356,18 +299,8 @@ func (c *coordinator) EditorBriefEnvironment(w *coordinatorBriefBuilder, objecti
 		w.write(agentSource + "\n")
 	}
 	w.printf("Current build options: %s\nProducer options (%s): %s\n",
-		evolvecore.FormatBuildOptions(e.buildOptionsSnapshot()), evolvecore.HeaderOrNone(e.activeProducer),
-		evolvecore.FormatBuildOptions(e.activeProducerOptions()))
-	if backlog := e.hygieneLines(); len(backlog) > 0 {
-		if strings.HasPrefix(objective, "Reduce the remaining static findings") {
-			w.write("Static hygiene backlog (this run's objective; fix deterministic items with EditSource first; pe/checksum and pe/sections are build/source fixes, not BuildOptions; high/medium scanner rows need a container-shape change):\n")
-		} else {
-			w.write("Static backlog (not this run's objective; use an item only as evidence for the active detection):\n")
-		}
-		for _, item := range backlog {
-			w.printf("- %s\n", item)
-		}
-	}
+		model.FormatBuildOptions(e.buildOptionsSnapshot()), model.HeaderOrNone(e.activeProducer),
+		model.FormatBuildOptions(e.activeProducerOptions()))
 	if help := e.activeProducerHelp(); help != "" {
 		w.printf("Producer contract (%s): %s\n", e.activeProducer, help)
 	}
@@ -378,9 +311,6 @@ func (c *coordinator) EditorBriefEnvironment(w *coordinatorBriefBuilder, objecti
 
 func (c *coordinator) EditorBriefGuidance(w *coordinatorBriefBuilder, plan plannerPlan) {
 	e := c.e
-	if hint := e.coverageHint(); hint != "" {
-		w.write(hint + "\n")
-	}
 	if plan.Mechanism != "" {
 		w.write("\n" + e.mechanismBrief(plan.Mechanism))
 	}
@@ -420,11 +350,11 @@ func (c *coordinator) DebuggerBrief(ctx context.Context, req debugRequest) strin
 func (c *coordinator) DebuggerBriefIntro(w *coordinatorBriefBuilder, req debugRequest) {
 	e := c.e
 	w.printf("Trigger: %s\nLoop ID: %s (attempt %d)\n", req.Trigger, e.cfg.LoopID, e.attempt)
-	w.printf("Expected agent UUID: %s\nAgent C2: %s\n", evolvecore.HeaderOrNone(e.expectedAgentUUID), evolvecore.HeaderOrNone(e.cfg.AgentCC))
-	w.printf("Module: %s\nActive shellcode: %s\nProducer: %s\n", e.cfg.Module, e.shellcode, evolvecore.HeaderOrNone(e.activeProducer))
+	w.printf("Expected agent UUID: %s\nAgent C2: %s\n", model.HeaderOrNone(e.expectedAgentUUID), model.HeaderOrNone(e.cfg.AgentCC))
+	w.printf("Module: %s\nActive shellcode: %s\nProducer: %s\n", e.cfg.Module, e.shellcode, model.HeaderOrNone(e.activeProducer))
 	if strings.EqualFold(strings.TrimSpace(e.cfg.AgentRuntime), "c") {
 		if resolver := e.activeAgentResolver(); resolver == "system" {
-			if buildkit.IsInternalC2Host(e.cfg.AgentCC) {
+			if workspace.IsInternalC2Host(e.cfg.AgentCC) {
 				w.write("Agent resolver: system (OS resolver). The C2 host is internal/container-only, so public DoH cannot resolve it; the build already uses the OS resolver.\n")
 			} else {
 				w.write("Agent resolver: system (OS resolver). The build already uses the OS resolver.\n")
@@ -441,7 +371,6 @@ func (c *coordinator) DebuggerBriefIntro(w *coordinatorBriefBuilder, req debugRe
 		w.printf("Guest: %s port %d user %s; staging/exclusion: %s\n",
 			e.cfg.Guest.Host, e.cfg.Guest.Port, e.cfg.Guest.User, e.cfg.Guest.ExcludePath)
 	}
-	w.write(c.RetainedStateBrief())
 }
 
 func (c *coordinator) DebuggerBriefTargets(w *coordinatorBriefBuilder, req debugRequest) {
@@ -451,10 +380,10 @@ func (c *coordinator) DebuggerBriefTargets(w *coordinatorBriefBuilder, req debug
 	w.write("\nCandidates that produced no verified check-in:\n")
 	for _, target := range req.Targets {
 		w.printf("- candidate %d `%s` traits [%s] execution=%s verdict=%s trace=%d artifact=%s sha=%s payload=%s\n",
-			target.CandidateID, evolvecore.HeaderOrNone(target.Name),
-			evolvecore.HeaderOrNone(strings.Join(target.Traits, ", ")), evolvecore.HeaderOrNone(target.Execution),
-			evolvecore.HeaderOrNone(target.Verdict), target.TracePK, evolvecore.HeaderOrNone(target.Artifact),
-			evolvecore.HeaderOrNone(analysis.Clip(target.ArtifactSHA, 16)), evolvecore.HeaderOrNone(target.PayloadKey))
+			target.CandidateID, model.HeaderOrNone(target.Name),
+			model.HeaderOrNone(strings.Join(target.Traits, ", ")), model.HeaderOrNone(target.Execution),
+			model.HeaderOrNone(target.Verdict), target.TracePK, model.HeaderOrNone(target.Artifact),
+			model.HeaderOrNone(analysis.Clip(target.ArtifactSHA, 16)), model.HeaderOrNone(target.PayloadKey))
 	}
 	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory and confirm AgentStatus reports the expected agent online (the host cleans up the debug check-in before the next round). Do not attempt evasion. The live source tree is materialized from the first target candidate; apply the fix there so the candidate traits and the fix are committed together for re-measurement. Do not return a diagnosis until the expected agent checks in (AgentStatus online) after a verified fix, unless observed EDR prevention findings prove the payload was blocked.")
 }
@@ -465,5 +394,85 @@ func (c *coordinator) DebuggerBriefLimits(w *coordinatorBriefBuilder, req debugR
 		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (staging directory on Windows and Linux) and the failed candidate's trace. If the payload process started and died, capture or run it under cdb/windbg/gdb and analyze the crash (exception code, faulting module, stack). If the process survives or exits cleanly without checking in, test C2 DNS/DoH and TCP/TLS reachability from inside the guest first; an internal C2 hostname cannot resolve through public DoH. Do not change detection settings or attempt evasion. When the cause is source-level, call Agent with agent_type=editor to apply the smallest fix and rebuild, then call DebugRun to launch the rebuilt sample in the exclusion directory; confirm AgentStatus online before returning. Report source_fix_required=true only after the rebuilt sample runs and the expected agent is online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
 	} else {
 		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux). This is the final verification pass. Test C2 DNS/DoH and TCP/TLS reachability from the guest when the process survives. Do not return until AgentStatus reports the expected agent online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
+	}
+}
+
+// dossier is the compact state carried into a fresh agent session. It spans
+// attempts so a restart sees the logical loop's history, not just its own
+// baseline.
+func (e *evolver) dossier() string {
+	if hash := e.computeSourceTreeHash(); hash != "" {
+		e.sourceTreeHash = hash
+	}
+	var b strings.Builder
+	e.dossierWriteAttempt(&b)
+	e.dossierWritePriorAnswer(&b)
+	e.dossierWritePendingEdits(&b)
+	e.dossierWriteEnvironment(&b)
+	e.dossierWriteLastAnswer(&b)
+	return b.String()
+}
+
+func (e *evolver) dossierWriteAttempt(b *strings.Builder) {
+	fmt.Fprintf(b, "- logical loop: %s; attempt %d (%s)\n", e.baseLoopID, e.attempt, model.AttemptLabel(e.attempt))
+	fmt.Fprintf(b, "- rounds used: %d of %d global; %d in this attempt\n", e.usedRounds(), e.cfg.Iterations, e.iteration())
+	if e.globalUsed > 0 {
+		fmt.Fprintf(b, "- prior attempts used %d rounds before this attempt\n", e.globalUsed)
+	}
+	if e.sourceTreeHash != "" {
+		fmt.Fprintf(b, "- source tree: %s\n", e.sourceTreeHash)
+	}
+	priorHash := report.AnswerString(e.priorAnswer, "source_tree_hash")
+	if priorHash != "" && priorHash != e.sourceTreeHash {
+		fmt.Fprintf(b, "- prior attempt source tree: %s\n", priorHash)
+	}
+}
+
+func (e *evolver) dossierWritePriorAnswer(b *strings.Builder) {
+	if len(e.priorAnswer) == 0 {
+		return
+	}
+	if summary := report.AnswerString(e.priorAnswer, "summary"); summary != "" {
+		fmt.Fprintf(b, "- prior attempt summary: %s\n", analysis.Clip(sanitize.SanitizeOneLine(summary), 600))
+	}
+	if residual, ok := e.priorAnswer["residual"]; ok {
+		fmt.Fprintf(b, "- prior attempt residuals: %s\n", analysis.Clip(fmt.Sprintf("%v", residual), 600))
+	}
+	if verifyErr := report.AnswerString(e.priorAnswer, "payload_verification_error"); verifyErr != "" {
+		fmt.Fprintf(b, "- prior attempt verification error: %s\n", analysis.Clip(sanitize.SanitizeOneLine(verifyErr), 400))
+	}
+}
+
+func (e *evolver) dossierWritePendingEdits(b *strings.Builder) {
+	for _, line := range e.pendingEditLines(6) {
+		fmt.Fprintf(b, "- %s\n", line)
+	}
+}
+
+func (e *evolver) dossierWriteEnvironment(b *strings.Builder) {
+	fmt.Fprintf(b, "- active shellcode: %s\n", e.shellcode)
+	fmt.Fprintf(b, "- active shellcode producer: %s\n", model.HeaderOrNone(e.activeProducer))
+	fmt.Fprintf(b, "- build options: %s\n", model.FormatBuildOptions(e.buildOptionsSnapshot()))
+	if producer := strings.TrimSpace(e.activeProducer); producer != "" {
+		fmt.Fprintf(b, "- producer options (%s): %s\n", producer, model.FormatBuildOptions(e.activeProducerOptions()))
+	}
+	if names := e.producerNames(); len(names) > 0 {
+		fmt.Fprintf(b, "- producers: %s\n", strings.Join(names, ", "))
+	}
+	fmt.Fprintf(b, "- editable roots: %s\n", e.roots.Describe())
+}
+
+func (e *evolver) dossierWriteLastAnswer(b *strings.Builder) {
+	if len(e.lastAnswer) == 0 {
+		return
+	}
+	if mechanism, ok := e.lastAnswer["mechanism"]; ok {
+		fmt.Fprintf(b, "- last mechanism: %s\n", analysis.Clip(fmt.Sprintf("%v", mechanism), 80))
+	}
+	if summary, ok := e.lastAnswer["summary"]; ok {
+		fmt.Fprintf(b, "- last answer summary: %s\n", analysis.Clip(fmt.Sprintf("%v", summary), 600))
+	}
+	if residual, ok := e.lastAnswer["residual"]; ok {
+		fmt.Fprintf(b, "- decided residuals: %s\n", analysis.Clip(fmt.Sprintf("%v", residual), 600))
 	}
 }

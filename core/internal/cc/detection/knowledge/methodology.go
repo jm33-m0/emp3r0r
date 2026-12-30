@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/mechanisms"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // methodologyEntry is one scenario playbook in the local methodology KB. It is
@@ -334,11 +334,11 @@ func methodologyEntriesAll() []methodologyEntry {
 // suggestion to translate them into a memfd.
 func methodologyEntriesFor(platform string) []methodologyEntry {
 	entries := append([]methodologyEntry{}, methodologyEntries...)
-	for _, name := range mechanisms.ForPlatform(platform) {
+	for _, name := range model.ForPlatform(platform) {
 		if name == "baseline" || name == "other" {
 			continue
 		}
-		spec := mechanisms.Specs[name]
+		spec := model.Specs[name]
 		entries = append(entries, methodologyEntry{
 			ID:           "mechanism-" + spec.Name,
 			Title:        "Mechanism: " + spec.Name,
@@ -483,12 +483,4 @@ func MethodologyDocInfos(platform string) []KnowledgeDocInfo {
 
 func MethodologyDocFor(ref, platform string) (KnowledgeDoc, bool) {
 	return methodologyDocFor(ref, platform)
-}
-
-func MethodologyDoc(ref string) (KnowledgeDoc, bool) {
-	return methodologyDoc(ref)
-}
-
-func MethodologyEntriesAll() []methodologyEntry {
-	return methodologyEntriesAll()
 }

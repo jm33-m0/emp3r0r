@@ -12,7 +12,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -185,7 +185,7 @@ func (c *coordinator) ProducerMechanismUnavailable(mechanism string) string {
 		return "mechanism=producer-swap is unavailable: no shellcode producer is configured"
 	}
 	return fmt.Sprintf("mechanism=producer-swap is unavailable: configured producers are %s and no producer other than the active %s is configured; choose mechanism=producer to edit the active producer",
-		strings.Join(e.producerNames(), ", "), evolvecore.HeaderOrNone(e.activeProducer))
+		strings.Join(e.producerNames(), ", "), model.HeaderOrNone(e.activeProducer))
 }
 
 // appendFinalResidual adds one line to the planner's final answer without
@@ -328,17 +328,17 @@ func (c *coordinator) SessionTimeout(role evolveRole) time.Duration {
 		if e.cfg.DebuggerTimeout > 0 {
 			return e.cfg.DebuggerTimeout
 		}
-		return evolvecore.DefaultDebuggerTimeout
+		return model.DefaultDebuggerTimeout
 	case roleEditor:
 		if e.cfg.EditorTimeout > 0 {
 			return e.cfg.EditorTimeout
 		}
-		return evolvecore.DefaultEditorTimeout
+		return model.DefaultEditorTimeout
 	}
 	if e.cfg.SessionTimeout > 0 {
 		return e.cfg.SessionTimeout
 	}
-	return evolvecore.DefaultSessionTimeout
+	return model.DefaultSessionTimeout
 }
 
 func (c *coordinator) IdleTimeout(role evolveRole) time.Duration {
@@ -349,7 +349,7 @@ func (c *coordinator) IdleTimeout(role evolveRole) time.Duration {
 	if e.cfg.ToolIdleTimeout > 0 {
 		return e.cfg.ToolIdleTimeout
 	}
-	return evolvecore.DefaultToolIdleTimeout
+	return model.DefaultToolIdleTimeout
 }
 
 func (c *coordinator) ModelFor(role evolveRole) string {
@@ -391,7 +391,7 @@ func (c *coordinator) RecordWorkerResult(ctx context.Context, role evolveRole, p
 func (c *coordinator) PlannerResume(reason string) string {
 	switch reason {
 	case "session":
-		return "The planner decision window expired. Return exactly one JSON plan now (call " + evolvecore.ToolRoundDecision + " first if a measured round is undecided); do not call read-only tools."
+		return "The planner decision window expired. Return exactly one JSON plan now (call " + model.ToolRoundDecision + " first if a measured round is undecided); do not call read-only tools."
 	case "idle":
 		return "The previous planner turn made no tool call. Return one plan now, or action=stop with the final JSON."
 	case "empty":
@@ -411,7 +411,7 @@ func (c *coordinator) EditorResume(reason string) string {
 			return "The editor window expired after a completed round. Return the result JSON now."
 		}
 		if e.sessionEvaluateBlocked.Load() {
-			return evolvecore.ToolRoundEvaluate + " is blocked by host state (an undecided round or exhausted round budget). Return the result JSON now."
+			return model.ToolRoundEvaluate + " is blocked by host state (an undecided round or exhausted round budget). Return the result JSON now."
 		}
 		return "The editor window expired. Apply the edit and declare the traits with RoundEvaluate now; do not read more files."
 	case "idle":

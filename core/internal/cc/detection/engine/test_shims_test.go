@@ -10,35 +10,29 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/loopmem"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/mechanisms"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/promptqueue"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/provider"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/store"
+
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
 // Test-only type, constant, and function aliases for domain packages used across engine/*_test.go.
 type (
-	AgentBuildOptions     = buildkit.AgentBuildOptions
-	AgentBuildResult      = buildkit.AgentBuildResult
+	AgentBuildOptions     = model.AgentBuildOptions
+	AgentBuildResult      = model.AgentBuildResult
 	Artifact              = model.Artifact
 	Candidate             = model.Candidate
 	CandidateEvaluation   = model.CandidateEvaluation
 	CandidateReplicate    = model.CandidateReplicate
-	CandidateIdentity     = evolvecore.CandidateIdentity
+	CandidateIdentity     = model.CandidateIdentity
 	CandidateResult       = model.CandidateResult
 	CandidateVerdict      = model.CandidateVerdict
 	ChampionState         = model.ChampionState
@@ -48,16 +42,16 @@ type (
 	FeedbackRecord        = model.FeedbackRecord
 	Finding               = model.Finding
 	GuestDebugRun         = sandbox.GuestDebugRun
-	GuestExclusionStatus  = sandbox.GuestExclusionStatus
-	GuestExecResult       = sandbox.GuestExecResult
-	GuestFileTransfer     = sandbox.GuestFileTransfer
-	GuestRunner           = sandbox.GuestRunner
-	GuestSSHConfig        = sandbox.GuestSSHConfig
+	GuestExclusionStatus  = model.GuestExclusionStatus
+	GuestExecResult       = model.GuestExecResult
+	GuestFileTransfer     = model.GuestFileTransfer
+	GuestRunner           = model.GuestRunner
+	GuestSSHConfig        = model.GuestSSHConfig
 	Health                = sandbox.Health
 	ImportOptions         = telemetry.ImportOptions
 	KnowledgeStats        = knowledge.KnowledgeStats
-	PEValidation          = pe.PEValidation
-	PEValidationPolicy    = pe.PEValidationPolicy
+	PEValidation          = analysis.PEValidation
+	PEValidationPolicy    = analysis.PEValidationPolicy
 	Plan                  = model.Plan
 	Request               = sandbox.Request
 	Risk                  = model.Risk
@@ -65,7 +59,7 @@ type (
 	RoundRecord           = model.RoundRecord
 	RoundResult           = model.RoundResult
 	Run                   = model.Run
-	RunOptions            = evolvecore.RunOptions
+	RunOptions            = model.RunOptions
 	SandboxHTTPError      = sandbox.SandboxHTTPError
 	SandboxResults        = sandbox.SandboxResults
 	Scanner               = sandbox.Scanner
@@ -80,16 +74,16 @@ type (
 	Trait                 = model.Trait
 	candidateBuildFunc    = rounds.CandidateBuildFunc
 	candidateDetonateFunc = rounds.CandidateDetonateFunc
-	debugTarget           = evolvecore.DebugTarget
+	debugTarget           = model.DebugTarget
 	elasticBlock          = analysis.ElasticBlock
-	gitRecorder           = gitstore.Recorder
-	memoryTechnique       = evolvecore.MemoryTechnique
-	plannedCandidate      = evolvecore.PlannedCandidate
+	gitRecorder           = workspace.Recorder
+	memoryTechnique       = model.MemoryTechnique
+	plannedCandidate      = model.PlannedCandidate
 	replicateSummary      = model.ReplicateSummary
 	roundEngine           = rounds.Engine
 	roundStore            = rounds.Store
 	sourceRoot            = model.SourceRoot
-	sourceRoots           = sourcetree.SourceRoots
+	sourceRoots           = workspace.SourceRoots
 	telemetryEvent        = model.TelemetryEvent
 	traitExtraction       = rounds.TraitExtraction
 	traitSpec             = rounds.TraitSpec
@@ -120,94 +114,92 @@ const (
 	TraitStatusDropped          = model.TraitStatusDropped
 	baselineCandidateName       = model.BaselineCandidateName
 	buildOptionsCandidateName   = model.BuildOptionsCandidateName
-	defaultEvolveIterations     = evolvecore.DefaultEvolveIterations
-	defaultEvolveTurns          = evolvecore.DefaultEvolveTurns
-	editorReadBudget            = evolvecore.EditorReadBudget
+	defaultEvolveIterations     = model.DefaultEvolveIterations
+	defaultEvolveTurns          = model.DefaultEvolveTurns
+	editorReadBudget            = model.EditorReadBudget
 	findingContext              = analysis.FindingContext
 	findingDetection            = analysis.FindingDetection
 	findingHygiene              = analysis.FindingHygiene
 	findingMemory               = analysis.FindingMemory
-	findingsBandFloor           = rounds.FindingsBandFloor
-	generatedPayloadMarker      = artifacts.GeneratedPayloadMarker
-	guestStageDir               = sandbox.DefaultStageDir
+	findingsBandFloor           = analysis.FindingsBandFloor
+	generatedPayloadMarker      = model.GeneratedPayloadMarker
+	guestStageDir               = model.DefaultStageDir
 	maxDefenderSummaryEvents    = telemetry.MaxDefenderSummaryEvents
 	maxFetchedEDRProfiles       = sandbox.MaxFetchedEDRProfiles
-	maxSourceFileBytes          = sourcetree.MaxSourceFileBytes
+	maxSourceFileBytes          = workspace.MaxSourceFileBytes
 	maxTelemetryEvents          = telemetry.MaxTelemetryEvents
 	scoreModelFindingsDetection = model.ScoreModelFindingsDetection
 	scoreModelFindingsHygiene   = model.ScoreModelFindingsHygiene
-	toolAgent                   = evolvecore.ToolAgent
-	toolBuildPayload            = evolvecore.ToolBuildPayload
-	toolDebugRun                = evolvecore.ToolDebugRun
-	toolGuestSFTP               = evolvecore.ToolGuestSFTP
-	toolGuestSSH                = evolvecore.ToolGuestSSH
-	toolRoundEvaluate           = evolvecore.ToolRoundEvaluate
-	toolSourceWrite             = evolvecore.ToolSourceWrite
+	toolAgent                   = model.ToolAgent
+	toolBuildPayload            = model.ToolBuildPayload
+	toolDebugRun                = model.ToolDebugRun
+	toolGuestSFTP               = model.ToolGuestSFTP
+	toolGuestSSH                = model.ToolGuestSSH
+	toolRoundEvaluate           = model.ToolRoundEvaluate
+	toolSourceWrite             = model.ToolSourceWrite
 )
 
 var (
-	AgentSpoofProvider               = buildkit.AgentSpoofProvider
-	BackfillLoopMemory               = loopmem.BackfillLoopMemory
+	AgentSpoofProvider               = workspace.AgentSpoofProvider
 	BuildFeedback                    = analysis.BuildFeedback
 	BuildPlan                        = sandbox.BuildPlan
 	DefaultSandboxURLForPlatform     = sandbox.DefaultSandboxURLForPlatform
 	ErrSandboxUnreachable            = sandbox.ErrSandboxUnreachable
 	FetchTelemetry                   = telemetry.FetchTelemetry
-	InspectArtifact                  = artifacts.InspectArtifact
-	LinuxProducerDir                 = buildkit.LinuxProducerDir
+	InspectArtifact                  = model.InspectArtifact
+	LinuxProducerDir                 = workspace.LinuxProducerDir
 	NewClient                        = sandbox.NewClient
-	NewOperatorPromptQueue           = promptqueue.NewOperatorPromptQueue
-	NewStore                         = store.NewStore
+	NewOperatorPromptQueue           = model.NewOperatorPromptQueue
+	NewStore                         = sandbox.NewStore
 	OpenTelemetryDB                  = telemetry.OpenTelemetryDB
-	ParseGeneratedPayloads           = buildkit.ParseGeneratedPayloads
-	ParseProducerDirs                = buildkit.ParseProducerDirs
+	ParseGeneratedPayloads           = workspace.ParseGeneratedPayloads
+	ParseProducerDirs                = workspace.ParseProducerDirs
 	RenderLoopReport                 = report.RenderLoopReport
 	RenderLoopSummary                = report.RenderLoopSummary
 	SanitizeTelemetryTrace           = analysis.SanitizeTelemetryTrace
 	answerString                     = report.AnswerString
-	attributeFindingOwners           = evolvecore.AttributeFindingOwners
+	attributeFindingOwners           = model.AttributeFindingOwners
 	buildTelemetryCoverage           = telemetry.BuildTelemetryCoverage
 	checkPlzThreat                   = analysis.CheckPlzThreat
 	classifyFinding                  = analysis.ClassifyFinding
-	combinationOutcomeLabel          = loopmem.CombinationOutcomeLabel
+	combinationOutcomeLabel          = knowledge.CombinationOutcomeLabel
 	containsFold                     = telemetry.ContainsFold
-	countFindings                    = evolvecore.CountFindings
+	countFindings                    = analysis.CountFindings
 	dedupeFindings                   = analysis.DedupeFindings
 	defenderSummaryIsThreat          = telemetry.DefenderSummaryIsThreat
 	edrMalwareVerdict                = analysis.EDRMalwareVerdict
 	elasticExecStatusFinding         = analysis.ElasticExecStatusFinding
-	ensurePayloadPreserved           = evolvecore.EnsurePayloadPreserved
-	errBuildFailed                   = evolvecore.ErrBuildFailed
+	ensurePayloadPreserved           = model.EnsurePayloadPreserved
+	errBuildFailed                   = model.ErrBuildFailed
 	executionRequires                = rounds.ExecutionRequires
 	falcoCategory                    = telemetry.FalcoCategory
-	findingKey                       = evolvecore.FindingKey
+	findingKey                       = model.FindingKey
 	findingPriority                  = analysis.FindingPriority
-	findingRegression                = evolvecore.FindingRegression
-	guardModuleConfig                = sourcetree.GuardModuleConfig
+	guardModuleConfig                = workspace.GuardModuleConfig
 	isAmbientImage                   = telemetry.IsAmbientImage
 	isSandboxInfrastructureError     = sandbox.IsSandboxInfrastructureError
 	isSystemImage                    = telemetry.IsSystemImage
-	keySet                           = evolvecore.KeySet
+	keySet                           = model.KeySet
 	looksLikeScanner                 = telemetry.LooksLikeScanner
 	loopWorkDir                      = rounds.LoopWorkDir
-	mechanismCatalogBrief            = mechanisms.CatalogBrief
-	mechanismCatalogBriefFor         = mechanisms.CatalogBriefFor
-	mechanismCatalogBriefForPipeline = mechanisms.CatalogBriefForPipeline
-	mechanismPromptListFor           = mechanisms.PromptListFor
-	memoryOutcome                    = loopmem.MemoryOutcome
+	mechanismCatalogBrief            = model.CatalogBrief
+	mechanismCatalogBriefFor         = model.CatalogBriefFor
+	mechanismCatalogBriefForPipeline = model.CatalogBriefForPipeline
+	mechanismPromptListFor           = model.PromptListFor
+	memoryOutcome                    = knowledge.MemoryOutcome
 	methodologyDocFor                = knowledge.MethodologyDocFor
 	methodologyDocInfos              = knowledge.MethodologyDocInfos
 	methodologySearch                = knowledge.MethodologySearch
 	methodologySearchFor             = knowledge.MethodologySearchFor
-	moduleReadTool                   = sourcetree.ModuleReadTool
-	moduleSearchTool                 = sourcetree.ModuleSearchTool
+	moduleReadTool                   = workspace.ModuleReadTool
+	moduleSearchTool                 = workspace.ModuleSearchTool
 	newGuestSSHUnchecked             = sandbox.NewGuestSSHUnchecked
 	newLocator                       = analysis.NewLocator
-	newResilientProvider             = provider.NewResilientProvider
-	newSingleRoot                    = sourcetree.NewSingleRoot
+	newResilientProvider             = NewResilientProvider
+	newSingleRoot                    = workspace.NewSingleRoot
 	newSourceIndex                   = analysis.NewSourceIndex
-	newSourceRoots                   = sourcetree.NewSourceRoots
-	normalizeEvolveConfig            = report.NormalizeEvolveConfig
+	newSourceRoots                   = workspace.NewSourceRoots
+	normalizeEvolveConfig            = NormalizeEvolveConfig
 	normalizeTraceeEvent             = telemetry.NormalizeTraceeEvent
 	offlineDebugTargets              = rounds.OfflineDebugTargets
 	parseDynamicResults              = analysis.ParseDynamicResults
@@ -223,16 +215,16 @@ var (
 	planRoundCandidates              = rounds.PlanRoundCandidates
 	pruneRequires                    = model.PruneRequires
 	readBoundedSource                = analysis.ReadBoundedSource
-	regionSizeClass                  = evolvecore.RegionSizeClass
-	restoreSourceFile                = sourcetree.RestoreSourceFile
+	regionSizeClass                  = model.RegionSizeClass
+	restoreSourceFile                = workspace.RestoreSourceFile
 	sortFindings                     = analysis.SortFindings
-	sourceTreeTool                   = sourcetree.SourceTreeTool
+	sourceTreeTool                   = workspace.SourceTreeTool
 	telemetrySourceHint              = analysis.TelemetrySourceHint
 	traceeArgInt                     = telemetry.TraceeArgInt
-	traitCommitMessage               = gitstore.TraitCommitMessage
-	trimRaw                          = evolvecore.TrimRaw
+	traitCommitMessage               = workspace.TraitCommitMessage
+	trimRaw                          = model.TrimRaw
 	validateTraitSpecs               = rounds.ValidateTraitSpecs
-	writeSourceFile                  = sourcetree.WriteSourceFile
+	writeSourceFile                  = workspace.WriteSourceFile
 )
 
 func openKnowledgeFixture(t *testing.T) *knowledge.KnowledgeDB {
@@ -299,7 +291,7 @@ func testPEImage(variant byte) []byte {
 	return data
 }
 
-func newGitTestRecorder(t *testing.T) (*gitstore.Recorder, model.SourceRoot, string) {
+func newGitTestRecorder(t *testing.T) (*workspace.Recorder, model.SourceRoot, string) {
 	t.Helper()
 	moduleDir := t.TempDir()
 	for name, body := range map[string]string{
@@ -311,7 +303,7 @@ func newGitTestRecorder(t *testing.T) (*gitstore.Recorder, model.SourceRoot, str
 		}
 	}
 	roots := []model.SourceRoot{{Name: "loader_windows", Dir: moduleDir, Writable: true}}
-	recorder, err := gitstore.NewRecorder(t.TempDir(), "loop", roots, func(logging.Class, string, ...any) {})
+	recorder, err := workspace.NewRecorder(t.TempDir(), "loop", roots, func(logging.Class, string, ...any) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +314,7 @@ func newGitTestRecorder(t *testing.T) (*gitstore.Recorder, model.SourceRoot, str
 	return recorder, root, moduleDir
 }
 
-func newTraitTestRecorder(t *testing.T) (*gitstore.Recorder, model.SourceRoot) {
+func newTraitTestRecorder(t *testing.T) (*workspace.Recorder, model.SourceRoot) {
 	t.Helper()
 	store := t.TempDir()
 	src := t.TempDir()
@@ -332,7 +324,7 @@ func newTraitTestRecorder(t *testing.T) (*gitstore.Recorder, model.SourceRoot) {
 		}
 	}
 	root := model.SourceRoot{Name: "mod", Dir: src, Writable: true}
-	rec, err := gitstore.NewRecorder(store, "loop-test", []model.SourceRoot{root}, nil)
+	rec, err := workspace.NewRecorder(store, "loop-test", []model.SourceRoot{root}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +341,7 @@ func writeTraitFile(t *testing.T, dir, name, body string) {
 	}
 }
 
-func (e *evolver) filterKnownBadCandidates(ctx context.Context, planned []evolvecore.PlannedCandidate, generated bool) ([]evolvecore.PlannedCandidate, error) {
+func (e *evolver) filterKnownBadCandidates(ctx context.Context, planned []model.PlannedCandidate, generated bool) ([]model.PlannedCandidate, error) {
 	return e.memory().FilterKnownBadCandidates(ctx, planned, generated)
 }
 
@@ -357,15 +349,15 @@ func (e *evolver) recordTraitOutcomes(ctx context.Context, result model.RoundRes
 	e.memory().RecordTraitOutcomes(ctx, result)
 }
 
-func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query string, limit int) ([]evolvecore.MemoryTechnique, error) {
+func (e *evolver) memorySearch(ctx context.Context, rule, mechanism, query string, limit int) ([]model.MemoryTechnique, error) {
 	return e.memory().MemorySearch(ctx, rule, mechanism, query, limit)
 }
 
-func (e *evolver) memorySearchWithOptions(ctx context.Context, rule, mechanism, query string, limit int, allModels bool) ([]evolvecore.MemoryTechnique, error) {
+func (e *evolver) memorySearchWithOptions(ctx context.Context, rule, mechanism, query string, limit int, allModels bool) ([]model.MemoryTechnique, error) {
 	return e.memory().MemorySearchWithOptions(ctx, rule, mechanism, query, limit, allModels)
 }
 
-func (e *evolver) memoryCombinationSearch(ctx context.Context, rule, mechanism, query string, limit int) ([]loopmem.MemoryCombination, error) {
+func (e *evolver) memoryCombinationSearch(ctx context.Context, rule, mechanism, query string, limit int) ([]knowledge.MemoryCombination, error) {
 	return e.memory().MemoryCombinationSearch(ctx, rule, mechanism, query, limit)
 }
 
@@ -381,16 +373,12 @@ func (e *evolver) loopMemoryTool() tool.CoreTool {
 	return e.memory().LoopMemoryTool()
 }
 
-func (e *evolver) recordTechniqueMemory(ctx context.Context, cycle model.Cycle, summary evolvecore.CycleSummary, gate evolvecore.ExecutionGate) {
-	e.memory().RecordTechniqueMemory(ctx, cycle, summary, gate)
-}
-
 func (e *evolver) traitOutcomeBrief() string {
 	return e.memory().TraitOutcomeBrief()
 }
 
 func (e *evolver) gitHistoryTool() tool.CoreTool {
-	return sourcetree.GitHistoryTool(e.git, e.cfg.Module)
+	return workspace.GitHistoryTool(e.git, e.cfg.Module)
 }
 
 func (e *evolver) agentSpoofProvider() string {

@@ -15,10 +15,9 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 const maxMultiEditText = 16 << 10
@@ -29,7 +28,7 @@ const maxMultiEditText = 16 << 10
 // multi-file refactors.
 func (e *evolver) sourceWriteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolSourceWrite,
+		Name: model.ToolSourceWrite,
 		Description: "Write a complete source file inside a writable root, creating missing parent directories. Existing files are overwritten atomically; " +
 			"the previous content is recorded so a failed or offline cycle can restore it. file must be an exact absolute path inside a writable source root. " +
 			"Use EditSource for a small targeted change, SourceMultiEdit for several replacements in one file, and SourceDelete to remove a file.",
@@ -79,8 +78,8 @@ func (e *evolver) runSourceWrite(ctx context.Context, raw json.RawMessage) (tool
 	if err := e.requireProducerContract(root.Name, relFile); err != nil {
 		return tool.Errorf(fmt.Sprintf("%v", err)), nil
 	}
-	if len(args.Content) > sourcetree.MaxSourceFileBytes {
-		return tool.Errorf(fmt.Sprintf("content exceeds the %d byte source bound", sourcetree.MaxSourceFileBytes)), nil
+	if len(args.Content) > workspace.MaxSourceFileBytes {
+		return tool.Errorf(fmt.Sprintf("content exceeds the %d byte source bound", workspace.MaxSourceFileBytes)), nil
 	}
 	result, err := e.applySourceWrite(ctx, root, relFile, args.Content, args.Reason)
 	if err != nil {
@@ -111,7 +110,7 @@ func sourceEditResult(result editResult) tool.Result {
 // every file. Traits must still be declared with RoundEvaluate.
 func (e *evolver) replayCommitTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolReplayCommit,
+		Name: model.ToolReplayCommit,
 		Description: "Replace the live payload module source with the source tree of a commit recorded in a loop's git history. " +
 			"Use LoopMemory commit_sha/commit_loop (or commits/commit_loops) to pick a verified winning commit, and pass loop_id so the commit resolves in the owning loop tree. " +
 			"Every changed file is recorded as a source edit. This does not create traits: after replay, call RoundEvaluate and declare the trait or traits whose files you are measuring.",
@@ -158,7 +157,7 @@ func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (too
 	if e.git == nil {
 		return tool.Errorf("git versioning is disabled for this loop"), nil
 	}
-	if pathutil.NormalizeCommitSHA(args.Commit) == "" {
+	if model.NormalizeCommitSHA(args.Commit) == "" {
 		return tool.Errorf("commit must be a 7 to 40 character hex object prefix"), nil
 	}
 	root, err := e.writableSourceRoot(args.Module)
@@ -174,7 +173,7 @@ func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (too
 	}
 	reason := strings.TrimSpace(args.Reason)
 	if reason == "" {
-		reason = fmt.Sprintf("replay commit %s from loop %s", pathutil.ShortCommitSHA(resolved), strings.TrimSpace(args.LoopID))
+		reason = fmt.Sprintf("replay commit %s from loop %s", model.ShortCommitSHA(resolved), strings.TrimSpace(args.LoopID))
 	}
 	var (
 		changed  []string
@@ -185,7 +184,7 @@ func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (too
 		for i := len(snapshot) - 1; i >= 0; i-- {
 			item := snapshot[i]
 			if item.existed {
-				if restoreErr := sourcetree.WriteFileAtomic(item.path, item.data, item.perm); restoreErr != nil {
+				if restoreErr := workspace.WriteFileAtomic(item.path, item.data, item.perm); restoreErr != nil {
 					e.logClass(logging.ClassWarning, "replay rollback %s: %v", item.path, restoreErr)
 				}
 				continue
@@ -200,9 +199,9 @@ func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (too
 			rollback()
 			return tool.Errorf(fmt.Sprintf("%v", err)), nil
 		}
-		file := sourcetree.SourceRelativeFile(root, item.File)
+		file := workspace.SourceRelativeFile(root, item.File)
 		snap := replayFileSnapshot{path: filepath.Join(root.Dir, filepath.FromSlash(file))}
-		if existingPath, err := sourcetree.AnalystPath(root.Dir, file); err == nil {
+		if existingPath, err := workspace.AnalystPath(root.Dir, file); err == nil {
 			data, perm, readErr := readBoundedRegularSource(existingPath, file)
 			if readErr != nil {
 				rollback()
@@ -243,21 +242,21 @@ func (e *evolver) runReplayCommit(ctx context.Context, raw json.RawMessage) (too
 		"commit":  resolved,
 		"files":   changed,
 		"skipped": skipped,
-		"message": "commit tree applied to live source; call " + evolvecore.ToolRoundEvaluate + " and declare the trait or traits for the changed files",
+		"message": "commit tree applied to live source; call " + model.ToolRoundEvaluate + " and declare the trait or traits for the changed files",
 	})
 	return tool.Text(string(payload)), nil
 }
 
 func (e *evolver) applySourceWrite(ctx context.Context, root model.SourceRoot, file, content, reason string) (editResult, error) {
-	file = sourcetree.SourceRelativeFile(root, file)
-	path, err := sourcetree.AnalystPath(root.Dir, file)
+	file = workspace.SourceRelativeFile(root, file)
+	path, err := workspace.AnalystPath(root.Dir, file)
 	if err == nil {
 		return e.applySourceWriteExisting(ctx, root, file, path, content, reason)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return editResult{}, err
 	}
-	if token := sourcetree.IntroducesForbiddenLoaderMechanism("", content); token != "" {
+	if token := workspace.IntroducesForbiddenLoaderMechanism("", content); token != "" {
 		return editResult{}, fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
 	}
 	updated, err := createSourceFileWithDirs(root, file, content, 0o644)
@@ -275,20 +274,20 @@ func readBoundedRegularSource(path, file string) ([]byte, os.FileMode, error) {
 	if !info.Mode().IsRegular() {
 		return nil, 0, fmt.Errorf("%s is not a regular file", file)
 	}
-	if info.Size() > sourcetree.MaxSourceFileBytes {
-		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, sourcetree.MaxSourceFileBytes)
+	if info.Size() > workspace.MaxSourceFileBytes {
+		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, workspace.MaxSourceFileBytes)
 	}
 	handle, err := os.Open(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("read %s: %w", file, err)
 	}
 	defer func() { _ = handle.Close() }()
-	data, err := io.ReadAll(io.LimitReader(handle, sourcetree.MaxSourceFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(handle, workspace.MaxSourceFileBytes+1))
 	if err != nil {
 		return nil, 0, fmt.Errorf("read %s: %w", file, err)
 	}
-	if len(data) > sourcetree.MaxSourceFileBytes {
-		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, sourcetree.MaxSourceFileBytes)
+	if len(data) > workspace.MaxSourceFileBytes {
+		return nil, 0, fmt.Errorf("%s exceeds the %d byte source bound", file, workspace.MaxSourceFileBytes)
 	}
 	return data, info.Mode().Perm(), nil
 }
@@ -301,7 +300,7 @@ func (e *evolver) applySourceWriteExisting(ctx context.Context, root model.Sourc
 	if err := validateSourceOverwrite(file, path, string(original), content); err != nil {
 		return editResult{}, err
 	}
-	if err := sourcetree.WriteFileAtomic(path, []byte(content), perm); err != nil {
+	if err := workspace.WriteFileAtomic(path, []byte(content), perm); err != nil {
 		return editResult{}, fmt.Errorf("write %s: %w", file, err)
 	}
 	return e.recordSourceEdit(ctx, root, file, string(original), content, reason, false,
@@ -315,11 +314,11 @@ func validateSourceOverwrite(file, path, original, content string) error {
 	if content == "" {
 		return fmt.Errorf("refusing to empty %s; use SourceDelete", file)
 	}
-	if token := sourcetree.IntroducesForbiddenLoaderMechanism(original, content); token != "" {
+	if token := workspace.IntroducesForbiddenLoaderMechanism(original, content); token != "" {
 		return fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
 	}
 	if strings.EqualFold(filepath.Base(path), "config.json") {
-		if err := sourcetree.GuardModuleConfig(original, content); err != nil {
+		if err := workspace.GuardModuleConfig(original, content); err != nil {
 			return err
 		}
 	}
@@ -330,7 +329,7 @@ func validateSourceOverwrite(file, path, original, content string) error {
 // atomically, mirroring the MultiEdit tool in Norma's generic harness.
 func (e *evolver) sourceMultiEditTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolSourceMultiEdit,
+		Name: model.ToolSourceMultiEdit,
 		Description: "Apply several exact string replacements to one source file inside a writable root in one atomic operation. " +
 			"file must be an exact absolute path inside a writable source root. " +
 			"Edits run in order against the in-memory content; if any old_string is missing or not unique without replace_all, nothing is written. " +
@@ -407,8 +406,8 @@ func (e *evolver) runSourceMultiEdit(ctx context.Context, raw json.RawMessage) (
 }
 
 func (e *evolver) applyMultiEdit(ctx context.Context, root model.SourceRoot, file string, edits []sourceEdit, reason string) (editResult, error) {
-	file = sourcetree.SourceRelativeFile(root, file)
-	path, err := sourcetree.AnalystPath(root.Dir, file)
+	file = workspace.SourceRelativeFile(root, file)
+	path, err := workspace.AnalystPath(root.Dir, file)
 	if err != nil {
 		return editResult{}, err
 	}
@@ -424,7 +423,7 @@ func (e *evolver) applyMultiEdit(ctx context.Context, root model.SourceRoot, fil
 	if err := validateMultiEditResult(file, path, original, content); err != nil {
 		return editResult{}, err
 	}
-	if err := sourcetree.WriteFileAtomic(path, []byte(content), perm); err != nil {
+	if err := workspace.WriteFileAtomic(path, []byte(content), perm); err != nil {
 		return editResult{}, fmt.Errorf("write %s: %w", file, err)
 	}
 	return e.recordSourceEdit(ctx, root, file, original, content, reason, false,
@@ -460,8 +459,8 @@ func applySourceEdits(original string, edits []sourceEdit) (string, error) {
 }
 
 func validateMultiEditResult(file, path, original, content string) error {
-	if len(content) > sourcetree.MaxSourceFileBytes {
-		return fmt.Errorf("result exceeds the %d byte source bound", sourcetree.MaxSourceFileBytes)
+	if len(content) > workspace.MaxSourceFileBytes {
+		return fmt.Errorf("result exceeds the %d byte source bound", workspace.MaxSourceFileBytes)
 	}
 	return validateSourceOverwrite(file, path, original, content)
 }
@@ -470,7 +469,7 @@ func validateMultiEditResult(file, path, original, content string) error {
 // restore can recreate it.
 func (e *evolver) sourceDeleteTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolSourceDelete,
+		Name: model.ToolSourceDelete,
 		Description: "Delete one source file inside a writable root. file must be an exact absolute path inside a writable source root. " +
 			"The full previous content is recorded so a failed or offline cycle can restore it. " +
 			"An empty file cannot be deleted; there is nothing to restore.",
@@ -523,8 +522,8 @@ func (e *evolver) runSourceDelete(ctx context.Context, raw json.RawMessage) (too
 }
 
 func (e *evolver) applySourceDelete(ctx context.Context, root model.SourceRoot, file, reason string) (editResult, error) {
-	file = sourcetree.SourceRelativeFile(root, file)
-	path, err := sourcetree.AnalystPath(root.Dir, file)
+	file = workspace.SourceRelativeFile(root, file)
+	path, err := workspace.AnalystPath(root.Dir, file)
 	if err != nil {
 		return editResult{}, err
 	}
@@ -560,7 +559,7 @@ func (e *evolver) recordSourceDelete(ctx context.Context, root model.SourceRoot,
 	}
 	return editResult{
 		Module: root.Name, File: file, Line: 1, Bytes: 0, Reason: reason,
-		Message: "file deleted; call " + evolvecore.ToolRoundEvaluate + " to rebuild and detonate",
+		Message: "file deleted; call " + model.ToolRoundEvaluate + " to rebuild and detonate",
 	}, nil
 }
 
@@ -609,8 +608,8 @@ func createSourceFileWithDirs(root model.SourceRoot, file, content string, perm 
 // missing parent directories. The nearest existing ancestor is resolved
 // through symlinks and checked against the root before MkdirAll runs.
 func newSourcePathWithDirs(root model.SourceRoot, file string) (string, error) {
-	file = sourcetree.SourceRelativeFile(root, file)
-	if err := sourcetree.ValidateRelativePath(file); err != nil {
+	file = workspace.SourceRelativeFile(root, file)
+	if err := workspace.ValidateRelativePath(file); err != nil {
 		return "", err
 	}
 	if filepath.IsAbs(file) {
@@ -699,7 +698,7 @@ func ensureSourcePathInside(rootReal, path string) error {
 // atomic pair, so a revert cannot leave a half-moved tree.
 func (e *evolver) sourceMoveTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name: evolvecore.ToolSourceMove,
+		Name: model.ToolSourceMove,
 		Description: "Move or rename one source file inside a writable root. Both from and to must be exact absolute paths inside the same writable source root. " +
 			"Parent directories for the destination are created; the old path must exist and the new path must not. " +
 			"The create and delete are recorded atomically for rollback. Empty files cannot be moved.",
@@ -758,12 +757,12 @@ func (e *evolver) runSourceMove(ctx context.Context, raw json.RawMessage) (tool.
 }
 
 func (e *evolver) applySourceMove(ctx context.Context, root model.SourceRoot, from, to, reason string) (editResult, error) {
-	from = sourcetree.SourceRelativeFile(root, from)
-	to = sourcetree.SourceRelativeFile(root, to)
+	from = workspace.SourceRelativeFile(root, from)
+	to = workspace.SourceRelativeFile(root, to)
 	if err := validateSourceMovePaths(from, to); err != nil {
 		return editResult{}, err
 	}
-	fromPath, err := sourcetree.AnalystPath(root.Dir, from)
+	fromPath, err := workspace.AnalystPath(root.Dir, from)
 	if err != nil {
 		return editResult{}, err
 	}
@@ -800,7 +799,7 @@ func readSourceForMove(path, from string) ([]byte, os.FileMode, error) {
 	if len(data) == 0 {
 		return nil, 0, fmt.Errorf("%s is empty; there is nothing to move", from)
 	}
-	if token := sourcetree.IntroducesForbiddenLoaderMechanism("", string(data)); token != "" {
+	if token := workspace.IntroducesForbiddenLoaderMechanism("", string(data)); token != "" {
 		return nil, 0, fmt.Errorf("refusing to move %s: it contains %s", from, token)
 	}
 	return data, perm, nil
@@ -831,6 +830,6 @@ func (e *evolver) recordSourceMove(ctx context.Context, root model.SourceRoot, f
 	}
 	return editResult{
 		Module: root.Name, File: to, From: from, Line: 1, Bytes: len(content), Reason: reason,
-		Message: "file moved; call " + evolvecore.ToolRoundEvaluate + " to rebuild and detonate",
+		Message: "file moved; call " + model.ToolRoundEvaluate + " to rebuild and detonate",
 	}, nil
 }

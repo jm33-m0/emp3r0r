@@ -21,13 +21,12 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/guestdebug"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 func TestPowershellEncodedRoundTrip(t *testing.T) {
 	script := "Get-Process | Where-Object { $_.ProcessName -eq 'loader' }"
-	decoded, err := base64.StdEncoding.DecodeString(guestdebug.PowershellEncoded(script))
+	decoded, err := base64.StdEncoding.DecodeString(PowershellEncoded(script))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +50,7 @@ func TestGuestSSHKeyPermissions(t *testing.T) {
 	if err := os.Chmod(key, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg := GuestSSHConfig{Host: "127.0.0.1", User: "litterbox", KeyPath: key, ExcludePath: DefaultStageDir}
+	cfg := model.GuestSSHConfig{Host: "127.0.0.1", User: "litterbox", KeyPath: key, ExcludePath: model.DefaultStageDir}
 	if err := cfg.Normalize(t.TempDir()); err == nil {
 		t.Fatal("a group/world-readable key was accepted")
 	}
@@ -65,14 +64,14 @@ func TestGuestSSHKeyPermissions(t *testing.T) {
 
 func TestValidateGuestExcludePath(t *testing.T) {
 	for _, path := range []string{`C:\LitterBox\emp-debug`, `D:\stage`, `C:\LitterBox\Config`, `C:\LitterBox\Uploads`} {
-		if err := ValidateExcludePath(path, model.PlatformWindows); err != nil {
+		if err := model.ValidateExcludePath(path, model.PlatformWindows); err != nil {
 			t.Fatalf("valid path rejected: %v", err)
 		}
 	}
 	for _, path := range []string{
 		`C:\`, `relative\stage`, `C:\Windows\System32\..\stage`, `C:\Stage` + "\x00",
 	} {
-		if err := ValidateExcludePath(path, model.PlatformWindows); err == nil {
+		if err := model.ValidateExcludePath(path, model.PlatformWindows); err == nil {
 			t.Fatalf("invalid path accepted: %q", path)
 		}
 	}
@@ -89,9 +88,9 @@ func TestGuestHostKeyTOFUAndPin(t *testing.T) {
 	}
 	fingerprint := ssh.FingerprintSHA256(key)
 	known := filepath.Join(t.TempDir(), "known_hosts")
-	g := &GuestSSH{cfg: GuestSSHConfig{
+	g := &GuestSSH{cfg: model.GuestSSHConfig{
 		Host: "127.0.0.1", Port: 2222, KnownHostsPath: known,
-		ExcludePath: DefaultStageDir,
+		ExcludePath: model.DefaultStageDir,
 	}}
 	if err := g.verifyHostKey(key); err != nil {
 		t.Fatalf("first host key rejected: %v", err)
@@ -116,7 +115,7 @@ func TestGuestHostKeyTOFUAndPin(t *testing.T) {
 		t.Fatal("a changed host key was accepted")
 	}
 
-	pinned := &GuestSSH{cfg: GuestSSHConfig{Fingerprint: "SHA256:wrong", KnownHostsPath: known}}
+	pinned := &GuestSSH{cfg: model.GuestSSHConfig{Fingerprint: "SHA256:wrong", KnownHostsPath: known}}
 	if err := pinned.verifyHostKey(key); err == nil {
 		t.Fatal("a pinned fingerprint mismatch was accepted")
 	}
@@ -127,17 +126,17 @@ func TestLinuxGuestConfigStagingPath(t *testing.T) {
 	if err := os.WriteFile(key, []byte("key"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := GuestSSHConfig{Platform: model.PlatformLinux, Host: "127.0.0.1", Port: 2223, User: "penguinbox", KeyPath: key}
+	cfg := model.GuestSSHConfig{Platform: model.PlatformLinux, Host: "127.0.0.1", Port: 2223, User: "penguinbox", KeyPath: key}
 	if err := cfg.Normalize(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ExcludePath != DefaultLinuxStageDir {
-		t.Fatalf("linux staging path = %q, want %q", cfg.ExcludePath, DefaultLinuxStageDir)
+	if cfg.ExcludePath != model.DefaultLinuxStageDir {
+		t.Fatalf("linux staging path = %q, want %q", cfg.ExcludePath, model.DefaultLinuxStageDir)
 	}
-	if err := ValidateExcludePath("/tmp/../etc", model.PlatformLinux); err == nil {
+	if err := model.ValidateExcludePath("/tmp/../etc", model.PlatformLinux); err == nil {
 		t.Fatal("Linux traversal path accepted")
 	}
-	if err := ValidateExcludePath("relative", model.PlatformLinux); err == nil {
+	if err := model.ValidateExcludePath("relative", model.PlatformLinux); err == nil {
 		t.Fatal("relative Linux staging path accepted")
 	}
 }
@@ -148,10 +147,10 @@ func TestValidateGuestTransferPathAndSFTPPath(t *testing.T) {
 		path     string
 		wantSFTP string
 	}{
-		{guestdebug.PlatformWindows, `C:\LitterBox\emp-debug\sample.exe`, `/C:/LitterBox/emp-debug/sample.exe`},
-		{guestdebug.PlatformWindows, `D:/stage/out.log`, `/D:/stage/out.log`},
-		{guestdebug.PlatformWindows, `/C:/LitterBox/emp-debug/sample.exe`, `/C:/LitterBox/emp-debug/sample.exe`},
-		{guestdebug.PlatformLinux, `/tmp/emp3r0r-debug/sample`, `/tmp/emp3r0r-debug/sample`},
+		{PlatformWindows, `C:\LitterBox\emp-debug\sample.exe`, `/C:/LitterBox/emp-debug/sample.exe`},
+		{PlatformWindows, `D:/stage/out.log`, `/D:/stage/out.log`},
+		{PlatformWindows, `/C:/LitterBox/emp-debug/sample.exe`, `/C:/LitterBox/emp-debug/sample.exe`},
+		{PlatformLinux, `/tmp/emp3r0r-debug/sample`, `/tmp/emp3r0r-debug/sample`},
 	}
 	for _, tc := range valid {
 		if err := ValidateGuestTransferPath(tc.path, tc.platform); err != nil {
@@ -166,24 +165,24 @@ func TestValidateGuestTransferPathAndSFTPPath(t *testing.T) {
 		platform string
 		path     string
 	}{
-		{guestdebug.PlatformWindows, ""},
-		{guestdebug.PlatformWindows, "sample.exe"},
-		{guestdebug.PlatformWindows, `C:sample.exe`},
-		{guestdebug.PlatformWindows, `C:\`},
-		{guestdebug.PlatformWindows, `C:\LitterBox\emp-debug\`},
-		{guestdebug.PlatformWindows, `\\attacker\share\file.exe`},
-		{guestdebug.PlatformWindows, `//attacker/share/file.exe`},
-		{guestdebug.PlatformWindows, `C:\LitterBox\..\Windows\evil.exe`},
-		{guestdebug.PlatformWindows, `C:\LitterBox/mixed.exe`},
-		{guestdebug.PlatformWindows, "/tmp/linux-file"},
-		{guestdebug.PlatformWindows, "C:\\LitterBox\\bad\x00.exe"},
-		{guestdebug.PlatformLinux, ""},
-		{guestdebug.PlatformLinux, "relative/file"},
-		{guestdebug.PlatformLinux, "/"},
-		{guestdebug.PlatformLinux, "/tmp/dir/"},
-		{guestdebug.PlatformLinux, "/tmp/../etc/passwd"},
-		{guestdebug.PlatformLinux, `C:\LitterBox\sample.exe`},
-		{guestdebug.PlatformLinux, "/tmp/bad\nname"},
+		{PlatformWindows, ""},
+		{PlatformWindows, "sample.exe"},
+		{PlatformWindows, `C:sample.exe`},
+		{PlatformWindows, `C:\`},
+		{PlatformWindows, `C:\LitterBox\emp-debug\`},
+		{PlatformWindows, `\\attacker\share\file.exe`},
+		{PlatformWindows, `//attacker/share/file.exe`},
+		{PlatformWindows, `C:\LitterBox\..\Windows\evil.exe`},
+		{PlatformWindows, `C:\LitterBox/mixed.exe`},
+		{PlatformWindows, "/tmp/linux-file"},
+		{PlatformWindows, "C:\\LitterBox\\bad\x00.exe"},
+		{PlatformLinux, ""},
+		{PlatformLinux, "relative/file"},
+		{PlatformLinux, "/"},
+		{PlatformLinux, "/tmp/dir/"},
+		{PlatformLinux, "/tmp/../etc/passwd"},
+		{PlatformLinux, `C:\LitterBox\sample.exe`},
+		{PlatformLinux, "/tmp/bad\nname"},
 	}
 	for _, tc := range invalid {
 		if err := ValidateGuestTransferPath(tc.path, tc.platform); err == nil {
@@ -297,7 +296,7 @@ func TestGuestSSHUploadAndDownloadEndToEndSFTP(t *testing.T) {
 	storeRoot := t.TempDir()
 	remoteDir := t.TempDir()
 
-	g, err := NewGuestSSH(GuestSSHConfig{
+	g, err := NewGuestSSH(model.GuestSSHConfig{
 		Platform:    model.PlatformLinux,
 		Host:        host,
 		Port:        port,
@@ -407,7 +406,7 @@ func TestGuestSSHSFTPCancellationPreservesContextCanceled(t *testing.T) {
 		}
 
 		tcpAddr := ln.Addr().(*net.TCPAddr)
-		g := NewGuestSSHUnchecked(GuestSSHConfig{
+		g := NewGuestSSHUnchecked(model.GuestSSHConfig{
 			Platform: model.PlatformLinux,
 			Host:     "127.0.0.1",
 			Port:     tcpAddr.Port,
@@ -430,7 +429,7 @@ func TestGuestSSHSFTPCancellationPreservesContextCanceled(t *testing.T) {
 
 	t.Run("stalled SFTP subsystem respects ctx cancellation", func(t *testing.T) {
 		host, port, keyPath, fp := startTestSFTPServer(t, true)
-		g, err := NewGuestSSH(GuestSSHConfig{
+		g, err := NewGuestSSH(model.GuestSSHConfig{
 			Platform:    model.PlatformLinux,
 			Host:        host,
 			Port:        port,

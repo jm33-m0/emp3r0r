@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,10 +10,8 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
-	buildkit "github.com/jm33-m0/emp3r0r/core/internal/cc/detection/buildkit"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 // artifactRoot is the operator workspace that contains the detection store.
@@ -41,12 +38,12 @@ func (e *evolver) cleanupGeneratedFile(path string) {
 	}
 	allowed := false
 	if root := strings.TrimSpace(e.cfg.StoreRoot); root != "" {
-		if pathutil.EnsureWithin(filepath.Join(root, "shellcode"), path) == nil {
+		if model.EnsureWithin(filepath.Join(root, "shellcode"), path) == nil {
 			allowed = true
 		}
 	}
 	if !allowed {
-		if root := e.artifactRoot(); root != "" && pathutil.EnsureWithin(root, path) == nil {
+		if root := e.artifactRoot(); root != "" && model.EnsureWithin(root, path) == nil {
 			allowed = true
 		}
 	}
@@ -58,21 +55,9 @@ func (e *evolver) cleanupGeneratedFile(path string) {
 	}
 }
 
-// cycleShellcode returns the shellcode path recorded with a cycle.
-func cycleShellcode(cycle *model.Cycle) string {
-	if cycle == nil {
-		return ""
-	}
-	var summary cycleSummary
-	if json.Unmarshal([]byte(cycle.Summary), &summary) != nil {
-		return ""
-	}
-	return strings.TrimSpace(summary.Shellcode)
-}
-
 // protectedPayloadPath reports whether a file is an operator input, an active
-// payload, or a restore baseline. A PICO artifact and its shellcode share one
-// path, so artifact cleanup must honor the same protections as shellcode cleanup.
+// payload, or a preserved shellcode. A PICO artifact and its shellcode share
+// one path, so artifact cleanup must honor the same protections.
 func (e *evolver) protectedPayloadPath(path string) bool {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -83,11 +68,6 @@ func (e *evolver) protectedPayloadPath(path string) bool {
 	}
 	if path == strings.TrimSpace(e.preservedShellcode) {
 		return true
-	}
-	for _, baseline := range []*model.Cycle{e.lastExecuting, e.bestEDR, e.retainedBaseline, e.lastComparison} {
-		if cycleShellcode(baseline) == path {
-			return true
-		}
 	}
 	return path == strings.TrimSpace(e.cfg.Shellcode) && !e.initialShellcodeGenerated
 }
@@ -153,7 +133,7 @@ func (e *evolver) ensureFreshAgent(ctx context.Context) error {
 		if fresh {
 			return nil
 		}
-		return fmt.Errorf("agent identity %s was already detonated and no agent builder is configured to rotate it", evolvecore.HeaderOrNone(uuid))
+		return fmt.Errorf("agent identity %s was already detonated and no agent builder is configured to rotate it", model.HeaderOrNone(uuid))
 	}
 	if fresh {
 		return nil
@@ -234,7 +214,7 @@ func (e *evolver) rotateAgentIsPico(agentType string) bool {
 }
 
 func (e *evolver) agentSpoofProviderFor(platform, arch string) string {
-	return buildkit.AgentSpoofProvider(platform, arch, e.buildOptionsSnapshot()["smw"])
+	return workspace.AgentSpoofProvider(platform, arch, e.buildOptionsSnapshot()["smw"])
 }
 
 func (e *evolver) evolverAgentSpoofProvider() string {
@@ -281,12 +261,12 @@ func (e *evolver) activeAgentResolver() string {
 	if r := strings.ToLower(strings.TrimSpace(e.cfg.AgentResolver)); r != "" {
 		return r
 	}
-	return buildkit.EffectiveAgentResolver(e.cfg.AgentCC, e.cfg.AgentRuntime, "")
+	return workspace.EffectiveAgentResolver(e.cfg.AgentCC, e.cfg.AgentRuntime, "")
 }
 
-func (e *evolver) rotateAgentBuild(agentType, arch string) (*buildkit.AgentBuildResult, error) {
-	result, err := e.cfg.BuildAgent(buildkit.AgentBuildOptions{
-		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: buildkit.BeaconKindFromType(agentType),
+func (e *evolver) rotateAgentBuild(agentType, arch string) (*model.AgentBuildResult, error) {
+	result, err := e.cfg.BuildAgent(model.AgentBuildOptions{
+		Type: agentType, Runtime: e.cfg.AgentRuntime, Kind: workspace.BeaconKindFromType(agentType),
 		Arch: arch, Platform: e.platform(), SourceDir: e.cfg.AgentSourceDir,
 		Glibc: e.agentGlibc, Dynload: e.agentDynload, Libc: e.agentLibc,
 		Resolver: e.activeAgentResolver(), BuildTags: e.cfg.AgentTags, Spoof: e.agentSpoofProviderFor(e.platform(), arch),
@@ -297,7 +277,7 @@ func (e *evolver) rotateAgentBuild(agentType, arch string) (*buildkit.AgentBuild
 	return result, nil
 }
 
-func (e *evolver) rotateAgentValidateResult(result *buildkit.AgentBuildResult, oldUUID string) (string, error) {
+func (e *evolver) rotateAgentValidateResult(result *model.AgentBuildResult, oldUUID string) (string, error) {
 	if result == nil || strings.TrimSpace(result.ArtifactPath) == "" {
 		return "", fmt.Errorf("rotate agent: build returned no artifact")
 	}
@@ -312,7 +292,7 @@ func (e *evolver) rotateAgentValidateResult(result *buildkit.AgentBuildResult, o
 	return newUUID, nil
 }
 
-func (e *evolver) rotateAgentValidateArtifact(result *buildkit.AgentBuildResult, agentType string) (string, error) {
+func (e *evolver) rotateAgentValidateArtifact(result *model.AgentBuildResult, agentType string) (string, error) {
 	artifactPath, err := filepath.Abs(strings.TrimSpace(result.ArtifactPath))
 	if err != nil {
 		return "", fmt.Errorf("rotate agent: resolve artifact: %w", err)
@@ -330,7 +310,7 @@ func (e *evolver) rotateAgentValidateArtifact(result *buildkit.AgentBuildResult,
 		return "", fmt.Errorf("rotate agent: PICO artifact is %d bytes; limit is %d", info.Size(), maxProducerShellcodeBytes)
 	}
 	if root := e.artifactRoot(); root != "" {
-		if err := pathutil.EnsureWithin(root, artifactPath); err != nil {
+		if err := model.EnsureWithin(root, artifactPath); err != nil {
 			e.cleanupAgentArtifact(artifactPath)
 			return "", fmt.Errorf("rotate agent: artifact is outside the operator workspace")
 		}
@@ -338,7 +318,7 @@ func (e *evolver) rotateAgentValidateArtifact(result *buildkit.AgentBuildResult,
 	return artifactPath, nil
 }
 
-func (e *evolver) rotateAgentPicoShellcode(artifactPath string, result *buildkit.AgentBuildResult) (string, error) {
+func (e *evolver) rotateAgentPicoShellcode(artifactPath string, result *model.AgentBuildResult) (string, error) {
 	shellcodePath := strings.TrimSpace(result.ShellcodePath)
 	if shellcodePath == "" {
 		shellcodePath = artifactPath
@@ -362,7 +342,7 @@ func (e *evolver) rotateAgentPicoShellcode(artifactPath string, result *buildkit
 		return "", fmt.Errorf("rotate agent: PICO shellcode is %d bytes; limit is %d", shellInfo.Size(), maxProducerShellcodeBytes)
 	}
 	if root := e.artifactRoot(); root != "" {
-		if err := pathutil.EnsureWithin(root, shellcodePath); err != nil {
+		if err := model.EnsureWithin(root, shellcodePath); err != nil {
 			e.cleanupAgentArtifact(artifactPath)
 			return "", fmt.Errorf("rotate agent: PICO shellcode is outside the operator workspace")
 		}
@@ -400,7 +380,7 @@ func (e *evolver) rotateAgentCommit(agentType, arch, newUUID string) {
 	e.expectedAgentUUID = newUUID
 	e.payloadSeenOnline.Store(false)
 	e.cfg.AgentType = agentType
-	e.cfg.AgentKind = buildkit.BeaconKindFromType(agentType)
+	e.cfg.AgentKind = workspace.BeaconKindFromType(agentType)
 	e.cfg.AgentArch = arch
 	if e.picoBeacon() {
 		e.cfg.AgentRuntime = "c"
@@ -451,7 +431,7 @@ func (e *evolver) rotateAgent(ctx context.Context) error {
 	oldShellcode := e.shellcode
 	oldUUID := strings.TrimSpace(e.expectedAgentUUID)
 	e.logClass(logging.ClassCycle, "rotating test agent: building a fresh %s/%s agent (previous %s)",
-		agentType, arch, evolvecore.HeaderOrNone(oldUUID))
+		agentType, arch, model.HeaderOrNone(oldUUID))
 	result, err := e.rotateAgentBuild(agentType, arch)
 	if err != nil {
 		return err

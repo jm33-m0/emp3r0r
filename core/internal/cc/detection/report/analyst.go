@@ -15,9 +15,9 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 const (
@@ -214,7 +214,7 @@ func (a *Analyst) Analyze(ctx context.Context, feedback analysis.Feedback) (json
 		return nil, fmt.Errorf("encode analyst answer: %w", err)
 	}
 	if len(out) > maxAnalystPrompt {
-		return evolvecore.TrimRaw(out), nil
+		return model.TrimRaw(out), nil
 	}
 	return out, nil
 }
@@ -287,13 +287,13 @@ func parseAnalystAnswer(text string) (map[string]any, error) {
 // --- read-only source tools ------------------------------------------------
 
 func analystListTool(root string) tool.CoreTool {
-	return sourcetree.ModuleListTool(sourcetree.NewSingleRoot(root))
+	return workspace.ModuleListTool(workspace.NewSingleRoot(root))
 }
 
 func analystReadTool(root string) tool.CoreTool {
-	return sourcetree.ModuleReadTool(sourcetree.NewSingleRoot(root), nil)
+	return workspace.ModuleReadTool(workspace.NewSingleRoot(root), nil)
 }
 
 func analystSearchTool(root string) tool.CoreTool {
-	return sourcetree.ModuleSearchTool(sourcetree.NewSingleRoot(root))
+	return workspace.ModuleSearchTool(workspace.NewSingleRoot(root))
 }

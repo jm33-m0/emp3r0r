@@ -10,20 +10,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
-	"github.com/jm33-m0/emp3r0r/core/lib/logging"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/artifacts"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/evolvecore"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/gitstore"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pathutil"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/pe"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sourcetree"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/modules"
+	"github.com/jm33-m0/emp3r0r/core/lib/logging"
+	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
 // setRoundMechanism records the planner mechanism for the active editor
@@ -99,12 +94,12 @@ func (e *evolver) roundEngine(round int) (*rounds.Engine, error) {
 // prepareRoundCandidate gives the next detonation a fresh agent identity. The
 // C2 pins the first key per UUID, so a beacon must never run twice under the
 // same UUID; every candidate replicate gets its own build.
-func (e *evolver) prepareRoundCandidate(ctx context.Context) (evolvecore.CandidateIdentity, error) {
+func (e *evolver) prepareRoundCandidate(ctx context.Context) (model.CandidateIdentity, error) {
 	if err := e.ensureFreshAgent(ctx); err != nil {
-		return evolvecore.CandidateIdentity{}, err
+		return model.CandidateIdentity{}, err
 	}
 	e.payloadSeenOnline.Store(false)
-	return evolvecore.CandidateIdentity{
+	return model.CandidateIdentity{
 		AgentUUID:    strings.TrimSpace(e.expectedAgentUUID),
 		ShellcodeSHA: rounds.FileSHA256(e.activeShellcode()),
 	}, nil
@@ -150,16 +145,16 @@ func (e *evolver) buildRoundCandidate(ctx context.Context, candidate model.Candi
 		return "", fmt.Errorf("build candidate %s: %w\n%s", candidate.Name, buildErr,
 			model.ClipUTF8(strings.Join(lastLines(buildLog, 20), "\n"), 6000))
 	}
-	payloads := artifacts.ParseGeneratedPayloads(buildLog)
+	payloads := model.ParseGeneratedPayloads(buildLog)
 	if len(payloads) == 0 {
 		return "", fmt.Errorf("candidate %s: build did not report a generated payload", candidate.Name)
 	}
-	artifact, err := artifacts.InspectArtifact(payloads[len(payloads)-1].Path)
+	artifact, err := model.InspectArtifact(payloads[len(payloads)-1].Path)
 	if err != nil {
 		return "", err
 	}
 	if shellcode := e.activeShellcode(); e.moduleRequiresShellcode() || strings.TrimSpace(shellcode) != "" {
-		if err := evolvecore.EnsurePayloadPreserved(shellcode, artifact); err != nil {
+		if err := model.EnsurePayloadPreserved(shellcode, artifact); err != nil {
 			return "", err
 		}
 	}
@@ -167,7 +162,7 @@ func (e *evolver) buildRoundCandidate(ctx context.Context, candidate model.Candi
 		return "", err
 	}
 	if artifact.Kind == "pe" {
-		validation, err := pe.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
+		validation, err := analysis.ValidatePEWithPolicy(artifact.Path, e.peValidationPolicy())
 		if err != nil {
 			return "", fmt.Errorf("candidate %s: validate PE: %w", candidate.Name, err)
 		}
@@ -205,7 +200,7 @@ func (e *evolver) retrySandboxOperation(ctx context.Context, what string, operat
 // detonateRoundCandidate detonates one candidate artifact and reports the
 // endpoint score, the execution verdict, and whether it added a detection high.
 func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Candidate, artifactPath string) (model.CandidateEvaluation, error) {
-	artifact, err := artifacts.InspectArtifact(artifactPath)
+	artifact, err := model.InspectArtifact(artifactPath)
 	if err != nil {
 		return model.CandidateEvaluation{}, err
 	}
@@ -217,7 +212,7 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 	}
 	observation, err := e.observeArtifactWithOptions(ctx, artifact, e.iteration()+1,
 		hypothesis{Mechanism: "round", Technique: candidate.Name, Note: candidate.Name},
-		pe.PEValidation{}, e.activeShellcode(), execTimeout, deferRuntimeVerify)
+		analysis.PEValidation{}, e.activeShellcode(), execTimeout, deferRuntimeVerify)
 	if err != nil {
 		return model.CandidateEvaluation{}, err
 	}
@@ -237,10 +232,10 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 		coverage := run.Coverage
 		evaluation.Coverage = &coverage
 	}
-	counts := evolvecore.CountFindings(observation.Feedback.Findings)
+	counts := analysis.CountFindings(observation.Feedback.Findings)
 	evaluation.DetectionHigh = observation.EDRDetected || counts.DetectionHigh > 0
 	evaluation.Findings = report.TopFindingLines(observation.Feedback.Findings, 8)
-	breakdown := rounds.ExtractRoundScores(observation.Run.Stages, observation.Feedback.Findings)
+	breakdown := analysis.ExtractRoundScores(observation.Run.Stages, observation.Feedback.Findings)
 	if breakdown.Score > 0 {
 		evaluation.Model = breakdown.Model
 		evaluation.Score = breakdown.Score
@@ -349,7 +344,7 @@ func (e *evolver) swapCandidateRoots(ctx context.Context, rootDirs map[string]st
 			}
 			if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
 				e.logClass(logging.ClassError, "restore %s source after candidate build: %v", backup.name, err)
-			} else if hash, hashErr := sourcetree.HashSourceDir(root.Dir); hashErr == nil {
+			} else if hash, hashErr := workspace.HashSourceDir(root.Dir); hashErr == nil {
 				e.syncForeignRootDirty(root, hash)
 			}
 			_ = os.RemoveAll(backup.dir)
@@ -375,7 +370,7 @@ func (e *evolver) swapCandidateRoots(ctx context.Context, rootDirs map[string]st
 			rollback()
 			return nil, fmt.Errorf("materialize candidate root %s: %w", other.Name, err)
 		}
-		if hash, hashErr := sourcetree.HashSourceDir(other.Dir); hashErr == nil {
+		if hash, hashErr := workspace.HashSourceDir(other.Dir); hashErr == nil {
 			e.syncForeignRootDirty(other, hash)
 		} else {
 			e.markForeignRootChanged(other)
@@ -396,14 +391,14 @@ func (e *evolver) restoreLiveForeignChampions(ctx context.Context, primary model
 		if !other.Writable || other.Name == primary.Name {
 			continue
 		}
-		commitHash, err := e.git.ResolveCommit(other, gitstore.ChampionBranch)
+		commitHash, err := e.git.ResolveCommit(other, workspace.ChampionBranch)
 		if err != nil {
 			commitHash, err = e.git.ResolveCommit(other, "HEAD")
 			if err != nil {
 				continue
 			}
 		}
-		beforeHash, _ := sourcetree.HashSourceDir(other.Dir)
+		beforeHash, _ := workspace.HashSourceDir(other.Dir)
 		dir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "champion-live", other.Name)
 		if err := e.git.MaterializeCommit(ctx, other, commitHash.String(), dir); err != nil {
 			return fmt.Errorf("materialize %s champion: %w", other.Name, err)
@@ -411,7 +406,7 @@ func (e *evolver) restoreLiveForeignChampions(ctx context.Context, primary model
 		if err := replaceSourceFiles(dir, other.Dir); err != nil {
 			return fmt.Errorf("restore %s champion: %w", other.Name, err)
 		}
-		afterHash, _ := sourcetree.HashSourceDir(other.Dir)
+		afterHash, _ := workspace.HashSourceDir(other.Dir)
 		if beforeHash != afterHash {
 			e.markForeignRootChanged(other)
 		}
@@ -431,7 +426,7 @@ func snapshotSourceFiles(src, dst string) error {
 // WalkSourceFiles does not consider source untouched.
 func replaceSourceFiles(src, dst string) error {
 	var stale []string
-	if err := pathutil.WalkSourceFiles(dst, func(rel, _ string) error {
+	if err := model.WalkSourceFiles(dst, func(rel, _ string) error {
 		stale = append(stale, rel)
 		return nil
 	}); err != nil {
@@ -445,7 +440,7 @@ func replaceSourceFiles(src, dst string) error {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
-	return pathutil.WalkSourceFiles(src, func(rel, path string) error {
+	return model.WalkSourceFiles(src, func(rel, path string) error {
 		return copySourceFile(path, filepath.Join(dst, filepath.FromSlash(rel)))
 	})
 }
@@ -469,4 +464,44 @@ func copySourceFile(src, dst string) error {
 // on a fresh loop. Trait extraction needs the base commit before a round runs.
 func (e *evolver) ensureChampion(ctx context.Context, engine *rounds.Engine) (model.ChampionState, error) {
 	return engine.EnsureChampion(ctx, model.ChampionState{LoopID: e.roundLoopID()})
+}
+
+// AfterRound gives the planner the decision it owes before it can plan again.
+func (c *coordinator) AfterRound(ctx context.Context) error {
+	e := c.e
+	if e.db == nil {
+		return nil
+	}
+	round, ok, err := e.db.UndecidedRound(ctx, e.roundLoopID())
+	if err != nil || !ok {
+		return err
+	}
+	// A newly measured round supersedes any previous round's diagnosis so a
+	// resolved crash brief cannot leak into later planner or editor prompts.
+	c.LastDiagnosis = nil
+	note := fmt.Sprintf("Round %d was measured and is awaiting a decision: call RoundDecision with the candidate id that should become the champion (0 keeps the current one) and the traits to keep or drop, then plan the next round.", round)
+	targets := e.takeDebugTargets()
+	if c.DebuggerPolicy() == debuggerPolicyCandidate && len(targets) > 0 {
+		trigger := fmt.Sprintf("round %d: %d candidate(s) produced no verified check-in", round, len(targets))
+		diag, debugErr := c.Debug(ctx, debugRequest{Trigger: trigger, Targets: targets})
+		switch {
+		case debugErr != nil:
+			note += " The candidate debugger failed: " + analysis.Clip(debugErr.Error(), 400) + "."
+		case diag != nil:
+			names := make([]string, 0, len(targets))
+			for _, target := range targets {
+				names = append(names, fmt.Sprintf("candidate %d %s", target.CandidateID, model.HeaderOrNone(target.Name)))
+			}
+			note += fmt.Sprintf(" The debugger inspected %s: cause=%s, source_fix_required=%v.",
+				strings.Join(names, ", "), analysis.Clip(sanitize.SanitizeOneLine(diag.Cause), 500), diag.SourceFixRequired)
+			if diag.EditorBrief != "" {
+				note += " Debugger fix: " + analysis.Clip(sanitize.SanitizeOneLine(diag.EditorBrief), 700) + "."
+			}
+			if diag.SourceFixRequired {
+				note += " The debugger applied and verified the source crash fix inside its own session; plan detection work against the retained source."
+			}
+		}
+	}
+	c.PlannerNote = note
+	return nil
 }
