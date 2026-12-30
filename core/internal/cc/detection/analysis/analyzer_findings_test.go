@@ -247,3 +247,95 @@ func TestBuildFeedbackDoesNotTruncateScoringFindingsPastPresentationCap(t *testi
 		t.Fatalf("expected EDR high finding to supersede telemetry medium, got %+v", fbDup.Findings[0])
 	}
 }
+
+func TestParsePatriotRegionAddressAndSkipDynamicErrorEnvelope(t *testing.T) {
+	patriotRaw := json.RawMessage(`{
+		"findings": {
+			"findings": [
+				{
+					"type": "peIntegrity",
+					"level": "suspect",
+					"details": "Executable region 0000026093d91000 likely modified",
+					"parsed_details": {
+						"region_address": "0000026093d91000",
+						"region_decimal": 2613820592128
+					}
+				}
+			]
+		}
+	}`)
+	patriot := parsePatriotFindings(patriotRaw, "medium")
+	if len(patriot) != 1 {
+		t.Fatalf("patriot findings = %d (%+v), want 1", len(patriot), patriot)
+	}
+	if got := NormalizeHexKey(patriot[0].RegionBase); got != "26093d91000" {
+		t.Fatalf("patriot RegionBase = %q (norm %q), want 26093d91000", patriot[0].RegionBase, got)
+	}
+
+	earlyTerm := json.RawMessage(`{
+		"status": "early_termination",
+		"error": {
+			"details": "Failed to start process: Process terminated after 0.3 seconds",
+			"message": "Process terminated before initialization period (5s)"
+		}
+	}`)
+	if got := parseDynamicResults(earlyTerm); len(got) != 0 {
+		t.Fatalf("parseDynamicResults(early_termination) = %+v, want empty", got)
+	}
+
+	// Non-hex Patriot target must not pollute RegionBase or Detail with base=0x...;
+	// region_decimal fallback populates RegionBase when string addresses are absent.
+	patriotEdge := json.RawMessage(`{
+		"findings": {
+			"findings": [
+				{
+					"type": "hook",
+					"level": "suspect",
+					"details": "Suspicious target symbol",
+					"parsed_details": {
+						"target": "ntdll!NtCreateThread"
+					}
+				},
+				{
+					"type": "peIntegrity",
+					"level": "suspect",
+					"details": "Numeric-only region address",
+					"parsed_details": {
+						"region_decimal": 2613820592128
+					}
+				}
+			]
+		}
+	}`)
+	edgeFindings := parsePatriotFindings(patriotEdge, "medium")
+	if len(edgeFindings) != 2 {
+		t.Fatalf("patriot edge findings = %d (%+v), want 2", len(edgeFindings), edgeFindings)
+	}
+	if edgeFindings[0].RegionBase != "" || strings.Contains(edgeFindings[0].Detail, "base=0x") {
+		t.Fatalf("non-hex target polluted RegionBase/Detail: base=%q detail=%q", edgeFindings[0].RegionBase, edgeFindings[0].Detail)
+	}
+	if edgeFindings[1].RegionBase != "26093d91000" {
+		t.Fatalf("region_decimal fallback RegionBase = %q, want 26093d91000", edgeFindings[1].RegionBase)
+	}
+
+	// Dynamic metadata blocks (errors/warnings/timestamp) are skipped while
+	// results-wrapped analyzer blocks are unwrapped and parsed structurally.
+	wrapped := json.RawMessage(`{
+		"status": "completed",
+		"timestamp": "2026-12-30T00:00:00Z",
+		"errors": {"moneta": "timed out"},
+		"warnings": [{"message": "partial capture"}],
+		"results": {
+			"rededr": {"trimmed": true},
+			"pe_sieve": {
+				"findings": {
+					"raw_output": "[*] Dumped module to: C:\\out\\240012e0000.shc as VIRTUAL\n"
+				}
+			}
+		}
+	}`)
+	wrappedFindings := parseDynamicResults(wrapped)
+	if len(wrappedFindings) != 1 || wrappedFindings[0].Tool != "pe_sieve" || wrappedFindings[0].RegionBase != "240012e0000" {
+		t.Fatalf("parseDynamicResults(wrapped) = %+v, want single pe_sieve finding", wrappedFindings)
+	}
+}

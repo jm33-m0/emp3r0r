@@ -66,12 +66,13 @@ func analyzerDetailFindings(name string, raw json.RawMessage) []Finding {
 // analyzerMetadataKeys are result-block keys that carry run status rather than
 // analyzer output.
 var analyzerMetadataKeys = map[string]bool{
-	"status":   true,
-	"error":    true,
-	"errors":   true,
-	"message":  true,
-	"warning":  true,
-	"warnings": true,
+	"status":    true,
+	"error":     true,
+	"errors":    true,
+	"message":   true,
+	"timestamp": true,
+	"warning":   true,
+	"warnings":  true,
 }
 
 // forEachAnalyzer calls fn for every analyzer block in one static or dynamic

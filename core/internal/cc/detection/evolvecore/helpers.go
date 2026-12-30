@@ -1,6 +1,7 @@
 package evolvecore
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -663,26 +664,62 @@ const (
 )
 
 type rawLimits struct {
-	maxString int
-	maxArray  int
-	maxDepth  int
+	maxString    int
+	maxRawOutput int
+	maxArray     int
+	maxDepth     int
+	dropRedEdr   bool
+}
+
+func hasRedEdrBlock(decoded any) bool {
+	top, ok := decoded.(map[string]any)
+	if !ok {
+		return false
+	}
+	for key, child := range top {
+		if strings.EqualFold(key, "rededr") {
+			return true
+		}
+		if strings.EqualFold(key, "results") {
+			if nested, ok := child.(map[string]any); ok {
+				for nestedKey := range nested {
+					if strings.EqualFold(nestedKey, "rededr") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // TrimRaw shrinks oversized sandbox JSON payloads to fit MaxStageResultBytes.
+// RedEdr event arrays are imported separately into telemetry.db from the full
+// untrimmed response, so TrimRaw strips bulky RedEdr streams first (losslessly
+// preserving all other analyzer blocks when that alone fits) before falling
+// back to progressively tighter string and array truncation.
 func TrimRaw(raw json.RawMessage) json.RawMessage {
 	if len(raw) <= MaxStageResultBytes {
 		return raw
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var decoded any
-	if json.Unmarshal(raw, &decoded) != nil {
+	if dec.Decode(&decoded) != nil {
 		return truncatedRawNote(len(raw))
 	}
-	for _, limits := range []rawLimits{
-		{maxString: 1024, maxArray: 256, maxDepth: 24},
-		{maxString: 256, maxArray: 64, maxDepth: 16},
-		{maxString: 64, maxArray: 16, maxDepth: 8},
-	} {
-		shrunk, err := json.Marshal(shrinkJSON(decoded, limits, 0))
+	passes := make([]rawLimits, 0, 5)
+	if hasRedEdrBlock(decoded) {
+		passes = append(passes, rawLimits{maxDepth: 64, dropRedEdr: true})
+	}
+	passes = append(passes,
+		rawLimits{maxString: 4096, maxRawOutput: 65536, maxArray: 256, maxDepth: 24, dropRedEdr: true},
+		rawLimits{maxString: 1024, maxRawOutput: 16384, maxArray: 128, maxDepth: 24, dropRedEdr: true},
+		rawLimits{maxString: 256, maxRawOutput: 4096, maxArray: 64, maxDepth: 16, dropRedEdr: true},
+		rawLimits{maxString: 64, maxRawOutput: 64, maxArray: 16, maxDepth: 8, dropRedEdr: true},
+	)
+	for _, limits := range passes {
+		shrunk, err := json.Marshal(shrinkJSON(decoded, limits, 0, ""))
 		if err == nil && len(shrunk) <= MaxStageResultBytes {
 			return shrunk
 		}
@@ -690,28 +727,41 @@ func TrimRaw(raw json.RawMessage) json.RawMessage {
 	return truncatedRawNote(len(raw))
 }
 
-func shrinkJSON(value any, limits rawLimits, depth int) any {
+func shrinkJSON(value any, limits rawLimits, depth int, fieldKey string) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		if depth >= limits.maxDepth {
+		if limits.maxDepth > 0 && depth >= limits.maxDepth {
 			return rawTruncationMarker
 		}
 		out := make(map[string]any, len(typed))
 		for key, child := range typed {
-			out[key] = shrinkJSON(child, limits, depth+1)
+			if limits.dropRedEdr &&
+				(depth == 0 || (depth == 1 && strings.EqualFold(fieldKey, "results"))) &&
+				strings.EqualFold(key, "rededr") {
+				out[key] = map[string]any{"trimmed": true}
+				continue
+			}
+			out[key] = shrinkJSON(child, limits, depth+1, key)
 		}
 		return out
 	case []any:
-		if len(typed) > limits.maxArray {
+		if limits.maxArray > 0 && len(typed) > limits.maxArray {
 			typed = typed[:limits.maxArray]
 		}
 		out := make([]any, len(typed))
 		for i, child := range typed {
-			out[i] = shrinkJSON(child, limits, depth+1)
+			out[i] = shrinkJSON(child, limits, depth+1, fieldKey)
 		}
 		return out
 	case string:
-		return model.ClipUTF8(typed, limits.maxString)
+		limit := limits.maxString
+		if limits.maxRawOutput > limit && strings.EqualFold(fieldKey, "raw_output") {
+			limit = limits.maxRawOutput
+		}
+		if limit > 0 {
+			return model.ClipUTF8(typed, limit)
+		}
+		return typed
 	}
 	return value
 }

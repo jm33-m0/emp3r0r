@@ -38,15 +38,11 @@ var analyzerParsers = map[string]func(json.RawMessage, string) []Finding{
 // The stage tool is only a fallback label for an analyzer block this package
 // does not parse; it never replaces an analyzer's own identity.
 func parseDynamicResults(raw json.RawMessage) []Finding {
-	var blocks map[string]json.RawMessage
-	if json.Unmarshal(raw, &blocks) != nil {
-		return nil
-	}
 	var out []Finding
-	for name, block := range blocks {
+	forEachAnalyzer(raw, func(name string, block json.RawMessage) {
 		tool := strings.ToLower(strings.TrimSpace(name))
 		if analyzerSkipBlocks[tool] {
-			continue
+			return
 		}
 		fallbackSeverity, _ := analyzerReport(block)
 		parsed, handled := parseAnalyzerBlock(tool, block, fallbackSeverity)
@@ -54,7 +50,7 @@ func parseDynamicResults(raw json.RawMessage) []Finding {
 			parsed = parseGenericAnalyzerBlock(block, tool)
 		}
 		out = append(out, parsed...)
-	}
+	})
 	return out
 }
 
@@ -286,12 +282,27 @@ type patriotEntry struct {
 	ProcessName string `json:"process_name"`
 	Timestamp   string `json:"timestamp"`
 	Parsed      struct {
-		Base       string   `json:"base"`
-		Size       string   `json:"size"`
-		SizeDec    int64    `json:"size_decimal"`
-		Protection string   `json:"protection"`
-		Flags      []string `json:"protection_flags"`
+		Base          string   `json:"base"`
+		RegionAddress string   `json:"region_address"`
+		RegionDec     uint64   `json:"region_decimal"`
+		Target        string   `json:"target"`
+		Size          string   `json:"size"`
+		SizeDec       int64    `json:"size_decimal"`
+		Protection    string   `json:"protection"`
+		Flags         []string `json:"protection_flags"`
 	} `json:"parsed_details"`
+}
+
+func patriotEntryBase(entry patriotEntry) string {
+	for _, candidate := range []string{entry.Parsed.Base, entry.Parsed.RegionAddress, entry.Parsed.Target} {
+		if NormalizeHexKey(candidate) != "" {
+			return candidate
+		}
+	}
+	if entry.Parsed.RegionDec > 0 {
+		return strconv.FormatUint(entry.Parsed.RegionDec, 16)
+	}
+	return ""
 }
 
 func patriotEntrySize(entry patriotEntry) int64 {
@@ -303,8 +314,8 @@ func patriotEntrySize(entry patriotEntry) int64 {
 
 func patriotDetail(entry patriotEntry, indicator string, size int64) string {
 	detail := indicator
-	if entry.Parsed.Base != "" {
-		detail += fmt.Sprintf("; base=0x%s", trimHexPrefix(entry.Parsed.Base))
+	if base := patriotEntryBase(entry); base != "" {
+		detail += fmt.Sprintf("; base=0x%s", trimHexPrefix(base))
 	}
 	if size > 0 {
 		detail += fmt.Sprintf(" size=0x%x", size)
@@ -343,7 +354,8 @@ func parsePatriotFindings(raw json.RawMessage, fallbackSeverity string) []Findin
 		}
 		rule := analyzerRule("patriot", firstNonEmpty(entryType, details))
 		size := patriotEntrySize(entry)
-		normBase := NormalizeHexKey(entry.Parsed.Base)
+		rawBase := patriotEntryBase(entry)
+		normBase := NormalizeHexKey(rawBase)
 		key := normalizedFindingKey(rule, indicator)
 		if normBase != "" {
 			key = normalizedFindingKey(rule, normBase, strconv.FormatInt(size, 10))
@@ -353,7 +365,7 @@ func parsePatriotFindings(raw json.RawMessage, fallbackSeverity string) []Findin
 			Stage: StageDynamic, Tool: "patriot", Source: "litterbox", SeveritySource: severitySource,
 			Rule: rule, Severity: severity,
 			Indicator: indicator, Detail: patriotDetail(entry, indicator, size), Executes: true,
-			RegionBase: trimHexPrefix(entry.Parsed.Base),
+			RegionBase: trimHexPrefix(rawBase),
 			RegionSize: size,
 		})
 	}

@@ -2176,6 +2176,93 @@ func TestTrimRawKeepsAnalyzerFindings(t *testing.T) {
 	}
 }
 
+func TestTrimRawPreservesPeSieveRawOutputPast1KB(t *testing.T) {
+	padding := strings.Repeat("e", 4096)
+	noise := make([]any, 2000)
+	for i := range noise {
+		noise[i] = map[string]any{"message": padding}
+	}
+	peSieveRaw := strings.Repeat("[*] Scanning module...\n", 110) +
+		"[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_6828\\240012e0000.shc as VIRTUAL\n" +
+		"[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_6828\\24003772000.shc as VIRTUAL\n"
+	raw, err := json.Marshal(map[string]any{
+		"pe_sieve": map[string]any{"findings": map[string]any{
+			"implanted_shc": 2,
+			"raw_output":    peSieveRaw,
+		}},
+		"rededr": map[string]any{"findings": map[string]any{"events": noise}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := trimRaw(raw)
+	if len(trimmed) > maxStageResultBytes {
+		t.Fatalf("trimmed result is %d bytes, still over %d", len(trimmed), maxStageResultBytes)
+	}
+	findings := parseDynamicResults(trimmed)
+	if len(findings) != 2 {
+		t.Fatalf("pe_sieve findings after TrimRaw = %+v, want 2 region-attributed findings", findings)
+	}
+	if findings[0].RegionBase != "240012e0000" || findings[1].RegionBase != "24003772000" {
+		t.Fatalf("pe_sieve bases = (%q, %q), want (240012e0000, 24003772000)", findings[0].RegionBase, findings[1].RegionBase)
+	}
+}
+
+func TestTrimRawLosslessDropRedEdrInResultsEnvelopeAndPreservesLargeInts(t *testing.T) {
+	padding := strings.Repeat("e", 4096)
+	noise := make([]any, 2000)
+	for i := range noise {
+		noise[i] = map[string]any{"message": padding}
+	}
+	// >64 KiB raw_output with the dumped regions at the tail, plus a large 64-bit
+	// region_decimal inside a results-wrapped payload alongside bulky rededr.
+	peSieveRaw := strings.Repeat("[*] Scanning module...\n", 3200) +
+		"[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_6828\\240012e0000.shc as VIRTUAL\n"
+	raw, err := json.Marshal(map[string]any{
+		"status": "completed",
+		"results": map[string]any{
+			"pe_sieve": map[string]any{"findings": map[string]any{
+				"implanted_shc": 1,
+				"raw_output":    peSieveRaw,
+			}},
+			"patriot": map[string]any{"findings": map[string]any{
+				"findings": []any{map[string]any{
+					"type":    "peIntegrity",
+					"level":   "suspect",
+					"details": "Numeric-only region address",
+					"parsed_details": map[string]any{
+						"region_decimal": uint64(2613820592128),
+					},
+				}},
+			}},
+			"rededr": map[string]any{"findings": map[string]any{"events": noise}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := trimRaw(raw)
+	if len(trimmed) > maxStageResultBytes {
+		t.Fatalf("trimmed result is %d bytes, still over %d", len(trimmed), maxStageResultBytes)
+	}
+	if !strings.Contains(string(trimmed), "2613820592128") {
+		t.Fatalf("TrimRaw degraded 64-bit integer precision: %s", string(trimmed)[:min(len(trimmed), 400)])
+	}
+	findings := parseDynamicResults(trimmed)
+	var sawPeSieve, sawPatriot bool
+	for _, f := range findings {
+		if f.Tool == "pe_sieve" && f.RegionBase == "240012e0000" {
+			sawPeSieve = true
+		}
+		if f.Tool == "patriot" && f.RegionBase == "26093d91000" {
+			sawPatriot = true
+		}
+	}
+	if !sawPeSieve || !sawPatriot {
+		t.Fatalf("expected lossless pe_sieve (>64KiB raw_output) and patriot (region_decimal) after TrimRaw, got %+v", findings)
+	}
+}
+
 // TestTrimRawLeavesSmallResultsAlone keeps the bound from touching a result
 // that already fits.
 func TestTrimRawLeavesSmallResultsAlone(t *testing.T) {
