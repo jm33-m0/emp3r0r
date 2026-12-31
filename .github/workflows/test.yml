@@ -52,7 +52,7 @@ jobs:
             echo 'os_matrix=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          NON_AGENT_RE='^core/(internal/cc|internal/live|lib/cli|lib/cagent|lib/donut|lib/elfutil|lib/libbpf|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|c_agent|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
+          NON_AGENT_RE='^core/(internal/cc/detection|internal/cc/mcp|internal/cc/operator|lib/cli|lib/elfutil|lib/libbpf|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
           if git diff --name-only "$BASE" "$HEAD" -- core/ | grep -vqE "$NON_AGENT_RE"; then
             echo 'os_matrix=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
           else
@@ -236,6 +236,20 @@ jobs:
         run: |
           make -C lib/syscall/smw
 
+      - name: Install zig (Windows C agent and BOF e2e)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ZIG_VERSION: "0.16.0"
+          ZIG_SHA256: "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+        run: |
+          $zip = "$env:TEMP\zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          Invoke-WebRequest -Uri "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $env:ZIG_SHA256) { throw "zig sha256 mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath "C:\zig" -Force
+          "C:\zig\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Run tests (Windows, agent packages only)
         if: runner.os == 'Windows'
         working-directory: ./core
@@ -246,7 +260,7 @@ jobs:
           # Operator and C2 code runs only on Linux. Windows exercises the
           # agent and its shared dependencies so those Linux-only suites do
           # not burn a Windows runner.
-          $exclude = '/(internal/cc|internal/live|lib/cli|lib/cagent|lib/donut|lib/elfutil|lib/libbpf|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
+          $exclude = '/(internal/cc|internal/live|lib/cli|lib/cagent|lib/elfutil|lib/libbpf|lib/uring|cmd/cc|cmd/listener|cmd/cat|cmd/preflight|pkg/transportbridge|transports/tor/bridge|modules/linux_[^/]+|modules/ssh_harvest|modules/stager_linux)(/|$)'
           $packages = go list -tags "$env:BUILD_TAGS" ./... | Where-Object { $_ -notmatch $exclude }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v -race -tags "$env:BUILD_TAGS" $packages
@@ -272,6 +286,16 @@ jobs:
           go test -v -tags "$BUILD_TAGS" -gcflags="all=-d=checkptr=0" ./lib/coffloader -count=1
           go test -v -tags "$BUILD_TAGS" -gcflags="all=-d=checkptr=0" ./lib/memmod -count=1
           go test -v -tags "$BUILD_TAGS" -gcflags="all=-d=checkptr=0" ./internal/agent/modules/...
+
+      - name: Run native Windows C agent BOF smoke and C2 e2e
+        if: runner.os == 'Windows'
+        working-directory: ./core
+        shell: msys2 {0}
+        env:
+          EMP3R0R_RACE_ON: "0"
+        run: |
+          make -C c_agent win-bof-e2e
+          go test -v -tags "$BUILD_TAGS" -gcflags="all=-d=checkptr=0" -count=1 -timeout 10m -run TestCAgentWindowsEndToEnd ./internal/cc/server
 
       - name: Display coverage summary
         if: runner.os == 'Linux'
@@ -329,4 +353,41 @@ jobs:
         with:
           name: cagent-fuzz-crashes
           path: core/c_agent/build/crash/
+          if-no-files-found: ignore
+
+  fuzz-go:
+    name: Fuzz Go packages
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    env:
+      BUILD_TAGS: "with_mesh with_kcp with_h2conn with_quic with_utls with_doh with_ech with_netlink with_uring"
+      GO_FUZZ_TIME: "15s"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: core/go.sum
+
+      - name: Run Go fuzz targets
+        working-directory: ./core
+        run: |
+          set -euo pipefail
+          for f in $(grep -rl '^func Fuzz' . --include='*_test.go' --exclude-dir=vendor | sort); do
+            pkg="./$(dirname "$f")"
+            for fn in $(grep -oE '^func (Fuzz[A-Za-z0-9_]+)' "$f" | awk '{print $2}'); do
+              echo "=== Fuzzing $pkg $fn ($GO_FUZZ_TIME) ==="
+              go test -tags "$BUILD_TAGS" -run='^$' -fuzz="^${fn}\$" -fuzztime="$GO_FUZZ_TIME" "$pkg"
+            done
+          done
+
+      - name: Upload Go fuzz crash corpora
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-fuzz-crashes
+          path: core/**/testdata/fuzz/
           if-no-files-found: ignore

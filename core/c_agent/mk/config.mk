@@ -502,6 +502,10 @@ BUILD = build
 # module links the same source into its pack helper; this host tool applies it
 # to the Windows agent artifacts.
 PE_IDENTITY_DIR ?= src/pe_identity
+ifeq ($(OS),Windows_NT)
+PE_IDENTITY ?= $(BUILD)/pe_identity.exe
+else
 PE_IDENTITY ?= $(BUILD)/pe_identity
+endif
 
 .PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean e2e-windows rvvmrun

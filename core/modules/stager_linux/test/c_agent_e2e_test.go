@@ -45,6 +45,60 @@ import (
 // encrypted config generated at build time, runs it, and requires a full
 // check-in, a command round-trip and transparent memfs file IO. This is the C
 // agent's real-world interoperability test.
+func TestCAgentEndToEndMbedTLS(t *testing.T) {
+	requireCAgentE2E(t)
+	tmpDir := t.TempDir()
+	c2HTTPPortStr := setupCAgentWorkspace(t, tmpDir)
+	tlsPort := live.RuntimeConfig.CCH2Port
+
+	coreDir, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve core dir: %v", err)
+	}
+	live.EmpDataDir = coreDir
+	live.EmpWorkSpace = tmpDir
+	ccAddr := "https://127.0.0.1:" + tlsPort
+	libc := cAgentTestLibc()
+	dynload := "auto"
+	if libc == "musl" {
+		dynload = "public"
+	}
+	pollInterval, jitter := 5, 20
+	res, err := builder.GenerateCAgentWorkflow(
+		builder.AgentConfig{
+			CCAddress:    &ccAddr,
+			PollInterval: &pollInterval,
+			Jitter:       &jitter,
+		},
+		builder.CAgentProviders{
+			Dynload: dynload, Glibc: "2.17", Format: "exe", Libc: libc,
+			Crypto: "mbedtls", Gzip: "miniz", Transport: "mbedtls", Resolver: "system",
+		},
+		func(u string) (string, error) { return signUUID(u, transport.CaKeyFile) },
+	)
+	if err != nil {
+		t.Fatalf("GenerateCAgentWorkflow(mbedtls): %v", err)
+	}
+	defer startCAgentC2(t, c2HTTPPortStr)()
+
+	var agentOut bytes.Buffer
+	cmd := exec.Command(res.OutputFile)
+	cmd.Env = append(os.Environ(), "HOME="+tmpDir)
+	cmd.Stdout = &agentOut
+	cmd.Stderr = &agentOut
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start mbedtls C agent: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+	doneChan := make(chan error, 1)
+	go func() { doneChan <- cmd.Wait() }()
+
+	agent := waitForCAgentCheckin(t, doneChan, &agentOut, 60*time.Second)
+	if got := runC2Command(t, agent, doneChan, &agentOut, fmt.Sprintf("%s --interval 7 --jitter 10", def.C2CmdSetSleep)); !strings.Contains(got, "interval=7s jitter=10%") {
+		t.Fatalf("mbedtls !set_sleep output = %q", got)
+	}
+}
+
 func TestCAgentEndToEnd(t *testing.T) {
 	formats := []string{"exe", "shellcode", "local-pic", "local-exe", "local-so"}
 	if cAgentTestLibc() == "musl" {
@@ -303,6 +357,46 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	if got := strings.TrimSpace(runFsBOF(t, agent, doneChan, &agentOut, "cat", probePath)); got != "c-agent-platform-parity" {
 		t.Fatalf("cat output = %q", got)
 	}
+	// Exercise mutating filesystem BOFs (mkdir, cp, mv, rm) and native !ls_dir.
+	subDir := filepath.Join(tmpDir, "fs_mut_dir")
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "mkdir", subDir); !strings.Contains(got, "Mkdir") {
+		t.Fatalf("mkdir output = %q", got)
+	}
+	cpDst := filepath.Join(subDir, "copied.txt")
+	mvDst := filepath.Join(subDir, "moved.txt")
+	if got := runFsBOFPair(t, agent, doneChan, &agentOut, "cp", probePath, cpDst); !strings.Contains(got, "copied") {
+		t.Fatalf("cp output = %q", got)
+	}
+	if got := runFsBOFPair(t, agent, doneChan, &agentOut, "mv", cpDst, mvDst); !strings.Contains(got, "moved") {
+		t.Fatalf("mv output = %q", got)
+	}
+	var dentries []util.Dentry
+	lsDirRaw := runC2Command(t, agent, doneChan, &agentOut, fmt.Sprintf("%s --path %s", def.C2CmdListDir, strconv.Quote(subDir)))
+	if err := cbor.Unmarshal([]byte(lsDirRaw), &dentries); err != nil {
+		t.Fatalf("!ls_dir output is not []util.Dentry CBOR: %v", err)
+	}
+	foundMoved := false
+	for _, de := range dentries {
+		if de.Name == "moved.txt" {
+			foundMoved = true
+		}
+	}
+	if !foundMoved {
+		t.Fatalf("!ls_dir missing moved.txt: %+v", dentries)
+	}
+	if got := runFsBOF(t, agent, doneChan, &agentOut, "rm", subDir); !strings.Contains(got, "Deleted") {
+		t.Fatalf("rm output = %q", got)
+	}
+	if _, err := os.Stat(subDir); !os.IsNotExist(err) {
+		t.Fatalf("rm did not delete %s (stat err=%v)", subDir, err)
+	}
+	// Verify live sleep retuning and exec-disabled enforcement.
+	if got := runC2Command(t, agent, doneChan, &agentOut, fmt.Sprintf("%s --interval 6 --jitter 15", def.C2CmdSetSleep)); !strings.Contains(got, "interval=6s jitter=15%") {
+		t.Fatalf("!set_sleep output = %q", got)
+	}
+	if got := runC2Command(t, agent, doneChan, &agentOut, "exec --cmd id"); !strings.Contains(got, "unsupported command") {
+		t.Fatalf("exec must be disabled on C agent, got %q", got)
+	}
 	if got := strings.TrimSpace(runFsBOF(t, agent, doneChan, &agentOut, "whoami", "")); got == "" {
 		t.Fatalf("whoami returned no user")
 	}
@@ -403,7 +497,7 @@ func runCAgentEndToEnd(t *testing.T, format string) {
 	// one check-in for each poll-profile change: the agent reports the tuned
 	// profile (and the restored one) so the C2's removal deadline matches what
 	// the agent is actually running.
-	wantMaxCheckins := 1
+	wantMaxCheckins := 2 // initial enrollment + 1 check-in triggered by !set_sleep
 	if pivotRan {
 		wantMaxCheckins += 2
 	}
@@ -489,7 +583,7 @@ func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agen
 
 	flags := map[string]string{}
 	switch command {
-	case "cd", "ls", "cat":
+	case "cd", "ls", "cat", "mkdir", "rm":
 		flags["dst"] = path
 	}
 	jobID, err := modules.DispatchFs(agent, command, flags)
@@ -506,6 +600,24 @@ func runFsBOF(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agen
 		t.Fatalf("%s: %v\nAgent output:\n%s", command, err, agentOut.String())
 	}
 	logging.Successf("C agent fs %q output: %q", command, res)
+	return res
+}
+
+func runFsBOFPair(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan error, agentOut *bytes.Buffer, command, src, dst string) string {
+	t.Helper()
+	jobID, err := modules.DispatchFs(agent, command, map[string]string{"src": src, "dst": dst})
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", command, err)
+	}
+	res, err := live.WaitCmdResult(jobID, 60*time.Second)
+	if err != nil {
+		select {
+		case werr := <-doneChan:
+			t.Fatalf("%s: agent exited: %v.\nOutput:\n%s", command, werr, agentOut.String())
+		default:
+		}
+		t.Fatalf("%s: %v\nAgent output:\n%s", command, err, agentOut.String())
+	}
 	return res
 }
 

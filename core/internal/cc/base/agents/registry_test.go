@@ -209,4 +209,14 @@ func TestActiveAgentConcurrentAccess(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// After concurrent flips, active agent must remain one of the two valid
+	// registered snapshots and both agents must still resolve cleanly.
+	active := MustGetActiveAgent()
+	if active == nil || (active.Tag != "ra-tag-a" && active.Tag != "ra-tag-b") {
+		t.Fatalf("active agent after concurrent access = %+v, want ra-tag-a or ra-tag-b", active)
+	}
+	if got := GetConnectedAgents(); len(got) != 2 {
+		t.Fatalf("connected agent count after concurrent access = %d, want 2", len(got))
+	}
 }

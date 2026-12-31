@@ -382,8 +382,8 @@ func cAgentMakeTarget(format string) string {
 // pure so it can be unit tested without invoking make.
 func cAgentBuildArgs(srcDir, configSrc string, p CAgentProviders) []string {
 	args := []string{
-		"-C", srcDir, cAgentMakeTarget(p.Format),
-		"CONFIG_SRC=" + configSrc,
+		"-C", filepath.ToSlash(srcDir), cAgentMakeTarget(p.Format),
+		"CONFIG_SRC=" + filepath.ToSlash(configSrc),
 	}
 	for _, spec := range cAgentProviderSpecs(p) {
 		if spec.value != "" {

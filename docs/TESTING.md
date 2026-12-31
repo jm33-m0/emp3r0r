@@ -30,8 +30,12 @@ EMP3R0R_RACE_ON=1 go test -race ./...             # race detector (CI configurat
 
 Runs on pushes/PRs touching `core/` on `v5` with Go 1.26 and Zig 0.16.0:
 
-- **Linux (`ubuntu-latest`)**: `EMP3R0R_RACE_ON=1 go test -v -race -covermode=atomic ./...`, then Zig-backed cgo BOF, `internal/cc/modules`, and `stager_linux` integration tests; uploads coverage to Codecov.
-- **Windows (`windows-latest`)**: MSYS2 mingw-w64 + `nasm` (SilentMoonwalk), then `go test -v -race` on agent/shared packages (excluding Linux-only C2/operator packages) plus agent module loader tests with `-gcflags=all=-d=checkptr=0`.
+- **Linux (`ubuntu-latest`)**: `make -C core/c_agent test` (including mbedTLS, PE identity, and overlay tests), `EMP3R0R_RACE_ON=1 go test -v -race -covermode=atomic ./...`, then Zig-backed cgo BOF, `internal/cc/modules`, and `stager_linux` integration tests; uploads coverage to Codecov.
+- **Windows (`windows-latest`)**: MSYS2 mingw-w64 + `nasm` + Zig 0.16.0, `go test -v -race` on agent/shared packages, native Windows `make -C core/c_agent win-bof-e2e`, and native `TestCAgentWindowsEndToEnd` (real C2 server + Windows C agent end-to-end).
+- **Fuzzing (`schedule` / `workflow_dispatch`)**: runs both `core/c_agent` libFuzzer (ASan+UBSan) and all Go `Fuzz*` targets across `core/`. Run any Go fuzz target locally with:
+  ```bash
+  cd core && go test -run='^$' -fuzz=^FuzzValidateQuery$ -fuzztime=30s ./internal/cc/detection/telemetry
+  ```
 
 ## Writing tests
 

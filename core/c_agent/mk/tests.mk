@@ -85,7 +85,8 @@ test: $(BUILD)/test_strings $(BUILD)/test_obf $(BUILD)/test_beacon_timing \
       $(BUILD)/test_win_bof $(BUILD)/test_coff_unique $(PICO_CONTAINER_TEST) \
       $(CIFS_URL_TEST) \
       $(GZIP_TEST) $(BOF_TEST) $(XFER_BOF_TEST) $(SOCKS5_BOF_TEST) \
-      $(RVVM_TEST) $(BUILD)/test_crypto_openssl
+      $(RVVM_TEST) $(BUILD)/test_crypto_openssl $(BUILD)/test_crypto_mbedtls \
+      $(BUILD)/test_pe_identity $(BUILD)/test_overlay_read
 	@set -e; for t in $^; do echo "--- $$t"; ./$$t; done
 
 # Host-built mbedTLS archives for native host unit tests (test_doh_live and
@@ -128,6 +129,16 @@ $(BUILD)/test_pe_export: tests/test_pe_export.c tests/test.h \
                          src/platform/windows/pe_export.c | $(BUILD)
 	$(HOSTCC) $(TEST_CFLAGS) -Isrc/platform/windows $< \
 		src/platform/windows/pe_export.c -o $@
+
+$(BUILD)/test_pe_identity: tests/test_pe_identity.c tests/test.h \
+                           src/pe_identity/pe_identity.c \
+                           src/pe_identity/pe_identity.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -Isrc/pe_identity $< \
+		src/pe_identity/pe_identity.c -o $@
+
+$(BUILD)/test_overlay_read: tests/test_overlay_read.c tests/test.h \
+                            ../modules/loader_windows/overlay_parse.h | $(BUILD)
+	$(HOSTCC) $(TEST_CFLAGS) -I../modules/loader_windows $< -o $@
 $(BUILD)/test_sleepmask_layout: tests/test_sleepmask_layout.c tests/test.h \
                                 src/platform/windows/sleepmask_layout.c \
                                 src/platform/windows/sleepmask_layout.h | $(BUILD)

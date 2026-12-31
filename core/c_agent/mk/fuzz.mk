@@ -48,7 +48,7 @@ fuzz: $(BUILD)/fuzz_rc4 $(BUILD)/fuzz_packer $(BUILD)/fuzz_inet_aton \
       $(BUILD)/fuzz_sleepmask_layout \
       $(BUILD)/fuzz_pe_export $(BUILD)/fuzz_fs_cmds \
       $(BUILD)/fuzz_host_bridge $(BUILD)/fuzz_fs_bof $(BUILD)/fuzz_pico \
-      $(BUILD)/fuzz_coff_unique
+      $(BUILD)/fuzz_coff_unique $(BUILD)/fuzz_pe_identity $(BUILD)/fuzz_overlay_read
 	@set -e; mkdir -p $(BUILD)/crash; \
 	for t in $^; do \
 	  name=$$(basename $$t); name=$${name#fuzz_}; \
@@ -229,6 +229,17 @@ $(BUILD)/fuzz_pe_export: fuzz/fuzz_pe_export.c $(FUZZ_DRIVER) \
                          src/platform/windows/pe_export.c fuzz/fuzz_common.h | $(BUILD)
 	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/platform/windows $< $(FUZZ_DRIVER) \
 		src/platform/windows/pe_export.c -o $@
+
+$(BUILD)/fuzz_pe_identity: fuzz/fuzz_pe_identity.c $(FUZZ_DRIVER) \
+                           src/pe_identity/pe_identity.c \
+                           src/pe_identity/pe_identity.h fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -Isrc/pe_identity $< $(FUZZ_DRIVER) \
+		src/pe_identity/pe_identity.c -o $@
+
+$(BUILD)/fuzz_overlay_read: fuzz/fuzz_overlay_read.c $(FUZZ_DRIVER) \
+                            ../modules/loader_windows/overlay_parse.h \
+                            fuzz/fuzz_common.h | $(BUILD)
+	$(HOSTCC) $(FUZZ_CFLAGS) -I../modules/loader_windows $< $(FUZZ_DRIVER) -o $@
 $(BUILD)/fuzz_sleepmask_layout: fuzz/fuzz_sleepmask_layout.c $(FUZZ_DRIVER) \
                                 src/platform/windows/sleepmask_layout.c \
                                 src/platform/windows/sleepmask_layout.h \

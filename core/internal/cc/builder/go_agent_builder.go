@@ -131,11 +131,13 @@ func minimalBuildEnv() []string {
 		"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
 		"EMP3R0R_GARBLE": true, "EMP3R0R_DISABLE_GARBLE": true,
 		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"OS": true, "SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true,
+		"LOCALAPPDATA": true, "APPDATA": true, "USERPROFILE": true, "MSYSTEM": true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {
 		key, _, ok := strings.Cut(kv, "=")
-		if ok && allowed[key] {
+		if ok && allowed[strings.ToUpper(key)] {
 			env = append(env, kv)
 		}
 	}

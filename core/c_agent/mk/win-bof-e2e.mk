@@ -1,16 +1,8 @@
-# ---- Windows guest e2e -----------------------------------------------------
-# Build the real PE loader and COFFLoader runner for x86_64-windows and run
-# them in the LitterBox guest over SSH. The full C2 e2e lives in the Go test
-# TestCAgentWindowsEndToEnd and drives this guest through a C2 check-in.
-WINDOWS_GUEST ?= litterbox-vm
-WINDOWS_STAGE ?= C:/LitterBox/emp-debug
-WINDOWS_SSH ?= ssh -F $(HOME)/.ssh/config -o BatchMode=yes
-WINDOWS_SCP ?= scp -F $(HOME)/.ssh/config -o BatchMode=yes
+# ---- Native Windows BOF & PE loader smoke e2e ------------------------------
+# Builds win_bof_e2e.exe and win_bof.o for x86_64-windows-gnu and executes
+# win_bof_e2e.exe locally on Windows (no SSH guest required). Override
+# E2E_SPOOF=none to test without SilentMoonwalk.
 WIN_BUILD = $(BUILD)/windows
-
-# The guest harness exercises the same indirect-syscall path as the agent, so
-# it builds with the default stack-spoofing provider. Override E2E_SPOOF=none
-# to compare the plain syscall path.
 E2E_SPOOF ?= smw
 E2E_SPOOF_SRC =
 E2E_SPOOF_OBJ =
@@ -62,11 +54,7 @@ $(WIN_BUILD)/win_bof_e2e.exe: $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) \
 	  $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) \
 	  $(E2E_STACKSPOOF_CFLAGS) -lws2_32 -o $@
 
-e2e-windows: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
+win-bof-e2e: $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o
 	@test -f ../modules/coffloader/COFFLoader.x64.dll || \
 	  (echo "missing ../modules/coffloader/COFFLoader.x64.dll" && exit 1)
-	$(WINDOWS_SSH) $(WINDOWS_GUEST) 'New-Item -ItemType Directory -Force -Path "$(WINDOWS_STAGE)" | Out-Null'
-	$(WINDOWS_SCP) $(WIN_BUILD)/win_bof_e2e.exe $(WIN_BUILD)/win_bof.o \
-	  ../modules/coffloader/COFFLoader.x64.dll \
-	  $(WINDOWS_GUEST):$(WINDOWS_STAGE)/
-	$(WINDOWS_SSH) $(WINDOWS_GUEST) '& "$(WINDOWS_STAGE)/win_bof_e2e.exe" "$(WINDOWS_STAGE)/COFFLoader.x64.dll" "$(WINDOWS_STAGE)/win_bof.o"; exit $$LASTEXITCODE'
+	./$(WIN_BUILD)/win_bof_e2e.exe ../modules/coffloader/COFFLoader.x64.dll $(WIN_BUILD)/win_bof.o

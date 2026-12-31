@@ -64,11 +64,11 @@ From the console, `generate_c` builds and embeds `CONFIG_SRC` automatically (see
 make -C core/c_agent test                                           # unit tests (ASan/UBSan)
 make -C core/c_agent fuzz FUZZER=libfuzzer HOSTCC=clang FUZZ_TIME=60
 make -C core/c_agent coverage                                       # GCC + gcov
-make -C core/c_agent e2e-windows                                    # Windows PE/BOF smoke test via SSH guest
+make -C core/c_agent win-bof-e2e                                    # native Windows PE/BOF smoke test (on Windows)
 ```
 
-For full Windows C2 end-to-end testing against a guest VM:
+For full native Windows C2 + C agent end-to-end testing (also run in Windows CI):
 
 ```sh
-cd core && EMP3R0R_WINDOWS_E2E=1 CGO_ENABLED=1 go test -run TestCAgentWindowsEndToEnd ./modules/stager_linux/test
+cd core && go test -v -count=1 -run TestCAgentWindowsEndToEnd ./internal/cc/server
 ```

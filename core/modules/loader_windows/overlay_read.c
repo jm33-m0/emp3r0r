@@ -23,6 +23,7 @@
 #include "api.h"
 #include "api_hash.h"
 #include "ndll.h"
+#include "overlay_parse.h"
 #include "overlay_read.h"
 #include "wl_hashes.h"
 
@@ -58,73 +59,6 @@ static void ovl_narrow(const WCHAR *w, char *out, size_t cap) {
     out[i] = (w[i] < 0x80) ? (char)w[i] : '?';
   }
   out[i] = '\0';
-}
-
-static uint64_t ovl_rd64le(const unsigned char *p) {
-  uint64_t v = 0;
-  int k;
-
-  for (k = 7; k >= 0; k--) {
-    v = (v << 8) | (uint64_t)p[k];
-  }
-  return v;
-}
-
-static int ovl_b64_val(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') {
-    return c - 'A';
-  }
-  if (c >= 'a' && c <= 'z') {
-    return c - 'a' + 26;
-  }
-  if (c >= '0' && c <= '9') {
-    return c - '0' + 52;
-  }
-  if (c == '+') {
-    return 62;
-  }
-  if (c == '/') {
-    return 63;
-  }
-  return -1;
-}
-
-/* ovl_b64_decode decodes base64 in place, skipping separation characters, and
- * returns the decoded length or -1 on a bad character. */
-static long ovl_b64_decode(unsigned char *buf, size_t len) {
-  size_t i;
-  size_t o = 0;
-  unsigned acc = 0;
-  int bits = 0;
-
-  for (i = 0; i < len; i++) {
-    unsigned char c = buf[i];
-    int v;
-
-    if (c == '\r' || c == '\n' || c == ' ' || c == '\t' || c == '\0') {
-      continue;
-    }
-    if (c == '=') {
-      break;
-    }
-    v = ovl_b64_val(c);
-    if (v < 0) {
-      return -1;
-    }
-    acc = (acc << 6) | (unsigned)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      buf[o++] = (unsigned char)((acc >> bits) & 0xffu);
-    }
-  }
-  return (long)o;
-}
-
-/* ovl_rd32le reads a little-endian u32. */
-static uint32_t ovl_rd32le(const unsigned char *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-         ((uint32_t)p[3] << 24);
 }
 
 /* ovl_read_region reads the base64 text at off/len into a fresh RW buffer and
