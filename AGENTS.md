@@ -13,7 +13,7 @@
 
 ## Build
 
-- Use the pinned zig toolchain for all C builds: `zig cc`, `zig c++`, `zig ar`, and `zig ranlib`. Keep `REQUIRED_ZIG_VERSION` in `core/build.py` in sync with `Dockerfile` and `.github/workflows/test.yml`.
+- Use the pinned zig toolchain for all C builds: `zig cc`, `zig c++`, `zig ar`, and `zig ranlib`. Keep `REQUIRED_ZIG_VERSION` in `core/buildlib/common.py` in sync with `Dockerfile` and `.github/workflows/test.yml`.
 - Keep the nasm installed by `core/build.py` available for SilentMoonwalk stubs in `loader_windows` and Crystal-Kit.
 - Build agent payloads that link C with zig. `core/build.py` sets `CC="zig cc -target ..."`:
   - Linux cgo stubs (amd64, 386, arm64, riscv64): `*-linux-musl`, static.
@@ -38,7 +38,10 @@
 
 ## Architecture and Modularity
 
-- Keep package sizes balanced in shallow (one-level) domain subpackages, targeting roughly 5-25 non-test files per package: split a growing package by cohesive domain before it turns into a monolith, and avoid 1-2 file micro-packages or type-alias forwarding shims across packages.
+- Keep package sizes balanced in shallow (one-level) domain subpackages, targeting roughly 5-25 non-test files per package: split a growing package by cohesive domain before it turns into a monolith, and avoid 1-2 file micro-packages or type-alias forwarding shims across packages. When a package is near the 25-file ceiling, relocate misplaced methods into existing sibling files or fold tiny wrappers before creating new files.
+- Keep production file sizes disciplined, targeting roughly 200-800 LOC per first-party file and treating 1,000 LOC as a split threshold. Before adding a new command, tool handler, parser, or subsystem to a file already over ~800 LOC, place the new concern in a cohesive sibling file instead of appending to the monolith.
+- Do not artificially split cohesive single-purpose files where one translation unit or script is materially better (such as standalone distributed scripts like `install.py`, tight VM decode loops, uniform syscall or CRT tables, and upstream or vendored sources).
+- Split multi-concern C translation units along subsystem boundaries with a private `*_internal.h` header and update the corresponding `Makefile`, `mk/*.mk`, or `build.sh` source list. Move reusable Python tooling out of mega-scripts into a local helper package unless the script must ship standalone.
 - Avoid god structs: keep stateful orchestrators small by extracting cohesive sub-structs for distinct concerns (artifacts, verification, debugging, session gates).
 - Keep files cohesive: avoid artificial tiny split files (`*_steps.go`, `*_helpers.go`, one-function wrappers) and avoid single files that mix unrelated responsibilities.
 - Share setup, validation, and runtime glue across entrypoints (CLI, MCP, library callers) instead of duplicating it per caller.

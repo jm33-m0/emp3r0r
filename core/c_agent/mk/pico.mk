@@ -18,7 +18,7 @@ PICO_SPEC ?= pico/agent.spec
 PICO_AGENT_SRC = $(CORE_SRC) $(PLATFORM_SRC) $(BOF_SRC) $(RVVM_SRC) \
                  $(RESOLVER_SRC) $(SPCDNS_SRC) \
                  $(GZIP_SRC) $(CRYPTO_SRC) $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) \
-                 src/core/agent.c
+                 src/core/agent.c src/core/agent_cmds.c src/core/agent_jobs.c
 PICO_TRANSPORT_SRC = $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC)
 PICO_SLEEPMASK_SRC = $(SLEEPMASK_SRC)
 ifeq ($(SPOOF),none)

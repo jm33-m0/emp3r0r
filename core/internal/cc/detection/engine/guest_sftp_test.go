@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"

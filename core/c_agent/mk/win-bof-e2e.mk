@@ -50,7 +50,7 @@ WIN_BOF_E2E_SRC = tests/windows/win_bof_e2e.c \
 $(WIN_BUILD)/win_bof_e2e.exe: $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) \
                                 $(E2E_SPOOF_OBJ) | $(BUILD)
 	@mkdir -p $(WIN_BUILD)
-	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include -fno-builtin \
+	$(CC) -target x86_64-windows-gnu -std=c11 -O1 -iquote include -Ivendor/tinycbor -fno-builtin \
 	  $(WIN_BOF_E2E_SRC) $(E2E_SPOOF_SRC) $(E2E_SPOOF_OBJ) \
 	  $(E2E_STACKSPOOF_CFLAGS) -lws2_32 -o $@
 

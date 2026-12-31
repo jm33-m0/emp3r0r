@@ -186,7 +186,7 @@ jobs:
           # raw PIC, and locally embedded stager PIC (raw/exe/so); system
           # libcrypto and libcurl are resolved with dlopen. Each form must
           # check in, run commands and execute a BOF against the real C2.
-          cd test && go test -v -tags "$BUILD_TAGS" -count=1 -timeout 5m -run TestCAgentEndToEnd
+          cd test && go test -v -tags "$BUILD_TAGS" -count=1 -timeout 15m -run TestCAgentEndToEnd
 
       # A musl agent can only be exercised on a real musl host. Keep the job on
       # the existing ubuntu runner and run the same e2e inside Alpine: a
@@ -272,6 +272,8 @@ jobs:
         run: |
           export PATH="$PATH:/mingw32/bin"
           make -C coffloader dll dll32
+          make -C fs windows
+          make -C socks5 socks5_windows_amd64.o
           make -C Remote-OPs/src/Remote/get_priv
           make -C Remote-OPs/src/Remote/ProcessListHandles
           cd Kerbeus-BOF && bash make_all.sh

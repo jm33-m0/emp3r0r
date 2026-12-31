@@ -3,9 +3,10 @@ package analysis
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"math"
 	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 func almostEqual(a, b, tol float64) bool {

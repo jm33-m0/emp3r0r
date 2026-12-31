@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -709,4 +711,139 @@ func conciseRuntimeSummary(verification *model.RuntimeVerification) string {
 		return fmt.Sprintf("%d/%d (partial: %s)", passed, total, strings.Join(failed, ", "))
 	}
 	return fmt.Sprintf("%d/%d (partial)", passed, total)
+}
+
+// finalPayloadVerified treats a check-in from the current payload as healthy
+// even when the verification BOF produced no output. LitterBox kills the
+// beacon at the capture boundary, so a missing BOF result is not proof of a
+// failed payload. The caller passes payloadSeenOnline, never the loop-wide
+// agentSeenOnline latch, so a baseline or debugger relaunch cannot vouch for a
+// later payload.
+func finalPayloadVerified(output string, err error, payloadSeen bool) bool {
+	if err == nil && strings.TrimSpace(output) != "" {
+		return true
+	}
+	return payloadSeen
+}
+
+// agentWatch is the handle for one payload's C2 watcher. The watcher latches
+// the first successful check-in, runs the runtime validation probes while the
+// beacon is alive, and publishes the gate result keyed by agent UUID.
+type agentWatch struct {
+	seen *atomic.Bool
+	stop func()
+	done <-chan struct{}
+}
+
+// watchAgentOnline polls the C2 while one payload runs and latches the first
+// successful check-in. The returned flag stays set after the beacon dies. Once
+// the agent is online the watcher runs the runtime validation suite before it
+// exits; stop ends polling but does not cancel an active probe.
+func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *agentWatch {
+	return e.watchAgentOnlineMode(ctx, uuid, true)
+}
+
+// watchAgentOnlineMode polls the C2 while one payload runs. When runProbes is
+// false (during a short screening run), it only latches check-in and exits
+// immediately so runtime validation waits for the extended verified run.
+func (e *evolver) watchAgentOnlineMode(ctx context.Context, uuid string, runProbes bool) *agentWatch {
+	seen := &atomic.Bool{}
+	uuid = strings.TrimSpace(uuid)
+	if e.cfg.Verify == nil || uuid == "" {
+		return &agentWatch{seen: seen}
+	}
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(stopCh) }) }
+	go func() {
+		defer close(done)
+		for {
+			status, err := e.cfg.Verify.AgentStatus(ctx, uuid)
+			if err == nil && status != nil && status.Online {
+				seen.Store(true)
+				e.agentSeenOnline.Store(true)
+				e.payloadSeenOnline.Store(true)
+				if runProbes {
+					e.runRuntimeVerification(ctx, status)
+				}
+				return
+			}
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	return &agentWatch{seen: seen, stop: stop, done: done}
+}
+
+// checkExecution verifies that a dynamic payload reached the agent runtime. It
+// returns the recorded state, the C2 online flag when it was checked, and the
+// trace's network event count as corroborating evidence. A latched check-in
+// proves the payload ran; only a payload that never checked in and was flagged
+// by the EDR is recorded as blocked. The execution state labels the run; the
+// round gate still compares measured scores, because a process that checks in
+// can be stopped or flagged afterwards.
+func (e *evolver) checkExecution(ctx context.Context, traceID int64, dynamic bool, seenOnline *atomic.Bool, edrDetected bool) (string, *bool, int) {
+	network := 0
+	if e.db != nil && traceID != 0 {
+		if count, err := e.db.NetworkEventCount(ctx, traceID); err == nil {
+			network = count
+		} else {
+			e.logClass(logging.ClassWarning, "count network events for trace %d: %v", traceID, err)
+		}
+	}
+	if !dynamic {
+		return executionStatic, nil, network
+	}
+	if seenOnline != nil && seenOnline.Load() {
+		online := true
+		e.agentSeenOnline.Store(true)
+		e.payloadSeenOnline.Store(true)
+		return executionVerified, &online, network
+	}
+	if edrDetected {
+		online := false
+		return executionBlocked, &online, network
+	}
+	if e.cfg.Verify == nil || strings.TrimSpace(e.expectedAgentUUID) == "" {
+		return executionUnverified, nil, network
+	}
+	timeout := e.executionCheckTimeout
+	if timeout <= 0 {
+		timeout = PayloadVerifyTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := e.cfg.Verify.AgentStatus(ctx, e.expectedAgentUUID)
+		if err != nil {
+			// A transient C2 error is not proof that the payload failed to run.
+			e.logClass(logging.ClassWarning, "agent status for %s: %v", e.expectedAgentUUID, err)
+			return executionUnverified, nil, network
+		}
+		if status != nil && status.Online {
+			online := true
+			e.agentSeenOnline.Store(true)
+			e.payloadSeenOnline.Store(true)
+			return executionVerified, &online, network
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		wait := time.Second
+		if remaining := time.Until(deadline); remaining < wait {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return executionUnverified, nil, network
+		case <-time.After(wait):
+		}
+	}
+	online := false
+	return executionOffline, &online, network
 }

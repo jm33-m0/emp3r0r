@@ -111,19 +111,22 @@ export MODULE_PATH DOWNLOADER_MODULE_PATH
 PAYLOAD ?= $(if $(strip $(PAYLOAD_FILE)),local,download)
 PAYLOAD_FILE ?=
 MODULE_PATH ?= 
-# Generate random XOR key per build
+# Generate random XOR key per build. Each encode passes the key and value
+# explicitly instead of relying on exported make variables: GNU make 3.82
+# (manylinux2014) does not export make-computed variables into $(shell), which
+# would leave the encoded strings empty.
 XOR_KEY_VALUE := $(shell python3 -c "import random; print(hex(random.randint(128, 255)))")
-export XOR_KEY_VALUE
 
-# XOR-encode config strings. Values are read from the environment, never
-# interpolated into the Python program, so a quote or shell metacharacter in a
+# XOR-encode config strings. Values are passed to Python in the environment,
+# never interpolated into the program, so a quote or shell metacharacter in a
 # build option cannot become code.
-XOR_HOST := $(shell python3 -c 'import os; s=os.environ.get("DOWNLOAD_HOST",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
-XOR_PORT := $(shell python3 -c 'import os; s=os.environ.get("DOWNLOAD_PORT",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
-XOR_PATH := $(shell python3 -c 'import os; s=os.environ.get("DOWNLOAD_PATH",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
-XOR_KEY := $(shell python3 -c 'import os; s=os.environ.get("DOWNLOAD_KEY",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
-XOR_MODULE_PATH := $(shell python3 -c 'import os; s=os.environ.get("MODULE_PATH",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
-XOR_LIB_PATH := $(shell python3 -c 'import os; s=os.environ.get("DOWNLOADER_MODULE_PATH",""); k=int(os.environ["XOR_KEY_VALUE"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
+xencode = $(shell XKEY='$(XOR_KEY_VALUE)' XVAL='$(1)' python3 -c 'import os; s=os.environ.get("XVAL",""); k=int(os.environ["XKEY"],16); print(",".join(hex(ord(c)^k) for c in s)+",0x00" if s else "0x00")')
+XOR_HOST := $(call xencode,$(DOWNLOAD_HOST))
+XOR_PORT := $(call xencode,$(DOWNLOAD_PORT))
+XOR_PATH := $(call xencode,$(DOWNLOAD_PATH))
+XOR_KEY := $(call xencode,$(DOWNLOAD_KEY))
+XOR_MODULE_PATH := $(call xencode,$(MODULE_PATH))
+XOR_LIB_PATH := $(call xencode,$(DOWNLOADER_MODULE_PATH))
 
 # Transport selection: which transport_*.c to compile.
 # Built-in freestanding transports: http, tcp, udp (raw syscalls, no libc).

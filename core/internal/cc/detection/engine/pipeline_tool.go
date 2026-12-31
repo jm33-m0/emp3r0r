@@ -14,7 +14,9 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
 
 // pipelineTool reports the resolved beacon, producer, payload module, carrier,
@@ -187,4 +189,280 @@ func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
 		out["pe_issues"] = peIssues
 	}
 	return out, nil
+}
+
+// --- Norma agent -----------------------------------------------------------
+
+func (e *evolver) verifyEnabled() bool {
+	return e.cfg.Verify != nil
+}
+
+func (e *evolver) inspectFeedbackTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name: model.ToolInspectFeedback,
+		Description: "Return the stored feedback for a payload or run: high/static finding counts, top findings " +
+			"with source locations, pending stages, telemetry trace, and edits that produced it. The sandbox score is informational. Full feedback stays in SQLite.",
+		Prompt: "Inspect stored detection feedback.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"run_id":      map[string]any{"type": "string"},
+				"payload_key": map[string]any{"type": "string", "description": "Payload key, artifact SHA-256, git commit SHA, candidate ID, or candidate name."},
+			},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var args struct {
+				RunID      string `json:"run_id"`
+				PayloadKey string `json:"payload_key"`
+			}
+			_ = json.Unmarshal(raw, &args)
+			resolvedKey := strings.TrimSpace(args.PayloadKey)
+			if resolvedKey != "" {
+				if p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), resolvedKey); err == nil {
+					resolvedKey = p.Key
+				}
+			}
+			if body, runID, payloadKey, err := e.loadFeedback(ctx, args.RunID, resolvedKey); err == nil {
+				var feedback analysis.Feedback
+				if err := json.Unmarshal(body, &feedback); err != nil {
+					return tool.Errorf("decode feedback"), nil
+				}
+				edits, _ := e.db.EditsForPayload(ctx, payloadKey)
+				out := feedbackSummary(feedback, runID, payloadKey, edits)
+				data, _ := json.Marshal(out)
+				return tool.Text(string(data)), nil
+			}
+			roundFB, err := e.db.RoundFeedbackSummary(ctx, e.roundLoopID(), args.RunID, args.PayloadKey)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			feedback := analysis.Feedback{
+				RunID:     roundFB.RunID,
+				Score:     roundFB.Score,
+				Level:     roundFB.Level,
+				Findings:  roundFB.Findings,
+				Telemetry: roundFB.Telemetry,
+			}
+			edits, _ := e.db.EditsForPayload(ctx, roundFB.Payload.Key)
+			out := feedbackSummary(feedback, roundFB.RunID, roundFB.Payload.Key, edits)
+			if roundFB.Execution != "" {
+				out["execution"] = roundFB.Execution
+			}
+			if roundFB.MLModel != "" {
+				out["ml_model"] = roundFB.MLModel
+			}
+			if roundFB.Threshold > 0 {
+				out["ml_threshold"] = roundFB.Threshold
+			}
+			data, _ := json.Marshal(out)
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
+func (e *evolver) payloadsTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name:        model.ToolPayloads,
+		Description: "List recent payloads with their per-payload SQLite view name, artifact hash, high/static finding counts, verdict count, parent payload, and the sandbox score for reference.",
+		Prompt:      "List payloads.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"limit": map[string]any{"type": "integer", "description": "Maximum rows, at most 100."},
+			},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var args struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &args)
+			payloads, err := e.db.ListPayloads(ctx, args.Limit)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			data, _ := json.Marshal(payloads)
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
+func (e *evolver) comparePayloadsTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name: model.ToolComparePayloads,
+		Description: "Diff two payloads' per-payload telemetry views. Returns the largest added and removed " +
+			"event signatures, which shows what the source edit changed. Omit from/to to compare the current payload with its parent.",
+		Prompt: "Compare payload telemetry.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"from": map[string]any{"type": "string", "description": "Previous payload key, commit SHA, candidate ID, or candidate name."},
+				"to":   map[string]any{"type": "string", "description": "Current payload key, commit SHA, candidate ID, or candidate name."},
+			},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var args struct {
+				From string `json:"from"`
+				To   string `json:"to"`
+			}
+			_ = json.Unmarshal(raw, &args)
+			from, to := strings.TrimSpace(args.From), strings.TrimSpace(args.To)
+			if to != "" {
+				p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), to)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				to = p.Key
+			}
+			if from != "" {
+				p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), from)
+				if err != nil {
+					return tool.Errorf(fmt.Sprintf("%v", err)), nil
+				}
+				from = p.Key
+			}
+			if to == "" {
+				payloads, err := e.db.ListPayloads(ctx, 1)
+				if err == nil && len(payloads) == 1 {
+					to = payloads[0].Key
+				}
+			}
+			if from == "" && to != "" {
+				if payload, err := e.db.PayloadByKey(ctx, to); err == nil && payload.ParentID != 0 {
+					payloads, _ := e.db.ListPayloads(ctx, 100)
+					for _, parent := range payloads {
+						if parent.ID == payload.ParentID {
+							from = parent.Key
+							break
+						}
+					}
+				}
+			}
+			if from == "" || to == "" {
+				return tool.Errorf("from and to payload keys are required"), nil
+			}
+			diff, err := e.db.ComparePayloads(ctx, from, to)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			data, _ := json.Marshal(diff)
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
+// --- feedback helpers ------------------------------------------------------
+
+func (e *evolver) loadFeedback(ctx context.Context, runID, payloadKey string) (json.RawMessage, string, string, error) {
+	var (
+		body      string
+		foundRun  string
+		payloadID int64
+	)
+	query := `SELECT body, run_id, payload_id FROM loop_feedback`
+	var args []any
+	switch {
+	case runID != "":
+		query += ` WHERE run_id = ? ORDER BY id DESC LIMIT 1`
+		args = append(args, runID)
+	case payloadKey != "":
+		id, err := telemetry.PayloadIDByKey(ctx, e.db.SQL(), payloadKey)
+		if err != nil {
+			return nil, "", "", err
+		}
+		query += ` WHERE payload_id = ? ORDER BY id DESC LIMIT 1`
+		args = append(args, id)
+	default:
+		query += ` ORDER BY id DESC LIMIT 1`
+	}
+	if err := e.db.SQL().QueryRowContext(ctx, query, args...).Scan(&body, &foundRun, &payloadID); err != nil {
+		return nil, "", "", fmt.Errorf("feedback not found: %w", err)
+	}
+	payload, err := e.db.PayloadByKey(ctx, payloadKey)
+	if payloadKey == "" && err == nil {
+		payloadKey = payload.Key
+	}
+	return json.RawMessage(body), foundRun, payloadKey, nil
+}
+
+func feedbackSummary(feedback analysis.Feedback, runID, payloadKey string, edits []model.EditRecord) map[string]any {
+	analysis.SanitizeFeedback(&feedback)
+	counts := analysis.CountFindings(feedback.Findings)
+	out := map[string]any{
+		"run_id": runID, "payload_key": payloadKey,
+		"findings": len(feedback.Findings), "high_findings": counts.High,
+		"medium_findings": counts.Medium, "static_findings": counts.Static,
+		"detection_high": counts.DetectionHigh, "detection_medium": counts.DetectionMedium,
+		"hygiene_high": counts.HygieneHigh, "hygiene_medium": counts.HygieneMedium,
+		"hygiene_static": counts.HygieneStatic,
+		"source_edits":   len(feedback.SourceEdits),
+		"score":          feedback.Score, "level": feedback.Level,
+	}
+	if counts.HygieneStatic > 0 {
+		out["hygiene"] = hygieneSummary(feedback.Findings)
+	}
+	if feedback.Telemetry != nil {
+		telemetry := map[string]any{
+			"trace_id": feedback.Telemetry.TraceID, "events": feedback.Telemetry.Events,
+			"payload_table": feedback.Telemetry.PayloadTable,
+			"payload_pid":   feedback.Telemetry.PayloadPID,
+			"attribution":   feedback.Telemetry.Attribution,
+			"coverage":      feedback.Telemetry.Coverage,
+		}
+		if feedback.Telemetry.Stats != nil {
+			telemetry["stats"] = feedback.Telemetry.Stats
+		}
+		out["telemetry"] = telemetry
+	}
+	var findings []map[string]any
+	for _, finding := range feedback.Findings {
+		if len(findings) >= 15 {
+			break
+		}
+		row := map[string]any{
+			"severity":  sanitize.SanitizeOneLine(finding.Severity),
+			"tool":      sanitize.SanitizeOneLine(finding.Tool),
+			"rule":      sanitize.SanitizeOneLine(finding.Rule),
+			"indicator": sanitize.SanitizeOneLine(finding.Indicator),
+		}
+		if finding.Owner != "" {
+			row["owner"] = finding.Owner
+		}
+		if finding.RegionSize > 0 {
+			row["region"] = fmt.Sprintf("0x%s+0x%x", finding.RegionBase, finding.RegionSize)
+		}
+		if finding.Detail != "" {
+			row["detail"] = model.ClipUTF8(sanitize.SanitizeOneLine(finding.Detail), 300)
+		}
+		if len(finding.Sources) > 0 {
+			row["sources"] = finding.Sources
+		}
+		findings = append(findings, row)
+	}
+	out["top_findings"] = findings
+	if len(feedback.SourceEdits) > 10 {
+		out["source_edit_list"] = feedback.SourceEdits[:10]
+	} else {
+		out["source_edit_list"] = feedback.SourceEdits
+	}
+	out["pending"] = feedback.Pending
+	if len(edits) > 10 {
+		edits = edits[:10]
+	}
+	out["edits"] = edits
+	return out
 }

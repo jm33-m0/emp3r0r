@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
 	"time"
 
 	normaCompaction "github.com/Autumn-27/norma/compaction"
@@ -326,4 +327,114 @@ func clearStaleToolResults(msgs []llm.Message, compactable map[string]bool, keep
 
 func isClearedToolResult(content []llm.ContentBlock) bool {
 	return len(content) == 1 && content[0].Type == llm.BlockText && content[0].Text == clearedToolResult
+}
+
+type loggingProvider struct {
+	next     llm.Provider
+	logf     func(logging.Class, string, ...any)
+	role     evolveRole
+	text     strings.Builder
+	think    strings.Builder
+	tool     strings.Builder
+	toolName string
+}
+
+func (p *loggingProvider) WithRole(role evolveRole) llm.Provider {
+	return &loggingProvider{next: p.next, logf: p.logf, role: role}
+}
+
+func (p *loggingProvider) logClass(class logging.Class, format string, a ...any) {
+	if label := p.role.Label(); label != "" {
+		p.logf(class, label+": "+format, a...)
+		return
+	}
+	p.logf(class, format, a...)
+}
+
+func (p *loggingProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for event, err := range p.next.Stream(ctx, req) {
+			p.observe(event)
+			if !yield(event, err) {
+				return
+			}
+		}
+		p.flush()
+	}
+}
+
+func (p *loggingProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return p.next.Complete(ctx, req)
+}
+
+func (p *loggingProvider) observe(event llm.StreamEvent) {
+	switch event.Type {
+	case llm.SETextDelta:
+		p.text.WriteString(event.Text)
+		if strings.Contains(event.Text, "\n") {
+			p.flushText()
+		}
+	case llm.SEThinkingDelta:
+		p.think.WriteString(event.Text)
+		if strings.Contains(event.Text, "\n") {
+			p.flushThinking()
+		}
+	case llm.SEToolUseStart:
+		p.flushText()
+		p.flushThinking()
+		p.flushTool()
+		p.toolName = event.ToolName
+	case llm.SEToolInputJSON:
+		p.tool.WriteString(event.Text)
+	case llm.SEMessageDelta, llm.SEMessageStop:
+		p.flush()
+	}
+}
+
+func (p *loggingProvider) flush() {
+	p.flushText()
+	p.flushThinking()
+	p.flushTool()
+}
+
+func (p *loggingProvider) flushText() {
+	p.flushBlock(&p.text, logging.ClassModel)
+}
+
+func (p *loggingProvider) flushThinking() {
+	p.flushBlock(&p.think, logging.ClassThinking)
+}
+
+// flushBlock hands the buffered text to the class logger as one block. The
+// logger splits it into tagged lines, so indentation and code blocks survive.
+func (p *loggingProvider) flushBlock(b *strings.Builder, class logging.Class) {
+	text := strings.TrimRight(b.String(), "\r\n")
+	b.Reset()
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if label := p.role.Label(); label != "" {
+		lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+		for i, line := range lines {
+			lines[i] = label + ": " + line
+		}
+		p.logf(class, "%s", strings.Join(lines, "\n"))
+		return
+	}
+	p.logf(class, "%s", text)
+}
+
+func (p *loggingProvider) flushTool() {
+	if p.toolName == "" {
+		p.tool.Reset()
+		return
+	}
+	args := strings.TrimSpace(p.tool.String())
+	if args == "" {
+		p.logClass(logging.ClassTool, "%s", p.toolName)
+	} else {
+		p.logClass(logging.ClassTool, "%s %s", p.toolName, args)
+	}
+	p.toolName = ""
+	p.tool.Reset()
 }

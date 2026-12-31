@@ -733,8 +733,10 @@ func TestDetonateRoundCandidateScreeningDefersProbesAndOmitsExecTimeout(t *testi
 
 		loop: loop,
 		db:   loop.Telemetry,
-		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "agent-uuid-1",
-			runtimeReconnectWait: -1},
+		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{
+			expectedAgentUUID:    "agent-uuid-1",
+			runtimeReconnectWait: -1,
+		},
 	}
 	exePath := filepath.Join(t.TempDir(), "loader.exe")
 	if err := os.WriteFile(exePath, []byte("MZexe"), 0o600); err != nil {

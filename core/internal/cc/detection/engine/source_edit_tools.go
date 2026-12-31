@@ -17,7 +17,9 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
+	"github.com/jm33-m0/emp3r0r/core/lib/modconfig"
 )
 
 const maxMultiEditText = 16 << 10
@@ -833,3 +835,240 @@ func (e *evolver) recordSourceMove(ctx context.Context, root model.SourceRoot, f
 		Message: "file moved; call " + model.ToolRoundEvaluate + " to rebuild and detonate",
 	}, nil
 }
+
+func (e *evolver) editSourceTool() tool.CoreTool {
+	return tool.Build(tool.Spec{
+		Name: model.ToolEditSource,
+		Description: "Replace one exact string in a source file inside a writable root, or create a new file by passing an empty old_string. " +
+			"file must be an exact absolute path inside a writable source root from SourceList, SourceTree, SourceSearch, or the brief. " +
+			"Set replace_all to replace every occurrence. For whole-file writes, multi-edit patches, or deletion use SourceWrite, SourceMultiEdit, or SourceDelete. " +
+			"The edit is atomic, stored in SQLite with before/after text, and takes effect on the next " + model.ToolRoundEvaluate + ".",
+		Prompt: "Apply one source edit or create one source file using its exact absolute path.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file":        map[string]any{"type": "string", "description": "Exact absolute file path inside a writable source root; its parent directory must already exist."},
+				"old_string":  map[string]any{"type": "string", "description": "Exact text to replace; must occur once unless replace_all is set. Empty creates the file and requires it not to exist."},
+				"new_string":  map[string]any{"type": "string", "description": "Replacement text, or the full content when creating a file."},
+				"replace_all": map[string]any{"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match."},
+				"reason":      map[string]any{"type": "string", "description": "Why this edit removes the finding."},
+			},
+			"required": []string{"file", "new_string"},
+		},
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var args struct {
+				File       string `json:"file"`
+				Path       string `json:"path"`
+				OldString  string `json:"old_string"`
+				NewString  string `json:"new_string"`
+				ReplaceAll bool   `json:"replace_all"`
+				Reason     string `json:"reason"`
+			}
+			if err := json.Unmarshal(raw, &args); err != nil {
+				return tool.Errorf(fmt.Sprintf("invalid arguments: %v", err)), nil
+			}
+			if e.usedRounds() >= e.cfg.Iterations {
+				return tool.Errorf("iteration limit reached; the edit could not be built or tested"), nil
+			}
+			target := strings.TrimSpace(args.File)
+			if target == "" {
+				target = strings.TrimSpace(args.Path)
+			}
+			root, relFile, err := e.roots.ResolveWritableAbs(target)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			if err := e.requireProducerContract(root.Name, relFile); err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			result, err := e.applyEdit(ctx, root, relFile, args.OldString, args.NewString, args.Reason, args.ReplaceAll)
+			if err != nil {
+				return tool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			data, _ := json.Marshal(result)
+			return tool.Text(string(data)), nil
+		},
+	})
+}
+
+// producerContract is the manifest-declared reading a producer edit needs
+// before the first change.
+type producerContract struct {
+	docs     []string
+	prefixes []string
+	query    []string
+}
+
+func (e *evolver) producerContract(module string) producerContract {
+	dir, ok := workspace.ProducerForName(module)
+	if !ok {
+		return producerContract{}
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return producerContract{}
+	}
+	for _, mod := range configs {
+		if mod != nil && strings.EqualFold(mod.Name, module) {
+			return producerContract{
+				docs:     mod.ContractDocs,
+				prefixes: mod.ContractPrefixes,
+				query:    mod.ContractQuery,
+			}
+		}
+	}
+	return producerContract{}
+}
+
+// requireProducerContract enforces the reading a producer edit needs when its
+// manifest declares contract documents.
+func (e *evolver) requireProducerContract(module, file string) error {
+	if e == nil {
+		return nil
+	}
+	contract := e.producerContract(module)
+	if len(contract.prefixes) == 0 {
+		return nil
+	}
+	rel := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(file), "\\", "/"), strings.ToLower(module)+"/"))
+	matched := false
+	for _, prefix := range contract.prefixes {
+		prefix = strings.ToLower(strings.TrimSpace(prefix))
+		if prefix != "" && (rel == prefix || strings.HasPrefix(rel, prefix)) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return nil
+	}
+	var missing []string
+	root, rootErr := e.root(module)
+	for _, doc := range contract.docs {
+		if _, ok := e.producerReads.Load(module + "|" + strings.ToLower(doc)); !ok {
+			docPath := doc
+			if rootErr == nil {
+				docPath = filepath.Join(root.Dir, filepath.FromSlash(doc))
+			}
+			missing = append(missing, "SourceRead path="+docPath)
+		}
+	}
+	if e.knowledge != nil && len(contract.query) > 0 {
+		if _, ok := e.producerQueries.Load(module); !ok {
+			missing = append(missing, fmt.Sprintf("KnowledgeSearch %q", strings.Join(contract.query, " ")))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s edits require the module contract first: %s", module, strings.Join(missing, "; "))
+}
+
+// producerContractQuery reports whether a knowledge query satisfies a
+// producer's declared contract tokens.
+func producerContractQuery(module, query string) bool {
+	dir, ok := workspace.ProducerForName(module)
+	if !ok {
+		return false
+	}
+	configs, err := modconfig.ReadConfigs(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return false
+	}
+	q := strings.ToLower(query)
+	for _, mod := range configs {
+		if mod == nil || !strings.EqualFold(mod.Name, module) {
+			continue
+		}
+		for _, token := range mod.ContractQuery {
+			if token = strings.ToLower(strings.TrimSpace(token)); token != "" && strings.Contains(q, token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// producerForQuery names the configured producer whose contract a query
+// satisfies, if any.
+func (e *evolver) producerForQuery(query string) string {
+	for _, name := range e.producerNames() {
+		if producerContractQuery(name, query) {
+			return name
+		}
+	}
+	return ""
+}
+
+type editResult = model.EditResult
+
+func (e *evolver) applyEdit(ctx context.Context, root model.SourceRoot, file, oldText, newText, reason string, replaceAll bool) (editResult, error) {
+	if newText == "" {
+		return editResult{}, fmt.Errorf("new_string is required")
+	}
+	creating := oldText == ""
+	if creating {
+		if len(newText) > workspace.MaxSourceFileBytes {
+			return editResult{}, fmt.Errorf("new file exceeds the %d byte source bound", workspace.MaxSourceFileBytes)
+		}
+	} else {
+		if oldText == newText {
+			return editResult{}, fmt.Errorf("old_string and new_string are identical")
+		}
+		if len(oldText) > 16<<10 || len(newText) > 16<<10 {
+			return editResult{}, fmt.Errorf("edit text exceeds 16 KiB")
+		}
+	}
+	if token := workspace.IntroducesForbiddenLoaderMechanism(oldText, newText); token != "" {
+		return editResult{}, fmt.Errorf("refusing to introduce %s: a memfd is a named kernel object and an explicit detection signal, not an evasion win", token)
+	}
+	var updated sourceWrite
+	var err error
+	if creating {
+		updated, err = workspace.CreateSourceFile(root, file, newText)
+	} else {
+		updated, err = workspace.WriteSourceFileCount(root, file, oldText, newText, replaceAll)
+	}
+	if err != nil {
+		return editResult{}, err
+	}
+	return e.recordSourceEdit(ctx, root, file, oldText, newText, reason, creating, updated)
+}
+
+// recordSourceEdit persists one applied change and rolls the source back when
+// the database record fails, so the tree never diverges from loop history.
+func (e *evolver) recordSourceEdit(ctx context.Context, root model.SourceRoot, file, oldText, newText, reason string, created bool, updated sourceWrite) (editResult, error) {
+	iteration := e.iteration() + 1
+	if err := e.db.SaveEdit(ctx, model.EditRecord{
+		LoopID: e.cfg.LoopID, Iteration: iteration,
+		Module: root.Name, File: file, Old: oldText, New: newText, Created: created, Reason: reason,
+	}); err != nil {
+		if created {
+			if removeErr := os.Remove(updated.Path); removeErr != nil {
+				return editResult{}, fmt.Errorf("save edit: %w (remove %s failed: %v)", err, file, removeErr)
+			}
+		} else if restoreErr := workspace.RestoreSourceFile(updated.Path, updated.Original); restoreErr != nil {
+			return editResult{}, fmt.Errorf("save edit: %w (restore %s failed: %v)", err, file, restoreErr)
+		}
+		return editResult{}, fmt.Errorf("save edit: %w", err)
+	}
+	e.logClass(logging.ClassEdit, "%s/%s:%d (%s): %s", root.Name, file, updated.Line, reason, analysis.Clip(newText, 160))
+	if e.editTouchesAgentSource(root) {
+		e.agentSourceDirty.Store(true)
+	}
+	message := "edit applied; call " + model.ToolRoundEvaluate + " to rebuild and detonate"
+	if created {
+		message = "file created; call " + model.ToolRoundEvaluate + " to rebuild and detonate"
+	}
+	return editResult{
+		Module: root.Name, File: file, Line: updated.Line, Bytes: len(updated.Updated),
+		Created: created, Reason: reason, Message: message,
+	}, nil
+}
+
+// sourceWrite records one atomic source replacement and the file state it
+// replaced, so a failed database record can be rolled back.
+type sourceWrite = model.SourceWrite

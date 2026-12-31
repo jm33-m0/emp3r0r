@@ -321,7 +321,9 @@ endif
 PLATFORM_DIR = src/platform/$(PLATFORM)
 BOF_SRC =
 RVVM_CORE_SRC = src/rvvm/rvvm.c $(PLATFORM_DIR)/rvvm.c \
-                $(if $(filter linux,$(PLATFORM)),$(PLATFORM_DIR)/rvvm_bpf.c)
+                $(if $(filter linux,$(PLATFORM)),$(PLATFORM_DIR)/rvvm_io.c \
+                  $(PLATFORM_DIR)/rvvm_net.c $(PLATFORM_DIR)/rvvm_sys.c \
+                  $(PLATFORM_DIR)/rvvm_bpf.c)
 RVVM_API_SRC = src/rvvm/rvvm_api.c
 RVVM_HDRS = include/rvvm.h include/rvvm_abi.h src/rvvm/rvvm_internal.h \
             src/platform/linux/rvvm_linux.h \
@@ -508,4 +510,4 @@ else
 PE_IDENTITY ?= $(BUILD)/pe_identity
 endif
 
-.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean e2e-windows rvvmrun
+.PHONY: all lib agent so dll pico pico-agent pico-transport pico-spoof pico-sleepmask pico-config FORCE test test-mbedtls vendor-mbedtls vendor-mbedtls-x509 vendor-mbedtls-tls fuzz coverage clean win-bof-e2e rvvmrun

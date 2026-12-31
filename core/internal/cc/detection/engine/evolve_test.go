@@ -248,8 +248,10 @@ func TestCheckExecutionUsesAgentStatus(t *testing.T) {
 	e := &evolver{
 		cfg: EvolveConfig{Stages: []string{"dynamic"}, Verify: &stubVerifyOps{}},
 
-		logf: noop, verifyState: verifyState{expectedAgentUUID: "loop-uuid",
-			executionCheckTimeout: time.Millisecond},
+		logf: noop, verifyState: verifyState{
+			expectedAgentUUID:     "loop-uuid",
+			executionCheckTimeout: time.Millisecond,
+		},
 	}
 	execution, online, network := e.checkExecution(ctx, 0, true, nil, false)
 	if execution != executionVerified || online == nil || !*online || network != 0 {
@@ -431,10 +433,12 @@ func TestEnsureFreshAgentRotatesAndCleansOldFiles(t *testing.T) {
 			},
 			Verify: verify,
 		},
-		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{
+			shellcode:                 oldShellcode,
 			agentArtifact:             oldArtifact,
 			initialShellcodeGenerated: true,
-			activeProducer:            "donut"}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
+			activeProducer:            "donut",
+		}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
 	}
 	e.testedShellcodes.Store(oldShellcode, struct{}{})
 	e.testedAgentUUIDs.Store("old-uuid", struct{}{})
@@ -485,8 +489,10 @@ func TestCheckExecutionReportsEDRBlockWithoutPolling(t *testing.T) {
 	e := &evolver{
 		cfg: EvolveConfig{Verify: &stubVerifyOps{offline: true}},
 
-		logf: noop, verifyState: verifyState{expectedAgentUUID: "11111111-1111-1111-1111-111111111111",
-			executionCheckTimeout: time.Hour},
+		logf: noop, verifyState: verifyState{
+			expectedAgentUUID:     "11111111-1111-1111-1111-111111111111",
+			executionCheckTimeout: time.Hour,
+		},
 	}
 	start := time.Now()
 	state, online, _ := e.checkExecution(context.Background(), 0, true, nil, true)
@@ -894,7 +900,6 @@ func TestBuildShellcodeRunsProducerAndSwapsShellcode(t *testing.T) {
 	}
 	moduleDir := t.TempDir()
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			LoopID: "loop-test", Module: "loader_windows", ModuleDir: moduleDir,
 			Shellcode: shellcode, StoreRoot: t.TempDir(),
@@ -1159,7 +1164,6 @@ func TestBuildBeaconBuildsArtifactWithoutShellcode(t *testing.T) {
 	}
 	artifact := filepath.Join(dir, "agent.dll")
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			LoopID: "loop-test", Module: "loader_windows", ModuleDir: dir,
 			Shellcode: shellcode, StoreRoot: t.TempDir(),

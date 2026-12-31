@@ -131,7 +131,7 @@ func minimalBuildEnv() []string {
 		"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TZ": true,
 		"EMP3R0R_GARBLE": true, "EMP3R0R_DISABLE_GARBLE": true,
 		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
-		"OS": true, "SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true,
+		"OS": true, "SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true,
 		"LOCALAPPDATA": true, "APPDATA": true, "USERPROFILE": true, "MSYSTEM": true,
 	}
 	var env []string

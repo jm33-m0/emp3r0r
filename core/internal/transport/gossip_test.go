@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -536,9 +537,15 @@ func TestStartGossip_BootstrapRetry(t *testing.T) {
 	t.Log("Node B successfully rediscovered Node A via bootstrap retry")
 }
 
-// freeTCPUDPPort returns an ephemeral port bindable on both TCP and UDP 0.0.0.0.
+// freeTCPUDPPort returns a port bindable on both TCP and UDP 0.0.0.0.
 // Probing only TCP 127.0.0.1 can pick a port inside Windows's Hyper-V/WinNAT
 // excluded UDP range, causing memberlist's UDP listener to fail with WSAEACCES.
+// When the OS ephemeral allocation keeps landing in an excluded UDP range
+// (Windows dynamic reservations can cover the whole ephemeral block), fall
+// back to explicit ports outside the usual dynamic ranges, advancing a cursor
+// so consecutive calls return distinct ports.
+var freeTCPUDPPortCursor atomic.Uint32
+
 func freeTCPUDPPort(t *testing.T) int {
 	t.Helper()
 	for range 32 {
@@ -551,6 +558,23 @@ func freeTCPUDPPort(t *testing.T) int {
 		l.Close()
 		if udpErr == nil {
 			pc.Close()
+			return port
+		}
+	}
+	const firstFallbackPort = 20000
+	const fallbackPortCount = 20000
+	start := int(freeTCPUDPPortCursor.Load()) % fallbackPortCount
+	for offset := 0; offset < fallbackPortCount; offset++ {
+		port := firstFallbackPort + (start+offset)%fallbackPortCount
+		l, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+		if err != nil {
+			continue
+		}
+		pc, udpErr := net.ListenPacket("udp", fmt.Sprintf("0.0.0.0:%d", port))
+		l.Close()
+		if udpErr == nil {
+			pc.Close()
+			freeTCPUDPPortCursor.Store(uint32((start + offset + 1) % fallbackPortCount))
 			return port
 		}
 	}

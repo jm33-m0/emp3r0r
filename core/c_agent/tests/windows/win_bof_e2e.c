@@ -683,8 +683,21 @@ int main(int argc, char **argv) {
   free(out);
 
   /* Platform contract: real filesystem, clock and CSPRNG. */
+  char temp_dir[MAX_PATH];
+  DWORD temp_len = GetTempPathA((DWORD)sizeof(temp_dir), temp_dir);
+  if (temp_len == 0 || temp_len >= sizeof(temp_dir)) {
+    snprintf(temp_dir, sizeof(temp_dir), "C:/Windows/Temp");
+    temp_len = (DWORD)strlen(temp_dir);
+  }
+  for (size_t i = 0; temp_dir[i] != '\0'; i++) {
+    if (temp_dir[i] == '\\')
+      temp_dir[i] = '/';
+  }
+  while (temp_len > 1 && temp_dir[temp_len - 1] == '/') {
+    temp_dir[--temp_len] = '\0';
+  }
   char base[512], nested[640], probe[640];
-  snprintf(base, sizeof(base), "C:/LitterBox/emp-debug/e2e-fs-%lu",
+  snprintf(base, sizeof(base), "%s/emp-e2e-fs-%lu", temp_dir,
            (unsigned long)GetCurrentProcessId());
   snprintf(nested, sizeof(nested), "%s/a/b", base);
   snprintf(probe, sizeof(probe), "%s/a/b/probe.txt", base);

@@ -61,7 +61,9 @@ func runSocks5PivotCheck(t *testing.T, agent *def.Emp3r0rAgent, doneChan <-chan 
 		// queued for the agent's next check-in instead of being refused.
 		waitForAgentDormant(t, agent, doneChan)
 		startPivotListener(t, agent.Tag, pivotPort, doneChan, agentOut)
-		t.Cleanup(func() { waitForAgentGrace(t, agent.UUID, 12) })
+		// !set_sleep retuned the agent to interval 6s before this pivot ran, so
+		// restoring the pre-pivot profile yields 6 + 5 + 6/2 = 14s of grace.
+		t.Cleanup(func() { waitForAgentGrace(t, agent.UUID, 14) })
 		t.Cleanup(func() { _ = server.StopSocks5Proxy(pivotPort, "") })
 
 		conn := socks5ConnectOnce(t, pivotPort, target)

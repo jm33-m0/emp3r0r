@@ -439,7 +439,8 @@ echo "    logging:   $([[ -n "$DEBUG_FLAG" ]] && echo 'DEBUG (verbose, keep in b
 BUILDDIR="$(mktemp -d "${TMPDIR:-/tmp}/staged_loader.XXXXXX")"
 trap 'rm -rf "$BUILDDIR"' EXIT
 
-cp "$SCRIPT_DIR"/loader.c "$SCRIPT_DIR"/selfload.c "$SCRIPT_DIR"/stager.c "$SCRIPT_DIR"/dllhost.c \
+cp "$SCRIPT_DIR"/loader.c "$SCRIPT_DIR"/loader_inject.c "$SCRIPT_DIR"/loader_service.c \
+	"$SCRIPT_DIR"/loader_internal.h "$SCRIPT_DIR"/selfload.c "$SCRIPT_DIR"/stager.c "$SCRIPT_DIR"/dllhost.c \
 	"$SCRIPT_DIR"/bootstrap.c "$SCRIPT_DIR"/bootstrap.h \
 	"$SCRIPT_DIR"/reflect.c "$SCRIPT_DIR"/reflect.h \
 	"$SCRIPT_DIR"/stage_abi.h "$SCRIPT_DIR"/stage_data.h \
@@ -668,12 +669,13 @@ INJECT_FLAG=""
 [[ "$INJECT" == ct ]] && INJECT_FLAG="-DCLASSIC_INJECT"
 
 # ---- build the stage DLL (the real loader, mapped only in memory) ----
-"${CC_CMD[@]}" $RELEASE_CFLAGS -Wall -Wextra ${DEBUG_FLAG:+-DDEBUG} $INJECT_FLAG $STAGE_SERVICE_FLAG \
-	-DUNICODE -D_UNICODE -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 $SMW_FLAG \
-	-I. -c loader.c -o loader_stage.o
+STAGE_CFLAGS="$RELEASE_CFLAGS -Wall -Wextra ${DEBUG_FLAG:+-DDEBUG} $INJECT_FLAG $STAGE_SERVICE_FLAG -DUNICODE -D_UNICODE -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 $SMW_FLAG"
+"${CC_CMD[@]}" $STAGE_CFLAGS -I. -c loader.c -o loader_stage.o
+"${CC_CMD[@]}" $STAGE_CFLAGS -I. -c loader_inject.c -o loader_inject.o
+"${CC_CMD[@]}" $STAGE_CFLAGS -I. -c loader_service.c -o loader_service.o
 "${CC_CMD[@]}" $RELEASE_CFLAGS -Wall -Wextra $SMW_FLAG -I. -c ntsys.c -o ntsys.o
 "${CC_CMD[@]}" $RELEASE_CFLAGS -Wall -Wextra -c rc4.c -o rc4.o
-STAGE_OBJS="loader_stage.o rc4.o ntsys.o $PICO_OBJ"
+STAGE_OBJS="loader_stage.o loader_inject.o loader_service.o rc4.o ntsys.o $PICO_OBJ"
 if [[ -n "$SMW_FLAG" ]]; then
 	"${CC_CMD[@]}" $RELEASE_CFLAGS -Wall -Wextra -DSMW_USE_NDLL -I. -c smw/SilentMoonwalk.c -o smw/SilentMoonwalk.o
 	nasm -f "$NASM_FORMAT" smw/DesyncSpoofer.asm -o smw/DesyncSpoofer.o

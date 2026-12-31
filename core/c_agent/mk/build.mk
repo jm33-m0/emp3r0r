@@ -10,8 +10,9 @@ $(PE_IDENTITY): $(PE_IDENTITY_DIR)/pe_identity.c $(PE_IDENTITY_DIR)/pe_identity.
 # include/mbedtls_agent_config.h disables self-tests for every platform and
 # supplies the Windows-only CRT constraints. One function and datum per
 # section lets --gc-sections drop anything the agent never reaches.
+MBEDTLS_INCLUDE_DIR := $(shell cygpath -m "$(CURDIR)/include" 2>/dev/null || echo "$(CURDIR)/include")
 MBEDTLS_USER_CFLAGS = -DMBEDTLS_USER_CONFIG_FILE='\"mbedtls_agent_config.h\"' \
-                      -I$(CURDIR)/include
+                      -I$(MBEDTLS_INCLUDE_DIR)
 MBEDTLS_CC = $(CC) $(HOSTED_TARGET) $(MBEDTLS_USER_CFLAGS) \
              $(if $(filter linux,$(PLATFORM)),-fPIC) \
              -ffunction-sections -fdata-sections
@@ -44,7 +45,7 @@ $(BUILD):
 $(BUILD)/libagent.a: $(PORTABLE_SRC) $(TINYCBOR_SRC) | $(BUILD)
 	@rm -rf $(BUILD)/lib && mkdir -p $(BUILD)/lib
 	@set -e; for s in $(PORTABLE_SRC) $(TINYCBOR_SRC); do \
-		o=$(BUILD)/lib/$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+		o=$(BUILD)/lib/$$(echo $$s | sed 's|[:/\\]|_|g; s|\.c$$|.o|'); \
 		$(CC) $(WARN) -O2 -g $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
 	$(AR) rcs $@ $(BUILD)/lib/*.o
@@ -75,7 +76,8 @@ endif
 AGENT_SRC = $(AGENT_COMMON_SRC) \
             $(GZIP_SRC) $(CRYPTO_SRC) $(TRANSPORT_SRC) $(TRANSPORT_SUPPORT_SRC) \
             $(EXTRA_SRC) $(TINYCBOR_MIN_SRC) $(STACKSPOOF_SRC) $(SLEEPMASK_SRC) \
-            src/core/agent.c $(AGENT_CONFIG_SRC)
+            src/core/agent.c src/core/agent_cmds.c src/core/agent_jobs.c \
+            $(AGENT_CONFIG_SRC)
 
 # Release flags: shrink for size, one section per function/data so
 # --gc-sections can drop what the agent never calls, stripped symbols, no
@@ -115,7 +117,7 @@ WINDOWS_AGENT_OBJ = $(BUILD)/windows-agent
 $(BUILD)/agent: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
-	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|[:/\\]|_|g; s|\.c$$|.o|'); \
 	  $(CC) $(WARN) $(AGENT_CFLAGS) $(INCLUDES) $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done
 	@if [ -n "$(WINDOWS_ASM_SRC)" ]; then \
@@ -157,7 +159,7 @@ dll: $(BUILD)/agent.dll
 $(BUILD)/agent.dll: $(AGENT_SRC) $(EXTRA_LIBS) $(PE_IDENTITY) | $(BUILD)
 	@rm -rf $(WINDOWS_AGENT_OBJ) && mkdir -p $(WINDOWS_AGENT_OBJ)
 	@set -e; for s in $(AGENT_SRC); do \
-	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|/|_|g; s|\.c$$|.o|'); \
+	  o=$(WINDOWS_AGENT_OBJ)/o_$$(echo $$s | sed 's|[:/\\]|_|g; s|\.c$$|.o|'); \
 	  $(CC) $(WARN) $(AGENT_CFLAGS) -DC2_AGENT_DLL_EXPORTS=1 $(INCLUDES) \
 	    $(HOSTED_CFLAGS) -c $$s -o $$o; \
 	done

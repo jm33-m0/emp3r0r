@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -196,4 +197,125 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 		e.logClass(logging.ClassError, "link edits: %v", err)
 	}
 	return observation, nil
+}
+
+// probeRetryDelay returns the backoff before the next transient sandbox probe
+// attempt, honoring e.cfg.RetryBase so tests can use a short delay.
+func (e *evolver) probeRetryDelay(attempt int) time.Duration {
+	base := e.cfg.RetryBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	return time.Duration(attempt) * base
+}
+
+const (
+	// maxSandboxWaitAttempts bounds health probes before a round starts so a
+	// permanently unavailable sandbox fails cleanly instead of hanging.
+	maxSandboxWaitAttempts = 8
+	// maxSandboxRetries bounds transient sandbox retries per replicate.
+	maxSandboxRetries = 6
+)
+
+func (e *evolver) operatorPromptPending() bool {
+	return e != nil && e.operatorPrompts != nil && e.operatorPrompts.Len() > 0
+}
+
+func (e *evolver) backoffDelay(attempt int) time.Duration {
+	delay := e.cfg.RetryBase
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	for i := 0; i < attempt && delay < 30*time.Second; i++ {
+		delay = delay * 3 / 2
+	}
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
+}
+
+// sandboxBackoff waits like backoff while yielding promptly if an operator
+// instruction arrives so RoundEvaluate does not block prompt interruption.
+func (e *evolver) sandboxBackoff(ctx context.Context, attempt int, reason string) error {
+	if e.operatorPromptPending() {
+		return fmt.Errorf("%w: interrupted by operator prompt while %s", sandbox.ErrSandboxUnreachable, reason)
+	}
+	delay := e.backoffDelay(attempt)
+	e.logClass(logging.ClassWarning, "%s (attempt %d); retrying in %s", reason, attempt+1, delay)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	if e.operatorPrompts == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	poll := time.NewTicker(min(delay, 100*time.Millisecond))
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-poll.C:
+			if e.operatorPromptPending() {
+				return fmt.Errorf("%w: interrupted by operator prompt while %s", sandbox.ErrSandboxUnreachable, reason)
+			}
+		}
+	}
+}
+
+// waitSandbox probes until the sandbox is healthy again or the retry bound is
+// reached. A round must never become an invalid candidate because the
+// infrastructure was busy, nor hang indefinitely if the sandbox stays down.
+func (e *evolver) waitSandbox(ctx context.Context) (sandbox.Health, error) {
+	var lastReason string
+	for attempt := 1; attempt <= maxSandboxWaitAttempts; attempt++ {
+		if e.operatorPromptPending() {
+			return sandbox.Health{}, fmt.Errorf("%w: interrupted by operator prompt while waiting for sandbox", sandbox.ErrSandboxUnreachable)
+		}
+		health := e.loop.AvailableFor(ctx, e.platform())
+		if health.Available {
+			return health, nil
+		}
+		reason := strings.TrimSpace(health.Error)
+		if reason == "" {
+			reason = strings.Join(health.Issues, "; ")
+		}
+		if reason == "" {
+			reason = "health probe failed"
+		}
+		lastReason = reason
+		if attempt >= maxSandboxWaitAttempts {
+			break
+		}
+		if err := e.sandboxBackoff(ctx, attempt, "waiting for sandbox: "+reason); err != nil {
+			return sandbox.Health{}, err
+		}
+	}
+	return sandbox.Health{}, fmt.Errorf("%w: sandbox unavailable after %d attempts: %s", sandbox.ErrSandboxUnreachable, maxSandboxWaitAttempts, lastReason)
+}
+
+// recover logs a failure and waits before the caller retries. Callers bound
+// the number of attempts; recover returns false only when the context is done.
+func (e *evolver) recover(ctx context.Context, attempt int, what string, err error) bool {
+	return e.backoff(ctx, attempt, fmt.Sprintf("%s failed: %v", what, err))
+}
+
+// backoff waits before the next session so a model that keeps returning
+// without progress cannot spin the loop. It returns false only when the loop
+// context is done.
+func (e *evolver) backoff(ctx context.Context, attempt int, reason string) bool {
+	delay := e.backoffDelay(attempt)
+	e.logClass(logging.ClassWarning, "%s (attempt %d); retrying in %s", reason, attempt+1, delay)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
 }

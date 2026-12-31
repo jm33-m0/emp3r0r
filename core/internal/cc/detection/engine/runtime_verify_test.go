@@ -105,8 +105,10 @@ func TestFinalVerificationRuntimeIsInformationalNonGating(t *testing.T) {
 					Verify: ops,
 				},
 
-				logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "loop-uuid",
-					runtimeReconnectWait: -1},
+				logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{
+					expectedAgentUUID:    "loop-uuid",
+					runtimeReconnectWait: -1,
+				},
 			}
 			answer := map[string]any{}
 			e.applyFinalVerification(context.Background(), e.cfg, nil, answer)

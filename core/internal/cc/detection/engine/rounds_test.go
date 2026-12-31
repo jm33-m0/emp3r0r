@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 
 	"github.com/Autumn-27/norma/llm"
 	git "github.com/go-git/go-git/v5"

@@ -86,7 +86,6 @@ func TestPendingAgentStateForcesRotation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false
 			e := &evolver{
-
 				cfg: EvolveConfig{
 					LoopID: "loop", Module: "loader_windows",
 					BuildAgent: func(AgentBuildOptions) (*AgentBuildResult, error) {
@@ -144,7 +143,6 @@ func TestBuildBeaconPICOSetsActiveShellcode(t *testing.T) {
 	writePayloadFile(t, pico)
 
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
 			AgentType: builder.PayloadTypeWindowsPICO, AgentKind: builder.BeaconKindPICO,
@@ -256,10 +254,12 @@ func TestRotateAgentPICOWithoutProducer(t *testing.T) {
 				}, nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{
+			shellcode:                 oldShellcode,
 			shellcodeGenerated:        true,
 			initialShellcodeGenerated: true,
-			agentArtifact:             oldArtifact}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
+			agentArtifact:             oldArtifact,
+		}, verifyState: verifyState{expectedAgentUUID: "old-uuid"},
 	}
 	e.testedShellcodes.Store(oldShellcode, struct{}{})
 	e.testedAgentUUIDs.Store("old-uuid", struct{}{})
@@ -438,7 +438,6 @@ func TestEnsureFreshAgentReusesOperatorShellcode(t *testing.T) {
 	raw := filepath.Join(t.TempDir(), "raw.bin")
 	writePayloadFile(t, raw)
 	e := &evolver{
-
 		cfg:  EvolveConfig{LoopID: "loop", Module: "loader_windows"},
 		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: raw},
 	}
@@ -463,7 +462,6 @@ func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
 	writePayloadFile(t, outside)
 
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			LoopID: "loop", Module: "loader_windows", ModuleDir: dir,
 			AgentType: builder.PayloadTypeWindowsDLL, AgentKind: builder.BeaconKindDLL,
@@ -476,8 +474,10 @@ func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
 				}, nil
 			},
 		},
-		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{shellcode: oldShellcode,
-			agentArtifact: oldArtifact},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{
+			shellcode:     oldShellcode,
+			agentArtifact: oldArtifact,
+		},
 	}
 
 	result, err := e.buildBeaconTool().Call(context.Background(),
@@ -503,8 +503,10 @@ func TestCleanupAgentArtifactPreservesBaselineShellcode(t *testing.T) {
 	e := &evolver{
 		cfg: EvolveConfig{StoreRoot: filepath.Join(dir, "detection")},
 
-		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{agentArtifact: filepath.Join(dir, "other.pico.bin"),
-			preservedShellcode: payload},
+		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{
+			agentArtifact:      filepath.Join(dir, "other.pico.bin"),
+			preservedShellcode: payload,
+		},
 	}
 	e.cleanupAgentArtifact(payload)
 	if _, err := os.Stat(payload); err != nil {
@@ -791,7 +793,6 @@ func TestFindAgentMatchesUUIDOnly(t *testing.T) {
 func TestVerificationToolsRejectUntrustedTargets(t *testing.T) {
 	audits := make([]string, 0, 2)
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			Verify: &stubVerifyOps{},
 			Audit: func(action, target, detail string) {
@@ -824,7 +825,6 @@ func TestVerificationToolsRejectUntrustedTargets(t *testing.T) {
 func TestVerificationToolsGatedWhenUnconfigured(t *testing.T) {
 	audits := make([]string, 0, 3)
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			Module:    "loader_windows",
 			ModuleDir: t.TempDir(),
@@ -873,7 +873,6 @@ func TestVerificationToolsDelegateWhenConfigured(t *testing.T) {
 	ops := &stubVerifyOps{}
 	audits := make([]string, 0, 3)
 	e := &evolver{
-
 		cfg: EvolveConfig{
 			Module:    "loader_windows",
 			ModuleDir: t.TempDir(),

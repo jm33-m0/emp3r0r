@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -504,4 +505,331 @@ func (c *coordinator) AfterRound(ctx context.Context) error {
 	}
 	c.PlannerNote = note
 	return nil
+}
+
+// foreignRootFor names another writable source root that holds rel. A round
+// composes patches of the payload module only, so an edit in another root
+// cannot become a trait and the error says where the file actually lives.
+func (e *evolver) foreignRootFor(payload model.SourceRoot, rel string) string {
+	if e == nil || e.roots == nil {
+		return ""
+	}
+	if rel == "" || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+		return ""
+	}
+	for _, name := range e.roots.Names {
+		root := e.roots.Roots[name]
+		if !root.Writable || root.Name == payload.Name {
+			continue
+		}
+		candidate := rel
+		if prefix, rest, ok := strings.Cut(rel, "/"); ok && strings.EqualFold(prefix, name) {
+			candidate = rest
+		}
+		if _, err := os.Stat(filepath.Join(root.Dir, filepath.FromSlash(candidate))); err == nil {
+			return name
+		}
+	}
+	return ""
+}
+
+// foreignRoot is one writable root a round cannot compose, snapshotted so an
+// edit made while preparing the round cannot leak into the next one.
+type foreignRoot struct {
+	name string
+	dir  string
+}
+
+// roundStateGuard is the live state a round cannot score: build options,
+// producer options, and the source of every writable root other than the
+// payload module. A round composes payload-module patches only, so anything
+// outside that root is restored when the round ends, measured or not.
+type roundStateGuard struct {
+	options         map[string]string
+	producer        string
+	producerOptions map[string]string
+	foreign         []foreignRoot
+}
+
+// snapshotRoundState captures the unscored state before a round runs.
+func (e *evolver) snapshotRoundState(payload model.SourceRoot, champion model.ChampionState) roundStateGuard {
+	opts := e.buildOptionsSnapshot()
+	prodOpts := e.activeProducerOptions()
+	if champion.Measured || champion.Candidate > 0 {
+		// Restore to the champion's option set, not the editor's pre-round
+		// mutations; otherwise a rejected or unpromoted option change leaks
+		// into every later round.
+		opts = maps.Clone(champion.BuildOptions)
+		prodOpts = maps.Clone(champion.ProducerOptions)
+	}
+	guard := roundStateGuard{
+		options:         opts,
+		producer:        e.activeProducer,
+		producerOptions: prodOpts,
+		foreign:         e.snapshotForeignRoots(payload),
+	}
+	return guard
+}
+
+// snapshotForeignRoots copies every writable root other than the payload
+// module before the editor can touch it. RoundEvaluate snapshots late, after
+// the editor session has already edited the tree, so the editor wrapper needs
+// its own pristine copy to discard unscored edits outside the module.
+func (e *evolver) snapshotForeignRoots(payload model.SourceRoot) []foreignRoot {
+	if e == nil || e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return nil
+	}
+	var foreign []foreignRoot
+	for _, name := range e.roots.Names {
+		root := e.roots.Roots[name]
+		if !root.Writable || root.Name == payload.Name {
+			continue
+		}
+		if backup, ok := e.snapshotSourceDir(root.Name, root.Dir); ok {
+			foreign = append(foreign, backup)
+		}
+	}
+	return foreign
+}
+
+func (e *evolver) snapshotSourceDir(name, dir string) (foreignRoot, bool) {
+	if e == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return foreignRoot{}, false
+	}
+	base := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "round-backup")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		e.logClass(logging.ClassWarning, "create round backup directory: %v", err)
+		return foreignRoot{}, false
+	}
+	backupDir, err := os.MkdirTemp(base, model.SanitizeName(name)+"-*")
+	if err != nil {
+		e.logClass(logging.ClassWarning, "create snapshot %s before round: %v", name, err)
+		return foreignRoot{}, false
+	}
+	if err := snapshotSourceFiles(dir, backupDir); err != nil {
+		_ = os.RemoveAll(backupDir)
+		e.logClass(logging.ClassWarning, "snapshot %s source before round: %v", name, err)
+		return foreignRoot{}, false
+	}
+	return foreignRoot{name: name, dir: backupDir}, true
+}
+
+func discardForeignRoots(backups []foreignRoot) {
+	for _, backup := range backups {
+		_ = os.RemoveAll(backup.dir)
+	}
+}
+
+func (e *evolver) restoreForeignRoots(foreign []foreignRoot) {
+	if e == nil || e.roots == nil {
+		return
+	}
+	for _, backup := range foreign {
+		root, err := e.roots.Pick(backup.name)
+		if err != nil {
+			continue
+		}
+		beforeHash, _ := workspace.HashSourceDir(root.Dir)
+		if err := replaceSourceFiles(backup.dir, root.Dir); err != nil {
+			e.logClass(logging.ClassWarning, "restore %s source after round: %v", backup.name, err)
+			continue
+		}
+		afterHash, _ := workspace.HashSourceDir(root.Dir)
+		if beforeHash != afterHash {
+			e.markForeignRootChanged(root)
+		}
+		_ = os.RemoveAll(backup.dir)
+	}
+}
+
+func (e *evolver) restoreRoundOptions(guard roundStateGuard) {
+	e.replaceBuildOptions(guard.options)
+	if guard.producer != "" {
+		e.replaceProducerOptions(guard.producer, guard.producerOptions)
+	}
+}
+
+// restoreRoundState puts the unscored state back after the round, so the next
+// round starts from the champion's build options and producer source.
+func (e *evolver) restoreRoundState(guard roundStateGuard) {
+	e.restoreRoundOptions(guard)
+	e.restoreForeignRoots(guard.foreign)
+}
+
+func roundForeignBranch(round int) string {
+	return fmt.Sprintf("rounds-foreign/%d", round)
+}
+
+func roundCandidateNeedsForeignPromote(result model.RoundResult, candidateID int64) bool {
+	for _, candidate := range result.Candidates {
+		if candidate.Candidate.ID == candidateID {
+			return len(candidate.Candidate.TraitNames) == 0 && !model.IsBaselineCandidate(candidate.Candidate)
+		}
+	}
+	return false
+}
+
+// ensureForeignChampionRef pins refs/heads/champion on a non-payload writable
+// root before committing round candidates so CommitOnBase moving HEAD cannot
+// advance the retained champion reference.
+func (e *evolver) ensureForeignChampionRef(root model.SourceRoot) (string, bool, error) {
+	if e == nil || e.git == nil {
+		return "", false, nil
+	}
+	if commit, err := e.git.ResolveCommit(root, workspace.ChampionBranch); err == nil {
+		return commit.String(), true, nil
+	}
+	head, err := e.git.ResolveCommit(root, "HEAD")
+	if err != nil {
+		return "", false, nil
+	}
+	if err := e.git.MoveRef(root, workspace.ChampionBranch, head.String()); err != nil {
+		return "", false, fmt.Errorf("init champion ref (%s): %w", root.Name, err)
+	}
+	return head.String(), true, nil
+}
+
+// hasSessionForeignChange reports whether the current session modified any
+// writable root outside the payload module relative to its retained champion.
+// When git history is unavailable, it falls back to agentSourceDirty.
+func (e *evolver) hasSessionForeignChange(ctx context.Context, primary model.SourceRoot) bool {
+	if e == nil {
+		return false
+	}
+	if e.git != nil && e.roots != nil && strings.TrimSpace(e.cfg.StoreRoot) != "" {
+		return e.hasForeignRootChanges(ctx, primary)
+	}
+	return e.agentSourceDirty.Load()
+}
+
+// hasForeignRootChanges reports whether any writable root outside the payload
+// module differs from its retained champion commit.
+func (e *evolver) hasForeignRootChanges(ctx context.Context, primary model.SourceRoot) bool {
+	if e == nil || e.git == nil || e.roots == nil || strings.TrimSpace(e.cfg.StoreRoot) == "" {
+		return false
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		ref := workspace.ChampionBranch
+		if _, err := e.git.ResolveCommit(other, ref); err != nil {
+			if _, headErr := e.git.ResolveCommit(other, "HEAD"); headErr != nil {
+				continue
+			}
+			ref = "HEAD"
+		}
+		baselineDir := rounds.LoopWorkDir(e.cfg.StoreRoot, e.roundLoopID(), "foreign-baseline", other.Name)
+		err := e.git.MaterializeCommit(ctx, other, ref, baselineDir)
+		if err != nil {
+			_ = os.RemoveAll(baselineDir)
+			continue
+		}
+		baseHash, err1 := workspace.HashSourceDir(baselineDir)
+		_ = os.RemoveAll(baselineDir)
+		liveHash, err2 := workspace.HashSourceDir(other.Dir)
+		if err1 == nil && err2 == nil && baseHash != liveHash {
+			return true
+		}
+	}
+	return false
+}
+
+// clearRoundForeignCommits deletes any pre-existing per-round foreign branch
+// refs for round so a retried or trait-composed round cannot promote stale refs.
+func (e *evolver) clearRoundForeignCommits(round int, primary model.SourceRoot) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return
+	}
+	branch := roundForeignBranch(round)
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		_ = e.git.DeleteRef(other, branch)
+	}
+}
+
+// recordRoundForeignCommits snapshots every modified writable root outside the
+// payload module onto a per-round branch so RoundDecision can promote or
+// discard those edits atomically with a traitless round's chosen candidate.
+func (e *evolver) recordRoundForeignCommits(ctx context.Context, round int, primary model.SourceRoot) ([]string, error) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return nil, nil
+	}
+	branch := roundForeignBranch(round)
+	var (
+		recorded      []string
+		recordedRoots []model.SourceRoot
+	)
+	rollback := func() {
+		for _, rt := range recordedRoots {
+			_ = e.git.DeleteRef(rt, branch)
+		}
+	}
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		otherBase, ok, err := e.ensureForeignChampionRef(other)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		msg := fmt.Sprintf("round %d: %s", round, other.Name)
+		commit, changed, err := e.git.CommitOnBase(ctx, other, other.Dir, otherBase, msg, false)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("commit round %d (%s): %w", round, other.Name, err)
+		}
+		if !changed {
+			if err := e.git.DeleteRef(other, branch); err != nil {
+				rollback()
+				return nil, fmt.Errorf("clear stale round %d ref (%s): %w", round, other.Name, err)
+			}
+			continue
+		}
+		if err := e.git.MoveRef(other, branch, commit); err != nil {
+			rollback()
+			return nil, fmt.Errorf("record round %d ref (%s): %w", round, other.Name, err)
+		}
+		recorded = append(recorded, other.Name)
+		recordedRoots = append(recordedRoots, other)
+	}
+	return recorded, nil
+}
+
+// promoteRoundForeignRoots advances refs/heads/champion on every non-payload
+// writable root that was modified and measured in a traitless round.
+func (e *evolver) promoteRoundForeignRoots(ctx context.Context, round int, primary model.SourceRoot) ([]string, error) {
+	if e == nil || e.git == nil || e.roots == nil {
+		return nil, nil
+	}
+	var promoted []string
+	branch := roundForeignBranch(round)
+	for _, name := range e.roots.Names {
+		other := e.roots.Roots[name]
+		if !other.Writable || other.Name == primary.Name {
+			continue
+		}
+		commit, err := e.git.ResolveCommit(other, branch)
+		if err != nil {
+			continue
+		}
+		if err := e.git.MoveRef(other, workspace.ChampionBranch, commit.String()); err != nil {
+			return promoted, fmt.Errorf("promote champion ref (%s): %w", other.Name, err)
+		}
+		if err := e.git.TagRound(other, round, commit.String()); err != nil {
+			return promoted, fmt.Errorf("tag round %d (%s): %w", round, other.Name, err)
+		}
+		promoted = append(promoted, other.Name)
+		e.logClass(logging.ClassEdit, "promoted %s source to champion %s (round %d)", other.Name, model.ShortSHA(commit.String()), round)
+	}
+	return promoted, nil
 }
