@@ -46,6 +46,7 @@ type EvolveConfig struct {
 	InitialProducer           string
 	ReadRoots                 []string
 	KnowledgePath             string
+	RulesFile                 string
 	Prompts                   *OperatorPromptQueue
 	ExpectedAgentUUID         string
 	Iterations                int

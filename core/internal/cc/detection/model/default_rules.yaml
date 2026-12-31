@@ -1,0 +1,420 @@
+# Shared telemetry detection rules and Noisy-OR scoring profile.
+# Loaded by both LitterBox (Config/telemetry_rules.yaml) and emp3r0r
+# (embedded default, overridden via EMP3R0R_DETECTION_RULES,
+# ~/.emp3r0r/detection/rules.yaml, --rules-file, or LitterBox GET /api/rules).
+version: 1
+
+scoring:
+  extra_weight_scale: 8.0
+  actionable_severities:
+    - critical
+    - high
+    - medium
+  weights:
+    critical: 10.0
+    high: 4.0
+    medium: 1.5
+    low: 0.5
+  bands:
+    critical:
+      anchor: 0.90
+      ceiling: 0.98
+    high:
+      anchor: 0.55
+      ceiling: 0.78
+    medium:
+      anchor: 0.20
+      ceiling: 0.50
+    low:
+      anchor: 0.05
+      ceiling: 0.25
+  level_thresholds:
+    critical: 0.90
+    high: 0.70
+    medium: 0.40
+
+rules:
+  # ---- Defender ------------------------------------------------------------
+  - id: defender/verdict
+    category: defender
+    severity: critical
+    indicator: "{event}"
+    match:
+      defender_verdict: true
+
+  - id: defender/scan
+    category: defender
+    severity: low
+    indicator: "Defender scan activity"
+    match:
+      defender_scan: true
+
+  # ---- ETW-TI Memory (ordered: most specific first) ------------------------
+  - id: telemetry/cross-process-write
+    category: memory
+    severity: high
+    indicator: WriteProcessMemory
+    limit: 8
+    match:
+      operation: [write]
+      cross_process: true
+
+  - id: telemetry/cross-process-protect
+    category: memory
+    severity: high
+    indicator: VirtualProtectEx
+    limit: 8
+    match:
+      operation: [protect]
+      cross_process: true
+
+  - id: telemetry/thread-suspend
+    category: memory
+    severity: high
+    indicator: SuspendThread
+    limit: 8
+    match:
+      operation: [suspend]
+      cross_process: true
+
+  - id: telemetry/self-rwx
+    category: memory
+    severity: high
+    indicator: VirtualAlloc(RWX)
+    limit: 8
+    match:
+      operation: [allocate, protect, map]
+      cross_process: false
+      protection_contains:
+        - execute_readwrite
+        - rwx
+        - "0x40"
+
+  - id: telemetry/cross-process-alloc
+    category: memory
+    severity: medium
+    indicator: VirtualAllocEx
+    limit: 8
+    match:
+      operation: [allocate]
+      cross_process: true
+
+  - id: telemetry/cross-process-map
+    category: memory
+    severity: medium
+    indicator: MapViewOfFile
+    limit: 8
+    match:
+      operation: [map]
+      cross_process: true
+
+  - id: telemetry/self-exec-protect
+    category: memory
+    severity: medium
+    indicator: VirtualProtect(RX)
+    limit: 8
+    match:
+      operation: [protect]
+      cross_process: false
+      protection_contains:
+        - execute_read
+        - execute_writecopy
+        - page_execute
+        - "rx"
+        - "0x20"
+        - "0x10"
+        - "0x80"
+
+  - id: telemetry/self-write
+    category: memory
+    severity: low
+    indicator: NtWriteVirtualMemory
+    limit: 8
+    match:
+      operation: [write]
+      cross_process: false
+
+  - id: telemetry/self-protect
+    category: memory
+    severity: low
+    indicator: VirtualProtect
+    limit: 8
+    match:
+      operation: [protect]
+      cross_process: false
+
+  - id: telemetry/self-suspend
+    category: memory
+    severity: low
+    indicator: SuspendThread
+    limit: 8
+    match:
+      operation: [suspend]
+      cross_process: false
+
+  - id: telemetry/self-alloc
+    category: memory
+    severity: low
+    indicator: VirtualAlloc
+    limit: 8
+    match:
+      operation: [allocate]
+      cross_process: false
+
+  - id: telemetry/map-view
+    category: memory
+    severity: low
+    indicator: MapViewOfFile
+    limit: 8
+    match:
+      operation: [map]
+      cross_process: false
+
+  - id: telemetry/readvm
+    category: memory
+    severity: low
+    indicator: ReadProcessMemory
+    limit: 8
+    match:
+      operation: [read]
+
+  # ---- Kernel Audit API Calls ----------------------------------------------
+  # Event IDs: 3=CreateSymbolicLink, 4=SetContextThread, 5=OpenProcess, 6=OpenThread
+  - id: telemetry/lsass-access
+    category: audit
+    severity: high
+    indicator: "OpenProcess(lsass.exe)"
+    match:
+      event_id: [5]
+      cross_process: true
+      target_image_contains: [lsass.exe]
+      # PROCESS_VM_READ (0x10) | VM_WRITE (0x20) | VM_OPERATION (0x08) | CREATE_THREAD (0x02) | ALL_ACCESS (0x1F0FFF)
+      access_mask_any: [0x003A]
+      access_mask_all: [0x1F0FFF]
+
+  - id: telemetry/process-access
+    category: audit
+    severity: high
+    indicator: OpenProcess
+    match:
+      event_id: [5]
+      cross_process: true
+      # PROCESS_VM_WRITE (0x20) | VM_OPERATION (0x08) | CREATE_THREAD (0x02) | ALL_ACCESS (0x1F0FFF)
+      access_mask_any: [0x002A]
+      access_mask_all: [0x1F0FFF]
+
+  - id: telemetry/process-query
+    category: audit
+    severity: low
+    indicator: OpenProcess
+    match:
+      event_id: [5]
+      cross_process: true
+
+  - id: telemetry/thread-context
+    category: audit
+    severity: high
+    indicator: SetContextThread
+    match:
+      event_id: [4]
+      cross_process: true
+      target_zero_as_remote: true
+
+  - id: telemetry/thread-context
+    category: audit
+    severity: medium
+    indicator: SetContextThread
+    match:
+      event_id: [4]
+      cross_process: false
+
+  - id: telemetry/thread-access
+    category: audit
+    severity: medium
+    indicator: OpenThread
+    match:
+      event_id: [6]
+      cross_process: true
+
+  - id: telemetry/thread-access
+    category: audit
+    severity: low
+    indicator: OpenThread
+    match:
+      event_id: [6]
+      cross_process: false
+
+  - id: telemetry/symlink
+    category: audit
+    severity: medium
+    indicator: CreateSymbolicLink
+    match:
+      event_id: [3]
+
+  - id: telemetry/audit
+    category: audit
+    severity: low
+    indicator: AuditAPI
+    match: {}
+
+  # ---- Remote Threads ------------------------------------------------------
+  - id: telemetry/remote-thread
+    category: thread
+    severity: high
+    indicator: CreateRemoteThread
+    limit: 1
+    match:
+      operation: [start]
+      cross_process: true
+
+  # ---- ntdll Hooks (RedEdrDll) ---------------------------------------------
+  - id: telemetry/hook
+    category: hook
+    severity: high
+    indicator: "{event}"
+    limit: 6
+    match:
+      api_contains:
+        - write
+        - createthread
+        - queueuserapc
+        - setcontext
+
+  - id: telemetry/hook
+    category: hook
+    severity: high
+    indicator: "{event}"
+    limit: 6
+    match:
+      api_contains:
+        - allocate
+        - protect
+        - map
+      protection_contains:
+        - execute
+        - rwx
+        - rx
+        - "0x40"
+        - "0x20"
+        - "0x10"
+        - "0x80"
+
+  - id: telemetry/hook
+    category: hook
+    severity: low
+    indicator: "{event}"
+    limit: 6
+    match:
+      api_contains:
+        - allocate
+        - protect
+        - map
+
+  - id: telemetry/hook
+    category: hook
+    severity: medium
+    indicator: "{event}"
+    limit: 6
+    match: {}
+
+  # ---- Child Processes -----------------------------------------------------
+  - id: telemetry/lolbin-child
+    category: process
+    severity: high
+    indicator: CreateProcessW
+    match:
+      operation: [create]
+      image_contains:
+        - cmd.exe
+        - powershell.exe
+        - pwsh.exe
+        - rundll32.exe
+        - regsvr32.exe
+        - mshta.exe
+        - certutil.exe
+        - wmic.exe
+        - cscript.exe
+        - wscript.exe
+
+  - id: telemetry/child-process
+    category: process
+    severity: medium
+    indicator: CreateProcessW
+    match:
+      operation: [create]
+
+  # ---- File Operations -----------------------------------------------------
+  - id: telemetry/persistence-file
+    category: file
+    severity: high
+    indicator: "{file_op}"
+    limit: 5
+    match:
+      exclude_system_path: true
+      path_contains:
+        - "\\start menu\\programs\\startup\\"
+        - "\\windows\\tasks\\"
+
+  - id: telemetry/file-write
+    category: file
+    severity: medium
+    indicator: "{file_op}"
+    limit: 5
+    match:
+      exclude_system_path: true
+
+  # ---- User Images / Modules -----------------------------------------------
+  - id: telemetry/user-image
+    category: image
+    severity: medium
+    indicator: "{base}"
+    limit: 5
+    match:
+      exclude_system_path: true
+
+  - id: telemetry/user-module
+    category: module
+    severity: medium
+    indicator: "{base}"
+    limit: 5
+    match:
+      exclude_system_path: true
+
+  # ---- Network Activity ----------------------------------------------------
+  - id: telemetry/network-unbacked
+    category: network
+    severity: high
+    indicator: connect
+    limit: 5
+    match:
+      unbacked_stack: true
+
+  - id: telemetry/network
+    category: network
+    severity: low
+    indicator: connect
+    limit: 5
+    match: {}
+
+correlations:
+  - id: telemetry/injection-chain
+    severity: high
+    indicator: ProcessInjectionChain
+    detail: "Correlated cross-process memory staging and execution sequence"
+    require_any:
+      - [telemetry/cross-process-alloc, telemetry/cross-process-write]
+      - [telemetry/cross-process-write, telemetry/cross-process-protect]
+      - [telemetry/cross-process-write, telemetry/remote-thread]
+      - [telemetry/cross-process-write, telemetry/thread-context]
+      - [telemetry/process-access, telemetry/cross-process-write]
+      - [telemetry/process-access, telemetry/remote-thread]
+
+  - id: telemetry/self-loader-chain
+    severity: high
+    indicator: SelfMemoryExecution
+    detail: "Self-process executable memory transition combined with outbound network activity"
+    require_any:
+      - [telemetry/self-rwx, telemetry/network]
+      - [telemetry/self-rwx, telemetry/network-unbacked]
+      - [telemetry/self-exec-protect, telemetry/network]
+      - [telemetry/self-exec-protect, telemetry/network-unbacked]

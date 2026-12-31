@@ -30,7 +30,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if err := NormalizeEvolveConfig(&cfg); err != nil {
 		return nil, err
 	}
-	provider, model, err := resolveEvolveProvider(cfg)
+	provider, modelName, err := resolveEvolveProvider(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +39,22 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		return nil, err
 	}
 	defer func() { _ = loop.Telemetry.Close() }()
+	rs, isLocalRules, err := model.LoadAndActivateRules(cfg.StoreRoot, cfg.RulesFile)
+	if err != nil {
+		return nil, fmt.Errorf("load telemetry rules: %w", err)
+	}
+	if !isLocalRules && loop.Client != nil {
+		syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
+		if synced, syncErr := loop.Client.FetchRules(syncCtx); syncErr == nil && synced != nil {
+			model.SetActiveRuleSet(synced)
+			rs = synced
+		}
+		cancelSync()
+	}
 	e := newEvolverFromConfig(cfg, loop)
+	if rs != nil {
+		e.log("telemetry rules: %s (sha256=%.12s, %d rules, %d correlations)", rs.Source, rs.SHA256, len(rs.Rules), len(rs.Correlations))
+	}
 	guest, closeGuest, err := openEvolveGuest(cfg)
 	if err != nil {
 		return nil, err
@@ -55,7 +70,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		return nil, err
 	}
 	e.backfillLoopMemory(ctx)
-	e.logEvolveStart(cfg, model)
+	e.logEvolveStart(cfg, modelName)
 	e.started = time.Now()
 	progressDone := make(chan struct{})
 	go e.progressLoop(ctx, progressDone)
@@ -75,7 +90,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		defer func() { _ = e.rules.Close() }()
 	}
 	provider = wrapEvolveProvider(provider, e.logf)
-	c := newCoordinator(e, provider, model, e.knowledgeState(ctx))
+	c := newCoordinator(e, provider, modelName, e.knowledgeState(ctx))
 	answer, err := c.Run(ctx)
 	if err != nil {
 		return nil, err

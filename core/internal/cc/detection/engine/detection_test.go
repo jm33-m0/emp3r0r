@@ -986,7 +986,8 @@ func TestRedEdrAttributionUnlocksBehavioralFindings(t *testing.T) {
 		"telemetry/cross-process-write":   "high",
 		"telemetry/cross-process-protect": "high",
 		"telemetry/thread-suspend":        "high",
-		"telemetry/remote-thread":         "medium",
+		"telemetry/remote-thread":         "high",
+		"telemetry/injection-chain":       "high",
 		"telemetry/child-process":         "medium",
 	} {
 		finding, ok := rules[rule]

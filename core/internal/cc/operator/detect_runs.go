@@ -501,6 +501,7 @@ func newEvolveConfig(
 		Stages:       currentOpts.Stages,
 		ProducerDirs: producers, InitialProducer: currentOpts.ShellcodeProducer,
 		ReadRoots: currentOpts.ReadRoots, KnowledgePath: currentOpts.Knowledge,
+		RulesFile:         currentOpts.RulesFile,
 		ExpectedAgentUUID: currentOpts.AgentUUID,
 		Iterations:        currentOpts.Iterations, Turns: currentOpts.Turns,
 		PlannerTurns: currentOpts.PlannerTurns, PlannerTimeout: currentOpts.PlannerTimeout,

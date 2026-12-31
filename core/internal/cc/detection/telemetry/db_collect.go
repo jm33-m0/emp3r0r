@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // telemetryFindingsCollector carries the per-trace state shared by the
@@ -22,6 +24,7 @@ type telemetryFindingsCollector struct {
 	payloadPID   int64
 	payloadImage string
 	meta         map[string]any
+	rules        *model.TelemetryRuleSet
 	findings     []Finding
 	seen         map[string]int
 }
@@ -35,8 +38,17 @@ func newTelemetryFindingsCollector(t *TelemetryDB, ctx context.Context, traceID 
 		payloadPID:   metaInt(meta, "payload_pid"),
 		payloadImage: metaString(meta, "payload_image"),
 		meta:         meta,
+		rules:        model.ActiveRuleSet(),
 		seen:         map[string]int{},
 	}
+}
+
+func resolveRuleIndicator(tmpl string, vars map[string]string) string {
+	out := tmpl
+	for k, v := range vars {
+		out = strings.ReplaceAll(out, "{"+k+"}", v)
+	}
+	return out
 }
 
 func (c *telemetryFindingsCollector) addSignal(severity, rule, indicator, detail, signal string) *Finding {
@@ -88,6 +100,7 @@ var telemetryFindingsSteps = []func(*telemetryFindingsCollector) error{
 	(*telemetryFindingsCollector).collectRemoteThreads,
 	(*telemetryFindingsCollector).collectAntiAnalysis,
 	(*telemetryFindingsCollector).collectAttribution,
+	(*telemetryFindingsCollector).collectCorrelations,
 }
 
 func (c *telemetryFindingsCollector) collect() error {
@@ -120,7 +133,12 @@ func (c *telemetryFindingsCollector) collectDefender() error {
 			}
 			target := firstNonEmpty(row.string("path"), row.string("image"),
 				jsonString(row.json("attrs")["imagepath"]), "the uploaded artifact")
-			c.add("critical", "defender/verdict", name, "Defender detection "+name+" on "+target)
+			if rule, ok := c.rules.MatchCategory("defender", model.TelemetryEventView{
+				Category: "defender", Event: name, DefenderVerdict: true,
+			}); ok {
+				ind := resolveRuleIndicator(rule.Indicator, map[string]string{"event": name})
+				c.addSignal(rule.Severity, rule.ID, ind, "Defender detection "+name+" on "+target, rule.Signal)
+			}
 			continue
 		}
 		if row.string("signal") == "scan" {
@@ -128,8 +146,12 @@ func (c *telemetryFindingsCollector) collectDefender() error {
 		}
 	}
 	if scans > 0 {
-		c.add("low", "defender/scan", "Defender scan activity",
-			fmt.Sprintf("Defender behavior monitoring engaged the payload %d times", scans))
+		if rule, ok := c.rules.MatchCategory("defender", model.TelemetryEventView{
+			Category: "defender", DefenderScan: true,
+		}); ok {
+			c.addSignal(rule.Severity, rule.ID, rule.Indicator,
+				fmt.Sprintf("Defender behavior monitoring engaged the payload %d times", scans), rule.Signal)
+		}
 	}
 	return nil
 }
@@ -331,16 +353,21 @@ func (c *telemetryFindingsCollector) collectChildProcesses() error {
 			continue
 		}
 		seenProcess[key] = struct{}{}
-		severity := "medium"
+		rule, ok := c.rules.MatchCategory("process", model.TelemetryEventView{
+			Category: "process", Operation: "create", Image: image,
+		})
+		if !ok {
+			continue
+		}
 		detail := fmt.Sprintf("payload created process %d from %s", child, firstNonEmpty(image, "an unknown image"))
 		if command := row.string("command"); command != "" {
 			detail += ": " + command
 		}
-		indicator := "CreateProcessW"
+		indicator := rule.Indicator
 		if c.platform == platformLinux {
 			indicator = "execve"
 		}
-		c.add(severity, "telemetry/child-process", indicator, detail)
+		c.addSignal(rule.Severity, rule.ID, indicator, detail, rule.Signal)
 	}
 	return nil
 }
@@ -383,9 +410,20 @@ func (c *telemetryFindingsCollector) collectFiles() error {
 			}
 			indicator = operation
 		}
-		c.add("medium", "telemetry/file-write", indicator,
-			fmt.Sprintf("payload performed %s on %s", row.string("event"), path))
-		if len(seenFiles) >= 5 {
+		rule, ok := c.rules.MatchCategory("file", model.TelemetryEventView{
+			Category: "file", Operation: operation, Path: path, IsSystemPath: isSystemImage(path),
+		})
+		if !ok {
+			continue
+		}
+		ind := resolveRuleIndicator(rule.Indicator, map[string]string{"file_op": indicator})
+		c.addSignal(rule.Severity, rule.ID, ind,
+			fmt.Sprintf("payload performed %s on %s", row.string("event"), path), rule.Signal)
+		limit := rule.Limit
+		if limit <= 0 {
+			limit = 5
+		}
+		if len(seenFiles) >= limit {
 			break
 		}
 	}
@@ -436,12 +474,16 @@ func (c *telemetryFindingsCollector) collectImages() error {
 			continue
 		}
 		seenImages[strings.ToLower(image)] = struct{}{}
-		rule := "telemetry/user-image"
-		if row.string("category") == "module" {
-			rule = "telemetry/user-module"
+		cat := row.string("category")
+		rule, ok := c.rules.MatchCategory(cat, model.TelemetryEventView{
+			Category: cat, Image: image, IsSystemPath: isSystemImage(image),
+		})
+		if !ok {
+			continue
 		}
-		severity := "medium"
-		signal := "signal"
+		severity := rule.Severity
+		signal := rule.Signal
+		ind := resolveRuleIndicator(rule.Indicator, map[string]string{"base": base})
 		detail := "payload loaded an image from a user-writable path: " + image
 		if !strings.ContainsAny(image, `\/`) {
 			detail = fmt.Sprintf("payload loaded module %s by bare name (%s); no system-path image was recorded for it",
@@ -452,11 +494,15 @@ func (c *telemetryFindingsCollector) collectImages() error {
 			signal = "noise"
 			detail = "sandbox or system image loaded into the payload process: " + image
 		}
-		c.addSignal(severity, rule, base, detail, signal)
+		c.addSignal(severity, rule.ID, ind, detail, signal)
 		if signal == "signal" {
 			signalImages++
 		}
-		if signalImages >= 5 {
+		limit := rule.Limit
+		if limit <= 0 {
+			limit = 5
+		}
+		if signalImages >= limit {
 			break
 		}
 	}
@@ -465,9 +511,9 @@ func (c *telemetryFindingsCollector) collectImages() error {
 
 // collectAudits reports audit API calls initiated by the payload. A target PID
 // different from the caller is remote process access; high desired-access masks
-// are also notable.
+// and sensitive targets (such as lsass.exe) are matched via the active YAML rules.
 func (c *telemetryFindingsCollector) collectAudits() error {
-	audits, err := c.db.rows(c.ctx, `SELECT event, event_id, pid, target_pid, target_tid, access, attrs
+	audits, err := c.db.rows(c.ctx, `SELECT event, event_id, pid, target_pid, target_image, target_tid, access, attrs
 		FROM events WHERE trace_pk = ? AND category = 'audit' AND payload_role = 'payload'
 		ORDER BY id LIMIT 100`, c.traceID)
 	if err != nil {
@@ -481,73 +527,35 @@ func (c *telemetryFindingsCollector) collectAudits() error {
 		caller := row.int("pid")
 		eventID := row.int("event_id")
 		remote := target != 0 && caller != 0 && target != caller
-		switch eventID {
-		case 3:
-			if _, ok := seenAudit["symlink"]; !ok {
-				seenAudit["symlink"] = struct{}{}
-				c.add("medium", "telemetry/symlink", "CreateSymbolicLink",
-					fmt.Sprintf("audit-visible symbolic link creation by payload (event=%s)", row.string("event")))
-			}
-		case 4:
-			sev := "medium"
-			key := "setcontext-local"
-			if remote || target == 0 {
-				sev = "high"
-				key = "setcontext-remote"
-			}
-			if _, ok := seenAudit[key]; !ok {
-				seenAudit[key] = struct{}{}
-				c.add(sev, "telemetry/thread-context", "SetContextThread",
-					fmt.Sprintf("audit-visible thread context change: caller=%d target_pid=%d target_tid=%d",
-						caller, target, targetThread))
-			}
-		case 6:
-			sev := "low"
-			key := "openthread-local"
-			if remote {
-				sev = "medium"
-				key = "openthread-remote"
-			}
-			if _, ok := seenAudit[key]; !ok {
-				seenAudit[key] = struct{}{}
-				c.add(sev, "telemetry/thread-access", "OpenThread",
-					fmt.Sprintf("audit-visible thread handle: caller=%d target_pid=%d access=0x%x",
-						caller, target, access))
-			}
-		case 5:
-			// PROCESS_VM_WRITE (0x20) | PROCESS_VM_OPERATION (0x08) |
-			// PROCESS_CREATE_THREAD (0x02) | PROCESS_ALL_ACCESS (0x1F0FFF).
-			risky := access != 0 && ((access&0x1F0FFF) == 0x1F0FFF || (access&0x002A) != 0)
-			if !remote {
-				continue
-			}
-			key := "openprocess-query"
-			if risky {
-				key = "openprocess-risky"
-			}
-			if _, ok := seenAudit[key]; ok {
-				continue
-			}
-			seenAudit[key] = struct{}{}
-			if risky {
-				c.add("high", "telemetry/process-access", "OpenProcess",
-					fmt.Sprintf("audit-visible process handle: caller=%d target=%d access=0x%x event=%s",
-						caller, target, access, row.string("event")))
-			} else {
-				c.add("low", "telemetry/process-query", "OpenProcess",
-					fmt.Sprintf("audit-visible process query handle: caller=%d target=%d access=0x%x event=%s",
-						caller, target, access, row.string("event")))
-			}
-		default:
-			key := fmt.Sprintf("audit-%d", eventID)
-			if _, ok := seenAudit[key]; ok {
-				continue
-			}
-			seenAudit[key] = struct{}{}
-			c.add("low", "telemetry/audit", "AuditAPI",
-				fmt.Sprintf("payload invoked an audited API: event_id=%d target_pid=%d event=%s",
-					eventID, target, row.string("event")))
+		if eventID == 5 && !remote {
+			continue
 		}
+		rule, ok := c.rules.MatchCategory("audit", model.TelemetryEventView{
+			Category:    "audit",
+			Event:       row.string("event"),
+			EventID:     eventID,
+			ActorPID:    caller,
+			TargetPID:   target,
+			TargetImage: row.string("target_image"),
+			Access:      access,
+		})
+		if !ok {
+			continue
+		}
+		key := fmt.Sprintf("%s|%s|%d|%v", rule.ID, rule.Severity, eventID, remote)
+		if _, ok := seenAudit[key]; ok {
+			continue
+		}
+		seenAudit[key] = struct{}{}
+		detail := fmt.Sprintf("audit API %s: caller=%d target_pid=%d access=0x%x event=%s",
+			rule.Indicator, caller, target, access, row.string("event"))
+		if targetThread != 0 {
+			detail += fmt.Sprintf(" target_tid=%d", targetThread)
+		}
+		if img := row.string("target_image"); img != "" {
+			detail += " target_image=" + img
+		}
+		c.addSignal(rule.Severity, rule.ID, rule.Indicator, detail, rule.Signal)
 	}
 	return nil
 }
@@ -555,7 +563,7 @@ func (c *telemetryFindingsCollector) collectAudits() error {
 // collectNetwork reports outbound network activity, one finding per unique
 // payload flow. Ambient Defender traffic is excluded by payload_role.
 func (c *telemetryFindingsCollector) collectNetwork() error {
-	network, err := c.db.rows(c.ctx, `SELECT event, proto, src_addr, src_port, dst_addr, dst_port, bytes
+	network, err := c.db.rows(c.ctx, `SELECT event, proto, src_addr, src_port, dst_addr, dst_port, bytes, stack
 		FROM events WHERE trace_pk = ? AND category = 'network' AND signal = 'signal'
 		AND provider <> 'falco'
 		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 200`, c.traceID)
@@ -572,12 +580,27 @@ func (c *telemetryFindingsCollector) collectNetwork() error {
 			continue
 		}
 		seenNetwork[key] = struct{}{}
+		rule, ok := c.rules.MatchCategory("network", model.TelemetryEventView{
+			Category: "network",
+			Event:    row.string("event"),
+			Stack:    row.string("stack"),
+		})
+		if !ok {
+			continue
+		}
 		detail := fmt.Sprintf("payload network %s %s using %s", firstNonEmpty(proto, "flow"), key, row.string("event"))
 		if bytes := row.int("bytes"); bytes > 0 {
 			detail += fmt.Sprintf(" bytes=%d", bytes)
 		}
-		c.add("medium", "telemetry/network", "connect", detail)
-		if len(seenNetwork) >= 5 {
+		if stack := row.string("stack"); stack != "" {
+			detail += " stack=" + stack
+		}
+		c.addSignal(rule.Severity, rule.ID, rule.Indicator, detail, rule.Signal)
+		limit := rule.Limit
+		if limit <= 0 {
+			limit = 5
+		}
+		if len(seenNetwork) >= limit {
 			break
 		}
 	}
@@ -610,43 +633,21 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 	seenMemory := map[string]struct{}{}
 	for _, key := range order {
 		group := groups[key]
-		cross := group.target != 0 && group.target != group.actor
-		severity, rule, indicator := "low", "telemetry/memory", "VirtualAlloc"
-		switch group.operation {
-		case "write":
-			if cross {
-				severity, rule, indicator = "high", "telemetry/cross-process-write", "WriteProcessMemory"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-write", "NtWriteVirtualMemory"
-			}
-		case "protect":
-			if cross {
-				severity, rule, indicator = "high", "telemetry/cross-process-protect", "VirtualProtectEx"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-protect", "VirtualProtect"
-			}
-		case "suspend":
-			if cross {
-				severity, rule, indicator = "high", "telemetry/thread-suspend", "SuspendThread"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-suspend", "SuspendThread"
-			}
-		case "allocate":
-			if cross {
-				severity, rule, indicator = "medium", "telemetry/cross-process-alloc", "VirtualAllocEx"
-			} else {
-				severity, rule, indicator = "low", "telemetry/self-alloc", "VirtualAlloc"
-			}
-		case "read":
-			severity, rule, indicator = "low", "telemetry/readvm", "ReadProcessMemory"
-		case "map":
-			if cross {
-				severity, rule, indicator = "medium", "telemetry/cross-process-map", "MapViewOfFile"
-			} else {
-				severity, rule, indicator = "low", "telemetry/map-view", "MapViewOfFile"
-			}
+		rule, ok := c.rules.MatchCategory("memory", model.TelemetryEventView{
+			Category:    "memory",
+			Event:       group.event,
+			Operation:   group.operation,
+			ActorPID:    group.actor,
+			TargetPID:   group.target,
+			TargetImage: group.image,
+			Protection:  group.protection,
+			Stack:       group.stack,
+		})
+		if !ok {
+			continue
 		}
-		dedupe := rule + "|" + indicator + "|" + strconv.FormatInt(group.target, 10)
+		severity, ruleID, indicator := rule.Severity, rule.ID, rule.Indicator
+		dedupe := ruleID + "|" + indicator + "|" + strconv.FormatInt(group.target, 10)
 		if _, ok := seenMemory[dedupe]; ok {
 			continue
 		}
@@ -673,8 +674,12 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 		if group.stack != "" {
 			detail += " stack=" + group.stack
 		}
-		c.add(severity, rule, indicator, detail)
-		if len(seenMemory) >= 8 {
+		c.addSignal(severity, ruleID, indicator, detail, rule.Signal)
+		limit := rule.Limit
+		if limit <= 0 {
+			limit = 8
+		}
+		if len(seenMemory) >= limit {
 			break
 		}
 	}
@@ -731,14 +736,15 @@ func (c *telemetryFindingsCollector) collectHooks() error {
 			continue
 		}
 		seenHooks[api] = struct{}{}
-		severity := "medium"
-		lower := strings.ToLower(api)
-		for _, sensitive := range []string{"write", "protect", "allocate", "map", "createthread", "queueuserapc", "setcontext"} {
-			if strings.Contains(lower, sensitive) {
-				severity = "high"
-				break
-			}
+		rule, ok := c.rules.MatchCategory("hook", model.TelemetryEventView{
+			Category:   "hook",
+			Event:      api,
+			Protection: row.string("protection"),
+		})
+		if !ok {
+			continue
 		}
+		ind := resolveRuleIndicator(rule.Indicator, map[string]string{"event": api})
 		detail := fmt.Sprintf("ntdll hook observed %s pid=%d tid=%d addr=0x%x size=%d",
 			api, row.int("pid"), row.int("tid"), row.int("address"), row.int("size"))
 		if protection := row.string("protection"); protection != "" {
@@ -747,8 +753,12 @@ func (c *telemetryFindingsCollector) collectHooks() error {
 		if status := row.string("status"); status != "" {
 			detail += " status=" + status
 		}
-		c.add(severity, "telemetry/hook", api, detail)
-		if len(seenHooks) >= 6 {
+		c.addSignal(rule.Severity, rule.ID, ind, detail, rule.Signal)
+		limit := rule.Limit
+		if limit <= 0 {
+			limit = 6
+		}
+		if len(seenHooks) >= limit {
 			break
 		}
 	}
@@ -777,9 +787,19 @@ func (c *telemetryFindingsCollector) collectRemoteThreads() error {
 	if tid == 0 {
 		tid = row.int("tid")
 	}
-	c.add("medium", "telemetry/remote-thread", "CreateRemoteThread",
+	rule, ok := c.rules.MatchCategory("thread", model.TelemetryEventView{
+		Category:  "thread",
+		Operation: "start",
+		ActorPID:  row.int("actor_pid"),
+		TargetPID: row.int("pid"),
+		Stack:     row.string("stack"),
+	})
+	if !ok {
+		return nil
+	}
+	c.addSignal(rule.Severity, rule.ID, rule.Indicator,
 		fmt.Sprintf("ETW observed thread creation in remote process %d (tid=%d) stack=%s",
-			row.int("pid"), tid, row.string("stack")))
+			row.int("pid"), tid, row.string("stack")), rule.Signal)
 	return nil
 }
 
@@ -824,6 +844,28 @@ func (c *telemetryFindingsCollector) collectAttribution() error {
 					"expected telemetry sources produced no events: "+strings.Join(names, ", "))
 			}
 		}
+	}
+	return nil
+}
+
+// collectCorrelations evaluates multi-event behavioral chain rules defined in
+// the active YAML ruleset against the rule IDs that already fired in this trace.
+func (c *telemetryFindingsCollector) collectCorrelations() error {
+	if c.rules == nil || len(c.findings) == 0 {
+		return nil
+	}
+	fired := make(map[string]bool, len(c.findings))
+	for _, f := range c.findings {
+		if id := strings.ToLower(strings.TrimSpace(f.Rule)); id != "" {
+			fired[id] = true
+		}
+	}
+	for _, corr := range c.rules.MatchCorrelations(fired) {
+		detail := corr.Detail
+		if detail == "" {
+			detail = "Correlated telemetry chain matched: " + corr.ID
+		}
+		c.add(corr.Severity, corr.ID, firstNonEmpty(corr.Indicator, corr.ID), detail)
 	}
 	return nil
 }

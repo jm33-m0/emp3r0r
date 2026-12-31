@@ -35,12 +35,8 @@ const (
 	// Noisy-OR ceiling-compression zone (above 0.80).
 	findingsCeilingBandScale = 0.25
 
-	// Shared non-inflated severity bands synchronized with LitterBox
-	// app/utils/risk_analyzer.py:
-	//   - low:      0.05 -> 0.25 (multiple lows remain Low)
-	//   - medium:   0.20 -> 0.50 (isolated medium = Low; clustered mediums = Medium)
-	//   - high:     0.55 -> 0.78 (2 independent highs = 0.798 High; 3 = 0.909 Critical)
-	//   - critical: 0.90 -> 0.98 (confirmed AV/EDR/Defender/CheckPlz verdict = Critical)
+	// Default severity anchors and ceilings (used as fallback / test references;
+	// live scoring reads from model.ActiveRuleSet().Scoring).
 	severityAnchorLow       = 0.05
 	severityCeilingLow      = 0.25
 	severityAnchorMedium    = 0.20
@@ -187,8 +183,9 @@ type scoreBucketAccum struct {
 }
 
 func dedupHasActionable(dedup map[string]scoredFindingEntry) bool {
+	scoring := model.ActiveRuleSet().Scoring
 	for _, entry := range dedup {
-		if entry.weight >= 1.5 {
+		if scoring.IsActionableWeight(entry.weight) {
 			return true
 		}
 	}
@@ -314,22 +311,12 @@ func scoreBucketedConfidence(dedup map[string]scoredFindingEntry) float64 {
 }
 
 func severityConfidenceBand(maxWeight float64) (anchor, ceiling float64) {
-	switch {
-	case maxWeight >= 10.0:
-		return severityAnchorCritical, severityCeilingCritical
-	case maxWeight >= 4.0:
-		return severityAnchorHigh, severityCeilingHigh
-	case maxWeight >= 1.5:
-		return severityAnchorMedium, severityCeilingMedium
-	case maxWeight > 0:
-		return severityAnchorLow, severityCeilingLow
-	default:
-		return 0, 0
-	}
+	return model.ActiveRuleSet().Scoring.BandForMaxWeight(maxWeight)
 }
 
 func bucketConfidence(rawWeight, maxWeight float64) float64 {
-	anchor, ceiling := severityConfidenceBand(maxWeight)
+	scoring := model.ActiveRuleSet().Scoring
+	anchor, ceiling := scoring.BandForMaxWeight(maxWeight)
 	if anchor <= 0 {
 		return 0
 	}
@@ -337,22 +324,15 @@ func bucketConfidence(rawWeight, maxWeight float64) float64 {
 	if extra <= 0 {
 		return anchor
 	}
-	return anchor + (ceiling-anchor)*(1-math.Exp(-extra/FindingsExtraWeightScale))
+	scale := scoring.ExtraWeightScale
+	if scale <= 0 {
+		scale = FindingsExtraWeightScale
+	}
+	return anchor + (ceiling-anchor)*(1-math.Exp(-extra/scale))
 }
 
 func findingSeverityWeight(severity string) float64 {
-	switch strings.ToLower(strings.TrimSpace(severity)) {
-	case "critical":
-		return 10.0
-	case "high":
-		return 4.0
-	case "medium":
-		return 1.5
-	case "low":
-		return 0.5
-	default:
-		return 0
-	}
+	return model.ActiveRuleSet().Scoring.SeverityWeight(severity)
 }
 
 // coverageSufficientForComparison reports whether cand kept at least the

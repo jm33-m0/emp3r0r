@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"io"
 	"mime/multipart"
 	"net"
@@ -22,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -696,6 +697,16 @@ func (c *Client) edrResults(ctx context.Context, profile, md5 string) (json.RawM
 		return nil, err
 	}
 	return json.RawMessage(data), nil
+}
+
+// FetchRules retrieves the active YAML telemetry ruleset served by LitterBox at
+// GET /api/rules so emp3r0r can stay synchronized with a sandbox's custom scoring.
+func (c *Client) FetchRules(ctx context.Context) (*model.TelemetryRuleSet, error) {
+	data, _, err := c.do(ctx, http.MethodGet, "/api/rules", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	return model.ParseRuleSet(data, c.baseURL+"/api/rules")
 }
 
 func boolInt(value bool) int {

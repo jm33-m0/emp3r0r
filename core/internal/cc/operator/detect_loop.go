@@ -178,6 +178,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSlice("producer", nil, "Shellcode producer as name or name=path (donut, crystal_pack, name=/path); a bare name uses the installed module")
 	cmd.Flags().StringSlice("read-root", nil, "Read-only source root the model may inspect (repeatable)")
 	cmd.Flags().String("knowledge", "", "Knowledge cache path; defaults to <detection store>/knowledge.db")
+	cmd.Flags().String("rules-file", "", "Custom YAML telemetry rules and scoring profile (overrides EMP3R0R_DETECTION_RULES and LitterBox /api/rules)")
 	cmd.Flags().Int("turns", 60, "Default per-worker turn cap; overridden by the role flags")
 	cmd.Flags().Int("planner-turns", 24, "Maximum planner turns per session")
 	cmd.Flags().Duration("planner-timeout", 10*time.Minute, "Hard decision window for one planner decision; the planner is forced to return its JSON plan when it expires")
@@ -229,6 +230,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("read-root", completeFlagDirs)
 	_ = cmd.RegisterFlagCompletionFunc("shellcode", completeFlagFiles)
 	_ = cmd.RegisterFlagCompletionFunc("knowledge", completeFlagFiles)
+	_ = cmd.RegisterFlagCompletionFunc("rules-file", completeFlagFiles)
 }
 
 func detectLoopStartCmd() *cobra.Command {
@@ -282,6 +284,7 @@ type detectLoopOptions struct {
 	Producers           []string
 	ReadRoots           []string
 	Knowledge           string
+	RulesFile           string
 	Turns               int
 	PlannerTurns        int
 	PlannerTimeout      time.Duration
@@ -442,6 +445,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.Producers, _ = cmd.Flags().GetStringSlice("producer")
 	opts.ReadRoots, _ = cmd.Flags().GetStringSlice("read-root")
 	opts.Knowledge, _ = cmd.Flags().GetString("knowledge")
+	opts.RulesFile, _ = cmd.Flags().GetString("rules-file")
 	opts.Turns, _ = cmd.Flags().GetInt("turns")
 	opts.PlannerTurns, _ = cmd.Flags().GetInt("planner-turns")
 	opts.PlannerTimeout, _ = cmd.Flags().GetDuration("planner-timeout")

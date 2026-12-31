@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 type zeroStream struct{}
@@ -34,5 +36,33 @@ func TestDoAcceptsLinuxSizedSandboxResponse(t *testing.T) {
 	}
 	if len(data) != size {
 		t.Fatalf("response bytes = %d, want %d", len(data), size)
+	}
+}
+
+func TestFetchRulesFromSandbox(t *testing.T) {
+	defaultYAML := model.DefaultRulesYAML()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/rules" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		_, _ = w.Write(defaultYAML)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := client.FetchRules(context.Background())
+	if err != nil {
+		t.Fatalf("FetchRules: %v", err)
+	}
+	if rs.SHA256 != model.DefaultRuleSet().SHA256 {
+		t.Fatalf("sha256 mismatch: got %s want %s", rs.SHA256, model.DefaultRuleSet().SHA256)
+	}
+	if len(rs.Rules) == 0 || len(rs.Correlations) == 0 {
+		t.Fatalf("unexpected empty fetched ruleset: %+v", rs)
 	}
 }
