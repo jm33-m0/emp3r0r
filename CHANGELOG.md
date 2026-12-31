@@ -13,6 +13,23 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.19.0](https://github.com/jm33-m0/emp3r0r/compare/v5.18.4...v5.19.0) (2026-12-31)
+
+
+### Features
+
+* **detection:** support custom scoring templates ([7a417f3](https://github.com/jm33-m0/emp3r0r/commit/7a417f30e24ef6d11bbc986b4a7b39bcefaede67))
+
+
+### Bug Fixes
+
+* **c_agent:** BOF loader crash and test bugs ([d7f7f49](https://github.com/jm33-m0/emp3r0r/commit/d7f7f496e86d65604a7f16479f91deb886e579dc))
+* **detection:** make runtime verification informational, unify 6-tier scoring, and attribute DLL hosts ([6edcfcd](https://github.com/jm33-m0/emp3r0r/commit/6edcfcd376c7c69051b27ea297bec63a79c1a09d))
+* **detection:** multi-root trait composition and foreign-root promotion ([1269d24](https://github.com/jm33-m0/emp3r0r/commit/1269d243ba7e3d75b1750f446eee673aa030d958))
+* **detection:** reset TOFU state before DebugRun and link split crash logs per match ([565987b](https://github.com/jm33-m0/emp3r0r/commit/565987b0e4393fa593815f2a169d92abbc955911))
+* **detection:** scope per-candidate acceptance bands and suspend editor window during active tools ([58c7773](https://github.com/jm33-m0/emp3r0r/commit/58c7773e25b4b11de814d0a6cf73aee2d45d8faa))
+* **detection:** unify scoring; bug fixes in telemetry parsing ([40f024c](https://github.com/jm33-m0/emp3r0r/commit/40f024c3065ae29ebb01a880d98f19e725bbadb3))
+
 ## [5.18.4](https://github.com/jm33-m0/emp3r0r/compare/v5.18.3...v5.18.4) (2026-12-28)
 
 
