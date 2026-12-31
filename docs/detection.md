@@ -1,6 +1,6 @@
 # Detection Testing
 
-The detection workflow tests built payloads against a local sandbox and maps detector hits back to the module source. Windows payloads (`loader_windows`) run in [LitterBox](https://github.com/BlackSnufkin/LitterBox); Linux payloads (`stager_linux`) run in PenguinBox. Everything runs on the operator host and never touches a target.
+The detection workflow tests built payloads against a local sandbox and maps detector hits back to the module source. Windows payloads (`loader_windows`) run in [LitterBox](https://github.com/jm33-m0/LitterBox); Linux payloads (`stager_linux`) run in PenguinBox. Everything runs on the operator host and never touches a target.
 
 For the sandbox HTTP contract, `emp3r0r.telemetry/v1` envelope, and 6-tier scoring rules, see [detection_lab.md](detection_lab.md).
 

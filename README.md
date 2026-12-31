@@ -27,7 +27,7 @@ emp3r0r started as a Linux post-exploitation framework with interactive remote s
 
 #### Autonomous evasion loop (`detect_loop`)
 
-`detect_loop` iteratively hardens Windows (`loader_windows` with `crystal_pack` or `donut`) and Linux (`stager_linux` with `malasada` and the C agent) payloads against local [LitterBox](https://github.com/BlackSnufkin/LitterBox) or PenguinBox sandboxes. Planner, editor, and SSH guest-debugger workers commit isolated source patches in a shadow `go-git` repository, build and detonate candidates with fresh per-run agent UUIDs, verify live C2 check-ins, and merge only measured wins into the champion. All telemetry, findings mapped to source file/line, cross-loop memory, and offline reference docs live in local SQLite databases; see the [detection testing guide](./docs/detection.md).
+`detect_loop` iteratively hardens Windows (`loader_windows` with `crystal_pack` or `donut`) and Linux (`stager_linux` with `malasada` and the C agent) payloads against local [LitterBox](https://github.com/jm33-m0/LitterBox) or PenguinBox sandboxes. Planner, editor, and SSH guest-debugger workers commit isolated source patches in a shadow `go-git` repository, build and detonate candidates with fresh per-run agent UUIDs, verify live C2 check-ins, and merge only measured wins into the champion. All telemetry, findings mapped to source file/line, cross-loop memory, and offline reference docs live in local SQLite databases; see the [detection testing guide](./docs/detection.md).
 
 #### MCP server and OPSEC screen
 

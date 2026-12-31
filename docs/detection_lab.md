@@ -1,6 +1,6 @@
 # Detection Lab Protocol
 
-A detection lab is a Windows or Linux sandbox exposing the LitterBox HTTP contract and returning sensor-neutral telemetry so the detection loop needs no per-sensor parser. For operator configuration (`labs.json`, `EMP3R0R_DETECTION_*`), see [detection.md](detection.md).
+A detection lab is a Windows or Linux sandbox exposing the [LitterBox](https://github.com/jm33-m0/LitterBox) HTTP contract and returning sensor-neutral telemetry so the detection loop needs no per-sensor parser. For operator configuration (`labs.json`, `EMP3R0R_DETECTION_*`), see [detection.md](detection.md).
 
 ## Lab API
 
