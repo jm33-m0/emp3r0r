@@ -184,6 +184,10 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
 
 	// if destination is a directory
 	f, err := os.Stat(dst)
@@ -201,7 +205,13 @@ func copyFile(src, dst string) error {
 		}
 	}
 
-	return os.WriteFile(dst, in, 0o755)
+	if err := os.WriteFile(dst, in, 0o755); err != nil {
+		return err
+	}
+	// Preserve the source timestamp so a copied module tree keeps its build
+	// order: copied payloads must not look older than copied sources.
+	_ = os.Chtimes(dst, srcInfo.ModTime(), srcInfo.ModTime())
+	return nil
 }
 
 func copyDir(src, dst string) error {

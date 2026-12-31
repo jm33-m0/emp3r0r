@@ -441,14 +441,20 @@ void c2_module_hide(c2_module *m) {
     return;
 
   /* Import names, then the descriptor table itself. OriginalFirstThunk is
-   * read-only after load; the bound IAT holds addresses, not names. */
+   * read-only after load; the bound IAT holds addresses, not names. A mingw
+   * import directory size spans the whole .idata, including the IAT, so zero
+   * only the descriptors that were walked plus their terminator. */
   IMAGE_DATA_DIRECTORY imp =
       nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
   if (imp.Size != 0 && rva_ok(m->size, imp.VirtualAddress, imp.Size)) {
     IMAGE_IMPORT_DESCRIPTOR *desc =
         (IMAGE_IMPORT_DESCRIPTOR *)(m->base + imp.VirtualAddress);
     size_t count = imp.Size / sizeof(*desc);
-    for (size_t i = 0; i < count && desc[i].Name != 0; i++) {
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+      used = i + 1;
+      if (desc[i].Name == 0)
+        break;
       zero_rva_string(m, desc[i].Name);
       if (desc[i].OriginalFirstThunk == 0 ||
           !rva_ok(m->size, desc[i].OriginalFirstThunk,
@@ -469,7 +475,7 @@ void c2_module_hide(c2_module *m) {
           zero_rva_string(m, name_rva + (DWORD)sizeof(WORD));
       }
     }
-    zero_region(m->base + imp.VirtualAddress, imp.Size,
+    zero_region(m->base + imp.VirtualAddress, used * sizeof(*desc),
                 section_protection(m, imp.VirtualAddress));
   }
 

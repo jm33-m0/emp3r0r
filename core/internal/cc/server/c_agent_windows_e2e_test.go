@@ -18,6 +18,7 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/api/client"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/agents"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/ftp"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/network"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/base/paths"
@@ -59,6 +60,10 @@ func runNativeWindowsCAgentE2E(t *testing.T, transportName string) {
 	go StartC2HTTPServer()
 	waitForTCP(t, mustAtoi(t, httpPort))
 	t.Cleanup(func() { network.StopEmpServers() })
+	// TempDir removal runs before cleanup functions registered above it, so
+	// close the SQLite handle in a cleanup registered first; Windows refuses to
+	// unlink an open database file.
+	t.Cleanup(func() { _ = agents.CloseAgentDB() })
 
 	var agentOut bytes.Buffer
 	agentCmd := exec.Command(exePath)
@@ -192,8 +197,29 @@ func runNativeWindowsCAgentE2E(t *testing.T, transportName string) {
 		t.Fatalf("put memfs cat = %q", got)
 	}
 
-	getTok := "downloaded.bin-wine2e"
+	// HandleFTPStream reads the expected digest from the token's
+	// <opaque>-<checksum> suffix.
+	getTok := util.RandHexString() + "-" + putSum
 	getOut := filepath.Join(tmpDir, "downloaded.bin")
+	// The operator process keeps the stream handler under the destination
+	// path and the token key: HandleFTPStream resolves the file from the path
+	// key, while the C2 only stores the token key. Mirror that registration
+	// before telling the server about the token.
+	origFileGetDir := live.FileGetDir
+	live.FileGetDir = tmpDir + string(os.PathSeparator)
+	t.Cleanup(func() { live.FileGetDir = origFileGetDir })
+	sh := &network.StreamHandler{
+		Token:           getTok,
+		OperatorSession: client.SessionID,
+		ExpectedSize:    int64(len(putData)),
+		Checksum:        putSum,
+	}
+	network.FTPStreams.Store("downloaded.bin", sh)
+	network.FTPStreams.Store("token:"+getTok, sh)
+	t.Cleanup(func() {
+		network.FTPStreams.Delete("downloaded.bin")
+		network.FTPStreams.Delete("token:" + getTok)
+	})
 	relay := &winFTPRelayConn{ch: make(chan []byte, 32), closed: make(chan struct{})}
 	doneCh := make(chan error, 1)
 	ftpConns.Store(getTok, relay)
