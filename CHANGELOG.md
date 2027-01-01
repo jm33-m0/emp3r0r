@@ -13,6 +13,15 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.19.1](https://github.com/jm33-m0/emp3r0r/compare/v5.19.0...v5.19.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **detection:** handle cases where beacon checks in but crashes afterwards ([a121f4c](https://github.com/jm33-m0/emp3r0r/commit/a121f4cd3ab0e7efc184618611734d61b1cc598c))
+* **detection:** redesign KB, fix scoring tiers, and support live YAML rule loading ([b7076e1](https://github.com/jm33-m0/emp3r0r/commit/b7076e1830bcfa1308fd755827fb4827edebccce))
+* **detection:** remove prompt&pray bullshit; enforce agent rotation ([861851d](https://github.com/jm33-m0/emp3r0r/commit/861851de954913b9b872096758dbc342bf17baf9))
+
 ## [5.19.0](https://github.com/jm33-m0/emp3r0r/compare/v5.18.4...v5.19.0) (2026-12-31)
 
 
