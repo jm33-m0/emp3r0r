@@ -41,10 +41,9 @@ const (
 	severityCeilingLow      = 0.25
 	severityAnchorMedium    = 0.20
 	severityCeilingMedium   = 0.50
-	severityAnchorHigh      = 0.55
-	severityCeilingHigh     = 0.78
-	severityAnchorCritical  = 0.90
-	severityCeilingCritical = 0.98
+	severityAnchorHigh     = 0.55
+	severityCeilingHigh    = 0.78
+	severityAnchorCritical = 0.90
 )
 
 // IsFindingsScoreModel reports whether model is a finding-derived score whose
@@ -67,17 +66,33 @@ func IsFindingsScoreModel(scoreModel string) bool {
 // compressed by Noisy-OR are not discarded while single-medium noise stays
 // below the band everywhere on [0, 1).
 func FindingsBandFloorAt(refScore float64) float64 {
-	if math.IsNaN(refScore) || refScore <= 0 || refScore >= 1 {
-		return FindingsBandFloor
+	sc := model.ActiveRuleSet().Scoring
+	floor := sc.BandFloor
+	if floor <= 0 {
+		floor = FindingsBandFloor
 	}
-	scaled := findingsCeilingBandScale * (1 - refScore)
-	return min(FindingsBandFloor, max(model.TraitNoiseFloor, scaled))
+	scale := sc.CeilingBandScale
+	if scale <= 0 {
+		scale = findingsCeilingBandScale
+	}
+	noiseFloor := sc.TraitNoiseFloor
+	if noiseFloor <= 0 {
+		noiseFloor = model.TraitNoiseFloor
+	}
+	if math.IsNaN(refScore) || refScore <= 0 || refScore >= 1 {
+		return floor
+	}
+	scaled := scale * (1 - refScore)
+	return min(floor, max(noiseFloor, scaled))
 }
 
 // scoreMetricFloor returns the minimum acceptance band floor for model at refScore.
 func scoreMetricFloor(scoreModel string, refScore float64) float64 {
 	if IsFindingsScoreModel(scoreModel) {
 		return FindingsBandFloorAt(refScore)
+	}
+	if nf := model.ActiveRuleSet().Scoring.TraitNoiseFloor; nf > 0 {
+		return nf
 	}
 	return model.TraitNoiseFloor
 }
@@ -212,8 +227,9 @@ func partitionScoredFindings(findings []model.Finding) (detDedup, hygDedup, memD
 		weight float64
 	}
 	var memRegions []memRegionItem
+	rs := model.ActiveRuleSet()
 	for idx, f := range findings {
-		if strings.EqualFold(strings.TrimSpace(f.Rule), ElasticHarnessCleanupFinding) {
+		if rs.IsSuppressedEDRRule(f.Rule) {
 			continue
 		}
 		weight := findingSeverityWeight(f.Severity)
@@ -259,7 +275,10 @@ func partitionScoredFindings(findings []model.Finding) (detDedup, hygDedup, memD
 		}
 		return 0
 	})
-	const minModuleHeaderSpan = uint64(0x2000)
+	minModuleHeaderSpan := rs.Scoring.MinModuleHeaderSpan
+	if minModuleHeaderSpan == 0 {
+		minModuleHeaderSpan = 0x2000
+	}
 	type mergedRegion struct {
 		base   uint64
 		end    uint64
@@ -382,10 +401,6 @@ func scoreBucketedConfidence(dedup map[string]scoredFindingEntry) float64 {
 		survive *= 1 - bucketConfidence(acc.raw, acc.maxWeight)
 	}
 	return 1 - survive
-}
-
-func severityConfidenceBand(maxWeight float64) (anchor, ceiling float64) {
-	return model.ActiveRuleSet().Scoring.BandForMaxWeight(maxWeight)
 }
 
 func bucketConfidence(rawWeight, maxWeight float64) float64 {

@@ -50,13 +50,7 @@ func TestStoreMemorySearchEmptyDB(t *testing.T) {
 	}
 }
 
-func TestTraitOutcomeLinesExcludeUnmeasuredTrait(t *testing.T) {
-	good, bad, neutral := memoryTraitOutcomeLines([]traitOutcome{{
-		Name: "certificate-table", Status: model.TraitStatusDropped, Round: 2,
-	}})
-	if len(good) != 0 || len(bad) != 0 || len(neutral) != 0 {
-		t.Fatalf("unmeasured trait outcomes = good %v bad %v neutral %v, want none", good, bad, neutral)
-	}
+func TestMemoryCandidateMeasuredExcludesInvalidBuilds(t *testing.T) {
 	if memoryCandidateMeasured(model.CandidateResult{
 		Candidate: model.Candidate{State: model.CandidateStateInvalid},
 		Verdict:   model.CandidateVerdictRejected,

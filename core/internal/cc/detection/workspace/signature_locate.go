@@ -76,7 +76,7 @@ func SignatureLocateTool(rulesDB *knowledge.DB, resolveArtifact func(context.Con
 		Description: "Scan the current payload against cached Elastic YARA rules and report matching string offsets. " +
 			"Use ElasticRuleSearch first to find the rule kind/yara; pass its rule_id here. Use offset/length to divide " +
 			"the sample and localize a hit. YARA matches are static signature candidates; they do not prove the " +
-			"endpointpe-v4-model verdict came from the same rule.",
+			"endpoint ML classifier verdict came from the same rule.",
 		Prompt: "Locate the static signature bytes before changing PE shape.",
 		Schema: map[string]any{
 			"type": "object",
@@ -151,7 +151,7 @@ func SignatureLocateTool(rulesDB *knowledge.DB, resolveArtifact func(context.Con
 			dataJSON, _ := json.Marshal(map[string]any{
 				"artifact": path, "sha256": hex.EncodeToString(sum[:]), "offset": start, "length": end - start,
 				"rules": hits,
-				"note":  "YARA strings are static signature candidates; a match does not prove endpointpe-v4-model fired. Narrow offset/length to divide the sample and localize a hit.",
+				"note":  "YARA strings are static signature candidates; a match does not prove the endpoint ML classifier fired. Narrow offset/length to divide the sample and localize a hit.",
 			})
 			return tool.Text(string(dataJSON)), nil
 		},

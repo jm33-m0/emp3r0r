@@ -4,18 +4,13 @@ package detection
 
 import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/engine"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/sandbox"
-
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 )
 
 type (
@@ -25,65 +20,30 @@ type (
 	Artifact                = model.Artifact
 	BeaconPlan              = model.BeaconPlan
 	Client                  = sandbox.Client
-	ElasticRuleHit          = knowledge.RuleHit
-	ElasticRulesDB          = knowledge.DB
 	ElasticRulesSyncOptions = knowledge.SyncOptions
-	ElasticRulesSyncStats   = knowledge.SyncStats
 	EvolveConfig            = model.EvolveConfig
 	EvolveResult            = model.EvolveResult
 	Feedback                = analysis.Feedback
 	Finding                 = model.Finding
-	GeneratedPayload        = model.GeneratedPayload
-	GuestExecResult         = model.GuestExecResult
-	GuestExclusionStatus    = model.GuestExclusionStatus
-	GuestRunner             = model.GuestRunner
 	GuestSSHConfig          = model.GuestSSHConfig
-	Health                  = sandbox.Health
 	ImportOptions           = telemetry.ImportOptions
-	KnowledgeDB             = knowledge.KnowledgeDB
-	KnowledgeDoc            = knowledge.KnowledgeDoc
-	KnowledgeDocInfo        = knowledge.KnowledgeDocInfo
-	KnowledgeHit            = knowledge.KnowledgeHit
-	KnowledgeNotebook       = knowledge.KnowledgeNotebook
-	KnowledgeStats          = knowledge.KnowledgeStats
 	KnowledgeSyncOptions    = knowledge.KnowledgeSyncOptions
-	KnowledgeSyncStats      = knowledge.KnowledgeSyncStats
 	LabConfig               = sandbox.LabConfig
-	LabsConfig              = sandbox.LabsConfig
 	Loop                    = engine.Loop
 	LoopConfig              = engine.LoopConfig
 	OperatorPromptQueue     = model.OperatorPromptQueue
 	Payload                 = telemetry.Payload
 	PayloadDiff             = telemetry.PayloadDiff
-	PendingStage            = analysis.PendingStage
-	Plan                    = model.Plan
-	ProducerConfig          = workspace.ProducerConfig
 	ProtectionsSyncOptions  = knowledge.ProtectionsOptions
 	QueryResult             = model.QueryResult
 	Request                 = sandbox.Request
-	Risk                    = model.Risk
-	RoleUsage               = model.RoleBreakdown
 	Run                     = model.Run
 	RunOptions              = model.RunOptions
-	RunSummary              = model.RunSummary
-	SandboxHTTPError        = sandbox.SandboxHTTPError
-	SandboxPlan             = model.SandboxPlan
-	SandboxResults          = sandbox.SandboxResults
-	Scanner                 = sandbox.Scanner
-	SourceEdit              = analysis.SourceEdit
-	SourceLocation          = model.SourceLocation
-	Stage                   = model.Stage
-	StageKind               = model.StageKind
-	StageResult             = model.StageResult
-	TelemetryCoverage       = model.TelemetryCoverage
 	TelemetryDB             = telemetry.TelemetryDB
 	TelemetryRuleSet        = model.TelemetryRuleSet
 	TelemetryRun            = model.TelemetryRun
-	TelemetryStats          = model.TelemetryStats
 	TelemetryTrace          = model.TelemetryTrace
 	TokenPricing            = model.Pricing
-	TokenUsage              = model.Usage
-	Upload                  = model.Upload
 	VerifyAgentStatus       = model.VerifyAgentStatus
 	VerifyCommand           = model.VerifyCommand
 	VerifyOps               = model.VerifyOps
@@ -99,15 +59,11 @@ const (
 	RuntimeProbeTimeout        = engine.RuntimeProbeTimeout
 	VerifyKindBuiltin          = model.VerifyKindBuiltin
 	VerifyKindModule           = model.VerifyKindModule
-	StageDynamic               = model.StageDynamic
-	StageEDR                   = model.StageEDR
 	StageStatic                = model.StageStatic
-	StageTelemetry             = model.StageTelemetry
 )
 
 var (
 	AgentSpoofProvider       = workspace.AgentSpoofProvider
-	EffectiveAgentResolver   = workspace.EffectiveAgentResolver
 	ValidateAgentResolver    = workspace.ValidateAgentResolver
 	AgentSummary             = engine.AgentSummary
 	BeaconKindFromType       = workspace.BeaconKindFromType
@@ -158,7 +114,6 @@ var (
 	RedactAnalysis           = engine.RedactAnalysis
 	ReloadActiveRuleSet      = model.ReloadActiveRuleSet
 	ResetActiveRuleSet       = model.ResetActiveRuleSet
-	ResolveBeacon            = workspace.ResolveBeacon
 	ResolveLoopBeacon        = workspace.ResolveLoopBeacon
 	RunEvolve                = engine.RunEvolve
 	SanitizeFeedback         = analysis.SanitizeFeedback

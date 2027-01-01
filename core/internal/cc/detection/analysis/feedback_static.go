@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // --- static result parsing -------------------------------------------------
@@ -317,11 +319,27 @@ func (c *feedbackParseInfoCollector) checksumFinding(detail string) Finding {
 }
 
 func isGoOrRustBuild(pe map[string]any) bool {
-	if bw := strings.ToLower(strings.TrimSpace(jsonString(pe["build_with"]))); bw == "go" || bw == "rust" {
+	exempt := model.ActiveRuleSet().Analyzers.PEHygiene.ChecksumExemptToolchains
+	if len(exempt) == 0 {
+		exempt = []string{"go", "rust"}
+	}
+	matches := func(raw string) bool {
+		bw := strings.ToLower(strings.TrimSpace(raw))
+		if bw == "" {
+			return false
+		}
+		for _, tc := range exempt {
+			if strings.EqualFold(strings.TrimSpace(tc), bw) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(jsonString(pe["build_with"])) {
 		return true
 	}
 	if checksum, ok := pe["checksum_info"].(map[string]any); ok {
-		if bw := strings.ToLower(strings.TrimSpace(jsonString(checksum["build_with"]))); bw == "go" || bw == "rust" {
+		if matches(jsonString(checksum["build_with"])) {
 			return true
 		}
 	}
@@ -431,6 +449,10 @@ func (c *feedbackParseInfoCollector) addImports(pe map[string]any) {
 }
 
 func (c *feedbackParseInfoCollector) addSections(pe map[string]any) {
+	entropyHigh := model.ActiveRuleSet().Analyzers.PEHygiene.EntropyHigh
+	if entropyHigh <= 0 {
+		entropyHigh = 7.5
+	}
 	for i, section := range anySlice(pe["sections"]) {
 		if i >= maxInfoSections {
 			break
@@ -442,7 +464,7 @@ func (c *feedbackParseInfoCollector) addSections(pe map[string]any) {
 		name, _ := sec["name"].(string)
 		name = clipUTF8(sanitizeLine(clipUTF8(name, 256)), 64)
 		entropy, ok := numberValue(sec["entropy"])
-		if !ok || entropy < 7.5 || name == "" {
+		if !ok || entropy < entropyHigh || name == "" {
 			continue
 		}
 		c.add(Finding{

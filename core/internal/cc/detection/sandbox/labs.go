@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
@@ -20,6 +21,7 @@ type LabConfig struct {
 	GuestSSHKnownHosts  string `json:"guest_ssh_known_hosts,omitempty"`
 	GuestSSHFingerprint string `json:"guest_ssh_fingerprint,omitempty"`
 	GuestSSHInsecure    bool   `json:"guest_ssh_insecure,omitempty"`
+	GuestSSHTimeout     string `json:"guest_ssh_timeout,omitempty"`
 }
 
 // LabsConfig keeps both platform labs in one operator-controlled file. A
@@ -39,6 +41,9 @@ func DefaultLabs() LabsConfig {
 	}
 	if value := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_SANDBOX")); value != "" {
 		labs.Windows.URL = value
+		labs.Linux.URL = value
+	}
+	if value := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_LINUX_SANDBOX")); value != "" {
 		labs.Linux.URL = value
 	}
 	return labs
@@ -104,11 +109,17 @@ func LoadLabs(storeRoot string) (LabsConfig, error) {
 		if src.GuestSSHInsecure {
 			dst.GuestSSHInsecure = true
 		}
+		if strings.TrimSpace(src.GuestSSHTimeout) != "" {
+			dst.GuestSSHTimeout = strings.TrimSpace(src.GuestSSHTimeout)
+		}
 	}
 	merge(&labs.Windows, overlay.Windows)
 	merge(&labs.Linux, overlay.Linux)
 	if value := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_SANDBOX")); value != "" {
 		labs.Windows.URL = value
+		labs.Linux.URL = value
+	}
+	if value := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_LINUX_SANDBOX")); value != "" {
 		labs.Linux.URL = value
 	}
 	return labs, nil
@@ -136,11 +147,18 @@ func (l LabConfig) GuestConfig(platform string) (*model.GuestSSHConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	var timeout time.Duration
+	if raw := strings.TrimSpace(l.GuestSSHTimeout); raw != "" {
+		if parsed, parseErr := time.ParseDuration(raw); parseErr == nil && parsed > 0 {
+			timeout = parsed
+		}
+	}
 	return &model.GuestSSHConfig{
 		Platform: platform, Host: host, Port: port, User: user, KeyPath: model.ExpandHomePath(key),
 		ExcludePath:    strings.TrimSpace(l.GuestSSHExclude),
 		KnownHostsPath: model.ExpandHomePath(l.GuestSSHKnownHosts),
 		Fingerprint:    strings.TrimSpace(l.GuestSSHFingerprint),
 		Insecure:       l.GuestSSHInsecure,
+		Timeout:        timeout,
 	}, nil
 }

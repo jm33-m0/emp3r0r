@@ -138,3 +138,27 @@ func TestNewWorkerCompactorUsesDetectionTools(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerRuntimeBudgetEnvAndOverrides(t *testing.T) {
+	t.Setenv("EMP3R0R_DETECTION_CONTEXT_WINDOW", "128000")
+	t.Setenv("EMP3R0R_DETECTION_MAX_TOKENS", "16384")
+	t.Setenv("EMP3R0R_DETECTION_STREAM_IDLE_TIMEOUT", "90s")
+
+	if got := resolveContextWindow(0); got != 128000 {
+		t.Fatalf("resolveContextWindow(0) = %d, want 128000", got)
+	}
+	if got := resolveContextWindow(256000); got != 256000 {
+		t.Fatalf("resolveContextWindow(256000) = %d, want 256000", got)
+	}
+	if got := resolveMaxWorkerTokens(0); got != 16384 {
+		t.Fatalf("resolveMaxWorkerTokens(0) = %d, want 16384", got)
+	}
+	if got := resolveStreamIdleTimeout(0); got.Seconds() != 90 {
+		t.Fatalf("resolveStreamIdleTimeout(0) = %v, want 90s", got)
+	}
+
+	comp := NewWorkerCompactorFor(testProvider{}, 16384, 128000)
+	if comp == nil {
+		t.Fatal("NewWorkerCompactorFor returned nil")
+	}
+}

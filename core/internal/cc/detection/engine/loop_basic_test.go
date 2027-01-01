@@ -339,11 +339,6 @@ func TestNoOpAndSubsumedPlanRejectionAndChampionBrief(t *testing.T) {
 		t.Fatalf("championBrief missing retained trait details or score model:\n%s", cb)
 	}
 
-	// loopMemoryBrief must suppress optional-header-normalize because it is already in live pack.c.
-	if mb := e.loopMemoryBrief(); strings.Contains(mb, "optional-header-normalize") {
-		t.Fatalf("loopMemoryBrief still surfaced live-subsumed trait:\n%s", mb)
-	}
-
 	// validatePlannerPlan must reject all three no-op cases and accept a genuinely new technique.
 	c := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "")
 	for _, tc := range []struct {
@@ -501,14 +496,6 @@ func TestPlateauDetectionBriefGuardsAndCleanStop(t *testing.T) {
 		t.Fatalf("plateauBrief missing stall metrics:\n%s", pb)
 	}
 
-	// During a plateau, loopMemoryBrief suppresses blocked-only entries but keeps verified bypasses.
-	mb := e.loopMemoryBrief()
-	if strings.Contains(mb, "blocked-tweak") {
-		t.Fatalf("loopMemoryBrief should suppress blocked-only techniques during plateau:\n%s", mb)
-	}
-	if !strings.Contains(mb, "verified-bypass") {
-		t.Fatalf("loopMemoryBrief should retain verified bypasses during plateau:\n%s", mb)
-	}
 	if err := newCoordinator(e, scriptedProvider{answer: `{}`}, "scripted", "").ValidatePlannerPlan(ctx, plannerPlan{
 		Action: "test", Mechanism: "pe-image", Technique: "known-bad-import", EditorBrief: "add import profile",
 	}); err == nil || !strings.Contains(err.Error(), "already measured as a regression") {
@@ -1011,30 +998,6 @@ func TestLoopMemoryCombinationSearchOrderingDedupAndQuery(t *testing.T) {
 	}
 	if len(byQuery) != 1 || strings.Join(byQuery[0].Traits, "+") != "synergy_x+synergy_y" {
 		t.Fatalf("query search = %+v, want finding-less synergy_x+synergy_y", byQuery)
-	}
-
-	// 3) loopMemoryBrief checks subsequent findings and falls back when candidates[0] has no match.
-	if err := db.SetChampion(ctx, ChampionState{
-		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
-		Execution: executionBlocked,
-		Findings:  []string{"high unmatched/rule none", "high pe/entropy-overlay overlay"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	brief := e.loopMemoryBrief()
-	if !strings.Contains(brief, "combination `a + b`") {
-		t.Fatalf("loopMemoryBrief missed second finding's combination:\n%s", brief)
-	}
-	if err := db.SetChampion(ctx, ChampionState{
-		LoopID: loopID, CommitSHA: "base", Measured: true, Score: 0.9,
-		Execution: executionBlocked,
-		Findings:  []string{"high unmatched/rule none"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	fallbackBrief := e.loopMemoryBrief()
-	if !strings.Contains(fallbackBrief, "combination `synergy_x + synergy_y`") {
-		t.Fatalf("loopMemoryBrief did not fall back to global combinations:\n%s", fallbackBrief)
 	}
 }
 

@@ -291,7 +291,7 @@ func LinuxMechanism(name string) bool {
 
 func LinuxOnlyMechanism(name string) bool {
 	switch name {
-	case "stager", "agent", "build-flags":
+	case "stager", "agent":
 		return true
 	}
 	return false

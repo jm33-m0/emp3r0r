@@ -92,6 +92,7 @@ func (c *coordinator) WorkerProvider(role evolveRole) llm.Provider {
 
 func (c *coordinator) NewWorkerSession(role evolveRole) *workerSession {
 	e := c.e
+	maxTok := resolveMaxWorkerTokens(e.cfg.MaxWorkerTokens)
 	opts := agentcore.Options{
 		Provider:               c.WorkerProvider(role),
 		SystemPrompt:           []string{e.systemPrompt(role)},
@@ -100,10 +101,10 @@ func (c *coordinator) NewWorkerSession(role evolveRole) *workerSession {
 		Hooks:                  e.hooksFor(role),
 		WorkingDir:             e.cfg.ModuleDir,
 		MaxTurns:               c.Turns(role),
-		MaxTokens:              maxWorkerTokens,
+		MaxTokens:              maxTok,
 		EscalateMaxTokens:      true,
 		DisableBackgroundTasks: true,
-		Compactor:              NewWorkerCompactor(c.Provider, maxWorkerTokens),
+		Compactor:              NewWorkerCompactorFor(c.Provider, e.cfg.ContextWindow, maxTok),
 		Settlement:             c.SettlementFor(role),
 		OnWarn:                 func(line string) { e.logf(logging.ClassWarning, "%s: %s", role.Label(), line) },
 	}
@@ -527,13 +528,7 @@ func (e *evolver) recordWorkerUsage(role evolveRole, result workerResult) {
 // readOnlyToolNames lists the tools that do not change source, artifacts, or
 // the guest. The editor and planner lose these at the settlement boundary.
 func readOnlyToolNames() []string {
-	return []string{
-		model.ToolSourceList, model.ToolSourceRead, model.ToolSourceSearch, model.ToolTelemetryQuery,
-		model.ToolInspectFeedback, model.ToolPayloads, model.ToolComparePayloads, model.ToolGitHistory,
-		model.ToolKnowledgeSearch, model.ToolKnowledgeRead, model.ToolKnowledgeStats, model.ToolKnowledgeList,
-		model.ToolElasticRule, model.ToolSignatureLocate, model.ToolSignatureDivide,
-		model.ToolAgentStatus,
-	}
+	return append([]string(nil), canonicalReadOnlyTools...)
 }
 
 // isInfrastructureFailure reports a worker failure that says nothing about the

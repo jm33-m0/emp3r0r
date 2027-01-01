@@ -221,11 +221,6 @@ func sameWindowsPath(a, b string) bool {
 	return normalizeWindowsPath(a) == normalizeWindowsPath(b)
 }
 
-func isWindowsImagePath(path string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(path, "/", `\`))
-	return strings.Contains(lower, `\windows\`) || strings.Contains(lower, `\program files\`)
-}
-
 func nullableInt(value int64) any {
 	if value == 0 {
 		return nil
@@ -233,37 +228,16 @@ func nullableInt(value int64) any {
 	return value
 }
 
-func nullableBool(value *bool) any {
-	if value == nil {
-		return nil
-	}
-	if *value {
-		return 1
-	}
-	return 0
-}
-
 var (
-	PrepareTelemetry            = prepareTelemetry
-	MigrateTelemetrySchema      = migrateTelemetrySchema
-	IsSystemImage               = isSystemImage
-	ParseLabTelemetryV1         = parseLabTelemetryV1
-	ParsePenguinBoxDynamic      = parsePenguinBoxDynamic
-	IsFalcoEvent                = isFalcoEvent
-	IsTraceeEvent               = isTraceeEvent
-	IsAmbientImage              = isAmbientImage
-	IsSystemExecutable          = isSystemExecutable
-	NormalizeFalcoEvent         = normalizeFalcoEvent
-	NormalizeTelemetryObject    = normalizeTelemetryObject
-	NormalizeTraceeEvent        = normalizeTraceeEvent
-	PenguinBoxGuestPID          = penguinBoxGuestPID
-	PenguinBoxHostPIDMapObjects = penguinBoxHostPIDMapObjects
-	TelemetryObjectKey          = telemetryObjectKey
-	BuildTelemetryCoverage      = buildTelemetryCoverage
-	ContainsFold                = containsFold
-	PenguinBoxPayloadIdentity   = penguinBoxPayloadIdentity
-	PenguinBoxHostPIDMap        = penguinBoxHostPIDMap
-	TraceeArgInt                = traceeArgInt
-	FalcoCategory               = falcoCategory
-	LooksLikeScanner            = looksLikeScanner
+	IsSystemImage             = isSystemImage
+	ParsePenguinBoxDynamic    = parsePenguinBoxDynamic
+	IsAmbientImage            = isAmbientImage
+	NormalizeTraceeEvent      = normalizeTraceeEvent
+	BuildTelemetryCoverage    = buildTelemetryCoverage
+	ContainsFold              = containsFold
+	PenguinBoxPayloadIdentity = penguinBoxPayloadIdentity
+	PenguinBoxHostPIDMap      = penguinBoxHostPIDMap
+	TraceeArgInt              = traceeArgInt
+	FalcoCategory             = falcoCategory
+	LooksLikeScanner          = looksLikeScanner
 )

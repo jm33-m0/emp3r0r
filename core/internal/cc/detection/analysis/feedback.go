@@ -40,12 +40,7 @@ const (
 )
 
 func isMemoryScannerTool(tool string) bool {
-	switch strings.ToLower(strings.TrimSpace(tool)) {
-	case "moneta", "pe_sieve", "pe-sieve", "patriot", "hsb", "memory", "hollows_hunter", "hollows-hunter", "hollowshunter":
-		return true
-	default:
-		return false
-	}
+	return model.ActiveRuleSet().IsMemoryScannerTool(tool)
 }
 
 func isMemoryScannerRule(rule string) bool {
@@ -73,7 +68,7 @@ func classifyFinding(finding Finding) findingClass {
 		}
 		return findingDetection
 	case StageStatic:
-		if strings.EqualFold(finding.Tool, "stringnalyzer") {
+		if model.ActiveRuleSet().IsContextTool(finding.Tool) {
 			return findingContext
 		}
 		return findingHygiene
@@ -277,7 +272,7 @@ func feedbackBuildFinalize(fb *Feedback, run Run) {
 	for i := range fb.Findings {
 		finding := &fb.Findings[i]
 		if finding.Source == "" {
-			finding.Source = captureSource(*finding)
+			finding.Source = captureSource(*finding, run)
 		}
 		if finding.Provenance == "" {
 			finding.Provenance = provenanceOf(*finding, run)
@@ -288,16 +283,26 @@ func feedbackBuildFinalize(fb *Feedback, run Run) {
 }
 
 // captureSource names the capture that reported a finding. Analyzer rows come
-// from the LitterBox result bundle; RedEdr behavior comes from its event
-// stream. The harness never invents a capture.
-func captureSource(finding Finding) string {
+// from the sandbox result bundle (LitterBox on Windows, PenguinBox on Linux);
+// telemetry findings inherit the trace source when recorded.
+func captureSource(finding Finding, run Run) string {
+	sandboxName := "litterbox"
+	if strings.EqualFold(strings.TrimSpace(run.Plan.Platform), "linux") {
+		sandboxName = "penguinbox"
+	}
 	if strings.HasPrefix(strings.ToLower(finding.Rule), "analyzer/") {
-		return "litterbox"
+		return sandboxName
 	}
 	if finding.Stage == StageTelemetry {
+		if run.Telemetry != nil && strings.TrimSpace(run.Telemetry.Source) != "" {
+			return strings.TrimSpace(run.Telemetry.Source)
+		}
+		if sandboxName == "penguinbox" {
+			return "penguinbox"
+		}
 		return "rededr"
 	}
-	return "litterbox"
+	return sandboxName
 }
 
 // provenanceOf records the capture and the exact result a finding came from.
@@ -307,7 +312,7 @@ func captureSource(finding Finding) string {
 func provenanceOf(finding Finding, run Run) string {
 	source := finding.Source
 	if source == "" {
-		source = "litterbox"
+		source = captureSource(finding, run)
 	}
 	parts := []string{"source=" + source, "run=" + clip(sanitizeLine(run.ID), 80)}
 	if run.Telemetry != nil && run.Telemetry.TraceID != 0 {
@@ -947,10 +952,14 @@ func normalizeSeverity(value string) string {
 	return "medium"
 }
 
-// actionableSeverity reports the critical, high, and medium rows: the
-// severities the loop treats as reducible. Unknown values are not actionable.
+// actionableSeverity reports severities marked actionable by the active
+// YAML scoring profile (default: critical, high, medium).
 func actionableSeverity(value string) bool {
-	return severityRank(value) <= severityRank("medium")
+	weight := findingSeverityWeight(value)
+	if weight <= 0 {
+		return false
+	}
+	return model.ActiveRuleSet().Scoring.IsActionableWeight(weight)
 }
 
 func severityRank(value string) int {

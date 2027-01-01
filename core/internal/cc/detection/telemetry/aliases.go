@@ -161,9 +161,7 @@ type (
 )
 
 const (
-	baselineCandidateName     = model.BaselineCandidateName
-	buildOptionsCandidateName = model.BuildOptionsCandidateName
-	TraitKindSourcePatch      = model.TraitKindSourcePatch
+	TraitKindSourcePatch    = model.TraitKindSourcePatch
 	TraitStatusProposed       = model.TraitStatusProposed
 	TraitStatusCommitted      = model.TraitStatusCommitted
 	TraitStatusAccepted       = model.TraitStatusAccepted
@@ -183,9 +181,6 @@ const (
 	executionVerified      = model.ExecutionVerified
 	executionBlocked       = model.ExecutionBlocked
 	executionStatic        = model.ExecutionStatic
-	executionOffline       = model.ExecutionOffline
-	executionUnverified    = model.ExecutionUnverified
-	maxTelemetryFindings   = 200
 	StageStatic            = model.StageStatic
 	StageDynamic           = model.StageDynamic
 	StageEDR               = model.StageEDR

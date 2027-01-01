@@ -147,14 +147,14 @@ func sandboxEDRAlertEvents(blocks map[string]json.RawMessage, artifactSHA, sourc
 	artifactSHA = strings.ToLower(strings.TrimSpace(artifactSHA))
 	var out []telemetryEvent
 	for _, name := range names {
-		if !strings.EqualFold(strings.TrimSpace(name), "elastic") {
-			continue
-		}
 		var block elasticBlock
-		if json.Unmarshal(blocks[name], &block) != nil {
+		if json.Unmarshal(blocks[name], &block) != nil || len(block.Alerts) == 0 {
 			continue
 		}
 		profile := blockProfile(block)
+		if profile == "" {
+			profile = strings.TrimSpace(name)
+		}
 		for _, alert := range block.Alerts {
 			event := elasticAlertEvent(profile, block, alert, artifactSHA, source)
 			if event.Event != "" {

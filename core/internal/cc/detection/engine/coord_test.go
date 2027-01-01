@@ -1337,26 +1337,6 @@ func TestTelemetryQueryErrorListsColumns(t *testing.T) {
 	}
 }
 
-func TestRestorePreservesLastExecutingShellcode(t *testing.T) {
-	storeRoot := t.TempDir()
-	path := filepath.Join(storeRoot, "shellcode", "last-good.bin")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("GOOD"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	e := &evolver{
-		cfg:  EvolveConfig{StoreRoot: storeRoot},
-		logf: func(logging.Class, string, ...any) {},
-	}
-	e.setPreservedShellcode(path)
-	e.cleanupShellcode(path)
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("preserved shellcode was deleted: %v", err)
-	}
-}
-
 func TestInfrastructureFailureClassification(t *testing.T) {
 	if !isInfrastructureFailure(fmt.Errorf("%w: empty", errWorkerEmpty)) {
 		t.Fatal("empty worker failure was not infrastructure")

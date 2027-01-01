@@ -13,11 +13,8 @@ import (
 )
 
 const (
-	debuggerEvidenceCrash           = model.KindCrash
-	debuggerEvidenceEDR             = model.KindEDR
-	debuggerEvidenceNoProcess       = model.KindNoProcess
-	debuggerEvidenceConnectivity    = model.KindConnectivity
-	debuggerEvidenceGuestInspection = model.KindGuestInspection
+	debuggerEvidenceCrash = model.KindCrash
+	debuggerEvidenceEDR   = model.KindEDR
 )
 
 type (

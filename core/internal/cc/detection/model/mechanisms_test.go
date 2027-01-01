@@ -28,4 +28,10 @@ func TestMechanismMenusArePlatformSpecificAndSingleSourced(t *testing.T) {
 	if strings.Contains(CatalogBriefFor(platformWindows), "baseline") {
 		t.Fatal("catalog offered baseline as a hypothesis")
 	}
+	if !AllowedOn(platformWindows, "build-flags") || !AllowedOn(platformLinux, "build-flags") {
+		t.Fatal("build-flags must be allowed on both windows and linux")
+	}
+	if AllowedOn(platformWindows, "stager") {
+		t.Fatal("stager must remain linux-only")
+	}
 }

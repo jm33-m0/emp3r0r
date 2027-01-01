@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	normaCompaction "github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -34,7 +37,43 @@ type ResilientProvider struct {
 }
 
 func NewResilientProvider(next llm.Provider, logf func(logging.Class, string, ...any)) *ResilientProvider {
-	return &ResilientProvider{next: next, logf: logf, IdleTimeout: defaultModelStreamIdleTimeout}
+	return &ResilientProvider{next: next, logf: logf, IdleTimeout: resolveStreamIdleTimeout(0)}
+}
+
+func resolveStreamIdleTimeout(override time.Duration) time.Duration {
+	if override > 0 {
+		return override
+	}
+	if raw := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_STREAM_IDLE_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultModelStreamIdleTimeout
+}
+
+func resolveContextWindow(override int) int {
+	if override > 0 {
+		return override
+	}
+	if raw := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_CONTEXT_WINDOW")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 8192 {
+			return n
+		}
+	}
+	return workerContextWindow
+}
+
+func resolveMaxWorkerTokens(override int) int {
+	if override > 0 {
+		return override
+	}
+	if raw := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_MAX_TOKENS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1024 {
+			return n
+		}
+	}
+	return maxWorkerTokens
 }
 
 type providerStreamResult struct {
@@ -194,31 +233,18 @@ const (
 	clearedToolResult = "[Old tool result content cleared]"
 )
 
-// compactableDetectionTools lists the detection loop's read-only tools whose
-// results can be cleared and produced again. Norma's built-in MicroCompact
-// only knows Claude Code tool names (Read, Bash, Grep, ...), so without this
-// list no detection result is ever cleared and the session grows until the
-// provider rejects it.
-var compactableDetectionTools = map[string]bool{
-	"SourceTree":        true,
-	"SourceList":        true,
-	"SourceRead":        true,
-	"SourceSearch":      true,
-	"TelemetryQuery":    true,
-	"InspectFeedback":   true,
-	"Payloads":          true,
-	"ComparePayloads":   true,
-	"KnowledgeSearch":   true,
-	"ElasticRuleSearch": true,
-	"SignatureLocate":   true,
-	"SignatureDivide":   true,
-	"KnowledgeRead":     true,
-	"KnowledgeStats":    true,
-	"KnowledgeList":     true,
-	"GitHistory":        true,
-	"GuestSSH":          true,
-	"AgentStatus":       true,
+// compactableDetectionTools returns the detection loop's read-only tools (plus
+// GuestSSH) whose results can be cleared by MicroCompact and re-fetched later.
+func buildCompactableDetectionTools() map[string]bool {
+	out := make(map[string]bool, len(canonicalReadOnlyTools)+1)
+	for _, name := range canonicalReadOnlyTools {
+		out[name] = true
+	}
+	out[model.ToolGuestSSH] = true
+	return out
 }
+
+var compactableDetectionTools = buildCompactableDetectionTools()
 
 // workerCompactor applies MicroCompact to detection tool names, then delegates
 // boundary summaries to Norma's AutoCompact. Mutating tool results (edits,
@@ -234,8 +260,15 @@ type workerCompactor struct {
 // still uses the worker model to summarize, so a cleared tool result does not
 // remove the conversation's decisions.
 func NewWorkerCompactor(provider llm.Provider, maxOutputTokens int) *workerCompactor {
+	return NewWorkerCompactorFor(provider, 0, maxOutputTokens)
+}
+
+// NewWorkerCompactorFor builds a compactor using contextWindow (defaulting to
+// workerContextWindow or EMP3R0R_DETECTION_CONTEXT_WINDOW) and maxOutputTokens.
+func NewWorkerCompactorFor(provider llm.Provider, contextWindow, maxOutputTokens int) *workerCompactor {
+	ctxWin := resolveContextWindow(contextWindow)
 	cfg := normaCompaction.Config{
-		ContextWindow:   workerContextWindow,
+		ContextWindow:   ctxWin,
 		MaxOutputTokens: maxOutputTokens,
 		KeepRecent:      workerKeepRecent,
 	}
@@ -244,11 +277,14 @@ func NewWorkerCompactor(provider llm.Provider, maxOutputTokens int) *workerCompa
 	if reserve > compactionSummaryReserve || reserve == 0 {
 		reserve = compactionSummaryReserve
 	}
+	if reserve >= ctxWin/2 {
+		reserve = ctxWin / 4
+	}
 	return &workerCompactor{
 		inner:       inner,
 		keep:        workerMicroKeep,
 		compactable: compactableDetectionTools,
-		threshold:   (workerContextWindow - reserve) * 6 / 10,
+		threshold:   (ctxWin - reserve) * 6 / 10,
 	}
 }
 

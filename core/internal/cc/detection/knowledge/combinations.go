@@ -60,17 +60,6 @@ func CombinationOutcomeLabel(wins, losses, neutral int) string {
 	}
 }
 
-// combinationOutcome is one combination's measured result in this loop.
-type combinationOutcome struct {
-	Traits      []string          `json:"traits"`
-	Commits     map[string]string `json:"commits,omitempty"`
-	CommitLoops map[string]string `json:"commit_loops,omitempty"`
-	Verdict     string            `json:"verdict,omitempty"`
-	Round       int               `json:"round"`
-	Score       float64           `json:"score,omitempty"`
-	Scans       int               `json:"scans,omitempty"`
-}
-
 // canonicalTraitNames returns the sorted, de-duplicated trait names that
 // identify a measured combination independent of declaration order.
 func canonicalTraitNames(names []string) []string {
@@ -675,59 +664,4 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 		out[i].Examples = e.CombinationExamples(ctx, out[i].ID)
 	}
 	return out, nil
-}
-
-func (e *Store) CombinationOutcomes(ctx context.Context) []combinationOutcome {
-	if e == nil || e.DB == nil || e.DB.SQL() == nil {
-		return nil
-	}
-	storedTraits := map[string]model.Trait{}
-	if traits, err := e.DB.TraitsInLoop(ctx, e.RoundLoopID()); err == nil {
-		for _, trait := range traits {
-			storedTraits[trait.Name] = trait
-		}
-	}
-	rounds, err := e.DB.Rounds(ctx, e.RoundLoopID())
-	if err != nil {
-		return nil
-	}
-	byKey := map[string]combinationOutcome{}
-	var order []string
-	for _, record := range rounds {
-		result, err := e.DB.LoadRound(ctx, e.RoundLoopID(), record.Round)
-		if err != nil {
-			continue
-		}
-		for _, candidate := range result.Candidates {
-			names := canonicalTraitNames(candidate.Candidate.TraitNames)
-			if len(names) < 2 || candidate.Candidate.State == model.CandidateStateInvalid {
-				continue
-			}
-			if !candidate.Verified && candidate.Execution != model.ExecutionBlocked && candidate.Execution != model.ExecutionStatic {
-				continue
-			}
-			if candidate.Verdict != model.CandidateVerdictAccepted && candidate.Verdict != model.CandidateVerdictRejected {
-				continue
-			}
-			key := model.TraitSetKey(names)
-			if _, exists := byKey[key]; !exists {
-				order = append(order, key)
-			}
-			commits, commitLoops := memoryCommitRefMaps(memoryTraitCommitRefs(names, storedTraits, candidate, e.RoundLoopID()))
-			byKey[key] = combinationOutcome{
-				Traits:      names,
-				Commits:     commits,
-				CommitLoops: commitLoops,
-				Verdict:     string(candidate.Verdict),
-				Round:       record.Round,
-				Score:       candidate.Summary.Median,
-				Scans:       candidate.Summary.N,
-			}
-		}
-	}
-	out := make([]combinationOutcome, 0, len(order))
-	for _, key := range order {
-		out = append(out, byKey[key])
-	}
-	return out
 }

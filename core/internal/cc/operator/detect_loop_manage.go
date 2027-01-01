@@ -139,11 +139,9 @@ func detectLoopResumeCmd() *cobra.Command {
 				logging.Errorf("detect_loop resume: load labs: %v", err)
 				return
 			}
-			if opts.Platform == "windows" {
-				if err := validateDetectLoopBuildOptions(opts, nil); err != nil {
-					logging.Errorf("detect_loop resume: %v", err)
-					return
-				}
+			if err := validateDetectLoopBuildOptions(opts, nil); err != nil {
+				logging.Errorf("detect_loop resume: %v", err)
+				return
 			}
 			if !detection.ModelConfigured() {
 				logging.Errorf("detect_loop resume: no detection model configured; set EMP3R0R_DETECTION_MODEL and the provider API key")

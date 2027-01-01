@@ -1,0 +1,202 @@
+# Default offensive-security KB taxonomy used by knowledge.db schema v2
+# indexing (Reindex) and structured finding recommendations (RecommendForFindings).
+# Override by placing a custom YAML file at <storeRoot>/knowledge_taxonomy.yaml
+# or setting EMP3R0R_KNOWLEDGE_TAXONOMY=/path/to/taxonomy.yaml.
+version: 1
+
+windows_hints:
+  - ntdll
+  - kernel32
+  - virtualalloc
+  - virtualprotect
+  - pe-sieve
+  - moneta
+  - amsi
+  - lsass
+  - defender
+  - sysmon
+  - etw
+  - win32
+  - dll
+  - coff
+  - bof
+  - peb
+
+linux_hints:
+  - memfd_create
+  - ld_preload
+  - io_uring
+  - /proc/self
+  - falco
+  - tracee
+  - ebpf
+  - elf binary
+  - linux kernel
+  - glibc
+  - ptrace
+
+windows_notebooks:
+  - amsi
+  - lsass
+  - defender
+  - com
+  - vulndrivers
+  - crystalstardust
+
+boosted_notebooks:
+  maldev: 0.6
+  crystalstardust: 0.6
+  edrdev: 0.6
+
+detector_tags:
+  - tag: moneta
+    patterns: [moneta]
+  - tag: moneta/abnormal-private-executable-memory
+    patterns: ["abnormal private executable", "private executable memory", "unbacked executable", "private rx", "private rwx"]
+  - tag: moneta/modified-code
+    patterns: ["modified code", "stomped module", "module stomping", "dll hollowing", "module overloading", "working set"]
+  - tag: moneta/modified-pe-header
+    patterns: ["modified pe header", "pe header", "headerless"]
+  - tag: moneta/thread-non-image
+    patterns: ["thread within non-image", "non-image memory", "unbacked thread", "start address"]
+  - tag: pe_sieve
+    patterns: ["pe-sieve", "pe_sieve", "pesieve", "hollows_hunter", "hollows hunter"]
+  - tag: pe_sieve/implanted-shc
+    patterns: ["implanted_shc", "implanted shellcode", "shellcode fluctuation", "private shellcode", "unbacked shellcode", "memory scanner"]
+  - tag: pe_sieve/implanted-pe
+    patterns: ["implanted_pe", "implanted pe", "reflective dll", "module overloading", "module shifting", "phantom dll"]
+  - tag: pe_sieve/hooked
+    patterns: ["hooked", "iat hook", "inline hook", "module stomping"]
+  - tag: hsb
+    patterns: ["hunt-sleeping-beacons", "hunt sleeping beacons", "sleeping beacons", "hsb"]
+  - tag: hsb/suspicious-timer
+    patterns: ["ntcontinue", "createtimerqueuetimer", "tpalloctimer", "ekko", "foliage", "zilean", "deathsleep", "comegon", "sleep obfuscation", "sleepmask", "sleep mask"]
+  - tag: hsb/callstack
+    patterns: ["call stack spoof", "callstack spoof", "stack spoof", "silentmoonwalk", "draugr", "callstackmasker", "unwind", "return address", "non-executable page", "abnormal page in callstack"]
+  - tag: patriot
+    patterns: ["patriot", "elevated unbacked", "pe integrity"]
+  - tag: etwti
+    patterns: ["etw-ti", "etwti", "threat-intelligence", "threat intelligence", "kernel_threatint"]
+  - tag: telemetry/thread-context
+    patterns: ["setcontextthread", "ntsetcontextthread", "setthreadcontext", "thread hijacking"]
+  - tag: telemetry/self-rwx
+    patterns: ["rwx", "page_execute_readwrite", "virtualalloc", "ntallocatevirtualmemory"]
+  - tag: telemetry/self-exec-protect
+    patterns: ["virtualprotect", "ntprotectvirtualmemory", "page_execute_read", "fluctuation"]
+  - tag: telemetry/cross-process
+    patterns: ["writeprocessmemory", "virtualallocex", "virtualprotectex", "createremotethread", "queueuserapc", "process injection", "threadpool"]
+  - tag: defender
+    patterns: ["windows defender", "msmpeng", "mpclient", "defender", "behavior:win32"]
+  - tag: elastic
+    patterns: ["elastic", "endpointpe", "elastic defend", "eql"]
+  - tag: yara
+    patterns: ["yara", "signature", "static detection"]
+  - tag: amsi
+    patterns: ["amsi", "etw patch", "etw bypass", "clr"]
+  - tag: pe-hygiene
+    patterns: ["pe checksum", "pe header", "entropy", "import address table", "rich header", "versioninfo", "code signing", "overlay"]
+  - tag: linux
+    patterns: ["memfd", "ebpf", "falco", "tracee", "ptrace", "ld_preload", "io_uring", "elf"]
+
+mechanism_tags:
+  - tag: sleep-obfuscation
+    patterns: ["sleep obfuscation", "sleepmask", "sleep mask", "ekko", "foliage", "zilean", "cronos", "deathsleep", "comegon", "gargoyle", "deepsleep", "shelter"]
+  - tag: shellcode-fluctuation
+    patterns: ["shellcodefluctuation", "shellcode fluctuation", "page_noaccess", "page_guard", "fluctuate", "veh"]
+  - tag: module-stomp
+    patterns: ["module stomping", "module stomp", "dll hollowing", "stomping"]
+  - tag: module-overloading
+    patterns: ["module overloading", "module shifting", "moduleshifting", "phantom dll", "transacted hollowing", "txf", "ghosting", "doppelganging", "herpaderping"]
+  - tag: section-map
+    patterns: ["ntcreatesection", "ntmapviewofsection", "sec_image", "section mapping", "mapped section"]
+  - tag: callstack-spoofing
+    patterns: ["call stack spoof", "callstack spoof", "stack spoof", "silentmoonwalk", "draugr", "loudsunrun", "callstackmasker", "desync", "cet"]
+  - tag: indirect-syscall
+    patterns: ["indirect syscall", "direct syscall", "hell's gate", "halos gate", "tartarus", "syswhispers", "recycledgate", "freshycalls", "unhooking"]
+  - tag: crystal-palace
+    patterns: ["crystal palace", "tradecraft garden", "pico", "udrl", "reflective loader", "aceldr", "kaynldr", "boku"]
+  - tag: threadpool-injection
+    patterns: ["pool party", "poolparty", "tpalloc", "thread pool", "threadpool", "work item", "timer queue"]
+  - tag: veh-hwbp
+    patterns: ["hardware breakpoint", "hwbp", "vectored exception", "veh", "dr0", "tampering syscall"]
+  - tag: com-evasion
+    patterns: ["comegon", "com hijack", "dcom", "rpc", "alpc"]
+  - tag: pe-carrier
+    patterns: ["pe overlay", "resource section", "versioninfo", "import table", "entropy", "signature", "certificate"]
+  - tag: apc-injection
+    patterns: ["early bird", "ntqueueapcthread", "queueuserapc", "special user apc"]
+  - tag: linux-memfd
+    patterns: ["memfd_create", "fexecve", "elf loader", "userland exec", "shared object"]
+
+tracked_apis:
+  - NtCreateSection
+  - NtMapViewOfSection
+  - NtUnmapViewOfSection
+  - NtAllocateVirtualMemory
+  - NtProtectVirtualMemory
+  - NtWriteVirtualMemory
+  - NtCreateThreadEx
+  - NtSetContextThread
+  - NtGetContextThread
+  - NtContinue
+  - NtQueueApcThread
+  - NtQueueApcThreadEx
+  - NtTestAlert
+  - NtWaitForSingleObject
+  - NtSetInformationVirtualMemory
+  - NtCreateTransaction
+  - VirtualAlloc
+  - VirtualProtect
+  - LoadLibraryEx
+  - LdrLoadDll
+  - SystemFunction032
+  - CreateTimerQueueTimer
+  - TpAllocTimer
+  - TpSetTimer
+  - AddVectoredExceptionHandler
+  - RtlCaptureContext
+  - SetThreadContext
+  - CreateFileMapping
+  - MapViewOfFile
+  - memfd_create
+  - io_uring
+
+synonyms:
+  pe_sieve: [pe-sieve, pesieve, sieve]
+  pe-sieve: [pe_sieve, pesieve, sieve]
+  pesieve: [pe-sieve, pe_sieve, sieve]
+  hsb: [hunt, sleeping, beacons]
+  implanted_shc: [implanted, shellcode, unbacked]
+  implanted-shc: [implanted, shellcode, unbacked]
+  implanted_pe: [implanted, module, overloading, stomping]
+  implanted-pe: [implanted, module, overloading, stomping]
+  etwti: [etw, threat, intelligence]
+  etw-ti: [etw, threat, intelligence]
+  sleepmask: [sleep, obfuscation, mask]
+  smw: [call, stack, spoofing]
+  unbacked: [private, executable, unbacked]
+
+stop_words:
+  - detection
+  - evasion
+  - bypass
+  - finding
+  - findings
+  - rule
+  - rules
+  - payload
+  - windows
+  - linux
+  - scanner
+  - scanners
+  - memory
+  - region
+  - regions
+  - abnormal
+  - likely
+  - contains
+  - high
+  - medium
+  - low
+  - critical
+  - telemetry

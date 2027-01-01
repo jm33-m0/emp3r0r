@@ -6,6 +6,11 @@ version: 1
 
 scoring:
   extra_weight_scale: 8.0
+  band_floor: 0.05
+  ceiling_band_scale: 0.25
+  max_candidate_spread: 0.06
+  trait_noise_floor: 0.02
+  min_module_header_span: 8192
   actionable_severities:
     - critical
     - high
@@ -32,6 +37,96 @@ scoring:
     critical: 0.90
     high: 0.70
     medium: 0.40
+
+classification:
+  memory_scanners:
+    - moneta
+    - pe_sieve
+    - pe-sieve
+    - patriot
+    - hsb
+    - memory
+    - hollows_hunter
+    - hollows-hunter
+    - hollowshunter
+  context_tools:
+    - stringnalyzer
+  edr_suppressed_rules:
+    - "process termination followed by deletion"
+    - "elastic/process-termination-followed-by-deletion"
+
+filters:
+  system_paths:
+    - "\\windows\\"
+    - "\\program files\\"
+    - "\\programdata\\microsoft\\windows defender\\"
+    - "\\systemroot\\"
+    - "/usr/"
+    - "/bin/"
+    - "/sbin/"
+    - "/lib/"
+    - "/lib64/"
+    - "/etc/"
+  writable_exec_paths:
+    - "/tmp/"
+    - "/var/tmp/"
+    - "/dev/shm/"
+    - "/home/"
+    - "/root/"
+  ignored_host_images:
+    - "dll_runner.exe"
+    - "whiskers.exe"
+  dll_host_images:
+    - "rundll32.exe"
+    - "regsvr32.exe"
+    - "dll_runner.exe"
+    - "whiskers.exe"
+  scanner_patterns:
+    - "msmpeng"
+    - "mpengine"
+    - "mssense"
+    - "windefend"
+    - "rededr"
+    - "\\litterbox\\scanners\\"
+    - "\\scanners\\"
+    - "\\litterbox\\rededr\\"
+    - "pe-sieve"
+    - "hollowshunter"
+    - "moneta"
+  ambient_modules:
+    - "msvcp140.dll"
+    - "msvcp140_1.dll"
+    - "msvcp140_2.dll"
+    - "vcruntime140.dll"
+    - "vcruntime140_1.dll"
+    - "concrt140.dll"
+    - "ucrtbase.dll"
+    - "apphelp.dll"
+    - "dbgcore.dll"
+    - "dbghelp.dll"
+  container_runtimes:
+    - "crun"
+    - "conmon"
+    - "runc"
+    - "podman"
+    - "pause"
+  unbacked_stack_markers:
+    - "unbacked"
+    - "unknown"
+    - "<unknown>"
+    - "no_module"
+    - "private"
+
+analyzers:
+  pe_hygiene:
+    entropy_high: 7.5
+    entropy_medium: 6.8
+    checksum_exempt_toolchains:
+      - go
+      - rust
+  moneta:
+    ignore_annotations:
+      - "unsigned module"
 
 rules:
   # ---- Defender ------------------------------------------------------------
@@ -355,7 +450,6 @@ rules:
     indicator: "{file_op}"
     limit: 5
     match:
-      exclude_system_path: true
       path_contains:
         - "\\start menu\\programs\\startup\\"
         - "\\windows\\tasks\\"
@@ -400,6 +494,73 @@ rules:
     indicator: connect
     limit: 5
     match: {}
+
+  # ---- Linux Tracee Telemetry ----------------------------------------------
+  - id: telemetry/ptrace
+    platform: linux
+    category: memory
+    severity: high
+    indicator: ptrace
+    match:
+      api_contains:
+        - ptrace
+
+  - id: telemetry/memfd
+    platform: linux
+    category: memory
+    severity: high
+    indicator: memfd_create
+    match:
+      api_contains:
+        - memfd
+
+  - id: telemetry/process-vm
+    platform: linux
+    category: memory
+    severity: high
+    indicator: process_vm_readv/writev
+    match:
+      operation: [write, read]
+
+  - id: telemetry/exec-memory
+    platform: linux
+    category: memory
+    severity: medium
+    indicator: mmap/mprotect PROT_EXEC
+    match:
+      operation: [protect, map]
+      protection_contains:
+        - prot_exec
+        - exec
+        - r-x
+        - rwx
+        - rx
+        - "0x4"
+        - "0x5"
+        - "0x7"
+
+  - id: telemetry/kernel-module
+    platform: linux
+    category: kernel
+    severity: critical
+    indicator: kernel module load
+    match: {}
+
+  - id: telemetry/namespace
+    platform: linux
+    category: namespace
+    severity: high
+    indicator: "{event}"
+    match: {}
+
+  - id: telemetry/writable-exec
+    platform: linux
+    category: process
+    severity: high
+    indicator: "{path}"
+    match:
+      operation: [create]
+      writable_exec_path: true
 
 correlations:
   - id: telemetry/injection-chain

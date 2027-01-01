@@ -320,7 +320,7 @@ func (e *evolver) roundTableBrief(ctx context.Context) string {
 					fmt.Fprintf(&b, "  conflict: %s\n", conflict)
 				}
 			}
-			b.WriteString("Call model.RoundDecision first: champion=<candidate id, 0 keeps the current one>, keep/drop the traits, then plan the next round.\n")
+			b.WriteString("Call " + model.ToolRoundDecision + " first: champion=<candidate id, 0 keeps the current one>, keep/drop the traits, then plan the next round.\n")
 		}
 	}
 	b.WriteString(e.championBrief(ctx))
@@ -438,10 +438,14 @@ func (e *evolver) roundsSummaryBody(ctx context.Context, answer map[string]any) 
 	if traits := acceptedTraitNames(ctx, e); len(traits) > 0 {
 		fmt.Fprintf(&b, "| Winning edits | %s |\n", report.InlineCodeList(traits))
 	}
+	sandboxLabel := "LitterBox"
+	if e.platform() == platformLinux {
+		sandboxLabel = "PenguinBox"
+	}
 	if analyzer := analyzerFindings(championEval.Findings); len(analyzer) > 0 {
-		fmt.Fprintf(&b, "| LitterBox findings | %d recorded |\n", len(analyzer))
+		fmt.Fprintf(&b, "| %s findings | %d recorded |\n", sandboxLabel, len(analyzer))
 	} else {
-		fmt.Fprintf(&b, "| LitterBox findings | none recorded (coverage %s) |\n", label)
+		fmt.Fprintf(&b, "| %s findings | none recorded (coverage %s) |\n", sandboxLabel, label)
 	}
 	if championEval.Model != "" {
 		fmt.Fprintf(&b, "| Endpoint verdict | %s |\n", endpointVerdictLabel(championEval))
@@ -643,9 +647,13 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 		}
 	}
 
+	sandboxLabel := "LitterBox"
+	if e.platform() == platformLinux {
+		sandboxLabel = "PenguinBox"
+	}
 	analyzer := analyzerFindings(finalEval.Findings)
 	if len(analyzer) > 0 {
-		b.WriteString("### LitterBox analyzer findings (final payload)\n\n")
+		fmt.Fprintf(b, "### %s analyzer findings (final payload)\n\n", sandboxLabel)
 		for _, line := range model.LimitStrings(analyzer, 8) {
 			fmt.Fprintf(b, "- %s\n", analysis.Clip(sanitize.SanitizeOneLine(line), 240))
 		}
@@ -653,7 +661,7 @@ func (e *evolver) renderRoundDetection(b *strings.Builder, ctx context.Context, 
 		return
 	}
 
-	b.WriteString("### LitterBox analyzer findings\n\nNone were recorded for the final payload.\n\n")
+	fmt.Fprintf(b, "### %s analyzer findings\n\nNone were recorded for the final payload.\n\n", sandboxLabel)
 	if label := coverageLabel(finalEval.Coverage); label == "none recorded" || strings.Contains(label, "incomplete") {
 		fmt.Fprintf(b, "Scanner coverage is %s, so a zero count is a coverage gap, not a clean process.\n\n", label)
 	}

@@ -1686,19 +1686,6 @@ func TestTraitOutcomeBriefNamesKnownGoodAndKnownBad(t *testing.T) {
 	}
 	e.recordTraitOutcomes(ctx, result2)
 
-	brief := e.traitOutcomeBrief()
-	if !strings.Contains(brief, "Known good") || !strings.Contains(brief, "`alpha`") {
-		t.Fatalf("brief = %q, want the accepted trait under known good", brief)
-	}
-	if !strings.Contains(brief, "Known bad") || !strings.Contains(brief, "`beta`") {
-		t.Fatalf("brief = %q, want the rejected trait under known bad", brief)
-	}
-	if !strings.Contains(brief, "0.700") || !strings.Contains(brief, "0.990") {
-		t.Fatalf("brief = %q, want both measured scores", brief)
-	}
-	if !strings.Contains(brief, "commit ") {
-		t.Fatalf("brief = %q, want trait commit references", brief)
-	}
 	for name, want := range map[string]struct {
 		wins, losses int
 		score        float64
@@ -1957,13 +1944,6 @@ func TestDroppedImprovementStaysKnownGood(t *testing.T) {
 	if !found {
 		t.Fatalf("trait|gamma is missing from memory: %+v", techniques)
 	}
-	brief := e.traitOutcomeBrief()
-	if !strings.Contains(brief, "`gamma`") {
-		t.Fatalf("brief = %q, want the measured improvement named", brief)
-	}
-	if strings.Contains(brief, "worse than the champion") {
-		t.Fatalf("brief = %q, want no claim that an improvement scored worse", brief)
-	}
 }
 
 // A decision rewrites the round row. The measured band must survive that save,
@@ -2138,12 +2118,6 @@ func TestRecordTraitOutcomesCreditsNeutralSinglesInWinningPair(t *testing.T) {
 	}
 	if combo.CommitLoops["alpha"] == "" || combo.CommitLoops["beta"] == "" {
 		t.Fatalf("combination commit loops = %v, want both owning loops", combo.CommitLoops)
-	}
-	brief := e.traitOutcomeBrief()
-	if !strings.Contains(brief, "Known good combinations") ||
-		!strings.Contains(brief, "`alpha + beta`") || !strings.Contains(brief, "0.600") ||
-		!strings.Contains(brief, "commits ") {
-		t.Fatalf("brief = %q, want the winning combination with its score and commits", brief)
 	}
 }
 

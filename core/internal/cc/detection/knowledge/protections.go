@@ -39,8 +39,25 @@ func DownloadProtectionsArtifacts(ctx context.Context, client *http.Client, sour
 	return count, err
 }
 
+func protectionsRefFromURL(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return "main"
+	}
+	if idx := strings.LastIndex(u, "/"); idx >= 0 && idx+1 < len(u) {
+		base := u[idx+1:]
+		for _, suffix := range []string{".tar.gz", ".tgz", ".zip"} {
+			base = strings.TrimSuffix(base, suffix)
+		}
+		if base = strings.TrimSpace(base); base != "" {
+			return base
+		}
+	}
+	return "main"
+}
+
 func writeProtectionsRules(
-	ctx context.Context, tx *sql.Tx, rules map[string]storedElasticRule, stats *SyncStats,
+	ctx context.Context, tx *sql.Tx, rules map[string]storedElasticRule, ref string, stats *SyncStats,
 ) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules_fts
 		WHERE rule_id IN (SELECT rule_id FROM elastic_rules WHERE source = ?)`, elasticProtectionsSource); err != nil {
@@ -49,11 +66,14 @@ func writeProtectionsRules(
 	if _, err := tx.ExecContext(ctx, `DELETE FROM elastic_rules WHERE source = ?`, elasticProtectionsSource); err != nil {
 		return fmt.Errorf("clear protections rules: %w", err)
 	}
+	if ref == "" {
+		ref = "main"
+	}
 	now := time.Now().Unix()
 	for _, id := range sortedElasticRuleIDs(rules) {
 		rule := rules[id]
 		if err := insertElasticRuleRows(ctx, tx, "protections rule", rule, rule.Kind,
-			elasticProtectionsSource, "main", now); err != nil {
+			elasticProtectionsSource, ref, now); err != nil {
 			return err
 		}
 		switch rule.Kind {
@@ -99,11 +119,12 @@ func SyncProtectionsArtifacts(ctx context.Context, db *DB, opts ProtectionsOptio
 		return stats, fmt.Errorf("begin protections sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := writeProtectionsRules(ctx, tx, rules, &stats); err != nil {
+	ref := protectionsRefFromURL(source)
+	if err := writeProtectionsRules(ctx, tx, rules, ref, &stats); err != nil {
 		return stats, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO elastic_rules_meta(key, value) VALUES('protections_version', 'main')
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO elastic_rules_meta(key, value) VALUES('protections_version', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, ref); err != nil {
 		return stats, fmt.Errorf("record protections version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

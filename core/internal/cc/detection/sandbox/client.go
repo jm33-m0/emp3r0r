@@ -35,8 +35,6 @@ func IsSandboxInfrastructureError(err error) bool {
 	return isSandboxInfrastructureError(err)
 }
 
-func BoolInt(value bool) int { return boolInt(value) }
-
 const (
 	// DefaultSandboxURL is the local LitterBox HTTP API.
 	DefaultSandboxURL = "http://127.0.0.1:1337"

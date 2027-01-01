@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // normalizeTelemetryObject converts one RedEdr or DefenderObserver JSON object
@@ -562,38 +564,28 @@ func isSystemImage(path string) bool {
 	if !strings.Contains(normalized, `\`) {
 		return isWindowsSystemModule(normalized)
 	}
-	if strings.Contains(normalized, `\windows\`) ||
-		strings.Contains(normalized, `\program files\`) ||
-		strings.Contains(normalized, `\programdata\microsoft\windows defender\`) ||
-		strings.Contains(normalized, `\systemroot\`) {
-		return true
-	}
 	linux := strings.ToLower(strings.ReplaceAll(path, `\`, "/"))
-	for _, prefix := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/etc/"} {
-		if strings.HasPrefix(linux, prefix) {
+	sysPaths := model.ActiveRuleSet().Filters.SystemPaths
+	if len(sysPaths) == 0 {
+		sysPaths = []string{
+			`\windows\`, `\program files\`, `\programdata\microsoft\windows defender\`, `\systemroot\`,
+			"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/etc/",
+		}
+	}
+	for _, marker := range sysPaths {
+		m := strings.ToLower(strings.TrimSpace(marker))
+		if m == "" {
+			continue
+		}
+		if strings.HasPrefix(m, "/") {
+			if strings.HasPrefix(linux, m) {
+				return true
+			}
+		} else if strings.Contains(normalized, m) {
 			return true
 		}
 	}
 	return false
-}
-
-// isSystemExecutable reports whether an executed image is a normal system
-// binary. The platform split keeps a Linux payload's /usr/bin exec baseline
-// while a payload that drops and runs a file in /tmp or /home stays a signal.
-func isSystemExecutable(path, platform string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), `\`, "/"))
-	if platform == platformLinux {
-		if lower == "" {
-			return false
-		}
-		for _, prefix := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/"} {
-			if strings.HasPrefix(lower, prefix) {
-				return true
-			}
-		}
-		return false
-	}
-	return isWindowsImagePath(path)
 }
 
 func isWindowsSystemModule(name string) bool {
@@ -624,12 +616,21 @@ func looksLikeScanner(name string) bool {
 	lower := strings.ToLower(strings.ReplaceAll(name, "/", `\`))
 	// The payload runs from the sandbox upload directory. Only the analyzer
 	// install and its binaries are ambient; the whole LitterBox tree is not.
-	return strings.Contains(lower, "msmpeng") || strings.Contains(lower, "mpengine") ||
-		strings.Contains(lower, "mssense") || strings.Contains(lower, "windefend") ||
-		strings.Contains(lower, "rededr") || strings.Contains(lower, `\litterbox\scanners\`) ||
-		strings.Contains(lower, `\scanners\`) || strings.Contains(lower, `\litterbox\rededr\`) ||
-		strings.Contains(lower, "pe-sieve") || strings.Contains(lower, "hollowshunter") ||
-		strings.Contains(lower, "moneta")
+	patterns := model.ActiveRuleSet().Filters.ScannerPatterns
+	if len(patterns) == 0 {
+		patterns = []string{
+			"msmpeng", "mpengine", "mssense", "windefend", "rededr",
+			`\litterbox\scanners\`, `\scanners\`, `\litterbox\rededr\`,
+			"pe-sieve", "hollowshunter", "moneta",
+		}
+	}
+	for _, pat := range patterns {
+		p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pat), "/", `\`))
+		if p != "" && strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // ambientRuntimeModules are compiler and compatibility runtimes that Windows
@@ -660,6 +661,11 @@ func isAmbientImage(image, role, stack string) bool {
 	}
 	if _, ok := ambientRuntimeModules[base]; ok {
 		return true
+	}
+	for _, mod := range model.ActiveRuleSet().Filters.AmbientModules {
+		if strings.EqualFold(strings.TrimSpace(mod), base) {
+			return true
+		}
 	}
 	stackLower := strings.ToLower(stack)
 	return strings.Contains(stackLower, "rededr") || strings.Contains(stackLower, `\scanners\`)

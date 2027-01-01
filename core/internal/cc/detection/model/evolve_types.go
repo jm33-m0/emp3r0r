@@ -15,8 +15,6 @@ const (
 	MinAgentShellcodeBytes    = 32 << 10
 	MinArtifactShellcodeRatio = 4
 	MaxEvolveBuildLog         = 8 << 20
-	MaxSandboxRetries         = 6
-	MaxSandboxWaitAttempts    = 8
 
 	DebuggerPolicyCandidate = "candidate"
 	DebuggerPolicyFinal     = "final"
@@ -41,6 +39,7 @@ type EvolveConfig struct {
 	Format                    string
 	Inject                    string
 	SMW                       string
+	BuildOptions              map[string]string
 	Stages                    []string
 	ProducerDirs              map[string]string
 	InitialProducer           string
@@ -50,6 +49,7 @@ type EvolveConfig struct {
 	Prompts                   *OperatorPromptQueue
 	ExpectedAgentUUID         string
 	Iterations                int
+	Replicates                int
 	Turns                     int
 	PlannerTurns              int
 	PlannerTimeout            time.Duration
@@ -59,6 +59,11 @@ type EvolveConfig struct {
 	PlannerReadBudget         int
 	EditorReadBudget          int
 	DebuggerTimeout           time.Duration
+	ContextWindow             int
+	MaxWorkerTokens           int
+	StreamIdleTimeout         time.Duration
+	VerifyTimeout             time.Duration
+	RuntimeReconnectWait      time.Duration
 	WorkerModels              map[string]string
 	Guest                     *GuestSSHConfig
 	SandboxExecTimeout        time.Duration
@@ -144,18 +149,6 @@ type EvolveResult struct {
 	TokenUsage        Usage           `json:"token_usage"`
 }
 
-// FindingSourceCounts groups one cycle's findings by the stage and tool that
-// reported them.
-type FindingSourceCounts struct {
-	Stage  string   `json:"stage,omitempty"`
-	Tool   string   `json:"tool,omitempty"`
-	Class  string   `json:"class,omitempty"`
-	High   int      `json:"high,omitempty"`
-	Medium int      `json:"medium,omitempty"`
-	Low    int      `json:"low,omitempty"`
-	Rules  []string `json:"rules,omitempty"`
-}
-
 // HygieneFinding is one static-hygiene item the planner can act on.
 type HygieneFinding struct {
 	Rule      string `json:"rule,omitempty"`
@@ -229,9 +222,6 @@ type DebugArtifactRef struct {
 	Path string
 	SHA  string
 }
-
-// DebuggerGuestExchange is one guest command the debugger ran.
-type DebuggerGuestExchange = Exchange
 
 // EvolveRole is one model worker role.
 type EvolveRole string

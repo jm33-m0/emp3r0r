@@ -209,15 +209,6 @@ type knowledgeDocument struct {
 	Content     string `json:"content"`
 }
 
-type (
-	MCPContent         = mcpContent
-	MCPToolResult      = mcpToolResult
-	KnowledgeBookmark  = knowledgeBookmark
-	KnowledgeCatalog   = knowledgeCatalog
-	KnowledgeDocuments = knowledgeDocuments
-	KnowledgeDocument  = knowledgeDocument
-)
-
 // SyncKnowledge refreshes the cache from an MCP notebook server. It is only
 // called by the operator command; the detection loop never makes network calls.
 func SyncKnowledge(ctx context.Context, db *KnowledgeDB, opts KnowledgeSyncOptions) (KnowledgeSyncStats, error) {

@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -25,14 +24,7 @@ const (
 	MaxSourceFileBytes  = model.MaxSourceFileBytes
 )
 
-var (
-	AnalystSourcePath = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,240}$`)
-	AnalystSchemaPath = map[string]any{
-		"type":        "string",
-		"description": "Path relative to the module directory.",
-	}
-	forbiddenLoaderMechanisms = []string{"sys_memfd_create", "memfd_create(", "__nr_memfd_create"}
-)
+var forbiddenLoaderMechanisms = []string{"sys_memfd_create", "memfd_create(", "__nr_memfd_create"}
 
 // ValidateRelativePath verifies a root-relative path is non-empty, bounded,
 // and free of NUL or control characters.

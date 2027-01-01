@@ -72,6 +72,10 @@ func (e *evolver) roundEngine(round int) (*rounds.Engine, error) {
 			rootBases[other.Name] = sha
 		}
 	}
+	replicates := e.cfg.Replicates
+	if replicates <= 0 {
+		replicates = model.DefaultReplicates
+	}
 	return &rounds.Engine{
 		LoopID:                 e.roundLoopID(),
 		Round:                  round,
@@ -81,7 +85,7 @@ func (e *evolver) roundEngine(round int) (*rounds.Engine, error) {
 		RootBases:              rootBases,
 		Store:                  e.db,
 		StoreRoot:              e.cfg.StoreRoot,
-		Replicates:             model.DefaultReplicates,
+		Replicates:             replicates,
 		Mechanism:              e.currentRoundMechanism(),
 		RequireUsableExecution: e.dynamicEnabled(),
 		Build:                  e.buildRoundCandidate,

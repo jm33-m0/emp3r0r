@@ -386,7 +386,7 @@ func runDetectLoop(run *detectRun, opts detectLoopOptions, shellcode, baseID str
 				logf("payload verification failed; --shellcode was supplied and cannot be regenerated")
 				break
 			}
-			logf("payload verification failed; restarting loop with a fresh agent (attempt %d/3)", attempt)
+			logf("payload verification failed; restarting loop with a fresh agent (attempt %d/%d)", attempt, maxAttempts)
 			forgetLoopAgent(lastAgent, logf)
 			nextShellcode, agentArtifact, producer, agentType, agentUUID, genErr := generateAgentShellcode(currentOpts, logf)
 			if genErr != nil {
@@ -496,6 +496,7 @@ func newEvolveConfig(
 		StoreRoot:                 filepath.Join(live.EmpWorkSpace, "detection"),
 		Process:                   currentOpts.Process, Format: currentOpts.Format,
 		Inject: currentOpts.Inject, SMW: currentOpts.SMW,
+		BuildOptions: currentOpts.BuildOptions,
 		// The operator stage selection is part of the loop contract; leaving it
 		// out silently runs the detection default (static+dynamic) instead.
 		Stages:       currentOpts.Stages,
@@ -503,12 +504,15 @@ func newEvolveConfig(
 		ReadRoots: currentOpts.ReadRoots, KnowledgePath: currentOpts.Knowledge,
 		RulesFile:         currentOpts.RulesFile,
 		ExpectedAgentUUID: currentOpts.AgentUUID,
-		Iterations:        currentOpts.Iterations, Turns: currentOpts.Turns,
+		Iterations:        currentOpts.Iterations, Replicates: currentOpts.Replicates, Turns: currentOpts.Turns,
 		PlannerTurns: currentOpts.PlannerTurns, PlannerTimeout: currentOpts.PlannerTimeout,
 		PlannerReadBudget: currentOpts.PlannerReadBudget, EditorReadBudget: currentOpts.EditorReadBudget,
 		EditorTimeout: currentOpts.EditorTimeout, EditorTurns: currentOpts.EditorTurns,
 		DebuggerTurns: currentOpts.DebuggerTurns, DebuggerTimeout: currentOpts.DebuggerTimeout,
-		DebuggerPolicy: currentOpts.DebuggerPolicy,
+		DebuggerPolicy:    currentOpts.DebuggerPolicy,
+		ContextWindow:     currentOpts.ContextWindow,
+		MaxWorkerTokens:   currentOpts.MaxWorkerTokens,
+		StreamIdleTimeout: currentOpts.StreamIdleTimeout,
 		Pricing:        currentOpts.Pricing,
 		WorkerModels:   currentOpts.WorkerModels, Guest: guest,
 		SessionTimeout:  currentOpts.SessionTimeout,

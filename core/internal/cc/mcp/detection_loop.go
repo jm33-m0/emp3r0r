@@ -482,6 +482,8 @@ func mcpGuestConfig(args detectionArgs, lab detection.LabConfig, platform string
 	if info, err := os.Stat(guest.KeyPath); err != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("guest SSH key %q is not readable", guest.KeyPath)
 	}
-	guest.Timeout = 60 * time.Second
+	if guest.Timeout <= 0 {
+		guest.Timeout = 60 * time.Second
+	}
 	return guest, nil
 }

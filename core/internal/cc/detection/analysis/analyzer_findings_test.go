@@ -339,3 +339,44 @@ func TestParsePatriotRegionAddressAndSkipDynamicErrorEnvelope(t *testing.T) {
 		t.Fatalf("parseDynamicResults(wrapped) = %+v, want single pe_sieve finding", wrappedFindings)
 	}
 }
+
+func TestActionableTelemetryRuleDerivedFromActiveRuleSet(t *testing.T) {
+	t.Cleanup(model.ResetActiveRuleSet)
+
+	// Previously missing rules and correlations must be actionable by default.
+	for _, rule := range []string{
+		"telemetry/self-rwx",
+		"telemetry/remote-thread",
+		"telemetry/injection-chain",
+		"telemetry/self-loader-chain",
+		"telemetry/lolbin-child",
+		"telemetry/ptrace",
+	} {
+		if !ActionableTelemetryRule(rule) {
+			t.Fatalf("ActionableTelemetryRule(%q) = false, want true", rule)
+		}
+	}
+	// Low-severity rules remain non-actionable.
+	for _, rule := range []string{"telemetry/self-alloc", "telemetry/network", "telemetry/process-query"} {
+		if ActionableTelemetryRule(rule) {
+			t.Fatalf("ActionableTelemetryRule(%q) = true, want false", rule)
+		}
+	}
+	// Hot-loaded custom YAML rule automatically becomes actionable.
+	rs, err := model.ParseRuleSet([]byte(`
+version: 1
+rules:
+  - id: telemetry/custom-syscall
+    category: memory
+    severity: high
+    indicator: CustomSyscall
+    match: {}
+`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.SetActiveRuleSet(rs)
+	if !ActionableTelemetryRule("telemetry/custom-syscall") {
+		t.Fatal("custom YAML rule telemetry/custom-syscall not recognized as actionable")
+	}
+}

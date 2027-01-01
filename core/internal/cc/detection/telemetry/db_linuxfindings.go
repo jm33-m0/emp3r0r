@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // addLinuxFindings derives the Linux-specific actionable findings from Tracee
@@ -41,8 +43,10 @@ func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add f
 		}
 	}
 
-	// memfd and ptrace are the Linux equivalents of anonymous executable
-	// memory and cross-process injection.
+	rules := model.ActiveRuleSet()
+
+	// Linux memory/injection telemetry evaluated through the shared YAML ruleset
+	// (platform: linux rules).
 	memory, err := t.rows(ctx, `SELECT event, operation, pid, target_pid, protection, size, path, image
 		FROM events WHERE trace_pk = ? AND category = 'memory'
 		AND provider <> 'falco'
@@ -51,42 +55,41 @@ func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add f
 	if err == nil {
 		seen := map[string]struct{}{}
 		for _, row := range memory {
-			operation := strings.ToLower(row.string("operation"))
-			event := strings.ToLower(row.string("event"))
-			rule, indicator := "", ""
-			switch {
-			case strings.Contains(operation, "ptrace") || strings.Contains(event, "ptrace"):
-				rule, indicator = "telemetry/ptrace", "ptrace"
-			case strings.Contains(operation, "create") || strings.Contains(event, "memfd"):
-				rule, indicator = "telemetry/memfd", "memfd_create"
-			case operation == "write" || operation == "read":
-				rule, indicator = "telemetry/process-vm", "process_vm_readv/writev"
-			case operation == "protect" || operation == "map":
-				if !protectedExecutable(row.string("protection")) {
-					continue
-				}
-				rule, indicator = "telemetry/exec-memory", "mmap/mprotect PROT_EXEC"
-			default:
+			evName := row.string("event")
+			op := row.string("operation")
+			prot := row.string("protection")
+			matched, ok := rules.MatchCategory("memory", model.TelemetryEventView{
+				Platform:   platformLinux,
+				Category:   "memory",
+				Event:      evName + " " + op,
+				Operation:  op,
+				ActorPID:   row.int("pid"),
+				TargetPID:  row.int("target_pid"),
+				Protection: linuxNormalizedProtection(prot),
+				Size:       row.int("size"),
+				Path:       row.string("path"),
+				Image:      row.string("image"),
+			})
+			if !ok {
 				continue
 			}
-			severity := "high"
-			if rule == "telemetry/exec-memory" {
-				severity = "medium"
-			}
+			rule := matched.ID
+			indicator := firstNonEmpty(matched.Indicator, evName, op)
+			severity := matched.Severity
 			key := rule + "|" + indicator + "|" + strconv.FormatInt(row.int("pid"), 10)
-			if _, ok := seen[key]; ok {
+			if _, dup := seen[key]; dup {
 				continue
 			}
 			seen[key] = struct{}{}
-			detail := fmt.Sprintf("%s observed %s pid=%d", rule, row.string("event"), row.int("pid"))
+			detail := fmt.Sprintf("%s observed %s pid=%d", rule, evName, row.int("pid"))
 			if target := row.int("target_pid"); target != 0 {
 				detail += fmt.Sprintf(" target_pid=%d", target)
 			}
 			if size := row.int("size"); size > 0 {
 				detail += fmt.Sprintf(" size=%d", size)
 			}
-			if protection := row.string("protection"); protection != "" {
-				detail += " protection=" + protection
+			if prot != "" {
+				detail += " protection=" + prot
 			}
 			add(severity, rule, indicator, detail)
 		}
@@ -98,7 +101,20 @@ func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add f
 		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 20`, traceID)
 	if err == nil {
 		for _, row := range kernel {
-			add("critical", "telemetry/kernel-module", "kernel module load",
+			matched, ok := rules.MatchCategory("kernel", model.TelemetryEventView{
+				Platform:  platformLinux,
+				Category:  "kernel",
+				Event:     row.string("event"),
+				Operation: row.string("operation"),
+				ActorPID:  row.int("pid"),
+				Path:      row.string("path"),
+				Image:     row.string("image"),
+			})
+			if !ok {
+				continue
+			}
+			indicator := strings.ReplaceAll(firstNonEmpty(matched.Indicator, "kernel module load"), "{event}", row.string("event"))
+			add(matched.Severity, matched.ID, indicator,
 				fmt.Sprintf("payload loaded or removed a kernel module: %s pid=%d", row.string("event"), row.int("pid")))
 			break
 		}
@@ -109,7 +125,18 @@ func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add f
 		AND payload_role IN ('payload', 'payload-child') ORDER BY id LIMIT 20`, traceID)
 	if err == nil {
 		for _, row := range namespace {
-			add("high", "telemetry/namespace", row.string("event"),
+			matched, ok := rules.MatchCategory("namespace", model.TelemetryEventView{
+				Platform:  platformLinux,
+				Category:  "namespace",
+				Event:     row.string("event"),
+				Operation: row.string("operation"),
+				ActorPID:  row.int("pid"),
+			})
+			if !ok {
+				continue
+			}
+			indicator := strings.ReplaceAll(firstNonEmpty(matched.Indicator, row.string("event")), "{event}", row.string("event"))
+			add(matched.Severity, matched.ID, indicator,
 				fmt.Sprintf("payload changed its namespace or mount view: %s pid=%d", row.string("event"), row.int("pid")))
 			break
 		}
@@ -125,17 +152,36 @@ func (t *TelemetryDB) addLinuxFindings(ctx context.Context, traceID int64, add f
 		seen := map[string]struct{}{}
 		for _, row := range execs {
 			path := firstNonEmpty(row.string("path"), row.string("image"))
-			if !writableExecPath(path) {
+			isWritable := writableExecPath(path)
+			matched, ok := rules.MatchCategory("process", model.TelemetryEventView{
+				Platform:           platformLinux,
+				Category:           "process",
+				Event:              row.string("event"),
+				Operation:          "create",
+				ActorPID:           row.int("pid"),
+				Path:               path,
+				Image:              row.string("image"),
+				IsWritableExecPath: isWritable,
+			})
+			if !ok {
 				continue
 			}
-			if _, ok := seen[path]; ok {
+			if _, dup := seen[matched.ID+"|"+path]; dup {
 				continue
 			}
-			seen[path] = struct{}{}
-			add("high", "telemetry/writable-exec", path,
+			seen[matched.ID+"|"+path] = struct{}{}
+			indicator := strings.ReplaceAll(firstNonEmpty(matched.Indicator, path), "{path}", path)
+			add(matched.Severity, matched.ID, indicator,
 				"payload executed a file from a writable path: "+path)
 		}
 	}
+}
+
+func linuxNormalizedProtection(protection string) string {
+	if protectedExecutable(protection) {
+		return "prot_exec " + protection
+	}
+	return protection
 }
 
 func protectedExecutable(protection string) bool {
@@ -154,8 +200,13 @@ func protectedExecutable(protection string) bool {
 
 func writableExecPath(path string) bool {
 	path = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), `\`, "/"))
-	for _, prefix := range []string{"/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/root/"} {
-		if strings.HasPrefix(path, prefix) {
+	prefixes := model.ActiveRuleSet().Filters.WritableExecPaths
+	if len(prefixes) == 0 {
+		prefixes = []string{"/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/root/"}
+	}
+	for _, prefix := range prefixes {
+		p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(prefix), `\`, "/"))
+		if p != "" && strings.HasPrefix(path, p) {
 			return true
 		}
 	}

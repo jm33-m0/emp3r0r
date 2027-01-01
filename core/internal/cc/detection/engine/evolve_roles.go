@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -204,15 +205,33 @@ func (e *evolver) allowToolHook(toolName string) hook.Result {
 	return hook.Result{Decision: "block", Message: "tool is not part of the detection loop"}
 }
 
+// canonicalReadOnlyTools is the single source of truth for non-mutating
+// detection-loop tools used by tool-budget gating, settlement tool-stripping,
+// and MicroCompact result clearing.
+var canonicalReadOnlyTools = []string{
+	model.ToolSourceTree,
+	model.ToolSourceList,
+	model.ToolSourceRead,
+	model.ToolSourceSearch,
+	model.ToolTelemetryQuery,
+	model.ToolPipeline,
+	model.ToolInspectFeedback,
+	model.ToolPayloads,
+	model.ToolComparePayloads,
+	model.ToolGitHistory,
+	model.ToolKnowledgeSearch,
+	model.ToolKnowledgeRead,
+	model.ToolKnowledgeStats,
+	model.ToolKnowledgeList,
+	model.ToolElasticRule,
+	model.ToolSignatureLocate,
+	model.ToolSignatureDivide,
+	model.ToolLoopMemory,
+	model.ToolAgentStatus,
+}
+
 func readOnlyToolName(name string) bool {
-	switch name {
-	case "SourceTree", "SourceList", "SourceRead", "SourceSearch", "TelemetryQuery", "Pipeline",
-		"InspectFeedback", "Payloads", "ComparePayloads", "GitHistory",
-		"KnowledgeSearch", "KnowledgeRead", "KnowledgeStats", "KnowledgeList", "ElasticRuleSearch", "SignatureLocate", "SignatureDivide",
-		"AgentStatus":
-		return true
-	}
-	return false
+	return slices.Contains(canonicalReadOnlyTools, name)
 }
 
 func lastAssistantText(messages []llm.Message) string {

@@ -31,8 +31,6 @@ const (
 	DefaultProgressInterval = 2 * time.Minute
 	DefaultPlannerTimeout   = 5 * time.Minute
 	DefaultEditorTimeout    = 10 * time.Minute
-
-	FindingNoiseBand = 10.0
 )
 
 var (
@@ -263,15 +261,6 @@ func RunDiagnostics(run Run) string {
 	return ClipUTF8(sanitize.SanitizeOneLine(strings.Join(parts, "; ")), 4000)
 }
 
-// StringSet converts values into a lowercased trimmed set.
-func StringSet(values []string) map[string]bool {
-	set := make(map[string]bool, len(values))
-	for _, value := range values {
-		set[strings.ToLower(strings.TrimSpace(value))] = true
-	}
-	return set
-}
-
 // AttributeFindingOwners attributes memory analyzer findings to the outer loader
 // or inner producer PICO based on active shellcode size and address ranges.
 func AttributeFindingOwners(findings []Finding, shellcode string) {
@@ -346,10 +335,6 @@ func HygieneKey(item HygieneFinding) string {
 	return strings.ToLower(strings.TrimSpace(item.Rule)) + "|" + strings.ToLower(strings.TrimSpace(item.Indicator))
 }
 
-func ShortPayloadKey(key string) string {
-	return ShortSHA(strings.TrimPrefix(strings.TrimSpace(key), "sha256:"))
-}
-
 func WriteLoopReport(storeRoot, loopID, report string) (string, error) {
 	return WriteLoopText(storeRoot, loopID, report)
 }
@@ -384,13 +369,6 @@ func HeaderOrNone(value string) string {
 	return value
 }
 
-func JoinOrNone(values []string) string {
-	if len(values) == 0 {
-		return "none"
-	}
-	return strings.Join(values, ",")
-}
-
 func LimitStrings(values []string, n int) []string {
 	if len(values) <= n {
 		return values
@@ -403,17 +381,6 @@ func FindingKey(finding Finding) string {
 		return fmt.Sprintf("%s|%s|0x%x", finding.Rule, finding.Owner, RegionSizeClass(finding.RegionSize))
 	}
 	return finding.Rule + "|" + finding.Indicator
-}
-
-func KeySet(keys []string) map[string]struct{} {
-	if len(keys) == 0 {
-		return nil
-	}
-	set := make(map[string]struct{}, len(keys))
-	for _, key := range keys {
-		set[key] = struct{}{}
-	}
-	return set
 }
 
 func RegionSizeClass(size int64) int64 {
@@ -621,34 +588,4 @@ func ParseMemoryFinding(text string) (MemoryFinding, bool) {
 		stage = string(StageDynamic)
 	}
 	return MemoryFinding{Rule: rule, Indicator: indicator, Stage: stage, Severity: severity}, true
-}
-
-func MemorySeverityRank(severity string) int {
-	switch strings.ToLower(severity) {
-	case "critical":
-		return 4
-	case "high":
-		return 3
-	case "medium":
-		return 2
-	case "low":
-		return 1
-	default:
-		return 0
-	}
-}
-
-func MemoryVolatileFinding(finding MemoryFinding) bool {
-	text := strings.ToLower(finding.Rule + " " + finding.Indicator)
-	for _, marker := range []string{"base:", "protection:", "size:", "at base"} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	for _, field := range strings.Fields(text) {
-		if len(field) >= 10 && strings.HasPrefix(field, "0x") {
-			return true
-		}
-	}
-	return false
 }

@@ -466,7 +466,7 @@ func (x TraitExtraction) CheckShadowedBuildOptions() error {
 	for name, active := range x.BuildOptions {
 		key := strings.ToLower(strings.TrimSpace(name))
 		active = strings.TrimSpace(active)
-		if active == "" || key == "shellcode" || key == "output" || key == "arch" {
+		if active == "" || key == "shellcode" || key == "agent-pic" || key == "output" || key == "arch" {
 			continue
 		}
 		varName := strings.ToUpper(strings.ReplaceAll(key, "-", "_"))

@@ -311,17 +311,6 @@ func (e *evolver) validateRoundEvaluate(ctx context.Context, args roundEvaluateA
 	return tool.Result{}, true
 }
 
-// hasExternalCrashFixChange reports whether this round fixes a crash outside
-// the payload module tree (for example c_agent edits, a rebuilt beacon or
-// producer shellcode, or toggling smw for a PICO rebuild).
-func (e *evolver) hasExternalCrashFixChange() bool {
-	switch strings.ToLower(strings.TrimSpace(e.currentRoundMechanism())) {
-	case "agent", "producer":
-		return true
-	}
-	return e.agentSourceDirty.Load() || e.sessionPayloadUpdated.Load() || e.agentSpoofStale()
-}
-
 func (e *evolver) writableTraitRoots(primary model.SourceRoot) ([]model.SourceRoot, map[string]string, error) {
 	roots := []model.SourceRoot{primary}
 	bases := map[string]string{}

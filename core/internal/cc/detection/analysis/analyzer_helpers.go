@@ -295,13 +295,6 @@ func ForEachAnalyzer(raw json.RawMessage, fn func(string, json.RawMessage)) {
 	forEachAnalyzer(raw, fn)
 }
 func AnalyzerReport(raw json.RawMessage) (string, bool) { return analyzerReport(raw) }
-func AnalyzerDetectionKey(key string) bool              { return analyzerDetectionKey(key) }
-func AnalyzerSignal(node any, key string) bool          { return analyzerSignal(node, key) }
-func AnalyzerMeaningfulString(text string) bool         { return analyzerMeaningfulString(text) }
-func AnalyzerSeverity(value any) string                 { return analyzerSeverity(value) }
-func StrongerSeverity(current, candidate string) string {
-	return strongerSeverity(current, candidate)
-}
 
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
@@ -385,7 +378,35 @@ func ActionableFinding(finding Finding) bool {
 }
 
 func ActionableTelemetryRule(rule string) bool {
-	switch strings.ToLower(strings.TrimSpace(rule)) {
+	norm := strings.ToLower(strings.TrimSpace(rule))
+	if norm == "" {
+		return false
+	}
+	if strings.HasPrefix(norm, "falco/") {
+		return true
+	}
+	rs := model.ActiveRuleSet()
+	if rs != nil {
+		for _, r := range rs.Rules {
+			if strings.EqualFold(strings.TrimSpace(r.ID), norm) {
+				if r.Actionable != nil {
+					return *r.Actionable
+				}
+				sig := strings.ToLower(strings.TrimSpace(r.Signal))
+				if sig == "noise" || sig == "baseline" {
+					return false
+				}
+				return rs.Scoring.IsActionableWeight(rs.Scoring.SeverityWeight(r.Severity))
+			}
+		}
+		for _, c := range rs.Correlations {
+			if strings.EqualFold(strings.TrimSpace(c.ID), norm) {
+				return rs.Scoring.IsActionableWeight(rs.Scoring.SeverityWeight(c.Severity))
+			}
+		}
+	}
+	// Fallback for built-in/custom telemetry/* rules not yet declared in YAML.
+	switch norm {
 	case "telemetry/cross-process-write",
 		"telemetry/cross-process-protect",
 		"telemetry/cross-process-alloc",
@@ -408,12 +429,7 @@ func ActionableTelemetryRule(rule string) bool {
 		"telemetry/writable-exec":
 		return true
 	}
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rule)), "falco/")
-}
-
-func ParseInteger(value string) (int, bool) {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	return parsed, err == nil
+	return false
 }
 
 func actionableFinding(finding Finding) bool { return ActionableFinding(finding) }
@@ -440,12 +456,10 @@ var (
 	ElasticRiskScore          = elasticRiskScore
 	ElasticSeverity           = elasticSeverity
 	FindingPriority           = findingPriority
-	IsEDRDetection            = isEDRDetection
 	NewLocator                = newLocator
 	NewSourceIndex            = newSourceIndex
 	NormalizeSeverity         = normalizeSeverity
 	NumberValue               = numberValue
-	ParseCheckPlz             = parseCheckPlz
 	ParseDynamicResults       = parseDynamicResults
 	ParseEDRResults           = parseEDRResults
 	ParseGeneric              = parseGeneric

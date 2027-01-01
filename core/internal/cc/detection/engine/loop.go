@@ -112,16 +112,6 @@ func (l *Loop) CreatePlan(ctx context.Context, req sandbox.Request) (model.Plan,
 	return sandbox.BuildPlan(req, health)
 }
 
-// CreateAndRun plans and executes a passive run in one call.
-func (l *Loop) CreateAndRun(ctx context.Context, req sandbox.Request, opts model.RunOptions) (model.Plan, model.Run, error) {
-	plan, err := l.CreatePlan(ctx, req)
-	if err != nil {
-		return model.Plan{}, model.Run{}, err
-	}
-	run, err := l.RunPlan(ctx, plan, opts)
-	return plan, run, err
-}
-
 // Feedback loads a run and maps it to module source.
 func (l *Loop) Feedback(runID string) (analysis.Feedback, error) {
 	run, err := l.Store.Load(runID)

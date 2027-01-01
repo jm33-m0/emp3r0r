@@ -239,8 +239,9 @@ func (a *Actions) detectionTools() map[string]Tool {
 						"path":         StringProp("Path to a local YAML rules file for action=load."),
 						"yaml":         StringProp("Inline YAML rules text for action=load (alternative to path)."),
 						"include_yaml": BooleanProp("For action=show, include the full raw YAML text."),
-						"push_sandbox": BooleanProp("Also push/reset rules on the configured LitterBox sandbox via /api/rules."),
-						"persist":      BooleanProp("When pushing to LitterBox, persist the YAML to disk on the sandbox."),
+						"push_sandbox": BooleanProp("Also push/reset rules on the configured sandbox via /api/rules."),
+						"platform":     StringProp("Target sandbox platform for push_sandbox (windows or linux; default windows)."),
+						"persist":      BooleanProp("When pushing to the sandbox, persist the YAML to disk."),
 					}),
 				},
 			},
@@ -890,6 +891,7 @@ func (a *Actions) detectionRules(ctx context.Context, raw json.RawMessage) (any,
 		YAML        string `json:"yaml"`
 		IncludeYAML bool   `json:"include_yaml"`
 		PushSandbox bool   `json:"push_sandbox"`
+		Platform    string `json:"platform"`
 		Persist     bool   `json:"persist"`
 	}
 	if len(raw) > 0 {
@@ -935,11 +937,14 @@ func (a *Actions) detectionRules(ctx context.Context, raw json.RawMessage) (any,
 			return nil, err
 		}
 		pushed := false
-		if args.PushSandbox && a.Detection != nil && a.Detection.Client != nil {
-			if err := a.Detection.Client.PushRules(ctx, rs.RawYAML, args.Persist); err != nil {
-				return nil, fmt.Errorf("loaded locally but failed to push to sandbox: %w", err)
+		if args.PushSandbox && a.Detection != nil {
+			client := a.Detection.ClientFor(args.Platform)
+			if client != nil {
+				if err := client.PushRules(ctx, rs.RawYAML, args.Persist); err != nil {
+					return nil, fmt.Errorf("loaded locally but failed to push to sandbox: %w", err)
+				}
+				pushed = true
 			}
-			pushed = true
 		}
 		return map[string]any{
 			"status":             "ok",
@@ -952,11 +957,14 @@ func (a *Actions) detectionRules(ctx context.Context, raw json.RawMessage) (any,
 	case "reset":
 		detection.ResetActiveRuleSet()
 		pushed := false
-		if args.PushSandbox && a.Detection != nil && a.Detection.Client != nil {
-			if err := a.Detection.Client.ResetRules(ctx); err != nil {
-				return nil, fmt.Errorf("reset locally but failed to reset sandbox: %w", err)
+		if args.PushSandbox && a.Detection != nil {
+			client := a.Detection.ClientFor(args.Platform)
+			if client != nil {
+				if err := client.ResetRules(ctx); err != nil {
+					return nil, fmt.Errorf("reset locally but failed to reset sandbox: %w", err)
+				}
+				pushed = true
 			}
-			pushed = true
 		}
 		rs := detection.ActiveRuleSet()
 		return map[string]any{

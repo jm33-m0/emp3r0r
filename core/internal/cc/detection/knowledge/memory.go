@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -127,29 +126,6 @@ func memoryCommitRefMaps(refs map[string]memoryCommitRef) (map[string]string, ma
 		loops = nil
 	}
 	return commits, loops
-}
-
-func memoryCommitRefsBrief(commits, loops map[string]string) string {
-	if len(commits) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(commits))
-	for _, key := range slices.Sorted(maps.Keys(commits)) {
-		label := sanitizeMemoryText(key, 120)
-		short := memoryShortCommit(commits[key])
-		if label == "" || short == "" {
-			continue
-		}
-		ref := label + "=" + short
-		if loopID := sanitizeMemoryLoopID(loops[key]); loopID != "" {
-			ref += "@" + loopID
-		}
-		parts = append(parts, ref)
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, ", ")
 }
 
 func sanitizeMemoryFinding(finding model.MemoryFinding) model.MemoryFinding {
@@ -619,72 +595,6 @@ func MemoryOutcome(technique model.MemoryTechnique) string {
 	return strings.Join(parts, ", ")
 }
 
-// traitOutcome is one trait's final result in a loop, with the measurement
-// that produced it. The planner and editor briefs render these so a rejected
-// technique is named before the model plans, instead of being rediscovered by
-// another detonation.
-type traitOutcome struct {
-	Name       string   `json:"name"`
-	Status     string   `json:"status"`
-	Round      int      `json:"round"`
-	Score      float64  `json:"score,omitempty"`
-	Scans      int      `json:"scans,omitempty"`
-	Verdict    string   `json:"verdict,omitempty"`
-	Files      []string `json:"files,omitempty"`
-	CommitSHA  string   `json:"commit_sha,omitempty"`
-	CommitLoop string   `json:"commit_loop,omitempty"`
-	Note       string   `json:"note,omitempty"`
-}
-
-// traitOutcomes joins a loop's trait lifecycle with the candidate measurement
-// that decided it. Traits without a measurement keep their status but report
-// no score.
-func (e *Store) TraitOutcomes(ctx context.Context) []traitOutcome {
-	if e == nil || e.DB == nil {
-		return nil
-	}
-	loopID := e.RoundLoopID()
-	traits, err := e.DB.TraitsInLoop(ctx, loopID)
-	if err != nil || len(traits) == 0 {
-		return nil
-	}
-	measured := e.MemoryTraitMeasurements(ctx, loopID)
-	out := make([]traitOutcome, 0, len(traits))
-	for _, trait := range traits {
-		out = append(out, memoryTraitOutcome(trait, measured))
-	}
-	return out
-}
-
-// traitOutcomeBrief names what this loop already proved, winning and losing,
-// with the measured numbers. It is the host's answer to a planner that would
-// otherwise re-test a technique the loop already rejected.
-func (e *Store) TraitOutcomeBrief() string {
-	if e == nil || e.DB == nil {
-		return ""
-	}
-	ctx, cancel := memoryBriefContext()
-	defer cancel()
-	outcomes := e.TraitOutcomes(ctx)
-	combos := e.CombinationOutcomes(ctx)
-	if len(outcomes) == 0 && len(combos) == 0 {
-		return ""
-	}
-	comboGood, comboBad := memoryCombinationOutcomeLines(combos)
-	good, bad, neutral := memoryTraitOutcomeLines(outcomes)
-	if len(good) == 0 && len(bad) == 0 && len(neutral) == 0 && len(comboGood) == 0 && len(comboBad) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("Traits measured in this loop (do not re-test a known-bad trait unchanged; build on a known-good one):")
-	writeMemoryBriefSection(&b, "Known good (measured improvement or retained champion)", good, 6)
-	writeMemoryBriefSection(&b, "Known bad (measured regression)", bad, 8)
-	writeMemoryBriefSection(&b, "Dropped inside the noise band (no measured regression)", neutral, 8)
-	writeMemoryBriefSection(&b, "Known good combinations (measured improvement as a stack)", comboGood, 6)
-	writeMemoryBriefSection(&b, "Known bad combinations (measured regression as a stack)", comboBad, 8)
-	return b.String()
-}
-
 // recordTraitOutcomes writes one measured round's verdicts into loop memory, so
 // a later loop starts from what this one proved. It records the measurement,
 // not the decision: a trait the planner dropped after the host classified it as
@@ -1056,93 +966,4 @@ func (e *Store) LinkMemoryFindingWithDirection(ctx context.Context, mechanism, t
 		techniqueID, findingID, direction, loopID, iteration); err != nil {
 		return
 	}
-}
-
-// loopMemoryBrief surfaces relevant, non-redundant techniques for the active
-// score_model. Already-applied, already-tested, stale-model, and plateaued
-// blocked-only entries are filtered out so memory does not trap the planner.
-func (e *Store) LoopMemoryBrief() string {
-	if e == nil || e.DB == nil || e.DB.SQL() == nil {
-		return ""
-	}
-	ctx, cancel := memoryBriefContext()
-	defer cancel()
-	state := e.LoadRoundState(ctx)
-	plateau := e.RoundPlateauState(ctx)
-	suppressBlocked := plateau.RoundsSincePromotion >= model.PlateauWarningRounds
-	activeModel := strings.TrimSpace(state.Champion.ScoreModel)
-	view := "Loop memory (prior-loop hints scoped to current score_model; skip anything already in the champion or tested here; query with rule=<exact rule>):"
-	if activeModel != "" {
-		view = fmt.Sprintf("Loop memory (prior-loop hints for score_model %s; skip anything already in the champion or tested here; query with rule=<exact rule>):", activeModel)
-	}
-	candidates := memoryBriefCandidates(state)
-	lines := e.MemoryBriefRuleLines(ctx, candidates, state.Champion, suppressBlocked)
-	if len(lines) == 0 {
-		lines = e.MemoryBriefFallbackLines(ctx, state.Champion, suppressBlocked)
-	}
-	lines = append(lines, e.MemoryBriefCombinationLines(ctx, candidates, state.Champion, suppressBlocked)...)
-	if len(lines) == 0 {
-		return ""
-	}
-	return view + "\n" + strings.Join(lines, "\n")
-}
-
-// memoryBriefTechniqueEligible filters out techniques that would cause no-op or
-// local-minimum loops in the brief.
-func memoryBriefTechniqueEligible(technique model.MemoryTechnique, suppressBlocked bool) bool {
-	if technique.StaleModel || technique.AlreadyInChampion || technique.AlreadyInLiveSource {
-		return false
-	}
-	if technique.TestedOnChampion == string(model.CandidateVerdictNeutral) || technique.TestedOnChampion == string(model.CandidateVerdictRejected) {
-		return false
-	}
-	if technique.Wins == 0 && technique.Losses == 0 && technique.Neutral > 0 {
-		return false
-	}
-	if suppressBlocked && technique.LastExecution != model.ExecutionVerified {
-		return false
-	}
-	return true
-}
-
-// memoryBriefCombinationEligible filters out combinations already completely
-// carried by the champion, neutral-only noise, or blocked-only stacks during a
-// plateau.
-func memoryBriefCombinationEligible(combo MemoryCombination, champion model.ChampionState, tested map[string]struct {
-	Verdict string
-	Round   int
-}, suppressBlocked bool,
-) bool {
-	if combo.StaleModel {
-		return false
-	}
-	if combo.Wins == 0 && combo.Losses == 0 && combo.Neutral > 0 {
-		return false
-	}
-	if suppressBlocked && combo.LastExecution != model.ExecutionVerified {
-		return false
-	}
-	uncarried := 0
-	allUncarriedTested := true
-	for _, trait := range combo.Traits {
-		slug := MemoryTraitSlug(trait)
-		carried := slices.ContainsFunc(champion.Traits, func(c string) bool {
-			return MemoryTraitSlug(c) == slug
-		})
-		if carried {
-			continue
-		}
-		uncarried++
-		rec, ok := tested[slug]
-		if !ok || (rec.Verdict != string(model.CandidateVerdictNeutral) && rec.Verdict != string(model.CandidateVerdictRejected)) {
-			allUncarriedTested = false
-		}
-	}
-	if uncarried == 0 {
-		return false
-	}
-	if allUncarriedTested {
-		return false
-	}
-	return true
 }

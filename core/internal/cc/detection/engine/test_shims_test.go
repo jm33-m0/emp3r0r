@@ -132,9 +132,8 @@ const (
 	scoreModelFindingsHygiene   = model.ScoreModelFindingsHygiene
 	toolAgent                   = model.ToolAgent
 	toolBuildPayload            = model.ToolBuildPayload
-	toolDebugRun                = model.ToolDebugRun
-	toolGuestSFTP               = model.ToolGuestSFTP
-	toolGuestSSH                = model.ToolGuestSSH
+	toolDebugRun      = model.ToolDebugRun
+	toolGuestSSH      = model.ToolGuestSSH
 	toolRoundEvaluate           = model.ToolRoundEvaluate
 	toolSourceWrite             = model.ToolSourceWrite
 )
@@ -179,14 +178,12 @@ var (
 	isAmbientImage                   = telemetry.IsAmbientImage
 	isSandboxInfrastructureError     = sandbox.IsSandboxInfrastructureError
 	isSystemImage                    = telemetry.IsSystemImage
-	keySet                           = model.KeySet
 	looksLikeScanner                 = telemetry.LooksLikeScanner
 	loopWorkDir                      = rounds.LoopWorkDir
 	mechanismCatalogBrief            = model.CatalogBrief
 	mechanismCatalogBriefFor         = model.CatalogBriefFor
 	mechanismCatalogBriefForPipeline = model.CatalogBriefForPipeline
 	mechanismPromptListFor           = model.PromptListFor
-	memoryOutcome                    = knowledge.MemoryOutcome
 	methodologyDocFor                = knowledge.MethodologyDocFor
 	methodologyDocInfos              = knowledge.MethodologyDocInfos
 	methodologySearch                = knowledge.MethodologySearch
@@ -365,16 +362,8 @@ func (e *evolver) knownBadCombinations(ctx context.Context) (map[string]string, 
 	return e.memory().KnownBadCombinations(ctx)
 }
 
-func (e *evolver) loopMemoryBrief() string {
-	return e.memory().LoopMemoryBrief()
-}
-
 func (e *evolver) loopMemoryTool() tool.CoreTool {
 	return e.memory().LoopMemoryTool()
-}
-
-func (e *evolver) traitOutcomeBrief() string {
-	return e.memory().TraitOutcomeBrief()
 }
 
 func (e *evolver) gitHistoryTool() tool.CoreTool {

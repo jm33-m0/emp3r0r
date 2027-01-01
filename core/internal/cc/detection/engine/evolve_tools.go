@@ -512,10 +512,26 @@ func (e *evolver) applyRevertEdits(ctx context.Context, edits []revertEdit, labe
 // ------------------------------------------------------------------ knowledge
 
 func (e *evolver) knowledgeSearchTool() tool.CoreTool {
+	nbHint := "call KnowledgeStats to list synced notebooks"
+	if e != nil && e.knowledge != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stats, err := e.knowledge.Stats(ctx)
+		cancel()
+		if err == nil && len(stats.Notebooks) > 0 {
+			names := make([]string, 0, len(stats.Notebooks))
+			for _, nb := range stats.Notebooks {
+				if nb.Notebook != "" {
+					names = append(names, nb.Notebook)
+				}
+			}
+			if len(names) > 0 {
+				nbHint = "synced notebooks: " + strings.Join(names, ", ")
+			}
+		}
+	}
 	return tool.Build(tool.Spec{
 		Name: model.ToolKnowledgeSearch,
-		Description: "Search the offline offensive-security reference cache (maldev, edrdev, redteam, amsi, " +
-			"staticanalysis, vulndrivers, crystalstardust, com, lsass, defender, mynotebook). Query with two or " +
+		Description: "Search the offline offensive-security reference cache (" + nbHint + "). Query with two or " +
 			"three concrete tokens: the mechanism plus the exact detector, API, event, or analyzer. Title and " +
 			"summary rank above content. A hit locates a document; its snippet is not evidence of detection " +
 			"behavior. Hits are deduplicated by URL across notebooks. Trusted reference; verify each technique " +

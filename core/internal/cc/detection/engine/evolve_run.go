@@ -95,7 +95,7 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if e.rules != nil {
 		defer func() { _ = e.rules.Close() }()
 	}
-	provider = wrapEvolveProvider(provider, e.logf)
+	provider = wrapEvolveProvider(provider, e.logf, cfg.StreamIdleTimeout)
 	c := newCoordinator(e, provider, modelName, e.knowledgeState(ctx))
 	answer, err := c.Run(ctx)
 	if err != nil {
@@ -284,9 +284,12 @@ func (e *evolver) logEvolveStart(cfg EvolveConfig, model string) {
 	}
 }
 
-func wrapEvolveProvider(provider llm.Provider, logf func(logging.Class, string, ...any)) llm.Provider {
-	provider = NewResilientProvider(provider, logf)
-	return &loggingProvider{next: provider, logf: logf}
+func wrapEvolveProvider(provider llm.Provider, logf func(logging.Class, string, ...any), streamIdle time.Duration) llm.Provider {
+	rp := NewResilientProvider(provider, logf)
+	if streamIdle > 0 {
+		rp.IdleTimeout = streamIdle
+	}
+	return &loggingProvider{next: rp, logf: logf}
 }
 
 func (e *evolver) knowledgeState(ctx context.Context) string {

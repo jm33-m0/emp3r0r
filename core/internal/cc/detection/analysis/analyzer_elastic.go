@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // elasticBlock is one LitterBox EDR profile result. Only the fields this
@@ -265,31 +267,23 @@ func edrMalwareVerdict(stages []StageResult) (model string, score, threshold flo
 	return model, score, threshold
 }
 
-// parseEDRResults converts one EDR profile result into findings. A profile with
-// a structured adapter keeps the analyzer's own rule, severity, and evidence;
-// any other profile falls back to the generic walker.
+// parseEDRResults converts one EDR profile result into findings. Structured
+// ECS/Elastic-shaped alert bundles are parsed regardless of profile name;
+// other profiles fall back to the generic walker.
 func parseEDRResults(profile string, raw json.RawMessage) []Finding {
-	if strings.EqualFold(strings.TrimSpace(profile), "elastic") {
-		if findings, ok := parseElasticFindings(raw); ok {
-			return findings
-		}
+	if findings, ok := parseElasticFindings(raw); ok {
+		return findings
 	}
 	return parseGeneric(raw, StageEDR)
 }
 
-// elasticHarnessCleanupRule is Elastic's process-end-plus-file-deletion
-// correlation. LitterBox's harness terminates the sample and deletes it after
-// every run, so this rule reports sandbox cleanup, not payload behavior.
-const elasticHarnessCleanupRule = "process termination followed by deletion"
-
-// elasticHarnessCleanupFinding is the rule name analyzerRule assigns to that
-// correlation. A round carries findings as rendered lines, so the baseline rule
-// is matched by name when deciding whether actionable work remains.
+// elasticHarnessCleanupFinding is the rule name analyzerRule assigns to
+// Elastic's process-end-plus-file-deletion correlation.
 const elasticHarnessCleanupFinding = "elastic/process-termination-followed-by-deletion"
 
 func isElasticHarnessCleanup(alert elasticAlert) bool {
 	title := strings.ToLower(strings.TrimSpace(firstNonEmpty(alert.Title, alert.Details.Reason, alert.Details.RuleDescription)))
-	if !strings.Contains(title, elasticHarnessCleanupRule) {
+	if !model.ActiveRuleSet().IsSuppressedEDRRule(title) {
 		return false
 	}
 	return alert.Raw.File.Ext.MalwareClassification.Identifier == ""

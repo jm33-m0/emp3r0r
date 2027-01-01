@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -214,5 +215,35 @@ func TestLoopMemoryFindingsDeltasAndCrossTierVisibility(t *testing.T) {
 	brief := store.KnownBadTraitBrief(ctx, 10)
 	if !strings.Contains(brief, "slack-staging") || !strings.Contains(brief, "0.650") {
 		t.Fatalf("KnownBadTraitBrief = %q, want slack-staging with findings/hygiene score 0.650", brief)
+	}
+}
+
+func TestCustomTaxonomyOverrideAndPlatformMethodologyFiltering(t *testing.T) {
+	// Custom taxonomy YAML override via EMP3R0R_KNOWLEDGE_TAXONOMY.
+	tmp := t.TempDir()
+	taxPath := filepath.Join(tmp, "custom_taxonomy.yaml")
+	customTax := "version: 1\nboosted_notebooks:\n  custom_lab: 2.5\nsynonyms:\n  custom_syn: [custom_target]\n"
+	if err := os.WriteFile(taxPath, []byte(customTax), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EMP3R0R_KNOWLEDGE_TAXONOMY", taxPath)
+	tax := ActiveTaxonomy("")
+	if tax.BoostedNotebooks["custom_lab"] != 2.5 {
+		t.Fatalf("custom taxonomy boost = %v, want 2.5", tax.BoostedNotebooks["custom_lab"])
+	}
+	if len(tax.Synonyms["custom_syn"]) != 1 || tax.Synonyms["custom_syn"][0] != "custom_target" {
+		t.Fatalf("custom taxonomy synonyms = %+v", tax.Synonyms)
+	}
+
+	// Platform-filtered methodology search excludes Windows-only PE playbooks on Linux.
+	winHits := MethodologySearchFor("pe-checksum", 5, "windows")
+	if len(winHits) == 0 {
+		t.Fatal("expected pe-checksum methodology hit on windows")
+	}
+	linuxHits := MethodologySearchFor("pe-checksum", 5, "linux")
+	for _, h := range linuxHits {
+		if h.DocRef == "methodology/pe-checksum" {
+			t.Fatalf("linux methodology search leaked windows-only playbook: %+v", h)
+		}
 	}
 }

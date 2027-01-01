@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // PenguinBox is the Linux sandbox. It implements the LitterBox HTTP contract
@@ -297,6 +299,20 @@ func penguinBoxTrimStartupEvents(events []telemetryEvent, payloadPID int64) []te
 // run's payload_pid comes from podman inspect and is a host PID; callers map it
 // through Tracee's hostProcessId/processId pairs before calling this function.
 // The container entrypoint is the payload itself, so the first exec of the
+func isContainerRuntimeProcess(process string) bool {
+	proc := strings.ToLower(strings.TrimSpace(process))
+	runtimes := model.ActiveRuleSet().Filters.ContainerRuntimes
+	if len(runtimes) == 0 {
+		runtimes = []string{"crun", "conmon", "runc", "podman", "pause"}
+	}
+	for _, rt := range runtimes {
+		if strings.EqualFold(strings.TrimSpace(rt), proc) {
+			return true
+		}
+	}
+	return false
+}
+
 // payload path is the fallback identity.
 func penguinBoxPayloadIdentity(events []telemetryEvent, payloadPID int64) (int64, string) {
 	for _, event := range events {
@@ -308,7 +324,7 @@ func penguinBoxPayloadIdentity(events []telemetryEvent, payloadPID int64) (int64
 		if event.Event != "sched_process_exec" || event.PID == 0 {
 			continue
 		}
-		if process := strings.ToLower(event.Process); process != "crun" && process != "conmon" && process != "runc" {
+		if !isContainerRuntimeProcess(event.Process) {
 			return event.PID, firstNonEmpty(event.Image, event.Process)
 		}
 	}
@@ -325,9 +341,7 @@ func penguinBoxPayloadIdentity(events []telemetryEvent, payloadPID int64) (int64
 		if event.PID == 0 || event.Category == "falco" {
 			continue
 		}
-		process := strings.ToLower(event.Process)
-		switch process {
-		case "conmon", "crun", "runc", "podman", "pause":
+		if isContainerRuntimeProcess(event.Process) {
 			continue
 		}
 		return event.PID, event.Image

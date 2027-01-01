@@ -457,7 +457,14 @@ func (c *telemetryFindingsCollector) collectImages() error {
 		}
 		base := filepath.Base(strings.ReplaceAll(image, `\`, "/"))
 		baseLow := strings.ToLower(base)
-		if baseLow == "dll_runner.exe" || baseLow == "whiskers.exe" {
+		ignoredHost := false
+		for _, host := range c.rules.Filters.IgnoredHostImages {
+			if strings.EqualFold(strings.TrimSpace(host), baseLow) {
+				ignoredHost = true
+				break
+			}
+		}
+		if ignoredHost {
 			continue
 		}
 		if origName != "" {

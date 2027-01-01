@@ -3,13 +3,126 @@ package knowledge
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"gopkg.in/yaml.v3"
 )
+
+//go:embed taxonomy.yaml
+var defaultTaxonomyYAML []byte
+
+// TaxonomyConfig holds the externalized KB indexing taxonomy, platform hints,
+// notebook boost weights, tracked APIs, query synonyms, and stop words.
+type TaxonomyConfig struct {
+	Version          int                 `yaml:"version"`
+	WindowsHints     []string            `yaml:"windows_hints"`
+	LinuxHints       []string            `yaml:"linux_hints"`
+	WindowsNotebooks []string            `yaml:"windows_notebooks"`
+	BoostedNotebooks map[string]float64  `yaml:"boosted_notebooks"`
+	DetectorTags     []tagRule           `yaml:"detector_tags"`
+	MechanismTags    []tagRule           `yaml:"mechanism_tags"`
+	TrackedAPIs      []string            `yaml:"tracked_apis"`
+	Synonyms         map[string][]string `yaml:"synonyms"`
+	StopWords        []string            `yaml:"stop_words"`
+
+	winNotebookSet map[string]bool
+	stopWordSet    map[string]bool
+}
+
+var (
+	defaultTaxonomyOnce sync.Once
+	defaultTaxonomyVal  *TaxonomyConfig
+	customTaxonomyMu    sync.RWMutex
+	customTaxonomyCache = map[string]*TaxonomyConfig{}
+)
+
+func parseTaxonomyYAML(data []byte) (*TaxonomyConfig, error) {
+	var cfg TaxonomyConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	cfg.winNotebookSet = make(map[string]bool, len(cfg.WindowsNotebooks))
+	for _, nb := range cfg.WindowsNotebooks {
+		if n := strings.ToLower(strings.TrimSpace(nb)); n != "" {
+			cfg.winNotebookSet[n] = true
+		}
+	}
+	cfg.stopWordSet = make(map[string]bool, len(cfg.StopWords))
+	for _, sw := range cfg.StopWords {
+		if w := strings.ToLower(strings.TrimSpace(sw)); w != "" {
+			cfg.stopWordSet[w] = true
+		}
+	}
+	normBoost := make(map[string]float64, len(cfg.BoostedNotebooks))
+	for k, v := range cfg.BoostedNotebooks {
+		if n := strings.ToLower(strings.TrimSpace(k)); n != "" {
+			normBoost[n] = v
+		}
+	}
+	cfg.BoostedNotebooks = normBoost
+	return &cfg, nil
+}
+
+func defaultTaxonomy() *TaxonomyConfig {
+	defaultTaxonomyOnce.Do(func() {
+		cfg, err := parseTaxonomyYAML(defaultTaxonomyYAML)
+		if err != nil {
+			panic("invalid embedded taxonomy.yaml: " + err.Error())
+		}
+		defaultTaxonomyVal = cfg
+	})
+	return defaultTaxonomyVal
+}
+
+// ActiveTaxonomy returns the KB taxonomy loaded from EMP3R0R_KNOWLEDGE_TAXONOMY,
+// <dir-of-db>/knowledge_taxonomy.yaml (when dbPath is provided), or the
+// embedded default taxonomy.yaml.
+func ActiveTaxonomy(dbPath string) *TaxonomyConfig {
+	path := strings.TrimSpace(os.Getenv("EMP3R0R_KNOWLEDGE_TAXONOMY"))
+	if path == "" && strings.TrimSpace(dbPath) != "" {
+		candidate := filepath.Join(filepath.Dir(dbPath), "knowledge_taxonomy.yaml")
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			path = candidate
+		}
+	}
+	if path == "" {
+		return defaultTaxonomy()
+	}
+	path = model.ExpandHomePath(path)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return defaultTaxonomy()
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d", path, info.ModTime().UnixNano(), info.Size())
+	customTaxonomyMu.RLock()
+	cached := customTaxonomyCache[cacheKey]
+	customTaxonomyMu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return defaultTaxonomy()
+	}
+	parsed, err := parseTaxonomyYAML(raw)
+	if err != nil {
+		return defaultTaxonomy()
+	}
+	customTaxonomyMu.Lock()
+	customTaxonomyCache[cacheKey] = parsed
+	customTaxonomyMu.Unlock()
+	return parsed
+}
 
 const knowledgeTechniquesSchema = `
 CREATE TABLE IF NOT EXISTS knowledge_techniques (
@@ -52,104 +165,32 @@ type TechniqueCard struct {
 }
 
 type tagRule struct {
-	tag      string
-	patterns []string
-}
-
-var detectorTagRules = []tagRule{
-	{tag: "moneta", patterns: []string{"moneta"}},
-	{tag: "moneta/abnormal-private-executable-memory", patterns: []string{"abnormal private executable", "private executable memory", "unbacked executable", "private rx", "private rwx"}},
-	{tag: "moneta/modified-code", patterns: []string{"modified code", "stomped module", "module stomping", "dll hollowing", "module overloading", "working set"}},
-	{tag: "moneta/modified-pe-header", patterns: []string{"modified pe header", "pe header", "headerless"}},
-	{tag: "moneta/thread-non-image", patterns: []string{"thread within non-image", "non-image memory", "unbacked thread", "start address"}},
-	{tag: "pe_sieve", patterns: []string{"pe-sieve", "pe_sieve", "pesieve", "hollows_hunter", "hollows hunter"}},
-	{tag: "pe_sieve/implanted-shc", patterns: []string{"implanted_shc", "implanted shellcode", "shellcode fluctuation", "private shellcode", "unbacked shellcode", "memory scanner"}},
-	{tag: "pe_sieve/implanted-pe", patterns: []string{"implanted_pe", "implanted pe", "reflective dll", "module overloading", "module shifting", "phantom dll"}},
-	{tag: "pe_sieve/hooked", patterns: []string{"hooked", "iat hook", "inline hook", "module stomping"}},
-	{tag: "hsb", patterns: []string{"hunt-sleeping-beacons", "hunt sleeping beacons", "sleeping beacons", "hsb"}},
-	{tag: "hsb/suspicious-timer", patterns: []string{"ntcontinue", "createtimerqueuetimer", "tpalloctimer", "ekko", "foliage", "zilean", "deathsleep", "comegon", "sleep obfuscation", "sleepmask", "sleep mask"}},
-	{tag: "hsb/callstack", patterns: []string{"call stack spoof", "callstack spoof", "stack spoof", "silentmoonwalk", "draugr", "callstackmasker", "unwind", "return address", "non-executable page", "abnormal page in callstack"}},
-	{tag: "patriot", patterns: []string{"patriot", "elevated unbacked", "pe integrity"}},
-	{tag: "etwti", patterns: []string{"etw-ti", "etwti", "threat-intelligence", "threat intelligence", "kernel_threatint"}},
-	{tag: "telemetry/thread-context", patterns: []string{"setcontextthread", "ntsetcontextthread", "setthreadcontext", "thread hijacking"}},
-	{tag: "telemetry/self-rwx", patterns: []string{"rwx", "page_execute_readwrite", "virtualalloc", "ntallocatevirtualmemory"}},
-	{tag: "telemetry/self-exec-protect", patterns: []string{"virtualprotect", "ntprotectvirtualmemory", "page_execute_read", "fluctuation"}},
-	{tag: "telemetry/cross-process", patterns: []string{"writeprocessmemory", "virtualallocex", "virtualprotectex", "createremotethread", "queueuserapc", "process injection", "threadpool"}},
-	{tag: "defender", patterns: []string{"windows defender", "msmpeng", "mpclient", "defender", "behavior:win32"}},
-	{tag: "elastic", patterns: []string{"elastic", "endpointpe", "elastic defend", "eql"}},
-	{tag: "yara", patterns: []string{"yara", "signature", "static detection"}},
-	{tag: "amsi", patterns: []string{"amsi", "etw patch", "etw bypass", "clr"}},
-	{tag: "pe-hygiene", patterns: []string{"pe checksum", "pe header", "entropy", "import address table", "rich header", "versioninfo", "code signing", "overlay"}},
-	{tag: "linux", patterns: []string{"memfd", "ebpf", "falco", "tracee", "ptrace", "ld_preload", "io_uring", "elf"}},
-}
-
-var mechanismTagRules = []tagRule{
-	{tag: "sleep-obfuscation", patterns: []string{"sleep obfuscation", "sleepmask", "sleep mask", "ekko", "foliage", "zilean", "cronos", "deathsleep", "comegon", "gargoyle", "deepsleep", "shelter"}},
-	{tag: "shellcode-fluctuation", patterns: []string{"shellcodefluctuation", "shellcode fluctuation", "page_noaccess", "page_guard", "fluctuate", "veh"}},
-	{tag: "module-stomp", patterns: []string{"module stomping", "module stomp", "dll hollowing", "stomping"}},
-	{tag: "module-overloading", patterns: []string{"module overloading", "module shifting", "moduleshifting", "phantom dll", "transacted hollowing", "txf", "ghosting", "doppelganging", "herpaderping"}},
-	{tag: "section-map", patterns: []string{"ntcreatesection", "ntmapviewofsection", "sec_image", "section mapping", "mapped section"}},
-	{tag: "callstack-spoofing", patterns: []string{"call stack spoof", "callstack spoof", "stack spoof", "silentmoonwalk", "draugr", "loudsunrun", "callstackmasker", "desync", "cet"}},
-	{tag: "indirect-syscall", patterns: []string{"indirect syscall", "direct syscall", "hell's gate", "halos gate", "tartarus", "syswhispers", "recycledgate", "freshycalls", "unhooking"}},
-	{tag: "crystal-palace", patterns: []string{"crystal palace", "tradecraft garden", "pico", "udrl", "reflective loader", "aceldr", "kaynldr", "boku"}},
-	{tag: "threadpool-injection", patterns: []string{"pool party", "poolparty", "tpalloc", "thread pool", "threadpool", "work item", "timer queue"}},
-	{tag: "veh-hwbp", patterns: []string{"hardware breakpoint", "hwbp", "vectored exception", "veh", "dr0", "tampering syscall"}},
-	{tag: "com-evasion", patterns: []string{"comegon", "com hijack", "dcom", "rpc", "alpc"}},
-	{tag: "pe-carrier", patterns: []string{"pe overlay", "resource section", "versioninfo", "import table", "entropy", "signature", "certificate"}},
-	{tag: "apc-injection", patterns: []string{"early bird", "ntqueueapcthread", "queueuserapc", "special user apc"}},
-	{tag: "linux-memfd", patterns: []string{"memfd_create", "fexecve", "elf loader", "userland exec", "shared object"}},
-}
-
-var trackedAPIs = []string{
-	"NtCreateSection", "NtMapViewOfSection", "NtUnmapViewOfSection",
-	"NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtWriteVirtualMemory",
-	"NtCreateThreadEx", "NtSetContextThread", "NtGetContextThread", "NtContinue",
-	"NtQueueApcThread", "NtQueueApcThreadEx", "NtTestAlert", "NtWaitForSingleObject",
-	"NtSetInformationVirtualMemory", "NtCreateTransaction",
-	"VirtualAlloc", "VirtualProtect", "LoadLibraryEx", "LdrLoadDll",
-	"SystemFunction032", "CreateTimerQueueTimer", "TpAllocTimer", "TpSetTimer",
-	"AddVectoredExceptionHandler", "RtlCaptureContext", "SetThreadContext",
-	"CreateFileMapping", "MapViewOfFile", "memfd_create", "io_uring",
+	Tag      string   `yaml:"tag"`
+	Patterns []string `yaml:"patterns"`
 }
 
 var (
-	hexAddrRE        = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{7,16}(?::(?:0x)?[0-9a-fA-F]+)?\b`)
-	summaryHeaderRE  = regexp.MustCompile(`(?is)^title:\s*[^\n]*\n+(?:type:\s*[^\n]*\n+)?(?:short summary[^:]*:\s*)?`)
-	querySynonyms    = map[string][]string{
-		"pe_sieve":      {"pe-sieve", "pesieve", "sieve"},
-		"pe-sieve":      {"pe_sieve", "pesieve", "sieve"},
-		"pesieve":       {"pe-sieve", "pe_sieve", "sieve"},
-		"hsb":           {"hunt", "sleeping", "beacons"},
-		"implanted_shc": {"implanted", "shellcode", "unbacked"},
-		"implanted-shc": {"implanted", "shellcode", "unbacked"},
-		"implanted_pe":  {"implanted", "module", "overloading", "stomping"},
-		"implanted-pe":  {"implanted", "module", "overloading", "stomping"},
-		"etwti":         {"etw", "threat", "intelligence"},
-		"etw-ti":        {"etw", "threat", "intelligence"},
-		"sleepmask":     {"sleep", "obfuscation", "mask"},
-		"smw":           {"call", "stack", "spoofing"},
-		"unbacked":      {"private", "executable", "unbacked"},
-	}
-	queryStopWords = map[string]bool{
-		"detection": true, "evasion": true, "bypass": true, "finding": true,
-		"findings": true, "rule": true, "rules": true, "payload": true,
-		"windows": true, "linux": true, "scanner": true, "scanners": true,
-		"memory": true, "region": true, "regions": true, "abnormal": true,
-		"likely": true, "contains": true, "high": true, "medium": true,
-		"low": true, "critical": true, "telemetry": true,
-	}
+	hexAddrRE       = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{7,16}(?::(?:0x)?[0-9a-fA-F]+)?\b`)
+	summaryHeaderRE = regexp.MustCompile(`(?is)^title:\s*[^\n]*\n+(?:type:\s*[^\n]*\n+)?(?:short summary[^:]*:\s*)?`)
 )
 
 // extractTechniqueCard derives structured detector, mechanism, platform, and
 // API tags from one document deterministically (no LLM or network calls).
 func extractTechniqueCard(docRef, notebook, title, summary, content string) TechniqueCard {
+	return extractTechniqueCardWith(defaultTaxonomy(), docRef, notebook, title, summary, content)
+}
+
+func extractTechniqueCardWith(tax *TaxonomyConfig, docRef, notebook, title, summary, content string) TechniqueCard {
+	if tax == nil {
+		tax = defaultTaxonomy()
+	}
 	combined := strings.ToLower(title + "\n" + summary + "\n" + clipUTF8(content, 24000))
 	head := strings.ToLower(title + "\n" + summary)
 
-	platform := inferDocPlatform(notebook, combined)
-	detectors := matchTagRules(detectorTagRules, head, combined)
-	mechanisms := matchTagRules(mechanismTagRules, head, combined)
-	apis := matchTrackedAPIs(title + "\n" + summary + "\n" + clipUTF8(content, 16000))
+	platform := inferDocPlatformWith(tax, notebook, combined)
+	detectors := matchTagRules(tax.DetectorTags, head, combined)
+	mechanisms := matchTagRules(tax.MechanismTags, head, combined)
+	apis := matchTrackedAPIsWith(tax, title+"\n"+summary+"\n"+clipUTF8(content, 16000))
 	excerpt := cleanSummaryExcerpt(summary, content, 280)
 
 	return TechniqueCard{
@@ -164,21 +205,21 @@ func extractTechniqueCard(docRef, notebook, title, summary, content string) Tech
 	}
 }
 
-func inferDocPlatform(notebook, combined string) string {
+func inferDocPlatformWith(tax *TaxonomyConfig, notebook, combined string) string {
 	nb := strings.ToLower(strings.TrimSpace(notebook))
 	winHints := 0
 	linHints := 0
-	for _, w := range []string{"ntdll", "kernel32", "virtualalloc", "virtualprotect", "pe-sieve", "moneta", "amsi", "lsass", "defender", "sysmon", "etw", "win32", "dll", "coff", "bof", "peb"} {
+	for _, w := range tax.WindowsHints {
 		if strings.Contains(combined, w) {
 			winHints++
 		}
 	}
-	for _, l := range []string{"memfd_create", "ld_preload", "io_uring", "/proc/self", "falco", "tracee", "ebpf", "elf binary", "linux kernel", "glibc", "ptrace"} {
+	for _, l := range tax.LinuxHints {
 		if strings.Contains(combined, l) {
 			linHints++
 		}
 	}
-	if nb == "amsi" || nb == "lsass" || nb == "defender" || nb == "com" || nb == "vulndrivers" || nb == "crystalstardust" {
+	if tax.winNotebookSet[nb] {
 		winHints += 3
 	}
 	switch {
@@ -199,7 +240,7 @@ func matchTagRules(rules []tagRule, head, combined string) []string {
 	var hits []hit
 	for _, rule := range rules {
 		score := 0
-		for _, pat := range rule.patterns {
+		for _, pat := range rule.Patterns {
 			if strings.Contains(head, pat) {
 				score += 3
 			} else if strings.Contains(combined, pat) {
@@ -207,7 +248,7 @@ func matchTagRules(rules []tagRule, head, combined string) []string {
 			}
 		}
 		if score > 0 {
-			hits = append(hits, hit{tag: rule.tag, score: score})
+			hits = append(hits, hit{tag: rule.Tag, score: score})
 		}
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
@@ -226,9 +267,9 @@ func matchTagRules(rules []tagRule, head, combined string) []string {
 	return out
 }
 
-func matchTrackedAPIs(text string) []string {
+func matchTrackedAPIsWith(tax *TaxonomyConfig, text string) []string {
 	var out []string
-	for _, api := range trackedAPIs {
+	for _, api := range tax.TrackedAPIs {
 		if strings.Contains(text, api) {
 			out = append(out, api)
 			if len(out) >= 8 {
@@ -267,7 +308,11 @@ func cleanSummaryExcerpt(summary, content string, limit int) string {
 }
 
 func upsertTechniqueCardTx(ctx context.Context, tx *sql.Tx, docID int64, docRef, notebook, title, summary, content string) error {
-	card := extractTechniqueCard(docRef, notebook, title, summary, content)
+	return upsertTechniqueCardTxWith(ctx, tx, ActiveTaxonomy(""), docID, docRef, notebook, title, summary, content)
+}
+
+func upsertTechniqueCardTxWith(ctx context.Context, tx *sql.Tx, tax *TaxonomyConfig, docID int64, docRef, notebook, title, summary, content string) error {
+	card := extractTechniqueCardWith(tax, docRef, notebook, title, summary, content)
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO knowledge_techniques
 			(doc_id, doc_ref, notebook, title, platform, detectors, mechanisms, apis, summary_excerpt, updated_at)
@@ -361,8 +406,9 @@ func (k *KnowledgeDB) Reindex(ctx context.Context) (ReindexStats, error) {
 	_ = rows.Close()
 
 	stats.Documents = len(docs)
+	tax := ActiveTaxonomy(k.path)
 	for _, d := range docs {
-		if err := upsertTechniqueCardTx(ctx, tx, d.id, d.docRef, d.notebook, d.title, d.summary, d.content); err != nil {
+		if err := upsertTechniqueCardTxWith(ctx, tx, tax, d.id, d.docRef, d.notebook, d.title, d.summary, d.content); err != nil {
 			return stats, fmt.Errorf("index technique %s: %w", d.docRef, err)
 		}
 		stats.Indexed++
@@ -488,6 +534,14 @@ func findingRulesToDetectorTags(findings []string) []string {
 		if strings.Contains(low, "falco/") || strings.Contains(low, "tracee/") {
 			add("linux")
 		}
+		// Include any custom detector_tags declared on matching YAML rules.
+		for _, rule := range model.ActiveRuleSet().Rules {
+			if len(rule.DetectorTags) > 0 && rule.ID != "" && strings.Contains(low, strings.ToLower(rule.ID)) {
+				for _, dt := range rule.DetectorTags {
+					add(strings.ToLower(strings.TrimSpace(dt)))
+				}
+			}
+		}
 	}
 	return out
 }
@@ -610,9 +664,9 @@ func (k *KnowledgeDB) recommendFromTechniques(ctx context.Context, tags []string
 		if score <= 0 {
 			continue
 		}
-		// Boost curated offensive tradecraft notebooks over generic notes.
-		if notebook == "maldev" || notebook == "crystalstardust" || notebook == "edrdev" {
-			score += 0.6
+		// Boost configured priority notebooks from taxonomy.yaml (default or user override).
+		if boost := ActiveTaxonomy(k.path).BoostedNotebooks[strings.ToLower(strings.TrimSpace(notebook))]; boost != 0 {
+			score += boost
 		}
 		if len(apis) > 0 {
 			score += 0.4
@@ -726,6 +780,7 @@ func splitCSV(raw string) []string {
 }
 
 func expandQuerySynonyms(terms []string) []string {
+	tax := ActiveTaxonomy("")
 	seen := map[string]bool{}
 	out := make([]string, 0, len(terms)*2)
 	add := func(t string) {
@@ -737,7 +792,7 @@ func expandQuerySynonyms(terms []string) []string {
 	}
 	for _, t := range terms {
 		add(t)
-		if alts, ok := querySynonyms[t]; ok {
+		if alts, ok := tax.Synonyms[t]; ok {
 			for _, alt := range alts {
 				add(alt)
 			}
@@ -756,9 +811,10 @@ func expandQuerySynonyms(terms []string) []string {
 }
 
 func pruneQueryStopWords(terms []string) []string {
+	tax := ActiveTaxonomy("")
 	var out []string
 	for _, t := range terms {
-		if !queryStopWords[t] {
+		if !tax.stopWordSet[t] {
 			out = append(out, t)
 		}
 	}

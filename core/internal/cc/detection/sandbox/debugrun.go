@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -135,14 +136,19 @@ type RunState struct {
 }
 
 // WindowsRunScript starts remotePath in workingDir (using rundll32 with the
-// Run export for a .dll), waits at most guestRunWait, and emits one JSON object.
+// configured DLL export, defaulting to Run, for a .dll), waits at most
+// guestRunWait, and emits one JSON object.
 func WindowsRunScript(remotePath, workingDir string) string {
 	waitMS := int(guestRunWait / time.Millisecond)
+	entry := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_DLL_ENTRY"))
+	if entry == "" {
+		entry = "Run"
+	}
 	return fmt.Sprintf(`$p='%s'; $wd='%s'; $ErrorActionPreference='Stop';
 try {
   if (-not (Test-Path -LiteralPath $p)) { [pscustomobject]@{started=$false;exited=$true;exit_code=-1;error='artifact missing'} | ConvertTo-Json -Compress; exit 0 }
   if ([IO.Path]::GetExtension($p) -ieq '.dll') {
-    $proc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\rundll32.exe') -ArgumentList ('"' + $p + '",Run') -WorkingDirectory $wd -PassThru
+    $proc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\rundll32.exe') -ArgumentList ('"' + $p + '",%s') -WorkingDirectory $wd -PassThru
   } else {
     $proc = Start-Process -FilePath $p -WorkingDirectory $wd -PassThru
   }
@@ -152,7 +158,7 @@ try {
   [pscustomobject]@{started=$true;exited=$exited;exit_code=$code;pid=$proc.Id} | ConvertTo-Json -Compress
 } catch {
   [pscustomobject]@{started=$false;exited=$true;exit_code=-1;error=$_.Exception.Message} | ConvertTo-Json -Compress
-}`, StringsQuote(remotePath), StringsQuote(workingDir), waitMS)
+}`, StringsQuote(remotePath), StringsQuote(workingDir), StringsQuote(entry), waitMS)
 }
 
 // ParseWindowsRun parses the single JSON object emitted by WindowsRunScript.

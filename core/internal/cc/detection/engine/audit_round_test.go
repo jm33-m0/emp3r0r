@@ -2737,33 +2737,6 @@ func TestSandboxRetriesBoundedInterruptibleAndRotateUUID(t *testing.T) {
 	})
 }
 
-func TestExternalCrashFixChangesAreDetected(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		setup func(*evolver)
-	}{
-		{name: "agent mechanism", setup: func(e *evolver) { e.setRoundMechanism("agent") }},
-		{name: "producer mechanism", setup: func(e *evolver) { e.setRoundMechanism("producer") }},
-		{name: "dirty agent source", setup: func(e *evolver) { e.agentSourceDirty.Store(true) }},
-		{name: "rebuilt beacon/shellcode", setup: func(e *evolver) { e.sessionPayloadUpdated.Store(true) }},
-		{name: "stale PICO smw toggle", setup: func(e *evolver) {
-			e.cfg.Platform = platformWindows
-			e.cfg.AgentKind = builder.BeaconKindPICO
-			e.shellcodeGenerated = true
-			e.setActiveAgentSpoof("smw")
-			e.buildOpts.Store("smw", "off")
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := &evolver{logf: func(logging.Class, string, ...any) {}}
-			tc.setup(e)
-			if !e.hasExternalCrashFixChange() {
-				t.Fatalf("hasExternalCrashFixChange = false, want true for %s", tc.name)
-			}
-		})
-	}
-}
-
 func TestObserveArtifactDoesNotPassDLLArgsForEXEWhenFormatOptionDiverges(t *testing.T) {
 	var mu sync.Mutex
 	var gotArgs []string

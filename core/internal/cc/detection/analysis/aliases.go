@@ -28,24 +28,12 @@ const (
 	StageTelemetry = model.StageTelemetry
 )
 
-// FindingClass is exported for the loop's feedback adapters.
-type FindingClass = findingClass
-
 type (
-	ElasticBlock                 = elasticBlock
-	ElasticText                  = elasticText
-	ElasticInt                   = elasticInt
-	ElasticAlert                 = elasticAlert
-	ElasticAlertDetails          = elasticAlertDetails
-	ElasticAlertFile             = elasticAlertFile
-	ElasticAlertProcess          = elasticAlertProcess
-	ElasticAlertParent           = elasticAlertParent
-	ElasticAlertUser             = elasticAlertUser
-	ElasticMalwareClassification = elasticMalwareClassification
+	ElasticBlock = elasticBlock
+	ElasticAlert = elasticAlert
 )
 
 const (
-	ElasticHarnessCleanupRule    = elasticHarnessCleanupRule
 	ElasticHarnessCleanupFinding = elasticHarnessCleanupFinding
 	FindingDetection             = findingDetection
 	FindingHygiene               = findingHygiene

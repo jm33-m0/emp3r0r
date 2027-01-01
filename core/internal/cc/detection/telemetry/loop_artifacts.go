@@ -41,21 +41,6 @@ func (t *TelemetryDB) SaveFeedback(ctx context.Context, record FeedbackRecord) e
 	return nil
 }
 
-// SaveBuild stores the full build log for one payload.
-func (t *TelemetryDB) SaveBuild(ctx context.Context, record BuildRecord) error {
-	if record.PayloadID == 0 {
-		return fmt.Errorf("build has no payload")
-	}
-	if _, err := t.db.ExecContext(ctx, `
-		INSERT INTO loop_builds(loop_id, iteration, payload_id, artifact, sha256, log, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		record.LoopID, record.Iteration, record.PayloadID, record.Artifact,
-		record.SHA256, record.Log, time.Now().UTC().UnixMilli()); err != nil {
-		return fmt.Errorf("save build: %w", err)
-	}
-	return nil
-}
-
 // SaveEdit stores one source edit, including the replaced text. An edit made
 // before the loop has a payload (a failed baseline) is kept with a NULL
 // payload_id and linked to the next payload by linkEdits.
@@ -195,33 +180,6 @@ func (t *TelemetryDB) SaveWorker(ctx context.Context, run WorkerRun) error {
 		return fmt.Errorf("save worker run: %w", err)
 	}
 	return nil
-}
-
-// LoopWorkers returns the most recent worker sessions for one loop, newest
-// last.
-func (t *TelemetryDB) LoopWorkers(ctx context.Context, loopID string, limit int) ([]WorkerRun, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	rows, err := t.db.QueryContext(ctx, `
-		SELECT loop_id, iteration, role, model, prompt, output, status, error,
-			reason, turns, tokens_in, tokens_out, created_at
-		FROM loop_workers WHERE loop_id = ? ORDER BY id DESC LIMIT ?`, loopID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list worker runs: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var out []WorkerRun
-	for rows.Next() {
-		var run WorkerRun
-		if err := rows.Scan(&run.LoopID, &run.Iteration, &run.Role, &run.Model,
-			&run.Prompt, &run.Output, &run.Status, &run.Error,
-			&run.Reason, &run.Turns, &run.TokensIn, &run.TokensOut, &run.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scan worker run: %w", err)
-		}
-		out = append(out, run)
-	}
-	return out, rows.Err()
 }
 
 // BuildForIteration returns the build record for one cycle.

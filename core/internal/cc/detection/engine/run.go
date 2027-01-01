@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -95,15 +96,22 @@ func (l *Loop) RunPlan(ctx context.Context, plan model.Plan, opts model.RunOptio
 	return l.Store.Save(run)
 }
 
-// withDLLArgs supplies the loader_windows DLL entry point when a dynamic or
-// EDR run targets a DLL and the caller did not specify arguments explicitly.
+func effectiveDLLRunEntry() string {
+	if entry := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_DLL_ENTRY")); entry != "" {
+		return entry
+	}
+	return dllRunEntry
+}
+
+// withDLLArgs supplies the DLL entry point when a dynamic or EDR run targets
+// a DLL and the caller did not specify arguments explicitly.
 func runOptionsWithDLLArgs(o model.RunOptions, artifact model.Artifact) model.RunOptions {
 	if !o.Dynamic && !o.EDR || len(o.Args) > 0 {
 		return o
 	}
 	for _, name := range []string{artifact.Path, artifact.Name} {
 		if strings.EqualFold(filepath.Ext(name), ".dll") {
-			o.Args = []string{dllRunEntry}
+			o.Args = []string{effectiveDLLRunEntry()}
 			return o
 		}
 	}

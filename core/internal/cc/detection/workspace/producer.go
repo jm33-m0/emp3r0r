@@ -407,12 +407,6 @@ var (
 
 type GeneratedPayload = model.GeneratedPayload
 
-const (
-	LabPollInterval    = labPollInterval
-	LabPollJitter      = labPollJitter
-	LabMaxInitialDelay = labMaxInitialDelay
-)
-
 func InspectArtifact(path string) (model.Artifact, error) {
 	return model.InspectArtifact(path)
 }

@@ -189,12 +189,6 @@ func stageSections(static, dynamic, edr bool) []string {
 	return parts
 }
 
-// Planner returns the planner prompt for the configured stage set and
-// mechanism catalog. EDR policy is omitted unless the edr stage runs.
-func Planner(stages []string, mechanisms string) string {
-	return PlannerFor(stages, true, mechanisms)
-}
-
 // PlannerFor omits producer mechanisms and rules when the loop has no
 // producer stage.
 func PlannerFor(stages []string, hasProducer bool, mechanisms string) string {

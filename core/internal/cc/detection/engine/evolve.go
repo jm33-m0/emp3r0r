@@ -62,15 +62,6 @@ const (
 // PlatformForModule is the operator-facing form of PlatformForModule.
 func PlatformForModule(module string) string { return model.PlatformForModule(module) }
 
-// PlatformForModuleDir derives the platform from the source manifest when the
-// module is not in the installed registry.
-func PlatformForModuleDir(module, dir string) string {
-	if mod, err := model.ReadModuleConfig(dir, module); err == nil {
-		return model.PlatformForManifest(mod)
-	}
-	return model.PlatformForModule(module)
-}
-
 // ModuleCovered reports whether the module declares detection support in its
 // source manifest, falling back to the installed registry.
 func ModuleCovered(module, dir string) bool {
@@ -223,7 +214,6 @@ type artifactState struct {
 	shellSeq                  int
 	producerReads             sync.Map
 	producerQueries           sync.Map
-	preservedShellcode        string
 	moduleCfgOnce             sync.Once
 	moduleCfg                 *def.ModuleConfig
 	pePolicyOnce              sync.Once
@@ -804,23 +794,6 @@ func hygieneSummaryFor(findings []model.Finding, includeScanner bool) []hygieneF
 	return out
 }
 
-const edrScoreEpsilon = model.EDRScoreEpsilon
-
-// setPreservedShellcode records the shellcode that belongs to the payload the
-// execution or score gate can restore. Rotation keeps it so a rollback can
-// return to a known executing state or the best endpoint score.
-func (e *evolver) setPreservedShellcode(path string) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return
-	}
-	previous := e.preservedShellcode
-	e.preservedShellcode = path
-	if previous != "" && previous != path {
-		e.cleanupShellcode(previous)
-	}
-}
-
 func (e *evolver) linkEdits(ctx context.Context, iteration int, payloadID int64) error {
 	_, err := e.db.SQL().ExecContext(ctx, `
 		UPDATE loop_edits SET next_payload_id = ?
@@ -1004,58 +977,7 @@ func (e *evolver) needsMoreWork(ctx context.Context) bool {
 }
 
 func actionableFinding(finding model.Finding) bool {
-	if finding.Signal == "noise" || finding.Signal == "baseline" {
-		return false
-	}
-	if finding.Rule == "defender/verdict" {
-		return true
-	}
-	if analysis.IsEDRDetection(finding) {
-		return true
-	}
-	// An analyzer region attributed to the payload module or the producer is
-	// plannable even without a literal source line: the owner decides the
-	// edit. The attribution is analyzer evidence, not a new detection.
-	if finding.Owner != "" && analysis.ActionableSeverity(finding.Severity) {
-		return true
-	}
-	if finding.Stage == model.StageTelemetry && actionableTelemetryRule(finding.Rule) && analysis.ActionableSeverity(finding.Severity) {
-		return true
-	}
-	if len(finding.Sources) == 0 {
-		return false
-	}
-	return finding.Severity == "high" || finding.Severity == "critical" ||
-		(finding.Stage == model.StageTelemetry && finding.Severity == "medium")
-}
-
-// actionableTelemetryRule names the RedEdr behaviors an EDR can act on. A
-// generic analyzer summary or an instrumentation note is not in this set.
-func actionableTelemetryRule(rule string) bool {
-	switch strings.ToLower(strings.TrimSpace(rule)) {
-	case "telemetry/cross-process-write",
-		"telemetry/cross-process-protect",
-		"telemetry/cross-process-alloc",
-		"telemetry/self-protect",
-		"telemetry/thread-suspend",
-		"telemetry/remote-thread",
-		"telemetry/child-process",
-		"telemetry/process-access",
-		"telemetry/thread-access",
-		"telemetry/map-view",
-		"telemetry/file-write",
-		"telemetry/network",
-		"telemetry/hook",
-		"telemetry/memfd",
-		"telemetry/ptrace",
-		"telemetry/process-vm",
-		"telemetry/exec-memory",
-		"telemetry/kernel-module",
-		"telemetry/namespace",
-		"telemetry/writable-exec":
-		return true
-	}
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rule)), "falco/")
+	return analysis.ActionableFinding(finding)
 }
 
 // memory returns a LoopMemory store bound to this evolver's telemetry database
@@ -1069,10 +991,7 @@ func (e *evolver) memory() *knowledge.Store {
 		Cfg:              e.cfg,
 		RoundLoopIDFn:    e.roundLoopID,
 		CurrentMechanism: e.currentRoundMechanism,
-		EdrSelectedFn:    e.edrSelected,
 		LogClassFn:       e.logClass,
-		LoadRoundStateFn: e.loadRoundState,
-		RoundPlateauFn:   e.roundPlateauState,
 	}
 }
 

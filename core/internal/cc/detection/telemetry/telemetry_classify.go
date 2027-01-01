@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // processInfo is the best-known identity of one PID in a trace. It is built
@@ -259,12 +261,16 @@ func isDLLHostImage(image string) bool {
 	if idx := strings.LastIndexAny(base, `\/`); idx >= 0 {
 		base = base[idx+1:]
 	}
-	switch base {
-	case "rundll32.exe", "regsvr32.exe", "dll_runner.exe", "whiskers.exe":
-		return true
-	default:
-		return false
+	hosts := model.ActiveRuleSet().Filters.DLLHostImages
+	if len(hosts) == 0 {
+		hosts = []string{"rundll32.exe", "regsvr32.exe", "dll_runner.exe", "whiskers.exe"}
 	}
+	for _, h := range hosts {
+		if strings.EqualFold(strings.TrimSpace(h), base) {
+			return true
+		}
+	}
+	return false
 }
 
 func commandReferencesPayload(command, origName, md5Prefix string) bool {

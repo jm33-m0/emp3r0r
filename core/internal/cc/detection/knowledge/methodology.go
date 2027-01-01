@@ -13,6 +13,7 @@ import (
 // situation instead of relying on a long system prompt.
 type methodologyEntry struct {
 	ID           string
+	Platform     string // "", "windows", or "linux"
 	Title        string
 	Tags         []string
 	Scenario     string
@@ -60,6 +61,7 @@ var methodologyEntries = []methodologyEntry{
 	},
 	{
 		ID:       "sandbox-rededr-hook-deadlock",
+		Platform: "windows",
 		Title:    "RedEdrDll injection deadlocks a self-loading payload",
 		Tags:     []string{"sandbox", "instrumentation", "rededr", "hook", "loadlibrary", "deadlock", "loader-lock"},
 		Scenario: "The payload starts and maps its PICO, but stalls when the PICO calls LoadLibraryA. RedEdr loaded RedEdrDll into the process and its DllMain calls OutputDebugStringA while the loader lock is held.",
@@ -140,6 +142,7 @@ var methodologyEntries = []methodologyEntry{
 	},
 	{
 		ID:       "pe-checksum",
+		Platform: "windows",
 		Title:    "A PE checksum or header hygiene finding",
 		Tags:     []string{"pe", "checksum", "hygiene", "static", "header", "loader", "sections", "imports"},
 		Scenario: "The static info analyzer reports an invalid PE checksum, a non-standard section, or an injection-capable import that is not required by the design.",
@@ -234,6 +237,7 @@ var methodologyEntries = []methodologyEntry{
 	},
 	{
 		ID:       "linux-glibc-dynload",
+		Platform: "linux",
 		Title:    "Choose glibc and dynload compatibility for Linux payloads",
 		Tags:     []string{"linux", "glibc", "dynload", "libc", "abi", "dlopen", "compatibility", "build-options", "c_agent", "stager_linux"},
 		Scenario: "A Linux payload may run on an unknown distribution. Linking for glibc 2.34 and resolving only public dlopen can fail before the agent checks in on an older host.",
@@ -255,6 +259,7 @@ var methodologyEntries = []methodologyEntry{
 	},
 	{
 		ID:       "crystal-palace-link-options",
+		Platform: "windows",
 		Title:    "Crystal Palace linker evasion",
 		Tags:     []string{"crystal", "palace", "crystal_pack", "linker", "link_options", "mutate", "shatter", "blockparty", "regdance", "disco"},
 		Scenario: "A PICO or loader needs linker-level evasive transforms without changing the C behavior or the Makefile.",
@@ -309,6 +314,7 @@ var methodologyEntries = []methodologyEntry{
 	},
 	{
 		ID:       "pe-subsystem-identity",
+		Platform: "windows",
 		Title:    "PE subsystem is identity, not an evasion lever",
 		Tags:     []string{"pe", "subsystem", "gui", "console", "cui", "pe-header", "identity", "elastic"},
 		Scenario: "A Windows PE carrier can declare the GUI (2) or console (3) subsystem. A worker may flip it as a cheap file-shape change, but the endpoint classifier does not consistently reward either value.",
@@ -325,15 +331,18 @@ var methodologyEntries = []methodologyEntry{
 	},
 }
 
-func methodologyEntriesAll() []methodologyEntry {
-	return methodologyEntriesFor("")
-}
-
 // methodologyEntriesFor filters mechanism playbooks the active platform cannot
 // use. A Linux loop must not receive Windows loader mechanics that read as a
 // suggestion to translate them into a memfd.
 func methodologyEntriesFor(platform string) []methodologyEntry {
-	entries := append([]methodologyEntry{}, methodologyEntries...)
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	entries := make([]methodologyEntry, 0, len(methodologyEntries)+len(model.Specs))
+	for _, entry := range methodologyEntries {
+		if plat != "" && entry.Platform != "" && !strings.EqualFold(entry.Platform, plat) {
+			continue
+		}
+		entries = append(entries, entry)
+	}
 	for _, name := range model.ForPlatform(platform) {
 		if name == "baseline" || name == "other" {
 			continue
@@ -428,11 +437,6 @@ func methodologyDocInfos(platform string) []KnowledgeDocInfo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DocRef < out[j].DocRef })
 	return out
-}
-
-// methodologyDoc renders one local entry for KnowledgeRead.
-func methodologyDoc(ref string) (KnowledgeDoc, bool) {
-	return methodologyDocFor(ref, "")
 }
 
 func methodologyDocFor(ref, platform string) (KnowledgeDoc, bool) {

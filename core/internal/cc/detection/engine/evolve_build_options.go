@@ -53,13 +53,20 @@ type optionView struct {
 // values are omitted so the module's own default applies.
 func initialBuildOptions(cfg EvolveConfig) map[string]string {
 	out := map[string]string{}
+	for name, value := range cfg.BuildOptions {
+		key := strings.ToLower(strings.TrimSpace(name))
+		val := strings.TrimSpace(value)
+		if key != "" && val != "" {
+			out[key] = val
+		}
+	}
 	for name, value := range map[string]string{
 		"format":  cfg.Format,
 		"smw":     cfg.SMW,
 		"inject":  cfg.Inject,
 		"process": cfg.Process,
 	} {
-		if strings.TrimSpace(value) != "" {
+		if _, already := out[name]; !already && strings.TrimSpace(value) != "" {
 			out[name] = strings.TrimSpace(value)
 		}
 	}
@@ -69,7 +76,7 @@ func initialBuildOptions(cfg EvolveConfig) map[string]string {
 func (e *evolver) initBuildOptions(opts map[string]string) {
 	for name, value := range opts {
 		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "shellcode", "output", "arch":
+		case "shellcode", "agent-pic", "output", "arch":
 			continue
 		}
 		e.buildOpts.Store(strings.ToLower(name), value)
@@ -417,18 +424,6 @@ func (e *evolver) hostOwnedBuildOption(module string, declared def.ModOptions, n
 	}
 	input, err := producerInputName(module, declared)
 	return err == nil && name == input
-}
-
-func mapsEqual(left, right map[string]string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for key, value := range left {
-		if other, ok := right[key]; !ok || other != value {
-			return false
-		}
-	}
-	return true
 }
 
 // buildOptionChoiceBrief lists the enumerated payload build options so the

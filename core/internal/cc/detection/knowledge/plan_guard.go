@@ -184,13 +184,14 @@ func knownBadComponents(note string, knownGood map[string]bool) []string {
 	return out
 }
 
-// genericPlanComponent excludes PE/API constants that describe shared file
-// format vocabulary rather than the unique dead-end trait that used them.
+// genericPlanComponent excludes PE/ELF/OS API constants that describe shared
+// binary/OS vocabulary rather than the unique dead-end trait that used them.
 func genericPlanComponent(token string) bool {
 	upper := strings.ToUpper(token)
 	for _, prefix := range []string{
 		"IMAGE_", "VFT_", "FILE_", "PAGE_", "MEM_", "PROCESS_", "THREAD_",
 		"CREATE_", "SEC_", "ERROR_", "STATUS_", "WINDOWS_", "DLL_",
+		"ELF_", "PT_", "PF_", "PROT_", "MAP_", "SYS_", "CLONE_", "PR_",
 	} {
 		if strings.HasPrefix(upper, prefix) {
 			return true

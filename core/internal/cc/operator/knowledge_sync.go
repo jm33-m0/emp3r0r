@@ -18,6 +18,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const defaultKnowledgeMCPURL = "https://archeotech.r00ted.ch/mcp"
+
 // KnowledgeSyncCmd refreshes the offline reference cache. The loop itself
 // never makes network calls, so this command is the only writer.
 func KnowledgeSyncCmd() *cobra.Command {
@@ -26,11 +28,12 @@ func KnowledgeSyncCmd() *cobra.Command {
 		Short: "Refresh the offline reference notebook used by the detection loop",
 		Long: `Download document summaries from a notebook MCP server into the detection
 store's SQLite FTS cache. The loop reads this cache; it does not have network
-access. Add --content to cache full document text as well.`,
+access. Add --content to cache full document text as well.
+Set EMP3R0R_KNOWLEDGE_MCP_URL or --url to point at a custom MCP knowledge server.`,
 		Args: cobra.NoArgs,
 		Run:  runKnowledgeSyncCommand,
 	}
-	cmd.Flags().String("url", "https://archeotech.r00ted.ch/mcp", "Notebook MCP endpoint")
+	cmd.Flags().String("url", "", "Notebook MCP endpoint (defaults to EMP3R0R_KNOWLEDGE_MCP_URL or "+defaultKnowledgeMCPURL+")")
 	cmd.Flags().String("db", "", "Cache path; defaults to <detection store>/knowledge.db")
 	cmd.Flags().String("notebook", "", "Only sync one notebook")
 	cmd.Flags().Bool("content", false, "Also cache full document content")
@@ -63,6 +66,12 @@ type knowledgeSyncOptions struct {
 func readKnowledgeSyncOptions(cmd *cobra.Command) knowledgeSyncOptions {
 	opts := knowledgeSyncOptions{}
 	opts.URL, _ = cmd.Flags().GetString("url")
+	if strings.TrimSpace(opts.URL) == "" {
+		opts.URL = strings.TrimSpace(os.Getenv("EMP3R0R_KNOWLEDGE_MCP_URL"))
+	}
+	if strings.TrimSpace(opts.URL) == "" {
+		opts.URL = defaultKnowledgeMCPURL
+	}
 	opts.DB, _ = cmd.Flags().GetString("db")
 	opts.Notebook, _ = cmd.Flags().GetString("notebook")
 	opts.Content, _ = cmd.Flags().GetBool("content")

@@ -66,9 +66,6 @@ func (e *evolver) protectedPayloadPath(path string) bool {
 	if path == strings.TrimSpace(e.agentArtifact) || path == strings.TrimSpace(e.shellcode) {
 		return true
 	}
-	if path == strings.TrimSpace(e.preservedShellcode) {
-		return true
-	}
 	return path == strings.TrimSpace(e.cfg.Shellcode) && !e.initialShellcodeGenerated
 }
 

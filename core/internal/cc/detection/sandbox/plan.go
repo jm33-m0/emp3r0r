@@ -127,7 +127,7 @@ func appendEDRStages(plan *model.Plan, health Health) {
 		switch {
 		case !health.Available:
 			stage.Reason = "sandbox is unreachable"
-		case plan.Platform != "windows":
+		case plan.Platform != "windows" && plan.Platform != "linux":
 			stage.Reason = "EDR profiles are unavailable for " + plan.Platform + " payloads"
 		default:
 			stage.Runnable = true

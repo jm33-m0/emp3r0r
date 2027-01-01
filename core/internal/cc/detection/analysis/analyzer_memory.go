@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
 // maxAnalyzerFindings bounds any single structured dynamic analyzer adapter
@@ -408,8 +410,15 @@ func monetaAnnotationRelevant(annotation string) bool {
 		return false
 	}
 	lower := strings.ToLower(annotation)
-	if strings.Contains(lower, "unsigned module") {
-		return false
+	ignored := model.ActiveRuleSet().Analyzers.Moneta.IgnoreAnnotations
+	if len(ignored) == 0 {
+		ignored = []string{"unsigned module"}
+	}
+	for _, pat := range ignored {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p != "" && strings.Contains(lower, p) {
+			return false
+		}
 	}
 	return strings.Contains(lower, "abnormal") ||
 		strings.Contains(lower, "modified") ||

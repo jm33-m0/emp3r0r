@@ -64,4 +64,7 @@ func TestKnownBadPlanMatchRejectsBridgeComponentsButNotNegatedMentions(t *testin
 	if brief := s.KnownBadTraitBrief(ctx, 10); !strings.Contains(brief, "low-entropy-resource-dilution") || strings.Contains(brief, "vendor-dll-identity") {
 		t.Fatalf("KnownBadTraitBrief = %q", brief)
 	}
+	if !genericPlanComponent("PROT_EXEC") || !genericPlanComponent("MAP_ANONYMOUS") || !genericPlanComponent("ELF_MAGIC") {
+		t.Fatal("expected Linux ELF/mmap constants to be recognized as generic")
+	}
 }

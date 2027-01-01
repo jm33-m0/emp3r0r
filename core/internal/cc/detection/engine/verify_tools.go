@@ -735,14 +735,6 @@ type agentWatch struct {
 	done <-chan struct{}
 }
 
-// watchAgentOnline polls the C2 while one payload runs and latches the first
-// successful check-in. The returned flag stays set after the beacon dies. Once
-// the agent is online the watcher runs the runtime validation suite before it
-// exits; stop ends polling but does not cancel an active probe.
-func (e *evolver) watchAgentOnline(ctx context.Context, uuid string) *agentWatch {
-	return e.watchAgentOnlineMode(ctx, uuid, true)
-}
-
 // watchAgentOnlineMode polls the C2 while one payload runs. When runProbes is
 // false (during a short screening run), it only latches check-in and exits
 // immediately so runtime validation waits for the extended verified run.

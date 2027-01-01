@@ -172,11 +172,14 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().String("cc", "", "C2 address for the generated agent; defaults to the configured address and is used verbatim")
 	cmd.Flags().String("sandbox", "", "LitterBox-compatible lab URL; defaults to the platform entry in labs.json")
 	cmd.Flags().Int("iterations", 3, "Maximum detection rounds across attempts")
+	cmd.Flags().Int("replicates", 2, "Replicate detonations per candidate (default 2)")
+	cmd.Flags().Int("max-attempts", 3, "Maximum verification restart attempts with fresh agents (default 3)")
 	cmd.Flags().StringSlice("stages", []string{"static", "dynamic"}, "Stages to run: static, dynamic, edr; dynamic and edr are exclusive")
 	cmd.Flags().String("process", "", "Override the sacrificial process; empty uses the module default")
 	cmd.Flags().String("format", "exe", "Windows loader host container: exe, dll, or service; stager_linux always builds an executable (the agent format is --agent-type)")
 	cmd.Flags().String("inject", "", "Override where the loader runs the payload: self (default), apc, or ct; empty uses the module default")
 	cmd.Flags().String("smw", "on", "SilentMoonwalk: on or off")
+	cmd.Flags().StringToString("build-opt", nil, "Generic module build option overrides (key=value, repeatable)")
 	cmd.Flags().StringSlice("producer", nil, "Shellcode producer as name or name=path (donut, crystal_pack, name=/path); a bare name uses the installed module")
 	cmd.Flags().StringSlice("read-root", nil, "Read-only source root the model may inspect (repeatable)")
 	cmd.Flags().String("knowledge", "", "Knowledge cache path; defaults to <detection store>/knowledge.db")
@@ -207,6 +210,9 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().Duration("timeout", 0, "Loop deadline; 0 means no deadline")
 	cmd.Flags().Duration("session-timeout", 2*time.Hour, "Wall-clock deadline for one model session")
 	cmd.Flags().Duration("tool-idle-timeout", 30*time.Minute, "Continue a model session that makes no tool call for this long")
+	cmd.Flags().Int("context-window", 0, "Worker LLM context window in tokens (0 uses EMP3R0R_DETECTION_CONTEXT_WINDOW or 200000)")
+	cmd.Flags().Int("max-worker-tokens", 0, "Worker LLM max output tokens per turn (0 uses EMP3R0R_DETECTION_MAX_TOKENS or 32768)")
+	cmd.Flags().Duration("stream-idle-timeout", 0, "Abort an idle model stream after this duration (0 uses EMP3R0R_DETECTION_STREAM_IDLE_TIMEOUT or 60s)")
 	cmd.Flags().Bool("tmux", true, "Open a separate tmux window tailing the loop log")
 	cmd.Flags().String("goal", "", "High-level loop goal shown to the model")
 
@@ -220,8 +226,18 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("stages", completeFlagValues("static", "dynamic", "edr"))
 	_ = cmd.RegisterFlagCompletionFunc("debugger-policy", completeFlagValues("final", "candidate", "off"))
 	_ = cmd.RegisterFlagCompletionFunc("process", completeFlagValues("dllhost.exe", "notepad.exe", "svchost.exe", "explorer.exe", "rundll32.exe"))
-	if names := detection.ProducerNames(detection.DefaultProducerDirs("windows")); len(names) > 0 {
-		_ = cmd.RegisterFlagCompletionFunc("producer", completeFlagValues(names...))
+	var producerNames []string
+	seenProd := map[string]bool{}
+	for _, plat := range []string{"windows", "linux"} {
+		for _, name := range detection.ProducerNames(detection.DefaultProducerDirs(plat)) {
+			if !seenProd[name] {
+				seenProd[name] = true
+				producerNames = append(producerNames, name)
+			}
+		}
+	}
+	if len(producerNames) > 0 {
+		_ = cmd.RegisterFlagCompletionFunc("producer", completeFlagValues(producerNames...))
 	}
 	detectionModules := detection.DetectionModules()
 	if len(detectionModules) > 0 {
@@ -278,11 +294,14 @@ type detectLoopOptions struct {
 	CC                  string
 	Sandbox             string
 	Iterations          int
+	Replicates          int
+	MaxAttempts         int
 	Stages              []string
 	Process             string
 	Format              string
 	Inject              string
 	SMW                 string
+	BuildOptions        map[string]string
 	Producers           []string
 	ReadRoots           []string
 	Knowledge           string
@@ -310,6 +329,9 @@ type detectLoopOptions struct {
 	Timeout             time.Duration
 	SessionTimeout      time.Duration
 	ToolIdleTimeout     time.Duration
+	ContextWindow       int
+	MaxWorkerTokens     int
+	StreamIdleTimeout   time.Duration
 	Tmux                bool
 	Goal                string
 	RenderWidth         int
@@ -388,6 +410,12 @@ func resolveDetectLoopBeacon(opts detectLoopOptions) (detection.BeaconPlan, erro
 // every non-empty saved option for a resumed Windows loop.
 func validateDetectLoopBuildOptions(opts detectLoopOptions, changed func(string) bool) error {
 	values := map[string]string{}
+	for k, v := range opts.BuildOptions {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key != "" && strings.TrimSpace(v) != "" {
+			values[key] = strings.TrimSpace(v)
+		}
+	}
 	for name, raw := range map[string]string{
 		"format":  opts.Format,
 		"inject":  opts.Inject,
@@ -397,7 +425,9 @@ func validateDetectLoopBuildOptions(opts detectLoopOptions, changed func(string)
 		if changed != nil && !changed(name) {
 			continue
 		}
-		values[name] = raw
+		if _, already := values[name]; !already {
+			values[name] = raw
+		}
 	}
 	return detection.ValidateLoopBuildOptions(opts.ModuleDir, opts.Module, opts.Platform, values, "--format", "--agent-type windows_pico")
 }
@@ -435,6 +465,8 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.CC, _ = cmd.Flags().GetString("cc")
 	opts.Sandbox, _ = cmd.Flags().GetString("sandbox")
 	opts.Iterations, _ = cmd.Flags().GetInt("iterations")
+	opts.Replicates, _ = cmd.Flags().GetInt("replicates")
+	opts.MaxAttempts, _ = cmd.Flags().GetInt("max-attempts")
 	opts.Stages, _ = cmd.Flags().GetStringSlice("stages")
 	if err := detection.ValidateStages(opts.Stages); err != nil {
 		logging.Errorf("detect_loop: %v", err)
@@ -444,6 +476,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.Format, _ = cmd.Flags().GetString("format")
 	opts.Inject, _ = cmd.Flags().GetString("inject")
 	opts.SMW, _ = cmd.Flags().GetString("smw")
+	opts.BuildOptions, _ = cmd.Flags().GetStringToString("build-opt")
 	opts.Producers, _ = cmd.Flags().GetStringSlice("producer")
 	opts.ReadRoots, _ = cmd.Flags().GetStringSlice("read-root")
 	opts.Knowledge, _ = cmd.Flags().GetString("knowledge")
@@ -474,6 +507,9 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 	opts.Timeout, _ = cmd.Flags().GetDuration("timeout")
 	opts.SessionTimeout, _ = cmd.Flags().GetDuration("session-timeout")
 	opts.ToolIdleTimeout, _ = cmd.Flags().GetDuration("tool-idle-timeout")
+	opts.ContextWindow, _ = cmd.Flags().GetInt("context-window")
+	opts.MaxWorkerTokens, _ = cmd.Flags().GetInt("max-worker-tokens")
+	opts.StreamIdleTimeout, _ = cmd.Flags().GetDuration("stream-idle-timeout")
 	opts.Tmux, _ = cmd.Flags().GetBool("tmux")
 	opts.Goal, _ = cmd.Flags().GetString("goal")
 	if strings.TrimSpace(opts.CC) == "" {
@@ -534,8 +570,8 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		logging.Errorf("detect_loop: %v", err)
 		return
 	}
-	if opts.Platform == "linux" && plan.Kind != builder.BeaconKindSO {
-		logging.Errorf("detect_loop: stager_linux embeds a linux_so beacon; use --agent-type linux_so")
+	if opts.Platform == "linux" && detection.ModuleRequiresShellcode(opts.Module, opts.ModuleDir, opts.Platform) && plan.Kind != builder.BeaconKindSO {
+		logging.Errorf("detect_loop: %s embeds a linux_so beacon; use --agent-type linux_so", opts.Module)
 		return
 	}
 	opts.AgentRuntime = plan.Runtime
@@ -604,7 +640,7 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 		}
 	}
 	if !detection.ModelConfigured() {
-		logging.Errorf("detect_loop: no detection model configured; set EMP3R0R_DETECTION_MODEL and OPENAI_API_KEY or ANTHROPIC_API_KEY")
+		logging.Errorf("detect_loop: no detection model configured; set EMP3R0R_DETECTION_MODEL and the configured provider API key")
 		logf("no detection model configured; set EMP3R0R_DETECTION_MODEL and the provider API key")
 		return
 	}
@@ -646,8 +682,12 @@ func runDetectLoopCommand(cmd *cobra.Command, _ []string) {
 			}
 			logf("generated %s shellcode: %s", label, shellcode)
 		}
+		maxAttempts := opts.MaxAttempts
+		if maxAttempts <= 0 {
+			maxAttempts = 3
+		}
 		opts.Shellcode = shellcode
-		runDetectLoop(run, opts, shellcode, loopID, 1, 3)
+		runDetectLoop(run, opts, shellcode, loopID, 1, maxAttempts)
 	}()
 }
 

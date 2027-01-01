@@ -1,6 +1,10 @@
 package telemetry
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+)
 
 func TestAmbientImageClassification(t *testing.T) {
 	cases := []struct {
@@ -139,4 +143,32 @@ func TestIdentifyPayloadDLLHostRunnerAndRootPIDFallback(t *testing.T) {
 			t.Fatalf("qualified DLL rundll32 attributed as (%d, %q), want (8900, peb-host)", pid, attr)
 		}
 	})
+}
+
+func TestLinuxTelemetryRulesRoutedThroughYAML(t *testing.T) {
+	t.Cleanup(model.ResetActiveRuleSet)
+	rs := model.ActiveRuleSet()
+
+	ptrace, ok := rs.MatchCategory("memory", model.TelemetryEventView{
+		Platform: "linux", Category: "memory", Event: "ptrace", Operation: "ptrace",
+	})
+	if !ok || ptrace.ID != "telemetry/ptrace" || ptrace.Severity != "high" {
+		t.Fatalf("linux ptrace = (%+v, %v), want high telemetry/ptrace", ptrace, ok)
+	}
+	memfd, ok := rs.MatchCategory("memory", model.TelemetryEventView{
+		Platform: "linux", Category: "memory", Event: "memfd_create", Operation: "memfd_create",
+	})
+	if !ok || memfd.ID != "telemetry/memfd" || memfd.Severity != "high" {
+		t.Fatalf("linux memfd = (%+v, %v), want high telemetry/memfd", memfd, ok)
+	}
+	if !writableExecPath("/tmp/implant") || writableExecPath("/usr/bin/ls") {
+		t.Fatal("writableExecPath did not classify /tmp/implant vs /usr/bin/ls from YAML filters")
+	}
+	writable, ok := rs.MatchCategory("process", model.TelemetryEventView{
+		Platform: "linux", Category: "process", Operation: "create", Path: "/tmp/implant",
+		IsWritableExecPath: writableExecPath("/tmp/implant"),
+	})
+	if !ok || writable.ID != "telemetry/writable-exec" || writable.Severity != "high" {
+		t.Fatalf("linux writable-exec = (%+v, %v), want high telemetry/writable-exec", writable, ok)
+	}
 }

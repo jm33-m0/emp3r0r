@@ -716,15 +716,19 @@ func (g *GuestSSH) DebugRun(ctx context.Context, localPath string) (GuestDebugRu
 		result model.GuestExecResult
 		state  RunState
 	)
+	execTimeout := g.cfg.Timeout
+	if execTimeout <= 0 {
+		execTimeout = 20 * time.Second
+	}
 	if platform == PlatformWindows {
 		script = WindowsRunScript(remotePath, stageDir)
-		result, err = g.Exec(ctx, script, 20*time.Second)
+		result, err = g.Exec(ctx, script, execTimeout)
 		if err == nil {
 			state, err = ParseWindowsRun(result.Stdout)
 		}
 	} else {
 		script = LinuxRunCommand(remotePath, stageDir)
-		result, err = g.Exec(ctx, script, 20*time.Second)
+		result, err = g.Exec(ctx, script, execTimeout)
 		if err == nil {
 			state, err = ParseLinuxRun(result.Stdout)
 		}

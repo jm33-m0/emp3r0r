@@ -496,24 +496,6 @@ func TestBuildBeaconPICOValidatesBeforeMutation(t *testing.T) {
 	}
 }
 
-func TestCleanupAgentArtifactPreservesBaselineShellcode(t *testing.T) {
-	dir := t.TempDir()
-	payload := filepath.Join(dir, "pico.bin")
-	writePayloadFile(t, payload)
-	e := &evolver{
-		cfg: EvolveConfig{StoreRoot: filepath.Join(dir, "detection")},
-
-		logf: func(logging.Class, string, ...any) {}, artifactState: artifactState{
-			agentArtifact:      filepath.Join(dir, "other.pico.bin"),
-			preservedShellcode: payload,
-		},
-	}
-	e.cleanupAgentArtifact(payload)
-	if _, err := os.Stat(payload); err != nil {
-		t.Fatalf("baseline shellcode was deleted: %v", err)
-	}
-}
-
 func registerTestProducer(t *testing.T) string {
 	t.Helper()
 	name := "test_pico_producer"

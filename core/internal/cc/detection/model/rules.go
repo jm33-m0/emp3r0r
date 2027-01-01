@@ -29,10 +29,52 @@ type SeverityBand struct {
 // ScoringConfig holds the Noisy-OR weights, bands, and risk level thresholds.
 type ScoringConfig struct {
 	ExtraWeightScale     float64                 `yaml:"extra_weight_scale" json:"extra_weight_scale"`
+	BandFloor            float64                 `yaml:"band_floor,omitempty" json:"band_floor,omitempty"`
+	CeilingBandScale     float64                 `yaml:"ceiling_band_scale,omitempty" json:"ceiling_band_scale,omitempty"`
+	MaxCandidateSpread   float64                 `yaml:"max_candidate_spread,omitempty" json:"max_candidate_spread,omitempty"`
+	TraitNoiseFloor      float64                 `yaml:"trait_noise_floor,omitempty" json:"trait_noise_floor,omitempty"`
+	MinModuleHeaderSpan  uint64                  `yaml:"min_module_header_span,omitempty" json:"min_module_header_span,omitempty"`
 	ActionableSeverities []string                `yaml:"actionable_severities" json:"actionable_severities"`
 	Weights              map[string]float64      `yaml:"weights" json:"weights"`
 	Bands                map[string]SeverityBand `yaml:"bands" json:"bands"`
 	LevelThresholds      map[string]float64      `yaml:"level_thresholds" json:"level_thresholds"`
+}
+
+// ClassificationConfig maps tools and suppressed rules into scoring tiers.
+type ClassificationConfig struct {
+	MemoryScanners     []string `yaml:"memory_scanners,omitempty" json:"memory_scanners,omitempty"`
+	ContextTools       []string `yaml:"context_tools,omitempty" json:"context_tools,omitempty"`
+	EDRSuppressedRules []string `yaml:"edr_suppressed_rules,omitempty" json:"edr_suppressed_rules,omitempty"`
+}
+
+// FiltersConfig holds configurable path, module, scanner, and runtime filters.
+type FiltersConfig struct {
+	SystemPaths          []string `yaml:"system_paths,omitempty" json:"system_paths,omitempty"`
+	WritableExecPaths    []string `yaml:"writable_exec_paths,omitempty" json:"writable_exec_paths,omitempty"`
+	IgnoredHostImages    []string `yaml:"ignored_host_images,omitempty" json:"ignored_host_images,omitempty"`
+	DLLHostImages        []string `yaml:"dll_host_images,omitempty" json:"dll_host_images,omitempty"`
+	ScannerPatterns      []string `yaml:"scanner_patterns,omitempty" json:"scanner_patterns,omitempty"`
+	AmbientModules       []string `yaml:"ambient_modules,omitempty" json:"ambient_modules,omitempty"`
+	ContainerRuntimes    []string `yaml:"container_runtimes,omitempty" json:"container_runtimes,omitempty"`
+	UnbackedStackMarkers []string `yaml:"unbacked_stack_markers,omitempty" json:"unbacked_stack_markers,omitempty"`
+}
+
+// PEHygieneConfig holds static PE hygiene thresholds and exemptions.
+type PEHygieneConfig struct {
+	EntropyHigh              float64  `yaml:"entropy_high,omitempty" json:"entropy_high,omitempty"`
+	EntropyMedium            float64  `yaml:"entropy_medium,omitempty" json:"entropy_medium,omitempty"`
+	ChecksumExemptToolchains []string `yaml:"checksum_exempt_toolchains,omitempty" json:"checksum_exempt_toolchains,omitempty"`
+}
+
+// MonetaConfig holds Moneta analyzer filter settings.
+type MonetaConfig struct {
+	IgnoreAnnotations []string `yaml:"ignore_annotations,omitempty" json:"ignore_annotations,omitempty"`
+}
+
+// AnalyzersConfig holds per-analyzer rule overrides.
+type AnalyzersConfig struct {
+	PEHygiene PEHygieneConfig `yaml:"pe_hygiene,omitempty" json:"pe_hygiene,omitempty"`
+	Moneta    MonetaConfig    `yaml:"moneta,omitempty" json:"moneta,omitempty"`
 }
 
 // RuleMatch specifies the predicates for a single-event telemetry rule.
@@ -50,6 +92,7 @@ type RuleMatch struct {
 	APIContains         []string `yaml:"api_contains,omitempty" json:"api_contains,omitempty"`
 	UnbackedStack       *bool    `yaml:"unbacked_stack,omitempty" json:"unbacked_stack,omitempty"`
 	ExcludeSystemPath   bool     `yaml:"exclude_system_path,omitempty" json:"exclude_system_path,omitempty"`
+	WritableExecPath    bool     `yaml:"writable_exec_path,omitempty" json:"writable_exec_path,omitempty"`
 	DefenderVerdict     bool     `yaml:"defender_verdict,omitempty" json:"defender_verdict,omitempty"`
 	DefenderScan        bool     `yaml:"defender_scan,omitempty" json:"defender_scan,omitempty"`
 	MinSize             int64    `yaml:"min_size,omitempty" json:"min_size,omitempty"`
@@ -58,13 +101,17 @@ type RuleMatch struct {
 
 // TelemetryRule classifies one normalized telemetry event into a Finding.
 type TelemetryRule struct {
-	ID        string    `yaml:"id" json:"id"`
-	Category  string    `yaml:"category" json:"category"`
-	Severity  string    `yaml:"severity" json:"severity"`
-	Indicator string    `yaml:"indicator" json:"indicator"`
-	Signal    string    `yaml:"signal,omitempty" json:"signal,omitempty"`
-	Limit     int       `yaml:"limit,omitempty" json:"limit,omitempty"`
-	Match     RuleMatch `yaml:"match" json:"match"`
+	ID           string    `yaml:"id" json:"id"`
+	Platform     string    `yaml:"platform,omitempty" json:"platform,omitempty"`
+	Category     string    `yaml:"category" json:"category"`
+	Severity     string    `yaml:"severity" json:"severity"`
+	Indicator    string    `yaml:"indicator" json:"indicator"`
+	Signal       string    `yaml:"signal,omitempty" json:"signal,omitempty"`
+	Actionable   *bool     `yaml:"actionable,omitempty" json:"actionable,omitempty"`
+	SourceHint   string    `yaml:"source_hint,omitempty" json:"source_hint,omitempty"`
+	DetectorTags []string  `yaml:"detector_tags,omitempty" json:"detector_tags,omitempty"`
+	Limit        int       `yaml:"limit,omitempty" json:"limit,omitempty"`
+	Match        RuleMatch `yaml:"match" json:"match"`
 }
 
 // CorrelationRule emits a finding when any listed combination of single-event
@@ -79,35 +126,40 @@ type CorrelationRule struct {
 
 // TelemetryRuleSet is the parsed representation of telemetry_rules.yaml.
 type TelemetryRuleSet struct {
-	Version      int               `yaml:"version" json:"version"`
-	Scoring      ScoringConfig     `yaml:"scoring" json:"scoring"`
-	Rules        []TelemetryRule   `yaml:"rules" json:"rules"`
-	Correlations []CorrelationRule `yaml:"correlations" json:"correlations"`
-	RawYAML      []byte            `yaml:"-" json:"-"`
-	SHA256       string            `yaml:"-" json:"sha256,omitempty"`
-	Source       string            `yaml:"-" json:"source,omitempty"`
+	Version        int                  `yaml:"version" json:"version"`
+	Scoring        ScoringConfig        `yaml:"scoring" json:"scoring"`
+	Classification ClassificationConfig `yaml:"classification,omitempty" json:"classification,omitempty"`
+	Filters        FiltersConfig        `yaml:"filters,omitempty" json:"filters,omitempty"`
+	Analyzers      AnalyzersConfig      `yaml:"analyzers,omitempty" json:"analyzers,omitempty"`
+	Rules          []TelemetryRule      `yaml:"rules" json:"rules"`
+	Correlations   []CorrelationRule    `yaml:"correlations" json:"correlations"`
+	RawYAML        []byte               `yaml:"-" json:"-"`
+	SHA256         string               `yaml:"-" json:"sha256,omitempty"`
+	Source         string               `yaml:"-" json:"source,omitempty"`
 
 	byCategory map[string][]TelemetryRule
 }
 
 // TelemetryEventView carries the fields evaluated by RuleMatch predicates.
 type TelemetryEventView struct {
-	Category        string
-	Event           string
-	Operation       string
-	EventID         int64
-	ActorPID        int64
-	TargetPID       int64
-	TargetImage     string
-	Image           string
-	Path            string
-	Protection      string
-	Access          int64
-	Size            int64
-	Stack           string
-	IsSystemPath    bool
-	DefenderVerdict bool
-	DefenderScan    bool
+	Platform           string
+	Category           string
+	Event              string
+	Operation          string
+	EventID            int64
+	ActorPID           int64
+	TargetPID          int64
+	TargetImage        string
+	Image              string
+	Path               string
+	Protection         string
+	Access             int64
+	Size               int64
+	Stack              string
+	IsSystemPath       bool
+	IsWritableExecPath bool
+	DefenderVerdict    bool
+	DefenderScan       bool
 }
 
 var (
@@ -346,6 +398,21 @@ func (rs *TelemetryRuleSet) validateAndIndex() error {
 	if rs.Scoring.ExtraWeightScale <= 0 {
 		rs.Scoring.ExtraWeightScale = 8.0
 	}
+	if rs.Scoring.BandFloor <= 0 {
+		rs.Scoring.BandFloor = 0.05
+	}
+	if rs.Scoring.CeilingBandScale <= 0 {
+		rs.Scoring.CeilingBandScale = 0.25
+	}
+	if rs.Scoring.MaxCandidateSpread <= 0 {
+		rs.Scoring.MaxCandidateSpread = 0.06
+	}
+	if rs.Scoring.TraitNoiseFloor <= 0 {
+		rs.Scoring.TraitNoiseFloor = 0.02
+	}
+	if rs.Scoring.MinModuleHeaderSpan == 0 {
+		rs.Scoring.MinModuleHeaderSpan = 0x2000
+	}
 	if len(rs.Scoring.ActionableSeverities) == 0 {
 		rs.Scoring.ActionableSeverities = []string{"critical", "high", "medium"}
 	}
@@ -372,10 +439,12 @@ func (rs *TelemetryRuleSet) validateAndIndex() error {
 			"critical": 0.90, "high": 0.70, "medium": 0.40,
 		}
 	}
+	rs.applySectionDefaults()
 	rs.byCategory = make(map[string][]TelemetryRule)
 	for i := range rs.Rules {
 		r := &rs.Rules[i]
 		r.ID = strings.TrimSpace(r.ID)
+		r.Platform = strings.ToLower(strings.TrimSpace(r.Platform))
 		r.Category = strings.ToLower(strings.TrimSpace(r.Category))
 		r.Severity = strings.ToLower(strings.TrimSpace(r.Severity))
 		if r.ID == "" || r.Category == "" {
@@ -442,13 +511,125 @@ func (s ScoringConfig) BandForMaxWeight(maxWeight float64) (anchor, ceiling floa
 	return 0, 0
 }
 
+// applySectionDefaults populates optional classification, filter, and analyzer
+// sections so minimal custom YAML files inherit sensible built-in defaults.
+func (rs *TelemetryRuleSet) applySectionDefaults() {
+	if len(rs.Classification.MemoryScanners) == 0 {
+		rs.Classification.MemoryScanners = []string{
+			"moneta", "pe_sieve", "pe-sieve", "patriot", "hsb", "memory",
+			"hollows_hunter", "hollows-hunter", "hollowshunter",
+		}
+	}
+	if len(rs.Classification.ContextTools) == 0 {
+		rs.Classification.ContextTools = []string{"stringnalyzer"}
+	}
+	if len(rs.Classification.EDRSuppressedRules) == 0 {
+		rs.Classification.EDRSuppressedRules = []string{
+			"process termination followed by deletion",
+			"elastic/process-termination-followed-by-deletion",
+		}
+	}
+	if len(rs.Filters.SystemPaths) == 0 {
+		rs.Filters.SystemPaths = []string{
+			`\windows\`, `\program files\`, `\programdata\microsoft\windows defender\`, `\systemroot\`,
+			"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/etc/",
+		}
+	}
+	if len(rs.Filters.WritableExecPaths) == 0 {
+		rs.Filters.WritableExecPaths = []string{"/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/root/"}
+	}
+	if len(rs.Filters.IgnoredHostImages) == 0 {
+		rs.Filters.IgnoredHostImages = []string{"dll_runner.exe", "whiskers.exe"}
+	}
+	if len(rs.Filters.DLLHostImages) == 0 {
+		rs.Filters.DLLHostImages = []string{"rundll32.exe", "regsvr32.exe", "dll_runner.exe", "whiskers.exe"}
+	}
+	if len(rs.Filters.ScannerPatterns) == 0 {
+		rs.Filters.ScannerPatterns = []string{
+			"msmpeng", "mpengine", "mssense", "windefend", "rededr",
+			`\litterbox\scanners\`, `\scanners\`, `\litterbox\rededr\`,
+			"pe-sieve", "hollowshunter", "moneta",
+		}
+	}
+	if len(rs.Filters.AmbientModules) == 0 {
+		rs.Filters.AmbientModules = []string{
+			"msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+			"vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll",
+			"ucrtbase.dll", "apphelp.dll", "dbgcore.dll", "dbghelp.dll",
+		}
+	}
+	if len(rs.Filters.ContainerRuntimes) == 0 {
+		rs.Filters.ContainerRuntimes = []string{"crun", "conmon", "runc", "podman", "pause"}
+	}
+	if len(rs.Filters.UnbackedStackMarkers) == 0 {
+		rs.Filters.UnbackedStackMarkers = []string{"unbacked", "unknown", "<unknown>", "no_module", "private"}
+	}
+	if rs.Analyzers.PEHygiene.EntropyHigh <= 0 {
+		rs.Analyzers.PEHygiene.EntropyHigh = 7.5
+	}
+	if rs.Analyzers.PEHygiene.EntropyMedium <= 0 {
+		rs.Analyzers.PEHygiene.EntropyMedium = 6.8
+	}
+	if len(rs.Analyzers.PEHygiene.ChecksumExemptToolchains) == 0 {
+		rs.Analyzers.PEHygiene.ChecksumExemptToolchains = []string{"go", "rust"}
+	}
+	if len(rs.Analyzers.Moneta.IgnoreAnnotations) == 0 {
+		rs.Analyzers.Moneta.IgnoreAnnotations = []string{"unsigned module"}
+	}
+}
+
+// IsMemoryScannerTool reports whether tool is classified as a memory scanner.
+func (rs *TelemetryRuleSet) IsMemoryScannerTool(tool string) bool {
+	if rs == nil {
+		rs = DefaultRuleSet()
+	}
+	return containsFoldSlice(rs.Classification.MemoryScanners, tool)
+}
+
+// IsContextTool reports whether tool is classified as non-scored static context.
+func (rs *TelemetryRuleSet) IsContextTool(tool string) bool {
+	if rs == nil {
+		rs = DefaultRuleSet()
+	}
+	return containsFoldSlice(rs.Classification.ContextTools, tool)
+}
+
+// IsSuppressedEDRRule reports whether an EDR rule title or normalized rule ID
+// is configured as harness/cleanup baseline noise.
+func (rs *TelemetryRuleSet) IsSuppressedEDRRule(rule string) bool {
+	if rs == nil {
+		rs = DefaultRuleSet()
+	}
+	low := strings.ToLower(strings.TrimSpace(rule))
+	if low == "" {
+		return false
+	}
+	for _, pat := range rs.Classification.EDRSuppressedRules {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p != "" && (low == p || strings.Contains(low, p)) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchCategory returns the first rule in category matching ev.
 func (rs *TelemetryRuleSet) MatchCategory(category string, ev TelemetryEventView) (TelemetryRule, bool) {
 	if rs == nil {
 		rs = DefaultRuleSet()
 	}
 	cat := strings.ToLower(strings.TrimSpace(category))
+	evPlatform := strings.ToLower(strings.TrimSpace(ev.Platform))
 	for _, rule := range rs.byCategory[cat] {
+		if rule.Platform != "" {
+			if evPlatform == "" || !strings.EqualFold(rule.Platform, evPlatform) {
+				continue
+			}
+		} else if evPlatform == "linux" {
+			// Skip Windows-targeted rules (those without platform: linux) when
+			// matching Linux-platform telemetry events, unless no platform was specified.
+			continue
+		}
 		if rule.Match.Matches(ev) {
 			return rule, true
 		}
@@ -505,8 +686,13 @@ func IsUnbackedStack(stack string) bool {
 		return false
 	}
 	low := strings.ToLower(s)
-	for _, marker := range []string{"unbacked", "unknown", "<unknown>", "no_module", "private"} {
-		if strings.Contains(low, marker) {
+	markers := ActiveRuleSet().Filters.UnbackedStackMarkers
+	if len(markers) == 0 {
+		markers = []string{"unbacked", "unknown", "<unknown>", "no_module", "private"}
+	}
+	for _, marker := range markers {
+		m := strings.ToLower(strings.TrimSpace(marker))
+		if m != "" && strings.Contains(low, m) {
 			return true
 		}
 	}
@@ -534,6 +720,9 @@ func (m RuleMatch) Matches(ev TelemetryEventView) bool {
 		return false
 	}
 	if m.ExcludeSystemPath && ev.IsSystemPath {
+		return false
+	}
+	if m.WritableExecPath && !ev.IsWritableExecPath {
 		return false
 	}
 	if len(m.Operation) > 0 && !containsFoldSlice(m.Operation, ev.Operation) {

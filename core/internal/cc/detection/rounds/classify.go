@@ -110,7 +110,10 @@ func (r *Engine) candidateAcceptanceBand(candidate model.CandidateResult, class 
 	// 0.610->0.965) from inflating its own acceptance band and turning a real
 	// regression into neutral.
 	if analysis.IsFindingsScoreModel(candModel) {
-		const maxCandidateSpread = 0.06
+		maxCandidateSpread := model.ActiveRuleSet().Scoring.MaxCandidateSpread
+		if maxCandidateSpread <= 0 {
+			maxCandidateSpread = 0.06
+		}
 		if candSpread > maxCandidateSpread {
 			candSpread = maxCandidateSpread
 		}
