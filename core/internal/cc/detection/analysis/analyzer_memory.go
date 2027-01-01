@@ -631,7 +631,7 @@ func parsePeSieveFindings(raw json.RawMessage, _ string) []Finding {
 	// region so each carries its own base and can be attributed to one owner;
 	// the counters alone cannot say which region belongs to which component.
 	if bases := peSieveDumpedRegions(rawText); len(bases) > 0 {
-		return peSieveDumpedFindings(bases, summary, explicitSev)
+		return peSieveDumpedFindings(bases, block.Findings, rawText, summary, explicitSev)
 	}
 	return peSieveCounterFindings(block.Findings, summary, explicitSev)
 }
@@ -641,25 +641,58 @@ type peSieveDump struct {
 	ext  string
 }
 
-func peSieveDumpedFindings(dumps []peSieveDump, summary, fallbackSeverity string) []Finding {
-	severity := analyzerLevelSeverity(fallbackSeverity)
-	severitySource := "analyzer"
-	if severity == "" {
-		severity = "high"
+func peSieveSummaryCount(values map[string]any, rawText, field, label string) int64 {
+	if c := int64Field(values, field); c > 0 {
+		return c
 	}
+	want := strings.ToLower(label) + ":"
+	for _, line := range strings.Split(rawText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(trimmed), want) {
+			rest := strings.TrimSpace(trimmed[len(want):])
+			if n, err := strconv.ParseInt(rest, 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func peSieveDumpedFindings(dumps []peSieveDump, values map[string]any, rawText, summary, fallbackSeverity string) []Finding {
+	implantedPE := peSieveSummaryCount(values, rawText, "implanted_pe", "Implanted PE")
+	replaced := peSieveSummaryCount(values, rawText, "replaced", "Replaced")
+	hooked := peSieveSummaryCount(values, rawText, "hooked", "Hooked")
+	hdrsMod := peSieveSummaryCount(values, rawText, "hdrs_modified", "Hdrs Modified")
+	iatHooks := peSieveSummaryCount(values, rawText, "iat_hooks", "IAT Hooks")
+	peDumpsAreHooked := implantedPE == 0 && replaced == 0 && (hooked > 0 || hdrsMod > 0 || iatHooks > 0)
+
+	explicitSev := analyzerLevelSeverity(fallbackSeverity)
 	out := make([]Finding, 0, len(dumps))
 	for _, dump := range dumps {
 		kind := "implanted_pe"
+		sev := explicitSev
+		sevSource := "analyzer"
 		if dump.ext == ".shc" {
 			kind = "implanted_shc"
+			if sev == "" {
+				sev = "high"
+			}
+		} else if peDumpsAreHooked {
+			kind = "hooked"
+			if sev == "" {
+				sev = "medium"
+				sevSource = "host"
+			}
+		} else if sev == "" {
+			sev = "high"
 		}
-		detail := fmt.Sprintf("pe-sieve dumped an implanted region (%s) at 0x%s as VIRTUAL", kind, dump.base)
+		detail := fmt.Sprintf("pe-sieve dumped a modified region (%s) at 0x%s", kind, dump.base)
 		if summary != "" {
 			detail += "; " + summary
 		}
 		out = append(out, Finding{
-			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: severitySource,
-			Rule: analyzerRule("pe_sieve", kind), Severity: severity,
+			Stage: StageDynamic, Tool: "pe_sieve", Source: "litterbox", SeveritySource: sevSource,
+			Rule: analyzerRule("pe_sieve", kind), Severity: sev,
 			Indicator: fmt.Sprintf("%s at 0x%s", kind, dump.base), Detail: detail, Executes: true,
 			RegionBase: dump.base,
 		})

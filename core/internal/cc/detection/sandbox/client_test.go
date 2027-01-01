@@ -66,3 +66,38 @@ func TestFetchRulesFromSandbox(t *testing.T) {
 		t.Fatalf("unexpected empty fetched ruleset: %+v", rs)
 	}
 }
+
+func TestPushAndResetRulesOnSandbox(t *testing.T) {
+	var gotMethod, gotQuery, gotBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/rules" {
+			http.NotFound(w, r)
+			return
+		}
+		gotMethod = r.Method
+		gotQuery = r.URL.RawQuery
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customYAML := []byte("version: 1\nrules:\n  - id: telemetry/custom\n    category: network\n    severity: high\n    indicator: net\n    match: {}\n")
+	if err := client.PushRules(context.Background(), customYAML, true); err != nil {
+		t.Fatalf("PushRules: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotQuery != "persist=1" || gotBody != string(customYAML) {
+		t.Fatalf("PushRules sent method=%q query=%q body=%q", gotMethod, gotQuery, gotBody)
+	}
+	if err := client.ResetRules(context.Background()); err != nil {
+		t.Fatalf("ResetRules: %v", err)
+	}
+	if gotMethod != http.MethodDelete {
+		t.Fatalf("ResetRules sent method=%q, want DELETE", gotMethod)
+	}
+}

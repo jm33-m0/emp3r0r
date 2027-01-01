@@ -641,6 +641,7 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 			TargetPID:   group.target,
 			TargetImage: group.image,
 			Protection:  group.protection,
+			Size:        group.size,
 			Stack:       group.stack,
 		})
 		if !ok {
@@ -686,17 +687,31 @@ func (c *telemetryFindingsCollector) collectMemory() error {
 	return nil
 }
 
+func memoryProtectionClass(raw string) string {
+	norm := model.NormalizeProtection(raw)
+	switch {
+	case strings.Contains(norm, "rwx") || strings.Contains(norm, "execute_readwrite") || norm == "0x40":
+		return "rwx"
+	case strings.Contains(norm, "r-x") || strings.Contains(norm, "rx") || strings.Contains(norm, "execute") || norm == "0x20" || norm == "0x10" || norm == "0x80":
+		return "rx"
+	default:
+		return "other"
+	}
+}
+
 func telemetryGroupMemoryEvents(memory []telemetryRow) (map[string]*telemetryMemoryGroup, []string) {
 	groups := map[string]*telemetryMemoryGroup{}
 	var order []string
 	for _, row := range memory {
-		key := fmt.Sprintf("%s|%d", row.string("operation"), row.int("target_pid"))
+		prot := row.string("protection")
+		protClass := memoryProtectionClass(prot)
+		key := fmt.Sprintf("%s|%d|%s", row.string("operation"), row.int("target_pid"), protClass)
 		group := groups[key]
 		if group == nil {
 			group = &telemetryMemoryGroup{
 				event: row.string("event"), operation: row.string("operation"),
 				actor: row.int("pid"), target: row.int("target_pid"),
-				image: row.string("target_image"), protection: row.string("protection"),
+				image: row.string("target_image"), protection: prot,
 				status: row.string("status"), stack: row.string("stack"),
 			}
 			groups[key] = group
@@ -710,8 +725,8 @@ func telemetryGroupMemoryEvents(memory []telemetryRow) (map[string]*telemetryMem
 			group.bytes = bytes
 			group.stack = firstNonEmpty(row.string("stack"), group.stack)
 		}
-		if protection := row.string("protection"); protection != "" {
-			group.protection = protection
+		if prot != "" && group.protection == "" {
+			group.protection = prot
 		}
 	}
 	return groups, order

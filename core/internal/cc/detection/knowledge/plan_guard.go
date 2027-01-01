@@ -31,15 +31,21 @@ func (e *Store) roundTraitMemory(ctx context.Context) []model.MemoryTechnique {
 		return nil
 	}
 	activeModel := e.ActiveScoreModel(ctx)
+	where := []string{"mechanism = 'round-trait'"}
+	var args []any
+	if clause, mArgs := scoreModelFilterSQL("score_model", activeModel); clause != "" {
+		where = append(where, clause)
+		args = append(args, mArgs...)
+	}
 	rows, err := e.DB.SQL().QueryContext(ctx, `
 		SELECT id, mechanism, name, score_model, module, files, commit_sha, commit_loop, note,
 		       samples, wins, losses, neutral, avg_score, best_score,
 		       last_loop, last_iteration, last_execution,
 		       last_ml_score, best_ml_score, '', 0
 		FROM loop_memory_techniques
-		WHERE mechanism = 'round-trait' AND (? = '' OR score_model = ? OR score_model = '')
-		ORDER BY losses DESC, last_ml_score DESC, id DESC
-		LIMIT 400`, activeModel, activeModel)
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY losses DESC, last_ml_score DESC, best_score DESC, id DESC
+		LIMIT 400`, args...)
 	if err != nil {
 		return nil
 	}
@@ -76,6 +82,16 @@ func (e *Store) KnownBadTraitBrief(ctx context.Context, limit int) string {
 		line := slug
 		if item.LastMLScore > 0 {
 			line += fmt.Sprintf(" (%.3f)", item.LastMLScore)
+		} else if item.BestScore > 0 || item.AvgScore > 0 {
+			score := item.BestScore
+			if score <= 0 {
+				score = item.AvgScore
+			}
+			if item.ScoreModel != "" {
+				line += fmt.Sprintf(" (%s %.3f)", item.ScoreModel, score)
+			} else {
+				line += fmt.Sprintf(" (%.3f)", score)
+			}
 		}
 		lines = append(lines, line)
 		if len(lines) >= limit {

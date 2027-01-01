@@ -73,7 +73,7 @@ func dataPolicyFor(edr bool) string {
 }
 
 const knowledgePrompt = `Knowledge:
-- KnowledgeSearch serves the local methodology notebook and the external reference cache; KnowledgeRead returns either document.
+- KnowledgeSearch searches the synced offensive-security reference cache (knowledge.db) for "hits" and returns matching local methodology playbooks separately in "playbooks"; KnowledgeRead returns either document.
 - Read the methodology entry for the scenario before choosing a mechanism or editing source: offline-after-baseline, agent-not-checking-in, packed-payload-entropy, static-high-regression, pe-checksum, producer-agent-compatibility, build-failure, build-option-tuning, crystal-palace-link-options, memory-scanner-evasion, no-comparable-baseline, mechanism-<name>.
 - External notebooks are technique guidance, not evidence about this payload; source and telemetry win on disagreement.
 - Search two or three concrete tokens and cite the document_ref behind the prediction. Read the host-selected hits in the brief before searching again; no hits is a valid result.

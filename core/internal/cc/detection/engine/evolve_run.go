@@ -43,7 +43,11 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load telemetry rules: %w", err)
 	}
-	if !isLocalRules && loop.Client != nil {
+	if isLocalRules && loop.Client != nil && rs != nil && len(rs.RawYAML) > 0 {
+		pushCtx, cancelPush := context.WithTimeout(ctx, 5*time.Second)
+		_ = loop.Client.PushRules(pushCtx, rs.RawYAML, false)
+		cancelPush()
+	} else if !isLocalRules && loop.Client != nil {
 		syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
 		if synced, syncErr := loop.Client.FetchRules(syncCtx); syncErr == nil && synced != nil {
 			model.SetActiveRuleSet(synced)
@@ -52,7 +56,9 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 		cancelSync()
 	}
 	e := newEvolverFromConfig(cfg, loop)
+	e.localRulesOverride = isLocalRules
 	if rs != nil {
+		e.activeRulesSHA = rs.SHA256
 		e.log("telemetry rules: %s (sha256=%.12s, %d rules, %d correlations)", rs.Source, rs.SHA256, len(rs.Rules), len(rs.Correlations))
 	}
 	guest, closeGuest, err := openEvolveGuest(cfg)

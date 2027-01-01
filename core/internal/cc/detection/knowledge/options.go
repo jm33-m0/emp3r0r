@@ -236,18 +236,29 @@ func (e *Store) MemoryGuardBrief(ctx context.Context) string {
 	activeModel := e.ActiveScoreModel(ctx)
 	module := strings.TrimSpace(e.Cfg.Module)
 	var traits, stacks int64
+	traitWhere := []string{"losses > wins"}
+	var traitArgs []any
+	if clause, mArgs := scoreModelFilterSQL("score_model", activeModel); clause != "" {
+		traitWhere = append(traitWhere, clause)
+		traitArgs = append(traitArgs, mArgs...)
+	}
 	if err := e.DB.SQL().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM loop_memory_techniques
-		WHERE losses > wins AND (? = '' OR score_model = ?)`, activeModel, activeModel).Scan(&traits); err != nil {
+		WHERE `+strings.Join(traitWhere, " AND "), traitArgs...).Scan(&traits); err != nil {
 		return ""
+	}
+	comboWhere := []string{"(? = '' OR module = ?)"}
+	comboArgs := []any{module, module}
+	if clause, mArgs := scoreModelFilterSQL("score_model", activeModel); clause != "" {
+		comboWhere = append(comboWhere, clause)
+		comboArgs = append(comboArgs, mArgs...)
 	}
 	if err := e.DB.SQL().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM (
 			SELECT traits FROM loop_memory_combinations
-			WHERE (? = '' OR module = ?)
-			  AND (? = '' OR score_model = ?)
+			WHERE `+strings.Join(comboWhere, " AND ")+`
 			GROUP BY traits HAVING SUM(losses) > SUM(wins)
-		)`, module, module, activeModel, activeModel).Scan(&stacks); err != nil {
+		)`, comboArgs...).Scan(&stacks); err != nil {
 		return ""
 	}
 	options := map[string]string{}

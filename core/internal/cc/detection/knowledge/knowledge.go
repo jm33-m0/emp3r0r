@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	// knowledgeSchemaVersion is the FTS cache layout this package writes.
-	knowledgeSchemaVersion = 1
+	// knowledgeSchemaVersion is the FTS + technique index cache layout.
+	knowledgeSchemaVersion = 2
 	// maxKnowledgeResponse bounds one MCP response.
 	maxKnowledgeResponse = 64 << 20
 	// maxKnowledgeDocBytes bounds one cached document artifact.
@@ -36,7 +36,8 @@ const (
 var knowledgeDocRef = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`)
 
 // knowledgeSchema is the offline copy of the reference notebook. The FTS table
-// mirrors knowledge_documents by rowid so the loop can search without network.
+// mirrors knowledge_documents by rowid using porter stemming so morphological
+// variants ("stomp"/"stomping", "implant"/"implanted") match reliably.
 const knowledgeSchema = `
 CREATE TABLE IF NOT EXISTS knowledge_documents (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,13 +51,13 @@ CREATE TABLE IF NOT EXISTS knowledge_documents (
 );
 CREATE INDEX IF NOT EXISTS knowledge_documents_notebook ON knowledge_documents(notebook);
 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
-	title, summary, content, tokenize='unicode61 remove_diacritics 2'
+	title, summary, content, tokenize='porter unicode61 remove_diacritics 2'
 );
 CREATE TABLE IF NOT EXISTS knowledge_meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL DEFAULT ''
 );
-`
+` + knowledgeTechniquesSchema
 
 // KnowledgeDB is the local reference cache. The detection loop opens it
 // read-only; SyncKnowledge owns the write handle.
@@ -84,12 +85,15 @@ type KnowledgeSyncStats struct {
 
 // KnowledgeHit is one ranked search result.
 type KnowledgeHit struct {
-	DocRef   string  `json:"document_ref"`
-	Notebook string  `json:"notebook"`
-	Title    string  `json:"title"`
-	URL      string  `json:"url,omitempty"`
-	Snippet  string  `json:"snippet"`
-	Score    float64 `json:"score,omitempty"`
+	DocRef     string   `json:"document_ref"`
+	Notebook   string   `json:"notebook"`
+	Title      string   `json:"title"`
+	URL        string   `json:"url,omitempty"`
+	Snippet    string   `json:"snippet"`
+	Score      float64  `json:"score,omitempty"`
+	Detectors  []string `json:"detectors,omitempty"`
+	Mechanisms []string `json:"mechanisms,omitempty"`
+	APIs       []string `json:"apis,omitempty"`
 }
 
 // KnowledgeDoc is one document artifact with byte bounds applied.
@@ -418,6 +422,9 @@ func (k *KnowledgeDB) storeDocument(ctx context.Context, bookmark knowledgeBookm
 		id, storedTitle, storedSummary, storedContent); err != nil {
 		return err
 	}
+	if err := upsertTechniqueCardTx(ctx, tx, id, ref, strings.ToLower(bookmark.Notebook), storedTitle, storedSummary, storedContent); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -449,12 +456,15 @@ func (k *KnowledgeDB) updateContent(ctx context.Context, ref, content string) (b
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_fts WHERE rowid = ?`, id); err != nil {
 		return false, err
 	}
-	var title, summary string
-	if err := tx.QueryRowContext(ctx, `SELECT title, summary FROM knowledge_documents WHERE id = ?`, id).Scan(&title, &summary); err != nil {
+	var title, summary, notebook string
+	if err := tx.QueryRowContext(ctx, `SELECT title, summary, notebook FROM knowledge_documents WHERE id = ?`, id).Scan(&title, &summary, &notebook); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge_fts(rowid, title, summary, content) VALUES(?, ?, ?, ?)`,
 		id, title, summary, content); err != nil {
+		return false, err
+	}
+	if err := upsertTechniqueCardTx(ctx, tx, id, ref, notebook, title, summary, content); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -486,9 +496,10 @@ func sanitizeKnowledgeText(text string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Search runs an FTS5 query and returns ranked excerpt hits.
+// Search runs a multi-tier FTS5 query (strict AND -> stopword-pruned AND ->
+// synonym-expanded OR) with matched-column snippets and returns ranked hits.
 func (k *KnowledgeDB) Search(ctx context.Context, query, notebook string, limit int) ([]KnowledgeHit, error) {
-	terms := ftsTerms(query)
+	terms := ftsTerms(StripVolatileAddresses(query))
 	if len(terms) == 0 {
 		return nil, fmt.Errorf("search query has no searchable terms")
 	}
@@ -496,14 +507,72 @@ func (k *KnowledgeDB) Search(ctx context.Context, query, notebook string, limit 
 		limit = 10
 	}
 	notebook = strings.ToLower(strings.TrimSpace(notebook))
+
+	var combined []KnowledgeHit
+	seen := map[string]bool{}
+	appendUnique := func(batch []KnowledgeHit) {
+		for _, h := range batch {
+			key := knowledgeURLKey(h.URL)
+			if key == "" {
+				key = h.DocRef
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			combined = append(combined, h)
+			if len(combined) >= limit {
+				return
+			}
+		}
+	}
+
+	// Tier 1: strict AND of all query terms (highest precision).
 	hits, err := k.searchFTS(ctx, terms, "AND", notebook, limit)
 	if err != nil {
 		return nil, err
 	}
-	if len(hits) == 0 && len(terms) > 1 {
-		return k.searchFTS(ctx, terms, "OR", notebook, limit)
+	appendUnique(hits)
+
+	// Tier 2: drop generic stopwords (detection/evasion/memory/etc.) and retry AND.
+	if len(combined) < limit && len(terms) > 2 {
+		pruned := pruneQueryStopWords(terms)
+		if len(pruned) >= 2 && len(pruned) < len(terms) {
+			if more, err := k.searchFTS(ctx, pruned, "AND", notebook, limit); err == nil {
+				appendUnique(more)
+			}
+		}
 	}
-	return hits, nil
+
+	// Tier 3: synonym-expanded OR ranked by BM25 across title/summary/content.
+	if len(combined) < limit {
+		expanded := expandQuerySynonyms(terms)
+		if len(expanded) > 1 {
+			if more, err := k.searchFTS(ctx, expanded, "OR", notebook, limit); err == nil {
+				appendUnique(more)
+			}
+		}
+	}
+	k.enrichHitsWithTechniques(ctx, combined)
+	return combined, nil
+}
+
+func (k *KnowledgeDB) enrichHitsWithTechniques(ctx context.Context, hits []KnowledgeHit) {
+	if len(hits) == 0 || !k.hasTechniquesTable(ctx) {
+		return
+	}
+	for i := range hits {
+		var detCSV, mecCSV, apiCSV string
+		err := k.reader().QueryRowContext(ctx,
+			`SELECT detectors, mechanisms, apis FROM knowledge_techniques WHERE doc_ref = ?`,
+			hits[i].DocRef).Scan(&detCSV, &mecCSV, &apiCSV)
+		if err != nil {
+			continue
+		}
+		hits[i].Detectors = splitCSV(detCSV)
+		hits[i].Mechanisms = splitCSV(mecCSV)
+		hits[i].APIs = splitCSV(apiCSV)
+	}
 }
 
 func (k *KnowledgeDB) searchFTS(ctx context.Context, terms []string, op, notebook string, limit int) ([]KnowledgeHit, error) {
@@ -512,9 +581,12 @@ func (k *KnowledgeDB) searchFTS(ctx context.Context, terms []string, op, noteboo
 		quoted = append(quoted, `"`+term+`"`)
 	}
 	expression := strings.Join(quoted, " "+op+" ")
+	// Column index -1 lets SQLite FTS5 pick the best-matching column (title,
+	// summary, or content) instead of always excerpting summary even when the
+	// hit was in content.
 	sqlText := `SELECT d.doc_ref, d.notebook, d.title, d.url,
-		snippet(knowledge_fts, 1, '[', ']', ' … ', 32) AS excerpt,
-		bm25(knowledge_fts, 4.0, 1.0, 0.5) AS rank
+		snippet(knowledge_fts, -1, '[', ']', ' … ', 36) AS excerpt,
+		bm25(knowledge_fts, 6.0, 2.0, 0.8) AS rank
 		FROM knowledge_fts JOIN knowledge_documents d ON d.id = knowledge_fts.rowid
 		WHERE knowledge_fts MATCH ?`
 	args := []any{expression}

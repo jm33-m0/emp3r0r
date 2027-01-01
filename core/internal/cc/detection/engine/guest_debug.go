@@ -94,9 +94,13 @@ func (e *evolver) materializeDebugTarget(ctx context.Context, target model.Debug
 }
 
 // adoptDebugFix commits a verified live-source crash fix across all changed
-// writable roots onto the champion commit, moves refs/heads/champion, and
-// invalidates the stale measurement so the next round re-measures the fixed
-// baseline.
+// writable roots. When debugging an unmeasured/offline champion (or when no
+// candidate targetTraits are passed), it advances refs/heads/champion and
+// invalidates stale measurements so the next round re-measures the fixed
+// baseline. When debugging an offline candidate trait on top of an ALREADY
+// measured verified champion, it MUST NOT overwrite the champion or wipe its
+// retained score — instead it updates the candidate trait's commit so the next
+// round evaluates the repaired trait against the retained champion score.
 func (e *evolver) adoptDebugFix(ctx context.Context, cause string, targetTraits ...string) error {
 	if e == nil || e.git == nil || e.roots == nil || e.db == nil {
 		return nil
@@ -111,6 +115,44 @@ func (e *evolver) adoptDebugFix(ctx context.Context, cause string, targetTraits 
 	}
 	baseSHA := strings.TrimSpace(champion.CommitSHA)
 	message := "debugger crash fix: " + analysis.Clip(sanitize.SanitizeOneLine(cause), 200)
+
+	// Protect an already-measured verified champion from being silently
+	// overwritten by a crash-fixed candidate trait (which could have a worse
+	// detection score than the retained champion).
+	if len(targetTraits) > 0 && ok && baseSHA != "" && champion.Measured && champion.Execution == executionVerified {
+		commit, changed, commitErr := e.git.CommitOnBase(ctx, primary, primary.Dir, baseSHA, message, false)
+		if commitErr != nil {
+			return fmt.Errorf("commit candidate debugger fix: %w", commitErr)
+		}
+		if changed {
+			for _, name := range targetTraits {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					continue
+				}
+				if stored, found, tErr := e.db.TraitByName(ctx, e.roundLoopID(), name); tErr == nil && found {
+					stored.CommitSHA = commit
+					stored.BaseCommit = baseSHA
+					stored.Status = model.TraitStatusCommitted
+					if stored.Note != "" {
+						stored.Note += " | "
+					}
+					stored.Note += "debugger fix: " + analysis.Clip(sanitize.SanitizeOneLine(cause), 200)
+					_, _ = e.db.SaveTrait(ctx, stored)
+				}
+			}
+			e.logClass(logging.ClassEdit, "debugger crash fix committed on candidate trait(s) %s (%s); retained verified champion %s (score %.3f)",
+				strings.Join(targetTraits, ","), model.ShortSHA(commit), model.ShortSHA(baseSHA), champion.Score)
+			e.audit("debug_fix_candidate", commit, analysis.Clip(sanitize.SanitizeOneLine(cause), 300))
+		}
+		// Restore live source back to the retained verified champion so the
+		// next round starts cleanly from the retained champion and compares
+		// any re-test of the repaired trait against champion.Score.
+		if restoreErr := e.restoreLiveChampion(ctx); restoreErr != nil {
+			return fmt.Errorf("restore retained champion after candidate debug fix: %w", restoreErr)
+		}
+		return nil
+	}
 
 	// Commit any verified crash fixes in non-module writable roots (go_agent,
 	// c_agent, producer roots) first so they are versioned alongside the module.

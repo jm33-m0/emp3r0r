@@ -85,6 +85,9 @@ rules:
     match:
       operation: [allocate, protect, map]
       cross_process: false
+      # Ignore tiny (<16 KiB) runtime/RPC/cryptbase RWX stubs so ambient
+      # Windows library allocations do not pin every payload in Tier 4.
+      min_size: 16384
       protection_contains:
         - execute_readwrite
         - rwx
@@ -120,6 +123,7 @@ rules:
         - execute_read
         - execute_writecopy
         - page_execute
+        - "r-x"
         - "rx"
         - "0x20"
         - "0x10"
@@ -293,6 +297,7 @@ rules:
       protection_contains:
         - execute
         - rwx
+        - "r-x"
         - rx
         - "0x40"
         - "0x20"

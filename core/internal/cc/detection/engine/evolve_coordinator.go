@@ -12,7 +12,7 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
-
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/knowledge"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -74,26 +74,56 @@ func newCoordinator(e *evolver, provider llm.Provider, model string, knowledgeSt
 	return c
 }
 
-// refreshKnowledge retrieves a bounded set of reference documents for the
-// current finding and mechanism. The host does the search so a model with a
-// small read budget still starts from relevant techniques instead of guessing.
+// RefreshKnowledge retrieves a bounded set of reference documents for the
+// current findings, platform, and mechanism. When knowledge.db is available,
+// structured finding-to-technique recommendation runs first and deprioritizes
+// already-tried trait families; FTS search is used as fallback.
 func (c *coordinator) RefreshKnowledge(ctx context.Context, mechanism string) {
 	e := c.e
 	c.KnowledgeBrief = ""
-	query := e.knowledgeQuery(mechanism)
-	if query == "" {
-		return
-	}
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	hits := e.searchKnowledge(qctx, query, "", 3)
+
+	var hits []knowledge.KnowledgeHit
+	if e.knowledge != nil {
+		state := e.loadRoundState(qctx)
+		var triedTerms []string
+		triedTerms = append(triedTerms, state.Champion.Traits...)
+		if e.db != nil {
+			if traits, err := e.db.TraitsInLoop(qctx, e.roundLoopID()); err == nil {
+				for _, trait := range traits {
+					if name := strings.TrimSpace(trait.Name); name != "" {
+						triedTerms = append(triedTerms, name)
+					}
+				}
+			}
+		}
+		if rec, err := e.knowledge.RecommendForFindings(qctx, state.Champion.Findings, mechanism, e.cfg.Platform, triedTerms, 4); err == nil && len(rec) > 0 {
+			hits = rec
+		}
+	}
+	if len(hits) == 0 {
+		query := e.knowledgeQuery(mechanism)
+		if query == "" {
+			return
+		}
+		hits = e.searchKnowledge(qctx, query, "", 4)
+	}
 	if len(hits) == 0 {
 		return
 	}
 	var b strings.Builder
 	for _, hit := range hits {
-		fmt.Fprintf(&b, "- %s [%s]: %s\n",
-			sanitize.SanitizeOneLine(hit.Title), sanitize.SanitizeOneLine(hit.DocRef), analysis.Clip(sanitize.SanitizeOneLine(hit.Snippet), 300))
+		meta := ""
+		if len(hit.APIs) > 0 {
+			apis := hit.APIs
+			if len(apis) > 4 {
+				apis = apis[:4]
+			}
+			meta = " (APIs: " + strings.Join(apis, ", ") + ")"
+		}
+		fmt.Fprintf(&b, "- %s [%s]%s: %s\n",
+			sanitize.SanitizeOneLine(hit.Title), sanitize.SanitizeOneLine(hit.DocRef), meta, analysis.Clip(sanitize.SanitizeOneLine(hit.Snippet), 300))
 	}
 	c.KnowledgeBrief = b.String()
 }

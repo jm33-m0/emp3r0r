@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDefaultRuleSetCalibration(t *testing.T) {
@@ -161,5 +162,56 @@ rules:
 
 	if _, err := ParseRuleSet([]byte("version: 99\nrules: []\n"), "bad"); err == nil {
 		t.Fatal("expected error for unsupported version")
+	}
+}
+
+func TestSizePredicatesAndShortProtectionAndHotReload(t *testing.T) {
+	t.Cleanup(ResetActiveRuleSet)
+	rs := DefaultRuleSet()
+
+	// Tiny 4 KB self-RWX allocation is filtered by min_size: 16384 and falls
+	// through to low telemetry/self-alloc; 64 KB self-RWX stays high.
+	smallRWX, ok := rs.MatchCategory("memory", TelemetryEventView{
+		Operation: "allocate", ActorPID: 100, TargetPID: 100, Protection: "64", Size: 4096,
+	})
+	if !ok || smallRWX.ID != "telemetry/self-alloc" || smallRWX.Severity != "low" {
+		t.Fatalf("4KB self-rwx = (%+v, %v), want low telemetry/self-alloc", smallRWX, ok)
+	}
+	largeRWX, ok := rs.MatchCategory("memory", TelemetryEventView{
+		Operation: "allocate", ActorPID: 100, TargetPID: 100, Protection: "64", Size: 65536,
+	})
+	if !ok || largeRWX.ID != "telemetry/self-rwx" || largeRWX.Severity != "high" {
+		t.Fatalf("64KB self-rwx = (%+v, %v), want high telemetry/self-rwx", largeRWX, ok)
+	}
+
+	// Compact RedEdr protection string "r-x" matches telemetry/self-exec-protect.
+	rxShort, ok := rs.MatchCategory("memory", TelemetryEventView{
+		Operation: "protect", ActorPID: 100, TargetPID: 100, Protection: "r-x", Size: 65536,
+	})
+	if !ok || rxShort.ID != "telemetry/self-exec-protect" || rxShort.Severity != "medium" {
+		t.Fatalf("short r-x protect = (%+v, %v), want medium telemetry/self-exec-protect", rxShort, ok)
+	}
+
+	// On-the-fly hot-reload when watched YAML file is modified on disk.
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "live_rules.yaml")
+	v1 := "version: 1\nrules:\n  - id: telemetry/v1\n    category: network\n    severity: low\n    indicator: v1\n    match: {}\n"
+	if err := os.WriteFile(path, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := WatchRulesFile(path)
+	if err != nil || r1.Rules[0].ID != "telemetry/v1" {
+		t.Fatalf("WatchRulesFile v1 = (%v, %v)", r1, err)
+	}
+	v2 := "version: 1\nrules:\n  - id: telemetry/v2-hot\n    category: network\n    severity: high\n    indicator: v2\n    match: {}\n"
+	if err := os.WriteFile(path, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(path, future, future)
+
+	r2 := ActiveRuleSet()
+	if r2.SHA256 == r1.SHA256 || len(r2.Rules) != 1 || r2.Rules[0].ID != "telemetry/v2-hot" {
+		t.Fatalf("ActiveRuleSet did not hot-reload on disk change: %+v", r2.Rules)
 	}
 }

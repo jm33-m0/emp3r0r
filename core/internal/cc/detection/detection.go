@@ -24,6 +24,7 @@ type (
 	Analyst                 = report.Analyst
 	Artifact                = model.Artifact
 	BeaconPlan              = model.BeaconPlan
+	Client                  = sandbox.Client
 	ElasticRuleHit          = knowledge.RuleHit
 	ElasticRulesDB          = knowledge.DB
 	ElasticRulesSyncOptions = knowledge.SyncOptions
@@ -76,6 +77,7 @@ type (
 	StageResult             = model.StageResult
 	TelemetryCoverage       = model.TelemetryCoverage
 	TelemetryDB             = telemetry.TelemetryDB
+	TelemetryRuleSet        = model.TelemetryRuleSet
 	TelemetryRun            = model.TelemetryRun
 	TelemetryStats          = model.TelemetryStats
 	TelemetryTrace          = model.TelemetryTrace
@@ -90,6 +92,7 @@ type (
 
 const (
 	DefaultAnalysisExecTimeout = sandbox.DefaultAnalysisExecTimeout
+	DefaultSandboxURL          = sandbox.DefaultSandboxURL
 	MaxAnalysisExecTimeout     = sandbox.MaxAnalysisExecTimeout
 	DefaultVerifyModule        = engine.DefaultVerifyModule
 	PayloadVerifyTimeout       = engine.PayloadVerifyTimeout
@@ -132,14 +135,20 @@ var (
 	ModuleCovered            = engine.ModuleCovered
 	ModuleRequiresShellcode  = engine.ModuleRequiresShellcode
 	ModuleNameForDir         = model.ModuleNameForDir
+	NewClient                = sandbox.NewClient
 	NewLoop                  = engine.NewLoop
 	NewOperatorPromptQueue   = model.NewOperatorPromptQueue
 	OpenElasticRulesDB       = knowledge.OpenElasticRulesDB
 	OpenKnowledgeDB          = knowledge.OpenKnowledgeDB
 	OpenTelemetryDB          = telemetry.OpenTelemetryDB
+	ActiveRuleSet            = model.ActiveRuleSet
+	DefaultRulesYAML         = model.DefaultRulesYAML
+	LoadAndActivateRules     = model.LoadAndActivateRules
+	LoadRuleSetFromFile      = model.LoadRuleSetFromFile
 	ParseGeneratedPayloads   = model.ParseGeneratedPayloads
 	ParseGuestSSHEndpoint    = model.ParseGuestSSHEndpoint
 	ParseProducerDirs        = workspace.ParseProducerDirs
+	ParseRuleSet             = model.ParseRuleSet
 	PlatformForModule        = model.PlatformForModule
 	PlatformForModuleDir     = model.PlatformForModuleDir
 	ProducerAccepts          = workspace.ProducerAccepts
@@ -147,12 +156,15 @@ var (
 	ProducerNames            = workspace.ProducerNames
 	ProducerShellcodeExt     = workspace.ProducerShellcodeExt
 	RedactAnalysis           = engine.RedactAnalysis
+	ReloadActiveRuleSet      = model.ReloadActiveRuleSet
+	ResetActiveRuleSet       = model.ResetActiveRuleSet
 	ResolveBeacon            = workspace.ResolveBeacon
 	ResolveLoopBeacon        = workspace.ResolveLoopBeacon
 	RunEvolve                = engine.RunEvolve
 	SanitizeFeedback         = analysis.SanitizeFeedback
 	SanitizeRisk             = analysis.SanitizeRisk
 	SanitizeTelemetryTrace   = analysis.SanitizeTelemetryTrace
+	SetActiveRuleSet         = model.SetActiveRuleSet
 	SoleProducer             = workspace.SoleProducer
 	SyncElasticRules         = knowledge.SyncElasticRules
 	SyncKnowledge            = knowledge.SyncKnowledge
@@ -160,5 +172,6 @@ var (
 	ValidateModuleOptions    = model.ValidateModuleOptions
 	ValidateProducerInput    = engine.ValidateProducerInput
 	ValidateStages           = model.ValidateStages
+	WatchRulesFile           = model.WatchRulesFile
 	WrapWithProducer         = workspace.WrapWithProducer
 )

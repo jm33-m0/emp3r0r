@@ -63,31 +63,32 @@ func TestExtractRoundScorePriority(t *testing.T) {
 		}
 	})
 
-	t.Run("hygiene wins over memory when real-world detections are zero or low-only", func(t *testing.T) {
+	t.Run("memory wins over static hygiene when real-world detections are zero or low-only", func(t *testing.T) {
 		findings := []model.Finding{
 			{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/self-alloc", Indicator: "VirtualAlloc"},
 			{Stage: model.StageStatic, Tool: "pe-info", Severity: "medium", Rule: "pe/sections"},
 			{Stage: model.StageStatic, Tool: "pe-info", Severity: "low", Rule: "pe/checksum"},
 			{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
 		}
-		wantHyg := bucketConfidence(2.0, 1.5)
 		b := ExtractRoundScores(nil, findings)
-		if b.Model != scoreModelFindingsHygiene || !almostEqual(b.Score, wantHyg, 1e-9) {
-			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", b.Model, b.Score, scoreModelFindingsHygiene, wantHyg)
+		if b.Model != scoreModelFindingsMemory || !almostEqual(b.Score, severityAnchorHigh, 1e-9) {
+			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", b.Model, b.Score, scoreModelFindingsMemory, severityAnchorHigh)
 		}
 		if !almostEqual(b.MemoryScore, severityAnchorHigh, 1e-9) {
 			t.Fatalf("MemoryScore = %.6f, want %.6f", b.MemoryScore, severityAnchorHigh)
 		}
 	})
 
-	t.Run("memory tier activates once real-world detection and static hygiene are cleared", func(t *testing.T) {
+	t.Run("hygiene tier activates once real-world detection and memory forensics are cleared", func(t *testing.T) {
 		findings := []model.Finding{
 			{Stage: model.StageTelemetry, Tool: "telemetry", Severity: "low", Rule: "telemetry/self-alloc", Indicator: "VirtualAlloc"},
-			{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/private-rwx", RegionBase: "0x1000"},
+			{Stage: model.StageStatic, Tool: "pe-info", Severity: "medium", Rule: "pe/sections"},
+			{Stage: model.StageStatic, Tool: "pe-info", Severity: "low", Rule: "pe/checksum"},
 		}
+		wantHyg := bucketConfidence(2.0, 1.5)
 		b := ExtractRoundScores(nil, findings)
-		if b.Model != scoreModelFindingsMemory || !almostEqual(b.Score, severityAnchorHigh, 1e-9) {
-			t.Fatalf("got %+v, want findings/memory %.3f", b, severityAnchorHigh)
+		if b.Model != scoreModelFindingsHygiene || !almostEqual(b.Score, wantHyg, 1e-9) {
+			t.Fatalf("got (%q, %.6f), want (%q, %.6f)", b.Model, b.Score, scoreModelFindingsHygiene, wantHyg)
 		}
 	})
 
@@ -390,5 +391,80 @@ func TestPersistedMemoryScannerFindingsScoreUnderFindingsMemory(t *testing.T) {
 	}
 	if b.MemoryScore <= severityAnchorHigh {
 		t.Fatalf("MemoryScore = %.4f, want > %.4f across two memory scanners", b.MemoryScore, severityAnchorHigh)
+	}
+}
+
+func TestMemoryRegionRangeContainmentDeduplication(t *testing.T) {
+	// PE-Sieve reports module base (0x7ffbcbc80000, size=0) while Moneta reports
+	// the .text section inside that module (0x7ffbcbc81000, size=0x2e9000).
+	// They must merge into ONE memory region (max weight = high = 0.550)
+	// instead of double-counting into two separate regions.
+	findings := []model.Finding{
+		{Stage: model.StageDynamic, Tool: "pe_sieve", Severity: "medium", Rule: "pe_sieve/hooked", RegionBase: "0x7ffbcbc80000"},
+		{Stage: model.StageDynamic, Tool: "moneta", Severity: "high", Rule: "moneta/modified-code", RegionBase: "0x7ffbcbc81000", RegionSize: 0x2e9000},
+	}
+	b := ExtractRoundScores(nil, findings)
+	if b.Model != scoreModelFindingsMemory {
+		t.Fatalf("Model = %q, want %q", b.Model, scoreModelFindingsMemory)
+	}
+	if !almostEqual(b.MemoryScore, severityAnchorHigh, 1e-6) {
+		t.Fatalf("MemoryScore = %.6f, want merged single-region %.6f", b.MemoryScore, severityAnchorHigh)
+	}
+}
+
+func TestPESieveHookedVsImplantedPEClassification(t *testing.T) {
+	hookedRaw := json.RawMessage(`{
+		"pe_sieve": {
+			"findings": {
+				"total_suspicious": 1,
+				"implanted_pe": 0,
+				"replaced": 0,
+				"hooked": 1,
+				"raw_output": "Hooked: 1\nImplanted PE: 0\nDumped module to: C:\\LitterBox\\dumps\\7ffbcbc80000.sxs.dll\n"
+			}
+		}
+	}`)
+	fbHooked := BuildFeedback(model.Run{
+		ID: "run-hooked",
+		Stages: []model.StageResult{{
+			Kind: model.StageDynamic, Tool: "pe_sieve", Status: "completed", Raw: hookedRaw,
+		}},
+	})
+	foundHooked := false
+	for _, f := range fbHooked.Findings {
+		if f.Rule == "pe_sieve/implanted-pe" {
+			t.Fatalf("hooked DLL was misclassified as pe_sieve/implanted-pe: %+v", f)
+		}
+		if f.Rule == "pe_sieve/hooked" && f.Severity == "medium" {
+			foundHooked = true
+		}
+	}
+	if !foundHooked {
+		t.Fatalf("expected medium pe_sieve/hooked finding, got %+v", fbHooked.Findings)
+	}
+
+	implantedRaw := json.RawMessage(`{
+		"pe_sieve": {
+			"findings": {
+				"total_suspicious": 1,
+				"implanted_pe": 1,
+				"raw_output": "Implanted PE: 1\nDumped module to: C:\\LitterBox\\dumps\\1a2b0000.payload.dll\n"
+			}
+		}
+	}`)
+	fbImplanted := BuildFeedback(model.Run{
+		ID: "run-implanted",
+		Stages: []model.StageResult{{
+			Kind: model.StageDynamic, Tool: "pe_sieve", Status: "completed", Raw: implantedRaw,
+		}},
+	})
+	foundImplanted := false
+	for _, f := range fbImplanted.Findings {
+		if f.Rule == "pe_sieve/implanted-pe" && f.Severity == "high" {
+			foundImplanted = true
+		}
+	}
+	if !foundImplanted {
+		t.Fatalf("expected high pe_sieve/implanted-pe finding, got %+v", fbImplanted.Findings)
 	}
 }

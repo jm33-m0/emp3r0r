@@ -94,7 +94,7 @@ func canonicalTraitNames(names []string) []string {
 // recordCombinationOutcome stores one measured multi-trait candidate as a
 // first-class combination, linked to its constituent techniques, rule, edits,
 // and evidence, so a pair win is not flattened into independent trait wins.
-func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel, baseModel string, baseScore float64, target model.MemoryFinding, stored map[string]model.Trait, candidate model.CandidateResult, stack []string, win, loss, neutral int, now int64) {
+func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, round int, mechanism, scoreModel, baseModel string, baseScore float64, target model.MemoryFinding, deltas []memoryFindingDelta, stored map[string]model.Trait, candidate model.CandidateResult, stack []string, win, loss, neutral int, now int64) {
 	if e == nil || e.DB == nil || e.DB.SQL() == nil {
 		return
 	}
@@ -159,6 +159,7 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 				ELSE commit_loops END,
 			note = CASE
 				WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
+				WHEN excluded.last_ml_score <= 0 AND excluded.last_score > 0 AND (best_score <= 0 OR excluded.last_score <= best_score) THEN excluded.note
 				WHEN note = '' THEN excluded.note
 				ELSE note END,
 			last_loop = excluded.last_loop,
@@ -198,20 +199,33 @@ func (e *Store) RecordCombinationOutcome(ctx context.Context, loopID string, rou
 			e.LogClass(logging.ClassWarning, "round memory: link combination technique %s: %v", traitName, err)
 		}
 	}
-	if target.Rule != "" || target.Indicator != "" {
-		if findingID, err := e.EnsureCombinationFinding(ctx, target, loopID, now); err == nil {
+	linkComboFinding := func(f model.MemoryFinding, dir string) {
+		if f.Rule == "" && f.Indicator == "" {
+			return
+		}
+		if dir != "removed" {
+			dir = "observed"
+		}
+		if findingID, err := e.EnsureCombinationFinding(ctx, f, loopID, now); err == nil {
 			if _, err := e.DB.SQL().ExecContext(ctx, `
 				INSERT INTO loop_memory_combination_findings
 					(combination_id, finding_id, direction, count, last_loop, last_iteration)
-				VALUES(?, ?, 'observed', 1, ?, ?)
+				VALUES(?, ?, ?, 1, ?, ?)
 				ON CONFLICT(combination_id, finding_id, direction) DO UPDATE SET
 					count = count + 1,
 					last_loop = excluded.last_loop,
 					last_iteration = excluded.last_iteration`,
-				combinationID, findingID, loopID, round); err != nil {
+				combinationID, findingID, dir, loopID, round); err != nil {
 				e.LogClass(logging.ClassWarning, "round memory: link combination finding: %v", err)
 			}
 		}
+	}
+	if len(deltas) > 0 {
+		for _, d := range deltas {
+			linkComboFinding(d.finding, d.direction)
+		}
+	} else if target.Rule != "" || target.Indicator != "" {
+		linkComboFinding(target, "observed")
 	}
 	if win > 0 {
 		e.LinkCombinationEdits(ctx, combinationID, loopID, round, traits, stored)
@@ -313,16 +327,20 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 	mechanism := strings.TrimSpace(e.CurrentRoundMechanism())
 	scoreModel := e.ActiveScoreModel(ctx)
 	bad := map[string]string{}
+	comboWhere := []string{"(? = '' OR module = ?)", "(? = '' OR mechanism = ?)"}
+	comboArgs := []any{module, module, mechanism, mechanism}
+	if clause, mArgs := scoreModelFilterSQL("score_model", scoreModel); clause != "" {
+		comboWhere = append(comboWhere, clause)
+		comboArgs = append(comboArgs, mArgs...)
+	}
 	rows, err := e.DB.SQL().QueryContext(ctx, `
 		SELECT traits, SUM(wins), SUM(losses), MAX(mechanism)
 		FROM loop_memory_combinations
-		WHERE (? = '' OR module = ?)
-		  AND (? = '' OR mechanism = ?)
-		  AND (? = '' OR score_model = ? OR score_model = '')
+		WHERE `+strings.Join(comboWhere, " AND ")+`
 		GROUP BY traits
 		HAVING SUM(losses) > SUM(wins)
 		ORDER BY MAX(updated_at) DESC LIMIT 500`,
-		module, module, mechanism, mechanism, scoreModel, scoreModel)
+		comboArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query known-bad combinations: %w", err)
 	}
@@ -346,20 +364,25 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 	}
 	_ = rows.Close()
 
+	traitWhere := []string{"mechanism = 'round-trait'", "losses > wins"}
+	traitArgs := []any{}
+	if clause, mArgs := scoreModelFilterSQL("score_model", scoreModel); clause != "" {
+		traitWhere = append(traitWhere, clause)
+		traitArgs = append(traitArgs, mArgs...)
+	}
 	traitRows, err := e.DB.SQL().QueryContext(ctx, `
-		SELECT name, wins, losses, last_loop, last_iteration, last_ml_score
+		SELECT name, wins, losses, last_loop, last_iteration, last_ml_score, last_score, score_model
 		FROM loop_memory_techniques
-		WHERE mechanism = 'round-trait' AND losses > wins
-		  AND (? = '' OR score_model = ? OR score_model = '')
-		ORDER BY updated_at DESC LIMIT 500`, scoreModel, scoreModel)
+		WHERE `+strings.Join(traitWhere, " AND ")+`
+		ORDER BY updated_at DESC LIMIT 500`, traitArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query known-bad traits: %w", err)
 	}
 	for traitRows.Next() {
-		var name, lastLoop string
+		var name, lastLoop, rowModel string
 		var wins, losses, iteration int64
-		var score float64
-		if err := traitRows.Scan(&name, &wins, &losses, &lastLoop, &iteration, &score); err != nil {
+		var mlScore, lastScore float64
+		if err := traitRows.Scan(&name, &wins, &losses, &lastLoop, &iteration, &mlScore, &lastScore, &rowModel); err != nil {
 			_ = traitRows.Close()
 			return nil, fmt.Errorf("scan known-bad trait: %w", err)
 		}
@@ -368,8 +391,16 @@ func (e *Store) KnownBadCombinations(ctx context.Context) (map[string]string, er
 			continue
 		}
 		lastLoop = sanitizeMemoryText(lastLoop, 160)
-		bad[model.TraitSetKey([]string{slug})] = fmt.Sprintf("trait %s: %d loss(es)/%d win(s), last %s round %d, score %.3f",
-			slug, losses, wins, lastLoop, iteration, score)
+		score := mlScore
+		if score <= 0 {
+			score = lastScore
+		}
+		modelTag := ""
+		if rowModel = sanitizeMemoryText(rowModel, 80); rowModel != "" && mlScore <= 0 {
+			modelTag = " " + rowModel
+		}
+		bad[model.TraitSetKey([]string{slug})] = fmt.Sprintf("trait %s: %d loss(es)/%d win(s), last %s round %d,%s score %.3f",
+			slug, losses, wins, lastLoop, iteration, modelTag, score)
 	}
 	if err := traitRows.Err(); err != nil {
 		_ = traitRows.Close()
@@ -494,9 +525,9 @@ func combinationSearchQuery(rule, mechanism, query, scoreModel string, limit int
 		b.WriteString(" AND c.mechanism = ?")
 		args = append(args, mechanism)
 	}
-	if scoreModel != "" {
-		b.WriteString(" AND (c.score_model = ? OR c.score_model = '')")
-		args = append(args, scoreModel)
+	if clause, mArgs := scoreModelFilterSQL("c.score_model", scoreModel); clause != "" {
+		b.WriteString(" AND " + clause)
+		args = append(args, mArgs...)
 	}
 	if filtered {
 		b.WriteString(" GROUP BY c.id")
@@ -531,18 +562,18 @@ func (e *Store) CombinationExamples(ctx context.Context, combinationID int64) []
 	if rows, err := e.DB.SQL().QueryContext(ctx, `
 		WITH scored AS (
 			SELECT e.file, e.reason, e.old, e.new, e.id AS edit_id,
-			       (SELECT MIN(ce.ml_score) FROM loop_memory_combination_evidence ce
+			       (SELECT MIN(COALESCE(NULLIF(ce.ml_score, 0), NULLIF(ce.score, 0))) FROM loop_memory_combination_evidence ce
 			        WHERE ce.combination_id = lce.combination_id AND ce.loop_id = e.loop_id
-			          AND ce.iteration = e.iteration AND ce.ml_score > 0) AS best_ml
+			          AND ce.iteration = e.iteration AND (ce.ml_score > 0 OR ce.score > 0)) AS best_metric
 			FROM loop_memory_combination_edits lce
 			JOIN loop_edits e ON e.id = lce.edit_id
 			WHERE lce.combination_id = ?
 		)
 		SELECT file, reason, old, new FROM scored
-		ORDER BY CASE WHEN best_ml IS NULL THEN 1 ELSE 0 END,
-		         best_ml ASC,
-		         CASE WHEN best_ml IS NULL THEN edit_id END DESC,
-		         CASE WHEN best_ml IS NOT NULL THEN edit_id END ASC,
+		ORDER BY CASE WHEN best_metric IS NULL THEN 1 ELSE 0 END,
+		         best_metric ASC,
+		         CASE WHEN best_metric IS NULL THEN edit_id END DESC,
+		         CASE WHEN best_metric IS NOT NULL THEN edit_id END ASC,
 		         edit_id DESC
 		LIMIT 4`, combinationID); err == nil {
 		for rows.Next() {
@@ -630,7 +661,7 @@ func (e *Store) ScanCombinationRows(ctx context.Context, rows *sql.Rows, activeM
 		item.Mechanism = sanitizeMemoryText(item.Mechanism, 80)
 		item.Module = sanitizeMemoryText(item.Module, 200)
 		item.ScoreModel = sanitizeMemoryText(item.ScoreModel, 160)
-		item.StaleModel = activeModel != "" && item.ScoreModel != "" && item.ScoreModel != activeModel
+		item.StaleModel = activeModel != "" && item.ScoreModel != "" && !scoreModelsCompatible(activeModel, item.ScoreModel)
 		item.Note = sanitizeMemoryText(item.Note, 4000)
 		item.LastExecution = sanitizeMemoryText(item.LastExecution, 40)
 		item.Direction = sanitizeMemoryText(item.Direction, 20)

@@ -548,13 +548,21 @@ func (e *evolver) knowledgeSearchTool() tool.CoreTool {
 			if producer := e.producerForQuery(args.Query); producer != "" {
 				e.producerQueries.Store(producer, struct{}{})
 			}
-			if len(hits) == 0 {
+			var playbooks []knowledge.KnowledgeHit
+			if strings.TrimSpace(args.Notebook) == "" && e.knowledge != nil {
+				playbooks = knowledge.MethodologySearchFor(args.Query, 2, e.platform())
+			}
+			if len(hits) == 0 && len(playbooks) == 0 {
 				return tool.Text("no cached document or methodology entry matched"), nil
 			}
-			data, _ := json.Marshal(map[string]any{
+			resp := map[string]any{
 				"query": args.Query, "hits": hits,
 				"note": "reference material; verify against the module before relying on it",
-			})
+			}
+			if len(playbooks) > 0 {
+				resp["playbooks"] = playbooks
+			}
+			data, _ := json.Marshal(resp)
 			return tool.Text(string(data)), nil
 		},
 	})

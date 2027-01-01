@@ -106,6 +106,44 @@ func runKnowledgeSync(cmd *cobra.Command) {
 	}
 	logging.Successf("Knowledge cache %s: %d summaries, %d contents from %d notebooks",
 		opts.DB, stats.Summaries, stats.Contents, stats.Notebooks)
+	if idxStats, idxErr := db.Reindex(context.Background()); idxErr != nil {
+		logging.Warningf("knowledge-sync: reindex v2 failed: %v", idxErr)
+	} else {
+		logging.Successf("Knowledge index v%d ready: %d/%d documents indexed (fts_rebuilt=%v)",
+			idxStats.SchemaTo, idxStats.Indexed, idxStats.Documents, idxStats.FTSRebuilt)
+	}
+}
+
+// KnowledgeReindexCmd upgrades an existing offline knowledge.db in place to
+// schema v2 (porter FTS5 stemming + structured detector/mechanism technique
+// index) without making any network calls.
+func KnowledgeReindexCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "knowledge-reindex",
+		Short: "Rebuild FTS5 (porter) and structured technique index on an existing knowledge.db offline",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, _ []string) {
+			dbPath, _ := cmd.Flags().GetString("db")
+			if strings.TrimSpace(dbPath) == "" {
+				dbPath = defaultKnowledgePath()
+			}
+			db, err := detection.OpenKnowledgeDB(dbPath, true)
+			if err != nil {
+				logging.Errorf("knowledge-reindex: %v", err)
+				return
+			}
+			defer func() { _ = db.Close() }()
+			stats, err := db.Reindex(context.Background())
+			if err != nil {
+				logging.Errorf("knowledge-reindex: %v", err)
+				return
+			}
+			logging.Successf("Reindexed %s (schema %s -> v%d): %d/%d docs indexed, fts_rebuilt=%v",
+				dbPath, stats.SchemaFrom, stats.SchemaTo, stats.Indexed, stats.Documents, stats.FTSRebuilt)
+		},
+	}
+	cmd.Flags().String("db", "", "Cache path; defaults to <detection store>/knowledge.db")
+	return cmd
 }
 
 // knowledgeSyncArgs rebuilds the child's argv from the parsed command. The

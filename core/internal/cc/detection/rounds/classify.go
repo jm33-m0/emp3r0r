@@ -105,7 +105,17 @@ func (r *Engine) candidateAcceptanceBand(candidate model.CandidateResult, class 
 	if candModel == "" {
 		candModel = class.baseModel
 	}
-	pairSigma := candidateSpread(candidate)
+	candSpread := candidateSpread(candidate)
+	// Prevent a noisy candidate (e.g., intermittent HSB timer hit swinging
+	// 0.610->0.965) from inflating its own acceptance band and turning a real
+	// regression into neutral.
+	if analysis.IsFindingsScoreModel(candModel) {
+		const maxCandidateSpread = 0.06
+		if candSpread > maxCandidateSpread {
+			candSpread = maxCandidateSpread
+		}
+	}
+	pairSigma := candSpread
 	sameModel := class.baseModel == "" || candModel == class.baseModel
 	if class.hasBaseSpread && sameModel {
 		pairSigma = max(pairSigma, class.baseSpread)

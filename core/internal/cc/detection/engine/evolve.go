@@ -302,13 +302,15 @@ type evolver struct {
 	providerForRole func(evolveRole) llm.Provider
 	logf            func(logging.Class, string, ...any)
 
-	baseLoopID     string
-	attempt        int
-	globalUsed     int
-	priorAnswer    map[string]any
-	lastAnswer     map[string]any
-	pendingEdits   []model.EditRecord
-	sourceTreeHash string
+	baseLoopID         string
+	attempt            int
+	globalUsed         int
+	priorAnswer        map[string]any
+	lastAnswer         map[string]any
+	pendingEdits       []model.EditRecord
+	sourceTreeHash     string
+	localRulesOverride bool
+	activeRulesSHA     string
 
 	artifactState
 	sessionGate
@@ -319,6 +321,63 @@ type evolver struct {
 func (e *evolver) dynamicEnabled() bool {
 	stages, err := model.StageSet(e.cfg.Stages)
 	return err == nil && (stages[string(model.StageDynamic)] || stages["edr"])
+}
+
+// refreshActiveRules checks for on-the-fly YAML ruleset edits (either on the
+// watched local rules file or served by LitterBox /api/rules) and logs when a
+// new ruleset is hot-loaded mid-loop.
+func (e *evolver) refreshActiveRules(ctx context.Context) {
+	if e == nil {
+		return
+	}
+	if e.localRulesOverride {
+		rs, changed, err := model.ReloadActiveRuleSet()
+		if err != nil {
+			e.logClass(logging.ClassWarning, "telemetry rules reload skipped: %v", err)
+			return
+		}
+		if rs != nil && (changed || (e.activeRulesSHA != "" && rs.SHA256 != e.activeRulesSHA)) {
+			e.activeRulesSHA = rs.SHA256
+			e.log("telemetry rules hot-reloaded: %s (sha256=%.12s, %d rules, %d correlations)",
+				rs.Source, rs.SHA256, len(rs.Rules), len(rs.Correlations))
+			if e.loop != nil && e.loop.Client != nil && len(rs.RawYAML) > 0 {
+				pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				if pushErr := e.loop.Client.PushRules(pushCtx, rs.RawYAML, false); pushErr != nil {
+					e.logClass(logging.ClassWarning, "telemetry rules sandbox push: %v", pushErr)
+				}
+				cancel()
+			}
+		}
+		return
+	}
+	// Check if a local rules.yaml appeared on disk or was loaded via operator command.
+	if localPath := model.RulesPath(e.cfg.StoreRoot, e.cfg.RulesFile); localPath != "" {
+		if rs, err := model.WatchRulesFile(localPath); err == nil && rs != nil {
+			e.localRulesOverride = true
+			if rs.SHA256 != e.activeRulesSHA {
+				e.activeRulesSHA = rs.SHA256
+				e.log("telemetry rules hot-loaded from %s (sha256=%.12s)", rs.Source, rs.SHA256)
+				if e.loop != nil && e.loop.Client != nil && len(rs.RawYAML) > 0 {
+					pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					_ = e.loop.Client.PushRules(pushCtx, rs.RawYAML, false)
+					cancel()
+				}
+			}
+			return
+		}
+	}
+	// Otherwise re-sync from LitterBox /api/rules so PUT /api/rules changes
+	// applied on the sandbox propagate automatically into the running loop.
+	if e.loop != nil && e.loop.Client != nil {
+		syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if synced, err := e.loop.Client.FetchRules(syncCtx); err == nil && synced != nil && synced.SHA256 != e.activeRulesSHA {
+			model.SetActiveRuleSet(synced)
+			e.activeRulesSHA = synced.SHA256
+			e.log("telemetry rules hot-synced from sandbox: %s (sha256=%.12s, %d rules, %d correlations)",
+				synced.Source, synced.SHA256, len(synced.Rules), len(synced.Correlations))
+		}
+		cancel()
+	}
 }
 
 func (e *evolver) setEvaluateRejection(reason string, blocked bool) {
@@ -645,8 +704,8 @@ type hygieneFinding = model.HygieneFinding
 type hypothesis = model.Hypothesis
 
 // knowledgeQuery builds a compact search from the champion's findings and the
-// planned mechanism. The host runs it before a planner session so the model
-// starts from relevant references instead of spending its read budget.
+// planned mechanism, stripping volatile hex addresses so FTS queries match
+// technique documents cleanly.
 func (e *evolver) knowledgeQuery(mechanism string) string {
 	if e == nil || e.db == nil {
 		return ""
@@ -656,8 +715,8 @@ func (e *evolver) knowledgeQuery(mechanism string) string {
 	state := e.loadRoundState(ctx)
 	var parts []string
 	for _, finding := range state.Champion.Findings {
-		text := strings.TrimSpace(finding)
-		for _, prefix := range []string{"high", "medium", "low", "critical"} {
+		text := strings.TrimSpace(knowledge.StripVolatileAddresses(finding))
+		for _, prefix := range []string{"critical", "high", "medium", "low"} {
 			text = strings.TrimSpace(strings.TrimPrefix(text, prefix))
 		}
 		if text == "" || strings.Contains(text, "analyzer/") {
@@ -1142,19 +1201,33 @@ func (e *evolver) producerAgentType(name string) string {
 	return model.BeaconPayloadTypeForInput(e.platform(), cfg.InputName)
 }
 
+// searchKnowledge searches the external knowledge.db FIRST so local
+// methodology playbooks never starve out the 1,200+ document reference cache.
+// Pass notebook="methodology" to query only playbooks; when no external cache
+// is mounted (or external returned fewer than limit), methodology fills the
+// remaining slots (at most 2 when external hits already exist).
 func (e *evolver) searchKnowledge(ctx context.Context, query, notebook string, limit int) []knowledge.KnowledgeHit {
 	if limit <= 0 || limit > knowledge.MaxKnowledgeHits {
 		limit = 10
 	}
 	notebook = strings.ToLower(strings.TrimSpace(notebook))
-	var hits []knowledge.KnowledgeHit
-	if notebook == "" || notebook == "methodology" {
-		hits = knowledge.MethodologySearchFor(query, limit, e.platform())
+	if notebook == "methodology" {
+		return knowledge.MethodologySearchFor(query, limit, e.platform())
 	}
-	if e.knowledge != nil && notebook != "methodology" {
+	var hits []knowledge.KnowledgeHit
+	if e.knowledge != nil {
 		external, err := e.knowledge.Search(ctx, query, notebook, limit)
 		if err == nil {
 			hits = append(hits, external...)
+		}
+	}
+	if notebook == "" && (e.knowledge == nil || len(hits) < limit) {
+		methCap := limit - len(hits)
+		if len(hits) > 0 && methCap > 2 {
+			methCap = 2
+		}
+		if methCap > 0 {
+			hits = append(hits, knowledge.MethodologySearchFor(query, methCap, e.platform())...)
 		}
 	}
 	seen := make(map[string]bool, len(hits))

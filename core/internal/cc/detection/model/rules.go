@@ -52,6 +52,8 @@ type RuleMatch struct {
 	ExcludeSystemPath   bool     `yaml:"exclude_system_path,omitempty" json:"exclude_system_path,omitempty"`
 	DefenderVerdict     bool     `yaml:"defender_verdict,omitempty" json:"defender_verdict,omitempty"`
 	DefenderScan        bool     `yaml:"defender_scan,omitempty" json:"defender_scan,omitempty"`
+	MinSize             int64    `yaml:"min_size,omitempty" json:"min_size,omitempty"`
+	MaxSize             int64    `yaml:"max_size,omitempty" json:"max_size,omitempty"`
 }
 
 // TelemetryRule classifies one normalized telemetry event into a Finding.
@@ -101,6 +103,7 @@ type TelemetryEventView struct {
 	Path            string
 	Protection      string
 	Access          int64
+	Size            int64
 	Stack           string
 	IsSystemPath    bool
 	DefenderVerdict bool
@@ -108,11 +111,15 @@ type TelemetryEventView struct {
 }
 
 var (
-	activeRulesMu   sync.RWMutex
-	activeRules     *TelemetryRuleSet
-	defaultRulesVal *TelemetryRuleSet
-	defaultRulesErr error
-	defaultOnce     sync.Once
+	activeRulesMu      sync.RWMutex
+	activeRules        *TelemetryRuleSet
+	activeRulesWatch   string
+	activeRulesModNS   int64
+	activeRulesSize    int64
+	activeRulesPinned  bool
+	defaultRulesVal    *TelemetryRuleSet
+	defaultRulesErr    error
+	defaultOnce        sync.Once
 )
 
 // DefaultRulesYAML returns a copy of the embedded default YAML bytes.
@@ -133,33 +140,120 @@ func DefaultRuleSet() *TelemetryRuleSet {
 	return defaultRulesVal
 }
 
-// ActiveRuleSet returns the active ruleset, loading EMP3R0R_DETECTION_RULES
-// lazily on first access if no ruleset has been explicitly installed.
+// ActiveRuleSet returns the active ruleset. When a watched file path is active
+// (via LoadAndActivateRules, WatchRulesFile, or EMP3R0R_DETECTION_RULES), it
+// hot-reloads automatically whenever the file's mtime or size changes. If the
+// file is mid-edit or temporarily invalid, the last known-good ruleset is kept.
 func ActiveRuleSet() *TelemetryRuleSet {
 	activeRulesMu.RLock()
 	rs := activeRules
+	watch := activeRulesWatch
+	modNS := activeRulesModNS
+	size := activeRulesSize
+	pinned := activeRulesPinned
 	activeRulesMu.RUnlock()
-	if rs != nil {
+
+	if pinned && rs != nil {
 		return rs
 	}
-	if envPath := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_RULES")); envPath != "" {
-		if loaded, err := LoadRuleSetFromFile(ExpandHomePath(envPath)); err == nil {
-			SetActiveRuleSet(loaded)
-			return loaded
+	if watch == "" {
+		if envPath := strings.TrimSpace(os.Getenv("EMP3R0R_DETECTION_RULES")); envPath != "" {
+			watch = ExpandHomePath(envPath)
 		}
+	}
+	if watch != "" {
+		if info, err := os.Stat(watch); err == nil && info.Mode().IsRegular() {
+			curMod := info.ModTime().UnixNano()
+			curSize := info.Size()
+			if rs == nil || watch != activeRulesWatchSnapshot() || curMod != modNS || curSize != size {
+				if loaded, loadErr := LoadRuleSetFromFile(watch); loadErr == nil {
+					activeRulesMu.Lock()
+					if !activeRulesPinned {
+						activeRules = loaded
+						activeRulesWatch = watch
+						activeRulesModNS = curMod
+						activeRulesSize = curSize
+					}
+					rs = activeRules
+					activeRulesMu.Unlock()
+					if rs != nil {
+						return rs
+					}
+				}
+			}
+		}
+	}
+	if rs != nil {
+		return rs
 	}
 	return DefaultRuleSet()
 }
 
-// SetActiveRuleSet replaces the process-wide active ruleset. Passing nil resets
-// back to the embedded default.
+func activeRulesWatchSnapshot() string {
+	activeRulesMu.RLock()
+	defer activeRulesMu.RUnlock()
+	return activeRulesWatch
+}
+
+// SetActiveRuleSet replaces the process-wide active ruleset with an in-memory
+// ruleset (clearing any watched file path). Passing nil resets back to the
+// embedded default.
 func SetActiveRuleSet(rs *TelemetryRuleSet) {
 	activeRulesMu.Lock()
 	activeRules = rs
+	activeRulesWatch = ""
+	activeRulesModNS = 0
+	activeRulesSize = 0
+	activeRulesPinned = rs != nil
 	activeRulesMu.Unlock()
 }
 
-// ResetActiveRuleSet restores the embedded default ruleset.
+// WatchRulesFile loads a YAML rules file from disk, installs it as the active
+// ruleset, and watches its path for on-the-fly mtime/size hot-reloads.
+func WatchRulesFile(path string) (*TelemetryRuleSet, error) {
+	clean := ExpandHomePath(strings.TrimSpace(path))
+	info, err := os.Stat(clean)
+	if err != nil {
+		return nil, fmt.Errorf("stat rules file %s: %w", clean, err)
+	}
+	loaded, err := LoadRuleSetFromFile(clean)
+	if err != nil {
+		return nil, err
+	}
+	activeRulesMu.Lock()
+	activeRules = loaded
+	activeRulesWatch = clean
+	activeRulesModNS = info.ModTime().UnixNano()
+	activeRulesSize = info.Size()
+	activeRulesPinned = false
+	activeRulesMu.Unlock()
+	return loaded, nil
+}
+
+// ReloadActiveRuleSet explicitly checks the watched rules file (if any) and
+// reports whether the active ruleset changed along with any parse/read error.
+func ReloadActiveRuleSet() (*TelemetryRuleSet, bool, error) {
+	activeRulesMu.RLock()
+	watch := activeRulesWatch
+	prevSHA := ""
+	if activeRules != nil {
+		prevSHA = activeRules.SHA256
+	}
+	pinned := activeRulesPinned
+	activeRulesMu.RUnlock()
+
+	if pinned || watch == "" {
+		return ActiveRuleSet(), false, nil
+	}
+	loaded, err := WatchRulesFile(watch)
+	if err != nil {
+		return ActiveRuleSet(), false, err
+	}
+	return loaded, loaded.SHA256 != prevSHA, nil
+}
+
+// ResetActiveRuleSet restores the embedded default ruleset and clears any
+// watched rules file.
 func ResetActiveRuleSet() {
 	SetActiveRuleSet(nil)
 }
@@ -226,19 +320,19 @@ func RulesPath(storeRoot, explicitPath string) string {
 	return ""
 }
 
-// LoadAndActivateRules loads a local override file if configured and activates
-// it. Returns (rs, isLocalOverride, err). When no local override exists, the
-// embedded default is returned without overriding an already synced ruleset.
+// LoadAndActivateRules loads a local override file if configured, activates it,
+// and watches it for on-the-fly hot-reloads. Returns (rs, isLocalOverride, err).
+// When no local override exists, the active/default ruleset is returned without
+// overriding an already synced ruleset.
 func LoadAndActivateRules(storeRoot, explicitPath string) (*TelemetryRuleSet, bool, error) {
 	path := RulesPath(storeRoot, explicitPath)
 	if path == "" {
 		return ActiveRuleSet(), false, nil
 	}
-	rs, err := LoadRuleSetFromFile(path)
+	rs, err := WatchRulesFile(path)
 	if err != nil {
 		return nil, true, err
 	}
-	SetActiveRuleSet(rs)
 	return rs, true, nil
 }
 
@@ -495,6 +589,12 @@ func (m RuleMatch) Matches(ev TelemetryEventView) bool {
 		return false
 	}
 	if m.UnbackedStack != nil && *m.UnbackedStack != IsUnbackedStack(ev.Stack) {
+		return false
+	}
+	if m.MinSize > 0 && ev.Size > 0 && ev.Size < m.MinSize {
+		return false
+	}
+	if m.MaxSize > 0 && ev.Size > 0 && ev.Size > m.MaxSize {
 		return false
 	}
 	return true

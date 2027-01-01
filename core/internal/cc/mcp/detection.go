@@ -228,6 +228,24 @@ func (a *Actions) detectionTools() map[string]Tool {
 			ReadOnly: true,
 			Run:      a.detectionCompare,
 		},
+		"detection_rules": {
+			Def: ToolDef{
+				Type: "function",
+				Function: FunctionDef{
+					Name:        "detection_rules",
+					Description: "Inspect, hot-load, or reset the custom YAML telemetry and Noisy-OR scoring ruleset on the fly. action=show returns the active ruleset metadata (and optional raw YAML); action=load validates and activates YAML from either path or inline yaml (with optional push_sandbox=true to push via PUT /api/rules to LitterBox); action=reset reverts to defaults.",
+					Parameters: ObjectSchema(map[string]any{
+						"action":       StringProp("show (default), load, or reset."),
+						"path":         StringProp("Path to a local YAML rules file for action=load."),
+						"yaml":         StringProp("Inline YAML rules text for action=load (alternative to path)."),
+						"include_yaml": BooleanProp("For action=show, include the full raw YAML text."),
+						"push_sandbox": BooleanProp("Also push/reset rules on the configured LitterBox sandbox via /api/rules."),
+						"persist":      BooleanProp("When pushing to LitterBox, persist the YAML to disk on the sandbox."),
+					}),
+				},
+			},
+			Run: a.detectionRules,
+		},
 	}
 }
 
@@ -863,6 +881,93 @@ func (a *Actions) detectionReport(ctx context.Context, raw json.RawMessage) (any
 		return nil, err
 	}
 	return map[string]any{"loop_id": loopID, "report": report}, nil
+}
+
+func (a *Actions) detectionRules(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		Action      string `json:"action"`
+		Path        string `json:"path"`
+		YAML        string `json:"yaml"`
+		IncludeYAML bool   `json:"include_yaml"`
+		PushSandbox bool   `json:"push_sandbox"`
+		Persist     bool   `json:"persist"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, fmt.Errorf("parse arguments: %w", err)
+		}
+	}
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if action == "" {
+		action = "show"
+	}
+	switch action {
+	case "show":
+		rs := detection.ActiveRuleSet()
+		res := map[string]any{
+			"source":             rs.Source,
+			"sha256":             rs.SHA256,
+			"version":            rs.Version,
+			"rules_count":        len(rs.Rules),
+			"correlations_count": len(rs.Correlations),
+			"scoring":            rs.Scoring,
+		}
+		if args.IncludeYAML {
+			res["yaml"] = string(rs.RawYAML)
+		}
+		return res, nil
+	case "load":
+		var (
+			rs  *detection.TelemetryRuleSet
+			err error
+		)
+		if p := strings.TrimSpace(args.Path); p != "" {
+			rs, err = detection.WatchRulesFile(p)
+		} else if strings.TrimSpace(args.YAML) != "" {
+			rs, err = detection.ParseRuleSet([]byte(args.YAML), "mcp-inline")
+			if err == nil {
+				detection.SetActiveRuleSet(rs)
+			}
+		} else {
+			return nil, fmt.Errorf("action=load requires path or yaml")
+		}
+		if err != nil {
+			return nil, err
+		}
+		pushed := false
+		if args.PushSandbox && a.Detection != nil && a.Detection.Client != nil {
+			if err := a.Detection.Client.PushRules(ctx, rs.RawYAML, args.Persist); err != nil {
+				return nil, fmt.Errorf("loaded locally but failed to push to sandbox: %w", err)
+			}
+			pushed = true
+		}
+		return map[string]any{
+			"status":             "ok",
+			"source":             rs.Source,
+			"sha256":             rs.SHA256,
+			"rules_count":        len(rs.Rules),
+			"correlations_count": len(rs.Correlations),
+			"pushed_sandbox":     pushed,
+		}, nil
+	case "reset":
+		detection.ResetActiveRuleSet()
+		pushed := false
+		if args.PushSandbox && a.Detection != nil && a.Detection.Client != nil {
+			if err := a.Detection.Client.ResetRules(ctx); err != nil {
+				return nil, fmt.Errorf("reset locally but failed to reset sandbox: %w", err)
+			}
+			pushed = true
+		}
+		rs := detection.ActiveRuleSet()
+		return map[string]any{
+			"status":         "ok",
+			"source":         rs.Source,
+			"sha256":         rs.SHA256,
+			"pushed_sandbox": pushed,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported action %q (want show, load, or reset)", action)
+	}
 }
 
 // secondsTimeout converts a model-supplied second count without overflowing

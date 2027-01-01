@@ -142,7 +142,9 @@ Set the model through the environment:
 	addDetectLoopFlags(cmd)
 	cmd.AddCommand(
 		KnowledgeSyncCmd(),
+		KnowledgeReindexCmd(),
 		ElasticRulesSyncCmd(),
+		detectLoopRulesCmd(),
 		detectLoopStartCmd(),
 		detectLoopListCmd(),
 		detectLoopResumeCmd(),

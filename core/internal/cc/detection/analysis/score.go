@@ -115,13 +115,13 @@ type RoundScoreBreakdown struct {
 	LowScore       float64
 }
 
-// ExtractRoundScores computes the separated detection, static hygiene, memory
-// forensics, and residual low scores and picks the primary tier using the
+// ExtractRoundScores computes the separated detection, memory forensics,
+// static hygiene, and residual low scores and picks the primary tier using the
 // shared priority order synchronized with LitterBox:
 //  5. Endpoint ML classifier probability (when score > 0 and meets threshold).
 //  4. findings/detection (actionable real-world EDR/AV/Defender/CheckPlz/YARA/telemetry).
-//  3. findings/hygiene (actionable static YARA + PE/ELF hygiene).
-//  2. findings/memory (actionable deep memory scanners: Moneta/PE-Sieve/Patriot/HSB).
+//  3. findings/memory (actionable deep memory scanners: Moneta/PE-Sieve/Patriot/HSB).
+//  2. findings/hygiene (actionable static YARA + PE/ELF hygiene).
 //  1. findings/low (residual low-only findings when nothing actionable remains).
 //  0. "" / 0 (clean).
 func ExtractRoundScores(stages []model.StageResult, findings []model.Finding) RoundScoreBreakdown {
@@ -151,12 +151,12 @@ func ExtractRoundScores(stages []model.StageResult, findings []model.Finding) Ro
 	case detActionable:
 		out.Model = scoreModelFindingsDetection
 		out.Score = detScore
-	case hygActionable:
-		out.Model = scoreModelFindingsHygiene
-		out.Score = hygScore
 	case memActionable:
 		out.Model = scoreModelFindingsMemory
 		out.Score = memScore
+	case hygActionable:
+		out.Model = scoreModelFindingsHygiene
+		out.Score = hygScore
 	case detScore > 0 || hygScore > 0 || memScore > 0:
 		lowDedup := mergeDedupMaps(detDedup, hygDedup, memDedup)
 		out.LowScore = scoreBucketedConfidence(lowDedup)
@@ -206,6 +206,12 @@ func partitionScoredFindings(findings []model.Finding) (detDedup, hygDedup, memD
 	detDedup = map[string]scoredFindingEntry{}
 	hygDedup = map[string]scoredFindingEntry{}
 	memDedup = map[string]scoredFindingEntry{}
+	type memRegionItem struct {
+		addr   uint64
+		size   uint64
+		weight float64
+	}
+	var memRegions []memRegionItem
 	for idx, f := range findings {
 		if strings.EqualFold(strings.TrimSpace(f.Rule), ElasticHarnessCleanupFinding) {
 			continue
@@ -223,11 +229,79 @@ func partitionScoredFindings(findings []model.Finding) (detDedup, hygDedup, memD
 			key, resolvedBucket := scoreFindingKey(f, bucket, false, idx)
 			addScoredFinding(hygDedup, key, resolvedBucket, weight)
 		case FindingMemory:
-			key, resolvedBucket := scoreFindingKey(f, bucket, true, idx)
-			addScoredFinding(memDedup, key, resolvedBucket, weight)
+			if addr, ok := parseRegionAddr(f.RegionBase); ok {
+				sz := uint64(0)
+				if f.RegionSize > 0 {
+					sz = uint64(f.RegionSize)
+				}
+				memRegions = append(memRegions, memRegionItem{addr: addr, size: sz, weight: weight})
+			} else {
+				key, resolvedBucket := scoreFindingKey(f, bucket, true, idx)
+				addScoredFinding(memDedup, key, resolvedBucket, weight)
+			}
 		}
 	}
+	// Merge overlapping memory regions (e.g., PE-Sieve reporting module base
+	// 0x...80000 while Moneta/Patriot report .text at 0x...81000) in a
+	// deterministic, order-independent pass.
+	slices.SortFunc(memRegions, func(a, b memRegionItem) int {
+		if a.addr != b.addr {
+			if a.addr < b.addr {
+				return -1
+			}
+			return 1
+		}
+		if a.size != b.size {
+			if a.size > b.size {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	const minModuleHeaderSpan = uint64(0x2000)
+	type mergedRegion struct {
+		base   uint64
+		end    uint64
+		weight float64
+	}
+	var merged []mergedRegion
+	for _, item := range memRegions {
+		span := item.size
+		if span < minModuleHeaderSpan {
+			span = minModuleHeaderSpan
+		}
+		end := item.addr + span
+		if end < item.addr {
+			end = ^uint64(0)
+		}
+		if n := len(merged); n > 0 && item.addr < merged[n-1].end {
+			if item.weight > merged[n-1].weight {
+				merged[n-1].weight = item.weight
+			}
+			if end > merged[n-1].end {
+				merged[n-1].end = end
+			}
+			continue
+		}
+		merged = append(merged, mergedRegion{base: item.addr, end: end, weight: item.weight})
+	}
+	for _, reg := range merged {
+		addScoredFinding(memDedup, fmt.Sprintf("region:%x", reg.base), "memory", reg.weight)
+	}
 	return detDedup, hygDedup, memDedup
+}
+
+func parseRegionAddr(raw string) (uint64, bool) {
+	norm := NormalizeHexKey(raw)
+	if norm == "" {
+		return 0, false
+	}
+	var addr uint64
+	if _, err := fmt.Sscanf(norm, "%x", &addr); err != nil || addr == 0 {
+		return 0, false
+	}
+	return addr, true
 }
 
 func addScoredFinding(dedup map[string]scoredFindingEntry, key, bucket string, weight float64) {

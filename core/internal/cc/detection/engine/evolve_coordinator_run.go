@@ -275,6 +275,7 @@ func (c *coordinator) SyncChampionRequires(ctx context.Context) {
 
 func (c *coordinator) Plan(ctx context.Context) (plannerPlan, error) {
 	e := c.e
+	e.refreshActiveRules(ctx)
 	c.SyncChampionRequires(ctx)
 	c.RefreshKnowledge(ctx, "")
 	ws := c.NewWorkerSession(rolePlanner)

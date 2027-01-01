@@ -154,10 +154,34 @@ func memoryCommitRefsBrief(commits, loops map[string]string) string {
 
 func sanitizeMemoryFinding(finding model.MemoryFinding) model.MemoryFinding {
 	finding.Rule = sanitizeMemoryText(finding.Rule, 200)
-	finding.Indicator = sanitizeMemoryText(finding.Indicator, 300)
+	finding.Indicator = sanitizeMemoryText(StripVolatileAddresses(finding.Indicator), 300)
 	finding.Stage = sanitizeMemoryText(finding.Stage, 20)
 	finding.Severity = sanitizeMemoryText(finding.Severity, 20)
 	return finding
+}
+
+// scoreModelsCompatible reports whether two score models belong to the same
+// family for LoopMemory visibility. Sibling findings/* tiers share a family so
+// dead-end traits recorded under findings/hygiene stay visible under
+// findings/memory, while endpoint ML models stay strictly isolated.
+func scoreModelsCompatible(activeModel, candidateModel string) bool {
+	activeModel = strings.TrimSpace(activeModel)
+	candidateModel = strings.TrimSpace(candidateModel)
+	if activeModel == "" || candidateModel == "" || activeModel == candidateModel {
+		return true
+	}
+	return strings.HasPrefix(activeModel, "findings/") && strings.HasPrefix(candidateModel, "findings/")
+}
+
+func scoreModelFilterSQL(column, scoreModel string) (string, []any) {
+	scoreModel = strings.TrimSpace(scoreModel)
+	if scoreModel == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(scoreModel, "findings/") {
+		return fmt.Sprintf("(%s = ? OR %s LIKE 'findings/%%' OR %s = '')", column, column, column), []any{scoreModel}
+	}
+	return fmt.Sprintf("(%s = ? OR %s = '')", column, column), []any{scoreModel}
 }
 
 // activeScoreModel returns the retained champion's score model (including any
@@ -385,7 +409,7 @@ func (e *Store) AnnotateMemoryTechniques(ctx context.Context, items []model.Memo
 		tested = e.TestedSingleTraitsOnChampion(ctx, champion)
 	}
 	for i := range items {
-		items[i].StaleModel = activeModel != "" && items[i].ScoreModel != "" && items[i].ScoreModel != activeModel
+		items[i].StaleModel = activeModel != "" && items[i].ScoreModel != "" && !scoreModelsCompatible(activeModel, items[i].ScoreModel)
 		slug := MemoryTraitSlug(items[i].Name)
 		if hasChampion && slug != "" {
 			for _, carried := range champion.Traits {
@@ -439,18 +463,18 @@ func (e *Store) MemoryExamples(ctx context.Context, techniqueID int64) []model.M
 	rows, err := e.DB.SQL().QueryContext(ctx, `
 		WITH scored AS (
 			SELECT e.file, e.reason, e.old, e.new, e.id AS edit_id,
-			       (SELECT MIN(ev.ml_score) FROM loop_memory_evidence ev
+			       (SELECT MIN(COALESCE(NULLIF(ev.ml_score, 0), NULLIF(ev.score, 0))) FROM loop_memory_evidence ev
 			        WHERE ev.technique_id = me.technique_id AND ev.loop_id = e.loop_id
-			          AND ev.iteration = e.iteration AND ev.ml_score > 0) AS best_ml
+			          AND ev.iteration = e.iteration AND (ev.ml_score > 0 OR ev.score > 0)) AS best_metric
 			FROM loop_memory_edits me
 			JOIN loop_edits e ON e.id = me.edit_id
 			WHERE me.technique_id = ?
 		)
 		SELECT file, reason, old, new FROM scored
-		ORDER BY CASE WHEN best_ml IS NULL THEN 1 ELSE 0 END,
-		         best_ml ASC,
-		         CASE WHEN best_ml IS NULL THEN edit_id END DESC,
-		         CASE WHEN best_ml IS NOT NULL THEN edit_id END ASC,
+		ORDER BY CASE WHEN best_metric IS NULL THEN 1 ELSE 0 END,
+		         best_metric ASC,
+		         CASE WHEN best_metric IS NULL THEN edit_id END DESC,
+		         CASE WHEN best_metric IS NOT NULL THEN edit_id END ASC,
 		         edit_id DESC
 		LIMIT 2`, techniqueID)
 	if err != nil {
@@ -581,6 +605,16 @@ func MemoryOutcome(technique model.MemoryTechnique) string {
 		if technique.BestMLScore > 0 && technique.BestMLScore < technique.LastMLScore-model.EDRScoreEpsilon {
 			parts = append(parts, fmt.Sprintf("best %.3f", technique.BestMLScore))
 		}
+	} else if technique.BestScore > 0 || technique.AvgScore > 0 {
+		score := technique.BestScore
+		if score <= 0 {
+			score = technique.AvgScore
+		}
+		label := technique.ScoreModel
+		if label == "" {
+			label = "findings"
+		}
+		parts = append(parts, fmt.Sprintf("%s score %.3f", label, score))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -732,6 +766,7 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 			baseScore = champion.Score
 		}
 		target := memoryOutcomeTarget(champion, result.Champion, candidate)
+		deltas := memoryOutcomeDeltas(champion, result.Champion, candidate)
 		candidateRefs := memoryTraitCommitRefs(candidate.Candidate.TraitNames, stored, candidate, loopID)
 		for _, traitName := range candidate.Candidate.TraitNames {
 			if _, done := seen[traitName]; done {
@@ -758,11 +793,17 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				losses = losses + excluded.losses,
 				neutral = neutral + excluded.neutral,
 				avg_score = (avg_score * samples + excluded.last_score) / (samples + 1),
+				best_score = CASE
+					WHEN excluded.last_score <= 0 THEN best_score
+					WHEN best_score <= 0 OR excluded.last_score < best_score THEN excluded.last_score
+					ELSE best_score END,
 				last_score = excluded.last_score,
 				commit_sha = CASE WHEN excluded.commit_sha <> '' THEN excluded.commit_sha ELSE commit_sha END,
 				commit_loop = CASE WHEN excluded.commit_sha <> '' AND excluded.commit_loop <> '' THEN excluded.commit_loop ELSE commit_loop END,
 				note = CASE
 					WHEN excluded.last_ml_score > 0 AND (last_ml_score <= 0 OR excluded.last_ml_score <= last_ml_score) THEN excluded.note
+					WHEN excluded.last_ml_score <= 0 AND excluded.last_score > 0 AND (best_score <= 0 OR excluded.last_score <= best_score) THEN excluded.note
+					WHEN note = '' THEN excluded.note
 					ELSE note END,
 				module = CASE WHEN excluded.module <> '' THEN excluded.module ELSE module END,
 				files = CASE WHEN excluded.files <> '' THEN excluded.files ELSE files END,
@@ -782,14 +823,22 @@ func (e *Store) RecordTraitOutcomes(ctx context.Context, result model.RoundResul
 				e.LogClass(logging.ClassWarning, "round memory: technique %s: %v", traitName, err)
 				continue
 			}
-			e.LinkMemoryFinding(ctx, "round-trait", name, scoreModel, target, loopID, result.Round, now)
+			if !isBuildPrerequisiteTrait(trait) {
+				if len(deltas) > 0 {
+					for _, delta := range deltas {
+						e.LinkMemoryFindingWithDirection(ctx, "round-trait", name, scoreModel, delta.finding, delta.direction, loopID, result.Round, now)
+					}
+				} else {
+					e.LinkMemoryFinding(ctx, "round-trait", name, scoreModel, target, loopID, result.Round, now)
+				}
+			}
 			if win > 0 {
 				e.LinkRoundTraitEdits(ctx, "round-trait", name, scoreModel, loopID, result.Round, trait)
 			}
 		}
 		if win > 0 || loss > 0 || neutral > 0 {
 			stack := memoryCandidateStack(candidate, result.Champion, champion)
-			e.RecordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, scoreModel, result.Champion.ScoreModel, baseScore, target, stored, candidate, stack, win, loss, neutral, now)
+			e.RecordCombinationOutcome(ctx, loopID, result.Round, result.Mechanism, scoreModel, result.Champion.ScoreModel, baseScore, target, deltas, stored, candidate, stack, win, loss, neutral, now)
 		}
 	}
 }
@@ -878,11 +927,100 @@ func (e *Store) LinkRoundTraitEdits(ctx context.Context, mechanism, name, scoreM
 	}
 }
 
+type memoryFindingDelta struct {
+	finding   model.MemoryFinding
+	direction string
+}
+
+func isBuildPrerequisiteTrait(trait model.Trait) bool {
+	kind := strings.ToLower(strings.TrimSpace(trait.Kind))
+	if kind == "build-fix" || kind == "crash-fix" || kind == "debug-fix" {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(trait.Name))
+	for _, marker := range []string{"build-fix", "compile-fix", "crash-fix", "debug-fix", "fix-build"} {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// memoryOutcomeDeltas computes per-rule diffs between the base champion and
+// candidate: rules present on base but absent on candidate are tagged
+// "removed"; remaining candidate findings (up to 3) are tagged "observed".
+func memoryOutcomeDeltas(champion, base model.ChampionState, candidate model.CandidateResult) []memoryFindingDelta {
+	parseList := func(raw []string) ([]model.MemoryFinding, map[string]bool) {
+		var list []model.MemoryFinding
+		seen := map[string]bool{}
+		for _, item := range raw {
+			parsed, ok := model.ParseMemoryFinding(item)
+			if !ok || (parsed.Rule == "" && parsed.Indicator == "") {
+				continue
+			}
+			parsed = sanitizeMemoryFinding(parsed)
+			if strings.HasPrefix(strings.ToLower(parsed.Rule), "analyzer/") {
+				continue
+			}
+			key := strings.ToLower(parsed.Rule)
+			if key == "" {
+				key = strings.ToLower(parsed.Indicator)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			list = append(list, parsed)
+		}
+		return list, seen
+	}
+
+	candList, candRules := parseList(candidate.Findings)
+	baseFindings := base.Findings
+	if len(baseFindings) == 0 && len(candList) == 0 {
+		baseFindings = champion.Findings
+	}
+	baseList, _ := parseList(baseFindings)
+
+	var out []memoryFindingDelta
+	// Record rules actually removed relative to a measured baseline.
+	if base.Measured || len(candList) == 0 {
+		for _, bf := range baseList {
+			key := strings.ToLower(bf.Rule)
+			if key == "" {
+				key = strings.ToLower(bf.Indicator)
+			}
+			if !candRules[key] {
+				out = append(out, memoryFindingDelta{finding: bf, direction: "removed"})
+			}
+			if len(out) >= 4 {
+				break
+			}
+		}
+	}
+	observedAdded := 0
+	for _, cf := range candList {
+		out = append(out, memoryFindingDelta{finding: cf, direction: "observed"})
+		observedAdded++
+		if observedAdded >= 3 {
+			break
+		}
+	}
+	return out
+}
+
 // linkMemoryFinding attaches one technique to the detection rule it was
 // measured against, so a later planner can query memory by that rule.
 func (e *Store) LinkMemoryFinding(ctx context.Context, mechanism, technique, scoreModel string, target model.MemoryFinding, loopID string, iteration int, now int64) {
+	e.LinkMemoryFindingWithDirection(ctx, mechanism, technique, scoreModel, target, "observed", loopID, iteration, now)
+}
+
+func (e *Store) LinkMemoryFindingWithDirection(ctx context.Context, mechanism, technique, scoreModel string, target model.MemoryFinding, direction, loopID string, iteration int, now int64) {
 	if target.Rule == "" && target.Indicator == "" {
 		return
+	}
+	if direction != "removed" {
+		direction = "observed"
 	}
 	target = sanitizeMemoryFinding(target)
 	var techniqueID int64
@@ -910,12 +1048,12 @@ func (e *Store) LinkMemoryFinding(ctx context.Context, mechanism, technique, sco
 	}
 	if _, err := e.DB.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_links(technique_id, finding_id, direction, count, last_loop, last_iteration)
-		VALUES(?, ?, 'observed', 1, ?, ?)
+		VALUES(?, ?, ?, 1, ?, ?)
 		ON CONFLICT(technique_id, finding_id, direction) DO UPDATE SET
 			count = count + 1,
 			last_loop = excluded.last_loop,
 			last_iteration = excluded.last_iteration`,
-		techniqueID, findingID, loopID, iteration); err != nil {
+		techniqueID, findingID, direction, loopID, iteration); err != nil {
 		return
 	}
 }

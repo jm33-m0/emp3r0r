@@ -290,10 +290,27 @@ func (e *evolver) roundTableBrief(ctx context.Context) string {
 			view := roundViewOf(result)
 			fmt.Fprintf(&b, "Round %d is measured and undecided (band %.3f):\n", view.Round, view.Band)
 			for _, candidate := range view.Candidates {
-				fmt.Fprintf(&b, "- id=%d %s traits=%s score=%s range=%.3f-%.3f scans=%d verdict=%s execution=%s state=%s\n",
+				modelTag := ""
+				if m := strings.TrimSpace(candidate.ScoreModel); m != "" {
+					modelTag = " model=" + m
+					if result.Champion.Measured && strings.TrimSpace(result.Champion.ScoreModel) != "" && m != strings.TrimSpace(result.Champion.ScoreModel) {
+						candTier := model.ScoreTier(m)
+						baseTier := model.ScoreTier(result.Champion.ScoreModel)
+						if candTier > baseTier {
+							modelTag += fmt.Sprintf(" (tier regression %d>%d vs champion %s)", candTier, baseTier, result.Champion.ScoreModel)
+						} else if candTier < baseTier {
+							modelTag += fmt.Sprintf(" (tier improvement %d<%d vs champion %s)", candTier, baseTier, result.Champion.ScoreModel)
+						}
+					}
+				}
+				memTag := ""
+				if candidate.MemoryScore > 0 && strings.TrimSpace(candidate.ScoreModel) != model.ScoreModelFindingsMemory {
+					memTag = fmt.Sprintf(" memory_score=%.3f", candidate.MemoryScore)
+				}
+				fmt.Fprintf(&b, "- id=%d %s traits=%s score=%s%s%s range=%.3f-%.3f scans=%d verdict=%s execution=%s state=%s\n",
 					candidate.ID, model.HeaderOrNone(candidate.Name),
 					model.HeaderOrNone(strings.Join(candidate.Traits, "+")),
-					candidateScoreLabel(candidate), candidate.Low, candidate.High,
+					candidateScoreLabel(candidate), modelTag, memTag, candidate.Low, candidate.High,
 					candidate.Scans, model.HeaderOrNone(candidate.Verdict), model.HeaderOrNone(candidate.Execution),
 					model.HeaderOrNone(candidate.State))
 				if candidate.Reason != "" {

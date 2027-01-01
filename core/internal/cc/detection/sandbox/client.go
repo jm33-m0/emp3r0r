@@ -699,6 +699,14 @@ func (c *Client) edrResults(ctx context.Context, profile, md5 string) (json.RawM
 	return json.RawMessage(data), nil
 }
 
+// BaseURL returns the configured sandbox base URL.
+func (c *Client) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.baseURL
+}
+
 // FetchRules retrieves the active YAML telemetry ruleset served by LitterBox at
 // GET /api/rules so emp3r0r can stay synchronized with a sandbox's custom scoring.
 func (c *Client) FetchRules(ctx context.Context) (*model.TelemetryRuleSet, error) {
@@ -707,6 +715,24 @@ func (c *Client) FetchRules(ctx context.Context) (*model.TelemetryRuleSet, error
 		return nil, err
 	}
 	return model.ParseRuleSet(data, c.baseURL+"/api/rules")
+}
+
+// PushRules uploads a custom YAML telemetry ruleset to LitterBox via
+// PUT /api/rules so both emp3r0r and LitterBox score with the exact same rules
+// on the fly. When persist is true, LitterBox also writes the YAML to disk.
+func (c *Client) PushRules(ctx context.Context, rawYAML []byte, persist bool) error {
+	path := "/api/rules"
+	if persist {
+		path += "?persist=1"
+	}
+	_, _, err := c.do(ctx, http.MethodPut, path, "text/yaml; charset=utf-8", bytes.NewReader(rawYAML))
+	return err
+}
+
+// ResetRules clears any live API rules override on LitterBox via DELETE /api/rules.
+func (c *Client) ResetRules(ctx context.Context) error {
+	_, _, err := c.do(ctx, http.MethodDelete, "/api/rules", "", nil)
+	return err
 }
 
 func boolInt(value bool) int {

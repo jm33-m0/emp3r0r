@@ -53,8 +53,8 @@ const (
 
 	ScoreTierClean      = 0
 	ScoreTierLow        = 1
-	ScoreTierMemory     = 2
-	ScoreTierHygiene    = 3
+	ScoreTierHygiene    = 2
+	ScoreTierMemory     = 3
 	ScoreTierDetection  = 4
 	ScoreTierEndpointML = 5
 
