@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
@@ -29,6 +30,7 @@ type artifactObservation struct {
 	DetectionReason string
 	TraceID         int64
 	Runtime         *model.RuntimeVerification
+	CrashReason     string
 }
 
 // planProbeAttempts bounds the transient sandbox-probe retries before a
@@ -110,10 +112,11 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 		// this agent identity, so the next cycle must rotate it.
 		e.markActiveAgentUsed()
 	}
-	// Watch the C2 while the payload runs. A sandbox beacon can check in and
-	// die before the post-run AgentStatus poll; seeing it once is proof that
-	// the payload executed and must not be downgraded to offline afterwards.
-	watch := e.watchAgentOnlineMode(ctx, e.expectedAgentUUID, !deferRuntimeVerify)
+	// Watch the C2 while the payload runs. A transient check-in is only
+	// accepted as verified when the process survives the sandbox window and
+	// passes runtime liveness checks rather than crashing right after check-in.
+	runFinished := &atomic.Bool{}
+	watch := e.watchAgentOnlineMode(ctx, e.expectedAgentUUID, !deferRuntimeVerify, runFinished)
 	// The run budget must outlast the EDR stage (EDRTimeout+30s) plus the
 	// static and dynamic stages; otherwise a slow analyzer fetch is cut by
 	// the outer context before the stage can report its own result.
@@ -125,6 +128,7 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 		SandboxExecTimeout: execTimeout, ParentKey: parentKey,
 	})
 	cancel()
+	runFinished.Store(true)
 	if watch != nil {
 		if watch.stop != nil {
 			watch.stop()
@@ -191,6 +195,34 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 			// The post-run poll can observe a check-in that landed after the
 			// watcher's last tick. Probe the live agent before rejecting it.
 			observation.Runtime = e.finalRuntimeVerification(ctx)
+		}
+	}
+	// A crashing agent can check in transiently and die before memory scanners
+	// or post-sleep probes finish, artificially dropping its detection score.
+	// Downgrade verified runs when the sandbox recorded premature exit or when
+	// runtime verification failed liveness checks.
+	if (dynamic || edr) && observation.Execution == executionVerified {
+		var downgradeReasons []string
+		if exited, reason := analysis.RunPrematureExit(run.Stages, observation.EDRDetected); exited {
+			downgradeReasons = append(downgradeReasons, reason)
+		}
+		if observation.Runtime != nil && !observation.Runtime.LivenessOK() {
+			downgradeReasons = append(downgradeReasons, "runtime: "+observation.Runtime.LivenessFailureReason())
+		}
+		if len(downgradeReasons) > 0 {
+			observation.CrashReason = strings.Join(downgradeReasons, "; ")
+			e.payloadSeenOnline.Store(false)
+			offline := false
+			observation.Online = &offline
+			if observation.EDRDetected {
+				observation.Execution = executionBlocked
+				e.logClass(logging.ClassWarning, "cycle %d: agent checked in then died under EDR detection (%s); classifying as blocked",
+					iteration, analysis.Clip(observation.CrashReason, 300))
+			} else {
+				observation.Execution = executionOffline
+				e.logClass(logging.ClassWarning, "cycle %d: agent checked in transiently then crashed (%s); downgrading from verified to offline",
+					iteration, analysis.Clip(observation.CrashReason, 300))
+			}
 		}
 	}
 	if err := e.linkEdits(ctx, iteration, run.Telemetry.PayloadID); err != nil {

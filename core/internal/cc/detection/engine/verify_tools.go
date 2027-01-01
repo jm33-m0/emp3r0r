@@ -275,6 +275,10 @@ func (e *evolver) runtimeVerifyTimeout() time.Duration {
 // agent and publishes an immutable result keyed by its UUID. It returns the
 // existing result when the watcher already completed the suite.
 func (e *evolver) runRuntimeVerification(ctx context.Context, status *VerifyAgentStatus) *model.RuntimeVerification {
+	return e.runRuntimeVerificationWithWindow(ctx, status, nil)
+}
+
+func (e *evolver) runRuntimeVerificationWithWindow(ctx context.Context, status *VerifyAgentStatus, runFinished *atomic.Bool) *model.RuntimeVerification {
 	if e == nil || e.cfg.Verify == nil || status == nil {
 		return nil
 	}
@@ -298,10 +302,19 @@ func (e *evolver) runRuntimeVerification(ctx context.Context, status *VerifyAgen
 	verifyCtx, cancel := context.WithTimeout(ctx, e.runtimeVerifyTimeout())
 	defer cancel()
 	verification := &model.RuntimeVerification{Verified: true}
+	agentOffline := false
 	for _, probe := range probes {
 		check := model.RuntimeCheckResult{Kind: probe.kind, Name: probe.name}
+		if agentOffline {
+			check.Error = "not run: agent went offline"
+			check.InWindowFailure = verification.AgentDied
+			verification.Verified = false
+			verification.Checks = append(verification.Checks, check)
+			continue
+		}
 		if err := verifyCtx.Err(); err != nil {
 			check.Error = "not run: " + err.Error()
+			check.InWindowFailure = runFinished == nil || !runFinished.Load()
 			verification.Verified = false
 			if verification.Message == "" {
 				verification.Message = fmt.Sprintf("%s/%s: %s", probe.kind, probe.name, check.Error)
@@ -312,12 +325,22 @@ func (e *evolver) runRuntimeVerification(ctx context.Context, status *VerifyAgen
 		preview, jobID, err := probe.run(verifyCtx, e.cfg.Verify, agentUUID)
 		check.JobID = jobID
 		if err != nil {
+			inWindow := runFinished == nil || !runFinished.Load()
 			check.Error = model.ClipUTF8(sanitize.SanitizeOneLine(err.Error()), 300)
+			check.InWindowFailure = inWindow
 			verification.Verified = false
 			if verification.Message == "" {
 				verification.Message = fmt.Sprintf("%s/%s: %s", probe.kind, probe.name, check.Error)
 			}
 			e.logClass(logging.ClassWarning, "runtime validation %s/%s failed: %s", probe.kind, probe.name, check.Error)
+			// Check whether the agent died so we fail fast instead of spending
+			// the remaining probe budget timing out on an already-dead process.
+			if st, stErr := e.cfg.Verify.AgentStatus(verifyCtx, agentUUID); stErr == nil && (st == nil || !st.Online) {
+				agentOffline = true
+				if inWindow {
+					verification.AgentDied = true
+				}
+			}
 		} else {
 			check.OK = true
 			check.Output = preview
@@ -336,10 +359,10 @@ func (e *evolver) runRuntimeVerification(ctx context.Context, status *VerifyAgen
 			return prior
 		}
 	}
-	e.logClass(logging.ClassCycle, "runtime validation for %s: verified=%v passed=%d/%d",
-		agentUUID, verification.Verified, passed, len(verification.Checks))
-	e.audit("runtime_validate", agentUUID, fmt.Sprintf("verified=%v passed=%d/%d",
-		verification.Verified, passed, len(verification.Checks)))
+	e.logClass(logging.ClassCycle, "runtime validation for %s: verified=%v liveness_ok=%v passed=%d/%d",
+		agentUUID, verification.Verified, verification.LivenessOK(), passed, len(verification.Checks))
+	e.audit("runtime_validate", agentUUID, fmt.Sprintf("verified=%v liveness_ok=%v passed=%d/%d",
+		verification.Verified, verification.LivenessOK(), passed, len(verification.Checks)))
 	return verification
 }
 
@@ -677,12 +700,14 @@ func runtimeVerificationSummary(verification *model.RuntimeVerification) string 
 	if passed == 0 {
 		prefix = "runtime validation incomplete"
 	}
-	if message := strings.TrimSpace(verification.Message); message != "" {
-		return fmt.Sprintf("%s (%d/%d checks; informational, non-gating — sandbox execution window may have ended before late probes completed): %s",
-			prefix, passed, total, message)
+	suffix := "non-liveness probe failures do not fail payload_verified"
+	if !verification.LivenessOK() {
+		suffix = "liveness failed: " + verification.LivenessFailureReason()
 	}
-	return fmt.Sprintf("%s (%d/%d checks; informational, non-gating — sandbox execution window may have ended before late probes completed)",
-		prefix, passed, total)
+	if message := strings.TrimSpace(verification.Message); message != "" {
+		return fmt.Sprintf("%s (%d/%d checks; %s): %s", prefix, passed, total, suffix, message)
+	}
+	return fmt.Sprintf("%s (%d/%d checks; %s)", prefix, passed, total, suffix)
 }
 
 func conciseRuntimeSummary(verification *model.RuntimeVerification) string {
@@ -738,7 +763,7 @@ type agentWatch struct {
 // watchAgentOnlineMode polls the C2 while one payload runs. When runProbes is
 // false (during a short screening run), it only latches check-in and exits
 // immediately so runtime validation waits for the extended verified run.
-func (e *evolver) watchAgentOnlineMode(ctx context.Context, uuid string, runProbes bool) *agentWatch {
+func (e *evolver) watchAgentOnlineMode(ctx context.Context, uuid string, runProbes bool, runFinished *atomic.Bool) *agentWatch {
 	seen := &atomic.Bool{}
 	uuid = strings.TrimSpace(uuid)
 	if e.cfg.Verify == nil || uuid == "" {
@@ -757,7 +782,7 @@ func (e *evolver) watchAgentOnlineMode(ctx context.Context, uuid string, runProb
 				e.agentSeenOnline.Store(true)
 				e.payloadSeenOnline.Store(true)
 				if runProbes {
-					e.runRuntimeVerification(ctx, status)
+					e.runRuntimeVerificationWithWindow(ctx, status, runFinished)
 				}
 				return
 			}

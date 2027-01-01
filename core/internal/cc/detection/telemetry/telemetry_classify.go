@@ -688,6 +688,10 @@ func recordAnalyzerCoverage(coverage *TelemetryCoverage, event telemetryEvent) {
 		}
 		if early, ok := attrs["early_termination"].(bool); ok && early {
 			status = "early termination"
+		} else if win, _ := attrs["execution_window"].(float64); win > 0 {
+			if actual, _ := attrs["actual_execution_time"].(float64); actual > 0 && actual+2 < win {
+				status = "exited early"
+			}
 		}
 	}
 	coverage.Analyzers[name] = status

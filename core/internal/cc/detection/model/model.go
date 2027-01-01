@@ -1,6 +1,8 @@
 package model
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/builder"
@@ -65,20 +67,22 @@ const (
 // RuntimeCheckResult is one built-in command or module probe run on the
 // payload agent after it checks in.
 type RuntimeCheckResult struct {
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	JobID  string `json:"job_id,omitempty"`
-	Output string `json:"output,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Kind            string `json:"kind"`
+	Name            string `json:"name"`
+	OK              bool   `json:"ok"`
+	InWindowFailure bool   `json:"in_window_failure,omitempty"`
+	JobID           string `json:"job_id,omitempty"`
+	Output          string `json:"output,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // RuntimeVerification is the post-check-in runtime validation gate. Every
 // check must return a result for Verified to be true.
 type RuntimeVerification struct {
-	Verified bool                 `json:"verified"`
-	Checks   []RuntimeCheckResult `json:"checks"`
-	Message  string               `json:"message,omitempty"`
+	Verified  bool                 `json:"verified"`
+	AgentDied bool                 `json:"agent_died,omitempty"`
+	Checks    []RuntimeCheckResult `json:"checks"`
+	Message   string               `json:"message,omitempty"`
 }
 
 // PassedChecks counts the checks that returned a usable result.
@@ -93,6 +97,36 @@ func (v *RuntimeVerification) PassedChecks() int {
 		}
 	}
 	return passed
+}
+
+// LivenessFailureReason returns a non-empty reason when the runtime probes
+// show the agent crashed, died mid-window, or failed core liveness (pwd or
+// post-sleep reconnect/pwd during the execution window).
+func (v *RuntimeVerification) LivenessFailureReason() string {
+	if v == nil || len(v.Checks) == 0 {
+		return "no runtime checks completed"
+	}
+	if v.AgentDied {
+		return fmt.Sprintf("agent went offline during runtime probes (%d/%d passed)", v.PassedChecks(), len(v.Checks))
+	}
+	if v.PassedChecks() == 0 {
+		return fmt.Sprintf("0/%d runtime checks passed: %s", len(v.Checks), strings.TrimSpace(v.Message))
+	}
+	for _, check := range v.Checks {
+		if check.Kind == RuntimeCheckBuiltin && check.Name == "pwd" && !check.OK {
+			return fmt.Sprintf("initial builtin/pwd failed: %s", strings.TrimSpace(check.Error))
+		}
+		if check.Kind == RuntimeCheckReconnect && !check.OK && check.InWindowFailure {
+			return fmt.Sprintf("reconnect/%s failed during execution window: %s", check.Name, strings.TrimSpace(check.Error))
+		}
+	}
+	return ""
+}
+
+// LivenessOK reports whether the runtime probes proved the agent stayed alive
+// and responsive rather than checking in transiently and crashing.
+func (v *RuntimeVerification) LivenessOK() bool {
+	return v.LivenessFailureReason() == ""
 }
 
 // MetaString reads a string from the parsed trace metadata.

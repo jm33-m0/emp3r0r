@@ -23,7 +23,7 @@ func RenderRuntimeValidation(b *strings.Builder, answer map[string]any) {
 			if verified {
 				status = "passed"
 			}
-			fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation (informational, non-gating): **%s** (no per-check details recorded).\n\n", status)
+			fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation: **%s** (no per-check details recorded).\n\n", status)
 		}
 		return
 	}
@@ -38,14 +38,14 @@ func RenderRuntimeValidation(b *strings.Builder, answer map[string]any) {
 	case total > 0:
 		status = "incomplete"
 	}
-	fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation (informational, non-gating): **%s** (%d/%d checks passed)",
+	fmt.Fprintf(b, "\n## Runtime validation\n\nRuntime validation: **%s** (%d/%d checks passed)",
 		status, passed, total)
 	if message := sanitize.SanitizeOneLine(verification.Message); message != "" {
 		fmt.Fprintf(b, " — %s", markdownCell(message))
 	}
 	b.WriteString("\n\n")
 	if !verification.Verified && total > 0 {
-		b.WriteString("> Runtime validation is informational and does not reject candidates. Partial probe failures (especially `reconnect/pwd`) are most commonly caused by the sandbox execution window ending before the full probe sequence completes.\n\n")
+		b.WriteString("> Core liveness (initial `pwd` and in-window reconnect) gates payload verification; other probe failures do not reject candidates.\n\n")
 	}
 	if len(verification.Checks) == 0 {
 		return

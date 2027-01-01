@@ -22,9 +22,10 @@ type elasticBlock struct {
 		OSVersion    string `json:"os_version"`
 	} `json:"agent_info"`
 	Execution struct {
-		ExecStatus string     `json:"exec_status"`
-		Message    string     `json:"message"`
-		PID        elasticInt `json:"pid"`
+		ExecStatus string            `json:"exec_status"`
+		Message    string            `json:"message"`
+		PID        elasticInt        `json:"pid"`
+		ExitCode   *elasticSignedInt `json:"exit_code"`
 	} `json:"execution"`
 	Summary struct {
 		TotalAlerts        elasticInt `json:"total_alerts"`
@@ -77,6 +78,29 @@ func (value *elasticInt) UnmarshalJSON(data []byte) error {
 		*value = math.MaxInt64
 	default:
 		*value = elasticInt(parsed)
+	}
+	return nil
+}
+
+// elasticSignedInt decodes an exit code (including signed negative Windows
+// NTSTATUS values like -1073741819 / 0xC0000005) without clamping to zero.
+type elasticSignedInt int64
+
+func (value *elasticSignedInt) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(strings.Trim(string(data), `"`))
+	if text == "" || strings.EqualFold(text, "null") {
+		return nil
+	}
+	if parsed, err := strconv.ParseInt(text, 0, 64); err == nil {
+		*value = elasticSignedInt(parsed)
+		return nil
+	}
+	if parsed, err := strconv.ParseUint(text, 0, 64); err == nil {
+		*value = elasticSignedInt(int64(parsed))
+		return nil
+	}
+	if parsed, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+		*value = elasticSignedInt(int64(parsed))
 	}
 	return nil
 }
@@ -535,4 +559,104 @@ func elasticAlertMalwareDetail(parts *elasticDetailParts, ml elasticMalwareClass
 
 func blockProfile(block elasticBlock) string {
 	return firstNonEmpty(block.Profile, "elastic")
+}
+
+// dynamicTreeExitSlackSeconds tolerates the sandbox poll interval when the
+// process tree dies at the end of the configured execution window.
+const dynamicTreeExitSlackSeconds = 2
+
+// RunPrematureExit reports whether a dynamic or EDR sandbox stage recorded
+// that the payload process tree crashed or exited before the execution window
+// ended (excluding EDR-blocked/prevented executions, which are detections).
+func RunPrematureExit(stages []StageResult, edrDetected bool) (bool, string) {
+	for _, stage := range stages {
+		if stage.Status != "completed" || len(stage.Raw) == 0 {
+			continue
+		}
+		switch stage.Kind {
+		case StageDynamic:
+			if exited, reason := dynamicStagePrematureExit(stage.Raw); exited {
+				return true, reason
+			}
+		case StageEDR:
+			if edrDetected {
+				continue
+			}
+			var block elasticBlock
+			if json.Unmarshal(stage.Raw, &block) != nil {
+				continue
+			}
+			status := strings.ToLower(strings.TrimSpace(block.Execution.ExecStatus))
+			switch status {
+			case "", "killed", "timeout", "running", "blocked_by_av", "virus":
+				continue
+			}
+			if block.Execution.ExitCode == nil || int64(*block.Execution.ExitCode) == 0 {
+				continue
+			}
+			code := int64(*block.Execution.ExitCode)
+			return true, fmt.Sprintf("edr/%s: process exited before sandbox timeout (exec_status=%s, exit_code=%d / 0x%x)",
+				blockProfile(block), status, code, uint32(code))
+		}
+	}
+	return false, ""
+}
+
+func dynamicStagePrematureExit(raw json.RawMessage) (bool, string) {
+	type dynamicMeta struct {
+		EarlyTermination bool    `json:"early_termination"`
+		ExecutionWindow  float64 `json:"execution_window"`
+		ActualExecTime   float64 `json:"actual_execution_time"`
+	}
+	type dynamicError struct {
+		TerminationTime string `json:"termination_time"`
+	}
+	type penguinRun struct {
+		TimedOut *bool             `json:"timed_out"`
+		ExitCode *elasticSignedInt `json:"exit_code"`
+	}
+	type dynamicEnvelope struct {
+		Status           string          `json:"status"`
+		AnalysisMetadata *dynamicMeta    `json:"analysis_metadata"`
+		Error            *dynamicError   `json:"error"`
+		Run              *penguinRun     `json:"run"`
+		Results          json.RawMessage `json:"results"`
+	}
+	var env dynamicEnvelope
+	if json.Unmarshal(raw, &env) != nil {
+		return false, ""
+	}
+	if len(env.Results) > 0 && env.AnalysisMetadata == nil && env.Run == nil && env.Status == "" {
+		if exited, reason := dynamicStagePrematureExit(env.Results); exited {
+			return true, reason
+		}
+	}
+	terminatedAfter := func() string {
+		if env.Error != nil && strings.TrimSpace(env.Error.TerminationTime) != "" {
+			return " (terminated after " + strings.TrimSpace(env.Error.TerminationTime) + "s)"
+		}
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(env.Status), "early_termination") {
+		return true, "dynamic: early_termination before init window" + terminatedAfter()
+	}
+	if meta := env.AnalysisMetadata; meta != nil {
+		if meta.EarlyTermination {
+			return true, "dynamic: early_termination before init window" + terminatedAfter()
+		}
+		if meta.ExecutionWindow > 0 && meta.ActualExecTime > 0 &&
+			meta.ActualExecTime+dynamicTreeExitSlackSeconds < meta.ExecutionWindow {
+			return true, fmt.Sprintf("dynamic: process tree exited after %.1fs of %.0fs execution window",
+				meta.ActualExecTime, meta.ExecutionWindow)
+		}
+	}
+	if pr := env.Run; pr != nil && pr.TimedOut != nil && !*pr.TimedOut {
+		reason := "penguinbox: process exited before sandbox timeout"
+		if pr.ExitCode != nil {
+			v := int64(*pr.ExitCode)
+			reason += fmt.Sprintf(" (exit_code=%d / 0x%x)", v, uint32(v))
+		}
+		return true, reason
+	}
+	return false, ""
 }

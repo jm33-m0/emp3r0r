@@ -311,3 +311,96 @@ func TestElasticExecStatusNoDuplicateCriticalWhenCriticalAlertPresent(t *testing
 		t.Fatalf("empty alerts findings = %+v, want single critical elastic/blocked-by-av", emptyFindings)
 	}
 }
+
+func TestRunPrematureExitDetectsDynamicEDRAndPenguinBoxCrashes(t *testing.T) {
+	cases := []struct {
+		name        string
+		stages      []StageResult
+		edrDetected bool
+		wantExit    bool
+	}{
+		{
+			name: "litterbox early_termination status",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"status":"early_termination","error":{"termination_time":"5.2"},"analysis_metadata":{"early_termination":true,"analysis_started":false}}`),
+			}},
+			wantExit: true,
+		},
+		{
+			name: "litterbox crash after init exits before window",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"analysis_metadata":{"early_termination":false,"analysis_started":true,"root_exited_early":false,"execution_window":120.0,"actual_execution_time":19.02},"process_output":{"had_output":false}}`),
+			}},
+			wantExit: true,
+		},
+		{
+			name: "litterbox healthy survived window",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"analysis_metadata":{"early_termination":false,"analysis_started":true,"root_exited_early":false,"execution_window":120.0,"actual_execution_time":120.02},"process_output":{"had_output":false,"note":"Process tree terminated after execution window"}}`),
+			}},
+			wantExit: false,
+		},
+		{
+			name: "litterbox default zero window is not an early exit",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"analysis_metadata":{"early_termination":false,"analysis_started":true,"root_exited_early":true,"execution_window":0,"actual_execution_time":10.53}}`),
+			}},
+			wantExit: false,
+		},
+		{
+			name: "edr exited early without EDR detection",
+			stages: []StageResult{{
+				Kind: StageEDR, Status: "completed",
+				Raw: json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"exited","exit_code":-1073741819},"summary":{"blocked_by_av":false}}`),
+			}},
+			edrDetected: false,
+			wantExit:    true,
+		},
+		{
+			name: "edr healthy sandbox timeout kill",
+			stages: []StageResult{{
+				Kind: StageEDR, Status: "completed",
+				Raw: json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"killed","exit_code":-1},"summary":{"blocked_by_av":false}}`),
+			}},
+			edrDetected: false,
+			wantExit:    false,
+		},
+		{
+			name: "edr real detection does not mislabel as non-edr crash",
+			stages: []StageResult{{
+				Kind: StageEDR, Status: "completed",
+				Raw: json.RawMessage(`{"profile":"elastic","status":"completed","execution":{"exec_status":"killed_by_edr","exit_code":-1073741819},"summary":{"blocked_by_av":true}}`),
+			}},
+			edrDetected: true,
+			wantExit:    false,
+		},
+		{
+			name: "penguinbox exited before timeout",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"run":{"timed_out":false,"exit_code":139}}`),
+			}},
+			wantExit: true,
+		},
+		{
+			name: "penguinbox healthy timed_out",
+			stages: []StageResult{{
+				Kind: StageDynamic, Status: "completed",
+				Raw: json.RawMessage(`{"run":{"timed_out":true,"exit_code":137}}`),
+			}},
+			wantExit: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := RunPrematureExit(tc.stages, tc.edrDetected)
+			if got != tc.wantExit {
+				t.Fatalf("RunPrematureExit = (%v, %q), want %v", got, reason, tc.wantExit)
+			}
+		})
+	}
+}

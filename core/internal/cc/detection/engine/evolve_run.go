@@ -359,7 +359,7 @@ func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, 
 	}
 	payloadSeen := e.payloadSeenOnline.Load()
 	if verified && runtime != nil && !runtime.Verified {
-		answer["payload_verification_note"] = "payload checked in; runtime validation is informational and non-gating — partial probe failures (such as reconnect/pwd) typically occur when the sandbox execution window ends before late probes complete"
+		answer["payload_verification_note"] = "payload checked in and core liveness probes passed; remaining runtime probe failures (such as a single BOF error) do not fail payload_verified"
 	} else if verified && !runtimeGate && (verifyErr != nil || strings.TrimSpace(output) == "") {
 		answer["payload_verification_note"] = "this payload checked in; BOF output is not required because the sandbox terminates the beacon after the capture window"
 	}
@@ -372,7 +372,7 @@ func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, 
 			answer["runtime_verification"] = runtime
 			answer["runtime_verified"] = runtime.Verified
 			if verified && !runtime.Verified {
-				answer["payload_verification_note"] = "payload checked in; runtime validation is informational and non-gating — partial probe failures (such as reconnect/pwd) typically occur when the sandbox execution window ends before late probes complete"
+				answer["payload_verification_note"] = "payload checked in and core liveness probes passed; remaining runtime probe failures (such as a single BOF error) do not fail payload_verified"
 			}
 		} else if runtimeGate {
 			answer["runtime_verified"] = false
@@ -388,7 +388,7 @@ func (e *evolver) applyFinalVerification(ctx context.Context, cfg EvolveConfig, 
 	}
 	e.logClass(logging.ClassCycle, "final payload verification for %s: verified=%v", e.expectedAgentUUID, verified)
 	if runtime != nil {
-		e.logClass(logging.ClassCycle, "runtime validation (informational) for %s: %s",
+		e.logClass(logging.ClassCycle, "runtime validation for %s: %s",
 			e.expectedAgentUUID, runtimeVerificationSummary(runtime))
 	}
 }
@@ -413,14 +413,18 @@ func (e *evolver) retryFinalVerification(ctx context.Context, cfg EvolveConfig, 
 	return e.evaluateFinalPayload(ctx, cfg)
 }
 
-// evaluateFinalPayload collects informational runtime probes when configured
-// for a dynamic loop and verifies payload execution strictly by live C2
-// check-in. Partial runtime probe failures never fail payload_verified.
+// evaluateFinalPayload collects runtime probes when configured for a dynamic
+// loop and requires both live C2 check-in and runtime liveness (proving the
+// agent did not check in transiently and crash). Non-fatal single-module probe
+// errors do not fail payload_verified while core liveness passes.
 func (e *evolver) evaluateFinalPayload(ctx context.Context, cfg EvolveConfig) (verified bool, output string, verifyErr error, runtime *model.RuntimeVerification) {
 	if cfg.Verify != nil && e.dynamicEnabled() {
 		runtime = e.finalRuntimeVerification(ctx)
 		if runtime != nil {
 			output = runtimeVerificationSummary(runtime)
+			if !runtime.LivenessOK() {
+				return false, output, fmt.Errorf("agent failed runtime liveness: %s", runtime.LivenessFailureReason()), runtime
+			}
 			return true, output, nil, runtime
 		}
 		if cfg.FinalVerify != nil {

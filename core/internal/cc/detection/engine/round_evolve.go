@@ -222,6 +222,15 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 		return model.CandidateEvaluation{}, err
 	}
 	verified := observation.Execution == executionVerified
+	runtimeSummary := conciseRuntimeSummary(observation.Runtime)
+	if observation.CrashReason != "" {
+		crashSummary := "crashed after check-in: " + analysis.Clip(observation.CrashReason, 160)
+		if runtimeSummary != "" {
+			runtimeSummary = runtimeSummary + "; " + crashSummary
+		} else {
+			runtimeSummary = crashSummary
+		}
+	}
 	evaluation := model.CandidateEvaluation{
 		Artifact:        artifactPath,
 		TracePK:         observation.TraceID,
@@ -230,7 +239,7 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 		Verified:        verified,
 		RuntimeDeferred: deferRuntimeVerify && verified && observation.Runtime == nil,
 		Runtime:         observation.Runtime,
-		RuntimeSummary:  conciseRuntimeSummary(observation.Runtime),
+		RuntimeSummary:  runtimeSummary,
 	}
 	if run := observation.Run.Telemetry; run != nil {
 		evaluation.PayloadKey = run.PayloadKey

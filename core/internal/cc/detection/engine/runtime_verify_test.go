@@ -2,11 +2,19 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
+	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/rounds"
 	"github.com/jm33-m0/emp3r0r/core/lib/logging"
 )
 
@@ -85,16 +93,18 @@ func TestRuntimeVerificationFailureReportsFirstCheckAndCleansUp(t *testing.T) {
 	}
 }
 
-func TestFinalVerificationRuntimeIsInformationalNonGating(t *testing.T) {
+func TestFinalVerificationEnforcesRuntimeLiveness(t *testing.T) {
 	tests := []struct {
 		name           string
 		failName       string
 		wantRuntimeOK  bool
 		wantPayloadOK  bool
 		wantVerifyNote bool
+		wantVerifyErr  bool
 	}{
 		{name: "runtime checks pass", wantRuntimeOK: true, wantPayloadOK: true, wantVerifyNote: false},
-		{name: "partial runtime probes do not fail payload_verified", failName: "whoami", wantRuntimeOK: false, wantPayloadOK: true, wantVerifyNote: true},
+		{name: "non-fatal single BOF error keeps liveness verified", failName: "whoami", wantRuntimeOK: false, wantPayloadOK: true, wantVerifyNote: true},
+		{name: "initial pwd failure rejects crashing agent", failName: "pwd", wantRuntimeOK: false, wantPayloadOK: false, wantVerifyErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,12 +131,146 @@ func TestFinalVerificationRuntimeIsInformationalNonGating(t *testing.T) {
 			if _, ok := answer["runtime_verification"].(*model.RuntimeVerification); !ok {
 				t.Fatalf("answer missing runtime_verification: %v", answer)
 			}
-			if errMsg, _ := answer["payload_verification_error"].(string); errMsg != "" {
+			errMsg, _ := answer["payload_verification_error"].(string)
+			if tc.wantVerifyErr && errMsg == "" {
+				t.Fatalf("expected payload_verification_error for crashing agent, got empty")
+			}
+			if !tc.wantVerifyErr && errMsg != "" {
 				t.Fatalf("unexpected payload_verification_error = %q", errMsg)
 			}
 			note, _ := answer["payload_verification_note"].(string)
-			if tc.wantVerifyNote && !strings.Contains(note, "informational") {
-				t.Fatalf("payload_verification_note = %q, want informational note", note)
+			if tc.wantVerifyNote && !strings.Contains(note, "liveness") {
+				t.Fatalf("payload_verification_note = %q, want liveness note", note)
+			}
+		})
+	}
+}
+
+type transientCrashVerifyOps struct {
+	online atomic.Bool
+}
+
+func (o *transientCrashVerifyOps) AgentStatus(_ context.Context, uuid string) (*VerifyAgentStatus, error) {
+	return &VerifyAgentStatus{
+		ExpectedAgent: uuid,
+		Online:        o.online.Load(),
+		Agent:         map[string]any{"goos": "windows"},
+	}, nil
+}
+
+func (o *transientCrashVerifyOps) RunVerifyCommand(_ context.Context, _ string, command VerifyCommand) (*VerifyResult, error) {
+	// Simulate the agent crashing right after check-in, before pwd can succeed.
+	o.online.Store(false)
+	return nil, errors.New("agent is not online; payload is not running")
+}
+
+func (o *transientCrashVerifyOps) ForgetAgent(context.Context, string) error { return nil }
+
+func TestCrashingAgentAfterCheckInIsDowngradedToOffline(t *testing.T) {
+	cases := []struct {
+		name            string
+		dynamicJSON     string
+		extended        bool
+		verifyCrashes   bool
+		wantCrashSubstr string
+	}{
+		{
+			name:            "screening run crashes mid-window with clean score",
+			dynamicJSON:     `{"analysis_metadata":{"early_termination":false,"analysis_started":true,"execution_window":60.0,"actual_execution_time":4.1},"process_output":{"had_output":false,"output_truncated":false,"stderr":"","stdout":""}}`,
+			extended:        false,
+			verifyCrashes:   false,
+			wantCrashSubstr: "crashed after check-in",
+		},
+		{
+			name:            "extended run checks in transiently then dies before runtime pwd",
+			dynamicJSON:     `{"analysis_metadata":{"early_termination":false,"analysis_started":true,"execution_window":120.0,"actual_execution_time":120.0},"process_output":{"had_output":false,"note":"Process tree terminated after execution window","output_truncated":false,"stderr":"","stdout":""}}`,
+			extended:        true,
+			verifyCrashes:   true,
+			wantCrashSubstr: "crashed after check-in",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const fileMD5 = "deadbeefdeadbeefdeadbeefdeadbeef"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/health":
+					_, _ = w.Write([]byte(`{"scanners":{"rows":[{"group":"dynamic","name":"rededr","status":"ok","enabled":true,"exists":true}]},"edr_agents":{"agents":[]},"issues":[]}`))
+				case r.URL.Path == "/api/edr/profiles":
+					_, _ = w.Write([]byte(`{"profiles":[]}`))
+				case r.URL.Path == "/upload":
+					_, _ = w.Write([]byte(`{"file_info":{"md5":"` + fileMD5 + `"}}`))
+				case strings.HasPrefix(r.URL.Path, "/analyze/dynamic/"):
+					_, _ = w.Write([]byte(tc.dynamicJSON))
+				case strings.HasPrefix(r.URL.Path, "/api/results/dynamic/"):
+					_, _ = w.Write([]byte(`{"results":` + tc.dynamicJSON + `}`))
+				case strings.HasPrefix(r.URL.Path, "/api/results/info/"):
+					_, _ = w.Write([]byte(`{"md5":"` + fileMD5 + `","original_name":"loader.exe"}`))
+				case strings.HasPrefix(r.URL.Path, "/api/results/risk/"):
+					_, _ = w.Write([]byte(`{"score":0,"level":"Low"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			storeRoot := t.TempDir()
+			loop, err := NewLoop(LoopConfig{
+				SandboxURL: srv.URL,
+				StoreRoot:  storeRoot,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = loop.Telemetry.Close() }()
+
+			var verifyOps VerifyOps
+			if tc.verifyCrashes {
+				v := &transientCrashVerifyOps{}
+				v.online.Store(true)
+				verifyOps = v
+			} else {
+				verifyOps = &syncStubVerifyOps{stub: &stubVerifyOps{}}
+			}
+
+			e := &evolver{
+				cfg: EvolveConfig{
+					LoopID:             "loop-crash-gate",
+					Module:             "loader_windows",
+					ModuleDir:          t.TempDir(),
+					Platform:           platformWindows,
+					Stages:             []string{"dynamic"},
+					StoreRoot:          storeRoot,
+					SandboxExecTimeout: 120 * time.Second,
+					Verify:             verifyOps,
+				},
+				loop: loop,
+				db:   loop.Telemetry,
+				logf: func(logging.Class, string, ...any) {},
+				verifyState: verifyState{
+					expectedAgentUUID:    "crash-uuid-1",
+					runtimeReconnectWait: -1,
+				},
+			}
+			exePath := filepath.Join(t.TempDir(), "loader.exe")
+			if err := os.WriteFile(exePath, []byte("MZexe"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ev, err := e.detonateRoundCandidate(rounds.WithExtendedExecTimeout(t.Context(), tc.extended), Candidate{Name: "crash-cand"}, exePath)
+			if err != nil {
+				t.Fatalf("detonateRoundCandidate: %v", err)
+			}
+			if ev.Execution != executionOffline || ev.Verified {
+				t.Fatalf("crashing agent evaluation = (execution=%q, verified=%v), want (offline, false)", ev.Execution, ev.Verified)
+			}
+			if e.payloadSeenOnline.Load() {
+				t.Fatal("payloadSeenOnline latch was not cleared after crashing-agent downgrade")
+			}
+			if !strings.Contains(ev.RuntimeSummary, tc.wantCrashSubstr) {
+				t.Fatalf("RuntimeSummary = %q, want substring %q", ev.RuntimeSummary, tc.wantCrashSubstr)
 			}
 		})
 	}
