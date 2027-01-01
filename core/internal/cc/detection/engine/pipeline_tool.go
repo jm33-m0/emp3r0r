@@ -131,6 +131,11 @@ func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
 	if e.cfg.Build == nil && strings.TrimSpace(e.cfg.ModuleDir) == "" {
 		return nil, fmt.Errorf("payload build is not configured for this loop")
 	}
+	if e.cfg.BuildAgent != nil {
+		if err := e.rotateAgent(ctx); err != nil {
+			return nil, fmt.Errorf("rotate agent before payload build: %w", err)
+		}
+	}
 	shellcode := e.activeShellcode()
 	requiresShellcode := e.moduleRequiresShellcode()
 	if requiresShellcode && strings.TrimSpace(shellcode) == "" {
@@ -183,6 +188,9 @@ func (e *evolver) buildPayload(ctx context.Context) (map[string]any, error) {
 		"runnable":       true,
 		"message":        "the payload module is built; RoundEvaluate measures the round's candidates",
 		"next":           map[string]any{"tool": model.ToolRoundEvaluate, "reason": "measure the round's candidates"},
+	}
+	if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
+		out["agent_uuid"] = uuid
 	}
 	if len(peIssues) > 0 {
 		out["pe_issues"] = peIssues

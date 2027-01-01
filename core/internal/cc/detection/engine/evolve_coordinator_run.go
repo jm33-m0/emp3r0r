@@ -25,6 +25,9 @@ func (c *coordinator) Run(ctx context.Context) (map[string]any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if e.roundObjectiveMet(ctx) {
+			return c.ObjectiveMetFinal(ctx), nil
+		}
 		c.Plans++
 		if c.Plans > e.cfg.Iterations*4+10 {
 			return c.PlanningBudgetFinal(), nil
@@ -688,15 +691,17 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 		if err := e.materializeDebugTarget(ctx, req.Targets[0]); err != nil {
 			return nil, fmt.Errorf("prepare debugger candidate source: %w", err)
 		}
-		if e.verifyEnabled() {
-			if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
-				if status, statusErr := e.cfg.Verify.AgentStatus(ctx, uuid); statusErr == nil && status != nil && status.Online {
-					e.logClass(logging.ClassWarning, "clearing pre-existing online agent %s before candidate debugger pass", uuid)
-					e.markActiveAgentUsed()
-					if forgetErr := e.forgetAgent(ctx, uuid); forgetErr != nil {
-						e.logClass(logging.ClassWarning, "clear pre-existing agent %s: %v", uuid, forgetErr)
-					}
-				}
+	}
+	// Mark the current agent identity used and forget any prior C2/TOFU record
+	// unconditionally before the debugger starts so the first rebuild rotates to
+	// a fresh UUID and stale TOFU entries cannot reject or mask a new session.
+	e.markActiveAgentUsed()
+	if e.verifyEnabled() {
+		if uuid := strings.TrimSpace(e.expectedAgentUUID); uuid != "" {
+			e.runtimeResults.Delete(uuid)
+			e.payloadSeenOnline.Store(false)
+			if forgetErr := e.forgetAgent(ctx, uuid); forgetErr != nil && !strings.Contains(strings.ToLower(forgetErr.Error()), "agent not found") {
+				e.logClass(logging.ClassWarning, "clear pre-existing agent %s before debugger pass: %v", uuid, forgetErr)
 			}
 		}
 	}
@@ -841,14 +846,7 @@ func (c *coordinator) debuggerContinuationPrompt(validationErr error, budgetLimi
 	} else {
 		b.WriteByte('\n')
 	}
-	b.WriteString("Continue working inside this session until the expected agent UUID checks in (AgentStatus online) after a verified fix. If the payload process survives or exits without checking in, diagnose the C2 path before changing more loader source: from inside the guest resolve the C2 host with the guest OS resolver and test TCP/TLS to the C2 port.\n")
-	if strings.EqualFold(strings.TrimSpace(c.e.cfg.AgentRuntime), "c") {
-		if c.e.activeAgentResolver() == "system" {
-			b.WriteString("The C agent is already built with the OS resolver (RESOLVER=system). Focus on guest OS DNS resolution, C2 TCP/TLS reachability, and runtime crash causes rather than switching the resolver.\n")
-		} else {
-			b.WriteString("A C agent built with the default resolver uses public DoH (" + cAgentDefaultDoHServer + "); internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names cannot resolve through public DoH. If the guest OS resolver resolves the C2 host but the agent stays offline, delegate a resolver repair to the editor (call BuildBeacon with resolver=\"system\" or set RESOLVER=system in the C agent build config), rebuild the payload, call DebugRun, and confirm AgentStatus online.\n")
-		}
-	}
+	b.WriteString("Continue working inside this session until the expected agent UUID checks in (AgentStatus online) after a verified fix. If the payload process survives or exits without checking in, verify guest DNS resolution and TCP/TLS reachability to the C2 port before changing more loader source.\n")
 	b.WriteString("Do not return cause-only or offline-only JSON. Return the debugger JSON object only after the beacon checks in.")
 	return b.String()
 }

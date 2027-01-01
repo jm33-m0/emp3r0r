@@ -2892,6 +2892,14 @@ func TestCoordinatorStopsTestPlanAfterCleanVerifiedChampion(t *testing.T) {
 	if !strings.Contains(summary, "clean verified result") && !strings.Contains(summary, "no detection high") {
 		t.Fatalf("objective-met final summary = %q", summary)
 	}
+	// Run() must also stop deterministically without invoking the planner.
+	runFinal, err := c.Run(ctx)
+	if err != nil {
+		t.Fatalf("Run after objective met: %v", err)
+	}
+	if runFinal == nil || c.Plans != 0 {
+		t.Fatalf("Run invoked planner (%d plans) instead of stopping deterministically: %+v", c.Plans, runFinal)
+	}
 }
 
 func TestRoundMarksUnexecutedScoredCandidateInconclusive(t *testing.T) {

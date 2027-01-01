@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -604,7 +605,7 @@ func TestDebugRunForgetsPriorPinnedAgentBeforeLaunch(t *testing.T) {
 
 	res, err := e.debugRunTool().Call(t.Context(), []byte(`{}`), nil)
 	if err != nil || res.IsError {
-		t.Fatalf("DebugRun call failed: err=%v res=%+v", err, res)
+		t.Fatalf("DebugRun failed: err=%v res=%+v", err, res)
 	}
 	if forgetCountAtLaunch != 1 {
 		t.Fatalf("forget calls before runner.DebugRun = %d, want 1", forgetCountAtLaunch)
@@ -656,6 +657,81 @@ func TestDebugRunTreatsAgentNotFoundAsExpectedAbsence(t *testing.T) {
 	}
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings for expected agent-not-found: %v", warnings)
+	}
+}
+
+func TestBuildPayloadAlwaysRotatesToNewAgentUUID(t *testing.T) {
+	storeRoot := t.TempDir()
+	workspace := filepath.Dir(storeRoot)
+	moduleDir := filepath.Join(workspace, "loader_windows")
+	if err := os.MkdirAll(moduleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldShell := filepath.Join(workspace, "old_pico.bin")
+	if err := os.WriteFile(oldShell, bytes.Repeat([]byte{0x90}, minAgentShellcodeBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	carrier := filepath.Join(workspace, "carrier.bin")
+	if err := os.WriteFile(carrier, bytes.Repeat([]byte{0xcc}, minAgentShellcodeBytes+4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verify := &statefulVerifyOps{}
+	buildCount := 0
+	e := &evolver{
+		cfg: EvolveConfig{
+			LoopID:       "loop-debug-rotate",
+			Module:       "loader_windows",
+			ModuleDir:    moduleDir,
+			Platform:     platformWindows,
+			StoreRoot:    storeRoot,
+			AgentType:    "windows_pico",
+			AgentKind:    "pico",
+			AgentRuntime: "c",
+			Verify:       verify,
+			BuildAgent: func(opts AgentBuildOptions) (*AgentBuildResult, error) {
+				buildCount++
+				shell := filepath.Join(workspace, fmt.Sprintf("new_pico_%d.bin", buildCount))
+				if err := os.WriteFile(shell, bytes.Repeat([]byte{byte(0xc0 + buildCount)}, minAgentShellcodeBytes), 0o600); err != nil {
+					return nil, err
+				}
+				return &AgentBuildResult{
+					ArtifactPath:  shell,
+					ShellcodePath: shell,
+					AgentUUID:     fmt.Sprintf("fresh-uuid-%d", buildCount),
+				}, nil
+			},
+			Build: func(string, map[string]string) (string, error) {
+				return fmt.Sprintf("[+] generated payload: %s (%d bytes)\n", carrier, minAgentShellcodeBytes+4096), nil
+			},
+		},
+		logf:          func(logging.Class, string, ...any) {},
+		artifactState: artifactState{shellcode: oldShell, shellcodeGenerated: true},
+		verifyState:   verifyState{expectedAgentUUID: "stale-uuid-0"},
+	}
+
+	// First build rotates unconditionally even without markActiveAgentUsed.
+	out1, err := e.buildPayload(t.Context())
+	if err != nil {
+		t.Fatalf("first buildPayload: %v", err)
+	}
+	if e.expectedAgentUUID != "fresh-uuid-1" || out1["agent_uuid"] != "fresh-uuid-1" {
+		t.Fatalf("first expectedAgentUUID = %q out=%v, want fresh-uuid-1", e.expectedAgentUUID, out1["agent_uuid"])
+	}
+
+	// Second consecutive build also rotates to a brand-new UUID and forgets fresh-uuid-1.
+	out2, err := e.buildPayload(t.Context())
+	if err != nil {
+		t.Fatalf("second buildPayload: %v", err)
+	}
+	if buildCount != 2 {
+		t.Fatalf("BuildAgent calls = %d, want 2 rotations", buildCount)
+	}
+	if e.expectedAgentUUID != "fresh-uuid-2" || out2["agent_uuid"] != "fresh-uuid-2" {
+		t.Fatalf("second expectedAgentUUID = %q out=%v, want fresh-uuid-2", e.expectedAgentUUID, out2["agent_uuid"])
+	}
+	if !reflect.DeepEqual(verify.forgetCalls, []string{"stale-uuid-0", "fresh-uuid-1"}) {
+		t.Fatalf("forgetCalls = %v, want [stale-uuid-0 fresh-uuid-1]", verify.forgetCalls)
 	}
 }
 
@@ -750,11 +826,11 @@ func (p *callbackScriptProvider) Complete(ctx context.Context, req llm.Completio
 	return scriptedProvider{answer: p.onCall()}.Complete(ctx, req)
 }
 
-func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *testing.T) {
+func TestDebuggerContinuationPromptAndBriefResolver(t *testing.T) {
 	goCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "go"}}}
 	goPrompt := goCoord.debuggerContinuationPrompt(errors.New("unexpected end of JSON input"), true, true)
 	if strings.Contains(goPrompt, "RESOLVER=system") {
-		t.Fatalf("Go continuation prompt included C-agent resolver advice: %q", goPrompt)
+		t.Fatalf("continuation prompt included C-agent resolver advice: %q", goPrompt)
 	}
 	if strings.Contains(goPrompt, "Diagnosis rejected:") {
 		t.Fatalf("pure budget checkpoint prompt claimed Diagnosis rejected: %q", goPrompt)
@@ -762,18 +838,11 @@ func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *test
 
 	cCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com"}}}
 	cPrompt := cCoord.debuggerContinuationPrompt(errDebuggerFixUnverified, false, false)
-	if !strings.Contains(cPrompt, `resolver="system"`) || !strings.Contains(cPrompt, "Diagnosis rejected:") {
-		t.Fatalf("C continuation prompt = %q, want resolver advice and rejection reason", cPrompt)
+	if !strings.Contains(cPrompt, "Diagnosis rejected:") || strings.Contains(cPrompt, "RESOLVER=system") {
+		t.Fatalf("C continuation prompt = %q, want rejection reason without resolver prompt bloat", cPrompt)
 	}
 
-	// Internal C2 auto-selects system resolver; continuation must not tell debugger to switch to system again.
-	sysCoord := &coordinator{e: &evolver{cfg: EvolveConfig{AgentRuntime: "c", AgentCC: "https://host.containers.internal:32796"}}}
-	sysPrompt := sysCoord.debuggerContinuationPrompt(errDebuggerFixUnverified, false, false)
-	if !strings.Contains(sysPrompt, "already built with the OS resolver") || strings.Contains(sysPrompt, `resolver="system"`) {
-		t.Fatalf("system-resolver continuation prompt = %q, want already-system guidance without switch advice", sysPrompt)
-	}
-
-	// DebuggerBriefIntro accurately distinguishes internal-host system, public-host system, and default doh.
+	// DebuggerBriefIntro reports the effective resolver factually.
 	renderBrief := func(cfg EvolveConfig) string {
 		c := &coordinator{e: &evolver{cfg: cfg, artifactState: artifactState{agentResolver: strings.ToLower(strings.TrimSpace(cfg.AgentResolver))}}}
 		var w coordinatorBriefBuilder
@@ -781,16 +850,16 @@ func TestDebuggerContinuationPromptGuardsCAgentResolverAndPureCheckpoint(t *test
 		return w.string()
 	}
 	internalBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://host.containers.internal:32796"})
-	if !strings.Contains(internalBrief, "Agent resolver: system (OS resolver). The C2 host is internal/container-only") {
+	if !strings.Contains(internalBrief, "Agent resolver: system\n") {
 		t.Fatalf("internal brief = %q", internalBrief)
 	}
 	publicSysBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com", AgentResolver: "SYSTEM"})
-	if !strings.Contains(publicSysBrief, "Agent resolver: system (OS resolver). The build already uses the OS resolver.") || strings.Contains(publicSysBrief, "internal/container-only") {
+	if !strings.Contains(publicSysBrief, "Agent resolver: system\n") {
 		t.Fatalf("public system brief = %q", publicSysBrief)
 	}
 	publicDoHBrief := renderBrief(EvolveConfig{AgentRuntime: "c", AgentCC: "https://c2.example.com"})
-	if !strings.Contains(publicDoHBrief, "Agent resolver: doh (public DoH,") {
-		t.Fatalf("public DoH brief = %q, want explicit doh label (not none)", publicDoHBrief)
+	if !strings.Contains(publicDoHBrief, "Agent resolver: doh\n") {
+		t.Fatalf("public DoH brief = %q, want explicit doh label", publicDoHBrief)
 	}
 }
 

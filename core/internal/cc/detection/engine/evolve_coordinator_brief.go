@@ -11,11 +11,8 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/report"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
-
-const cAgentDefaultDoHServer = "https://1.1.1.1/dns-query"
 
 // coordinatorBriefBuilder accumulates coordinator prompt sections in order.
 type coordinatorBriefBuilder struct {
@@ -122,7 +119,7 @@ func (c *coordinator) PlannerBriefSignals(ctx context.Context, w *coordinatorBri
 	default:
 		w.write("Guest debugger: fixes execution crashes inside its own session after offline candidates (candidate policy) or final verification; it delegates source edits to its crash-fix editor subagent, verifies the rebuilt sample in the guest exclusion directory with DebugRun, and never attempts evasion.\n")
 	}
-	w.printf("Host limits: %s read-only; %d planner turns; %s decision window. The host blocks read-only calls only with an explicit read-budget error and requires the planner JSON at the window; do not count calls yourself.\n", limitCalls(e.cfg.PlannerReadBudget, "no read-only cap"), c.Turns(rolePlanner), e.cfg.PlannerTimeout)
+	w.printf("Host limits: %s read-only; %d planner turns; %s decision window.\n", limitCalls(e.cfg.PlannerReadBudget, "no read-only cap"), c.Turns(rolePlanner), e.cfg.PlannerTimeout)
 	if e.cfg.Verify == nil {
 		w.write("C2 verification: disabled; execution is unverified.\n")
 	}
@@ -264,8 +261,8 @@ func (c *coordinator) EditorBrief(plan plannerPlan) string {
 	c.EditorBriefEnvironment(w, objective)
 	c.EditorBriefGuidance(w, plan)
 	c.EditorBriefDossier(w)
-	w.printf("\nHost limits: %s read-only per plan; %d editor turns; %s decision window. The read budget is a total for the plan and is preserved across provider retries; edits and builds do not reset it. The host blocks a read only with an explicit read-budget error; do not assume the budget is exhausted and never edit from memory to save reads. Mutation, build, and cycle tools remain available.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
-	w.printf("\nApply every edit the change needs, then call %s exactly once. A build preflight error reverts the live source to the champion and ends this editor session without consuming the round. End with the required JSON object.", model.ToolRoundEvaluate)
+	w.printf("\nHost limits: %s read-only per plan; %d editor turns; %s decision window.", limitCalls(e.cfg.EditorReadBudget, "no read-only cap"), c.Turns(roleEditor), c.SessionTimeout(roleEditor))
+	w.printf("\nApply every edit the change needs, then call %s once and return the result JSON.", model.ToolRoundEvaluate)
 	return w.string()
 }
 
@@ -353,19 +350,11 @@ func (c *coordinator) DebuggerBriefIntro(w *coordinatorBriefBuilder, req debugRe
 	w.printf("Expected agent UUID: %s\nAgent C2: %s\n", model.HeaderOrNone(e.expectedAgentUUID), model.HeaderOrNone(e.cfg.AgentCC))
 	w.printf("Module: %s\nActive shellcode: %s\nProducer: %s\n", e.cfg.Module, e.shellcode, model.HeaderOrNone(e.activeProducer))
 	if strings.EqualFold(strings.TrimSpace(e.cfg.AgentRuntime), "c") {
-		if resolver := e.activeAgentResolver(); resolver == "system" {
-			if workspace.IsInternalC2Host(e.cfg.AgentCC) {
-				w.write("Agent resolver: system (OS resolver). The C2 host is internal/container-only, so public DoH cannot resolve it; the build already uses the OS resolver.\n")
-			} else {
-				w.write("Agent resolver: system (OS resolver). The build already uses the OS resolver.\n")
-			}
-		} else {
-			active := resolver
-			if active == "" {
-				active = builder.CAgentResolverProviders[0]
-			}
-			w.printf("Agent resolver: %s (public DoH, %s). Public DoH cannot resolve internal/container hostnames such as host.containers.internal, *.internal, *.local, or single-label names. Test guest OS DNS and C2 TCP/TLS before blaming loader source when the process survives without a check-in.\n", active, cAgentDefaultDoHServer)
+		resolver := e.activeAgentResolver()
+		if resolver == "" {
+			resolver = builder.CAgentResolverProviders[0]
 		}
+		w.printf("Agent resolver: %s\n", resolver)
 	}
 	if e.cfg.Guest != nil {
 		w.printf("Guest: %s port %d user %s; staging/exclusion: %s\n",
@@ -385,15 +374,13 @@ func (c *coordinator) DebuggerBriefTargets(w *coordinatorBriefBuilder, req debug
 			model.HeaderOrNone(target.Verdict), target.TracePK, model.HeaderOrNone(target.Artifact),
 			model.HeaderOrNone(analysis.Clip(target.ArtifactSHA, 16)), model.HeaderOrNone(target.PayloadKey))
 	}
-	w.write("Query the sandbox telemetry for each trace (TelemetryQuery) and verify the guest staging before changing source. The candidates were rejected without a measurement, so the cause must come from the guest evidence, not the round table. Delegate a source crash fix to the editor subagent with Agent agent_type=editor, rebuild the payload, then call DebugRun to verify the rebuilt sample starts in the exclusion directory and confirm AgentStatus reports the expected agent online (the host cleans up the debug check-in before the next round). Do not attempt evasion. The live source tree is materialized from the first target candidate; apply the fix there so the candidate traits and the fix are committed together for re-measurement. Do not return a diagnosis until the expected agent checks in (AgentStatus online) after a verified fix, unless observed EDR prevention findings prove the payload was blocked.")
+	w.write("The live source tree is materialized from the first target candidate; apply any source fix there so the candidate traits and fix are committed together for re-measurement.")
 }
 
 func (c *coordinator) DebuggerBriefLimits(w *coordinatorBriefBuilder, req debugRequest) {
-	w.printf("Host limits: %d debugger turns per checkpoint; %s decision checkpoint window. A checkpoint renews the window; it does not end the pass. ", c.Turns(roleDebugger), c.SessionTimeout(roleDebugger))
-	if len(req.Targets) > 0 {
-		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (staging directory on Windows and Linux) and the failed candidate's trace. If the payload process started and died, capture or run it under cdb/windbg/gdb and analyze the crash (exception code, faulting module, stack). If the process survives or exits cleanly without checking in, test C2 DNS/DoH and TCP/TLS reachability from inside the guest first; an internal C2 hostname cannot resolve through public DoH. Do not change detection settings or attempt evasion. When the cause is source-level, call Agent with agent_type=editor to apply the smallest fix and rebuild, then call DebugRun to launch the rebuilt sample in the exclusion directory; confirm AgentStatus online before returning. Report source_fix_required=true only after the rebuilt sample runs and the expected agent is online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
-	} else {
-		w.write("\nStart with GuestSSH action=ensure_exclusion, then inspect the guest (Defender exclusion on Windows, staging directory on Linux). This is the final verification pass. Test C2 DNS/DoH and TCP/TLS reachability from the guest when the process survives. Do not return until AgentStatus reports the expected agent online. Do not stop at a budget checkpoint and do not repeat a command that already failed.")
+	w.printf("Host limits: %d debugger turns per checkpoint; %s checkpoint window.", c.Turns(roleDebugger), c.SessionTimeout(roleDebugger))
+	if len(req.Targets) == 0 {
+		w.write("\nThis is the final verification pass.")
 	}
 }
 

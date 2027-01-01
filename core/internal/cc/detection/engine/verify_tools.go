@@ -153,7 +153,7 @@ func (e *evolver) runModuleTool() tool.CoreTool {
 func (e *evolver) cleanupAgentTool() tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        model.ToolCleanupAgent,
-		Description: "Forget the expected test agent from the C2 (database, live registry, and lock). BuildBeacon does this automatically.",
+		Description: "Forget the expected test agent from the C2 (database, live registry, and lock). BuildBeacon, BuildPayload, and DebugRun do this automatically.",
 		Prompt:      "Remove the previous test agent from the C2.",
 		Schema: map[string]any{
 			"type":       "object",
@@ -167,16 +167,24 @@ func (e *evolver) cleanupAgentTool() tool.CoreTool {
 				e.audit("cleanup_agent_denied", e.expectedAgentUUID, "verification is not configured")
 				return tool.Errorf("verification is not configured for this loop"), nil
 			}
-			if e.expectedAgentUUID == "" {
+			uuid := strings.TrimSpace(e.expectedAgentUUID)
+			if uuid == "" {
 				e.audit("cleanup_agent_denied", "", "no expected agent UUID")
 				return tool.Errorf("no test agent to clean up"), nil
 			}
-			if err := e.forgetAgent(ctx, e.expectedAgentUUID); err != nil {
-				e.audit("cleanup_agent_denied", e.expectedAgentUUID, err.Error())
+			e.runtimeResults.Delete(uuid)
+			e.payloadSeenOnline.Store(false)
+			e.markActiveAgentUsed()
+			if err := e.forgetAgent(ctx, uuid); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "agent not found") {
+					e.audit("cleanup_agent", uuid, "not registered on C2")
+					return tool.Text(fmt.Sprintf("test agent %s was not registered on C2", uuid)), nil
+				}
+				e.audit("cleanup_agent_denied", uuid, err.Error())
 				return tool.Errorf(fmt.Sprintf("forget agent: %v", err)), nil
 			}
-			e.audit("cleanup_agent", e.expectedAgentUUID, "")
-			return tool.Text(fmt.Sprintf("forgot test agent %s", e.expectedAgentUUID)), nil
+			e.audit("cleanup_agent", uuid, "")
+			return tool.Text(fmt.Sprintf("forgot test agent %s", uuid)), nil
 		},
 	})
 }
