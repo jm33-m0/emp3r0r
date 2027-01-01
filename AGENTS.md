@@ -29,7 +29,7 @@
 - Run `gofumpt -w` and `goimports -w` on every changed `.go` file.
 - Run `clang-format -i` on every changed C source and header file.
 - Build the module and run the affected packages' tests after formatting.
-- Reuse code. Do not hardcode values or duplicate logic.
+- Reuse code and do not duplicate logic. Hardcoded artifacts (rule/tool/module/platform lists, scoring thresholds, URLs, paths, timeouts, entrypoints, taxonomy maps, or environment-specific strings) are strictly forbidden unless absolutely necessary for protocol invariants or hard safety bounds; drive behavior from manifests, YAML configs, live metadata, or explicit env/CLI overrides.
 - Wrap errors with context: `fmt.Errorf("do x: %w", err)`.
 - Write comments that explain why, not what.
 - Never address the user, answer the prompt, or justify rule compliance in code, comments, or documentation. Do not mention rejected alternatives or absent mechanisms just because a prompt or rule forbade them; describe only what the code actually does.
@@ -109,9 +109,12 @@
 - Keep exported symbols generic, such as `Run`, or resolve by ordinal.
 - Keep project names out of debug-only strings too. Build scripts, module metadata, and C2 log text may describe the module; shipped artifacts must not.
 
-## Compatibility
+## Compatibility and Legacy Code
 
-- Do not keep legacy or back-compat paths. Build every binary from the same batch. If a wire format or scheme changes, migrate every producer and consumer in one change.
+- Zero legacy code and zero compatibility debt. Never keep back-compat shims, dual-read/dual-write paths, fallback wrappers, deprecated flags, schema migrations, or historical data backfills.
+- Whenever a new feature, schema, API, wire format, or architecture replaces an old one, DELETE the old implementation, tables, columns, wrappers, fallbacks, docs, and obsolete tests in the same change instead of writing compatibility glue that bloats the codebase.
+- Build every binary from the same batch. If a wire format, database schema, or contract changes, migrate every producer and consumer in one change and drop the superseded format completely.
+- Do not add hardcoded fallbacks or hardcoded lookup tables to paper over old schemas, personal environments, or single-platform assumptions; externalize configurable data and fail explicitly on invalid state.
 
 ## memfs
 
@@ -143,7 +146,7 @@
 - Run `go test ./lib/...` plus the packages you changed. The full suite is slower and includes network and integration tests.
 - Follow `.github/workflows/test.yml` for CI behavior.
 - When fixing a bug, add a regression test that fails before the fix.
-- Update tests when behavior changes and add tests for new behavior.
+- Update tests when behavior changes, add tests for new behavior, and delete obsolete tests whose only purpose is covering removed legacy paths, migrations, backfills, or deprecated wrappers.
 - Exercise production code. Do not add dummy cases that only make tests pass.
 - Do not commit generated artifacts, compiled binaries, or scratch files.
 
