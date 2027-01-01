@@ -96,11 +96,22 @@ func (value *elasticSignedInt) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	if parsed, err := strconv.ParseUint(text, 0, 64); err == nil {
-		*value = elasticSignedInt(int64(parsed))
+		if parsed > math.MaxInt64 {
+			*value = elasticSignedInt(math.MaxInt64)
+		} else {
+			*value = elasticSignedInt(int64(parsed))
+		}
 		return nil
 	}
 	if parsed, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-		*value = elasticSignedInt(int64(parsed))
+		switch {
+		case parsed >= math.MaxInt64:
+			*value = elasticSignedInt(math.MaxInt64)
+		case parsed <= math.MinInt64:
+			*value = elasticSignedInt(math.MinInt64)
+		default:
+			*value = elasticSignedInt(int64(parsed))
+		}
 	}
 	return nil
 }
