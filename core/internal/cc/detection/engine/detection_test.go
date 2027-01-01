@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1698,86 +1697,6 @@ func TestTelemetryMergesFindingsAndRawOutput(t *testing.T) {
 	}
 	if len(result.Rows) != 3 {
 		t.Fatalf("categories = %+v", result.Rows)
-	}
-}
-
-func TestTelemetryMigratesV1Database(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "telemetry.db")
-	raw, err := sql.Open("sqlite", "file:"+path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1 := `
-CREATE TABLE payloads (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, payload_key TEXT NOT NULL UNIQUE,
-  sha256 TEXT NOT NULL DEFAULT '', module TEXT NOT NULL DEFAULT '',
-  label TEXT NOT NULL DEFAULT '', artifact_path TEXT NOT NULL DEFAULT '',
-  table_name TEXT NOT NULL DEFAULT '', parent_id INTEGER, created_at INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE traces (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, payload_id INTEGER, run_id TEXT NOT NULL DEFAULT '',
-  external_id TEXT NOT NULL DEFAULT '', module TEXT NOT NULL DEFAULT '',
-  artifact_sha256 TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
-  captured_at INTEGER NOT NULL DEFAULT 0, path TEXT NOT NULL DEFAULT '',
-  meta TEXT NOT NULL DEFAULT '{}', UNIQUE(run_id, source, external_id));
-CREATE TABLE events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, payload_id INTEGER, trace_pk INTEGER NOT NULL,
-  ts_ns INTEGER, type TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
-  event TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
-  pid INTEGER, tid INTEGER, process TEXT NOT NULL DEFAULT '',
-  path TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '',
-  address INTEGER, size INTEGER, category TEXT NOT NULL DEFAULT 'other',
-  severity TEXT NOT NULL DEFAULT '', attrs TEXT NOT NULL DEFAULT '{}');
-INSERT INTO payloads(payload_key, sha256, module, label, artifact_path, table_name, created_at)
-  VALUES('sha256:deadbeef', 'deadbeef', 'loader_windows', 'sample.exe', '/tmp/sample.exe', 'payload_0000000000000000', 1);
-INSERT INTO traces(payload_id, run_id, external_id, module, artifact_sha256, source, captured_at, path, meta)
-  VALUES(1, 'run-v1', 'trace:1', 'loader_windows', 'deadbeef', 'rededr', 1, '/tmp/t.json', '{}');
-INSERT INTO events(payload_id, trace_pk, type, source, event, provider, pid, category, attrs)
-  VALUES(1, 1, 'process_query', 'rededr', 'peb', '', 100, 'query',
-    '{"type":"process_query","func":"peb","pid":100,"image_path":"C:\\\\Users\\\\Public\\\\sample.exe","event_time":134382680109164370}');
-INSERT INTO events(payload_id, trace_pk, type, source, event, provider, pid, category, attrs)
-  VALUES(1, 1, 'etw', 'rededr', 'KERNEL_THREATINT_TASK_WRITEVM', 'Microsoft-Windows-Threat-Intelligence', 100, 'other',
-    '{"type":"etw","event":"KERNEL_THREATINT_TASK_WRITEVM","etw_provider_name":"Microsoft-Windows-Threat-Intelligence","etw_pid":100,"callingprocessid":100,"targetprocessid":200,"bytescopied":4096,"event_time":134382680150000000}');
-PRAGMA user_version = 1;
-`
-	if _, err := raw.Exec(v1); err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := OpenTelemetryDB(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	var version int
-	if err := db.SQL().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != TelemetrySchemaVersion {
-		t.Fatalf("version = %d", version)
-	}
-	var pid int64
-	var attribution string
-	if err := db.SQL().QueryRow(`SELECT COALESCE(payload_pid, 0), attribution FROM traces WHERE id = 1`).Scan(&pid, &attribution); err != nil {
-		t.Fatal(err)
-	}
-	if pid != 100 || attribution != "peb" {
-		t.Fatalf("payload pid=%d attribution=%q", pid, attribution)
-	}
-	var category, role, signal string
-	if err := db.SQL().QueryRow(`SELECT category, payload_role, signal FROM events WHERE trace_pk = 1 AND provider <> ''`).Scan(&category, &role, &signal); err != nil {
-		t.Fatal(err)
-	}
-	if category != "memory" || role != "payload" || signal != "signal" {
-		t.Fatalf("event category=%q role=%q signal=%q", category, role, signal)
-	}
-	findings, err := db.Findings(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if findings == nil || findingRules(findings)["telemetry/cross-process-write"].Severity != "high" {
-		t.Fatalf("findings = %+v", findings)
 	}
 }
 

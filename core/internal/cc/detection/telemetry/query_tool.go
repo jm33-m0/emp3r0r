@@ -26,12 +26,7 @@ events(id, payload_id, trace_pk, event_key, ts_ns, type, source, event,
   stack, category, severity, signal, payload_role, attrs JSON)
 findings(id, trace_pk, payload_id, stage, tool, severity, rule, indicator,
   detail, signal, created_at)
-loop_cycles(loop_id, iteration, payload_id, run_id, score, level, findings,
-  verdicts, trace_id, executed, execution, agent_online, network_events,
-  summary JSON), loop_feedback(loop_id, iteration,
-  payload_id, run_id, body JSON), loop_results(loop_id, answer JSON),
-  loop_builds(loop_id, iteration, payload_id,
-  artifact, sha256, log), loop_edits(loop_id, iteration, payload_id,
+loop_results(loop_id, answer JSON), loop_edits(loop_id, iteration, payload_id,
   next_payload_id, file, old, new, reason, kind, reverted)
 loop_rounds(loop_id, round, plan, decision, champion_before, champion_after,
   champion_candidate, verdict, note, mechanism, sigma, band, created_at)
@@ -59,12 +54,12 @@ loop_memory_combinations(id, mechanism, module, traits JSON, commits JSON,
 Views:
 cycle_history(loop_id, iteration, payload_id, payload_key, run_id, score,
   level, findings, verdicts, trace_id, executed, execution, agent_online,
-  network_events, summary JSON, created_at) — includes legacy loop_cycles rows
-  and round loop_evaluations joined to loop_candidates, keyed by payload.
+  network_events, summary JSON, created_at) — round loop_evaluations joined to
+  loop_candidates, keyed by payload.
 payload_view(payload_id, payload_key, sha256, module, label, artifact_path,
   table_name, parent_id, created_at, trace_id, trace_run_id, trace_attribution)
-Query cycle_history instead of joining loop_cycles or loop_evaluations by hand;
-the round tables above are authoritative for modern round loops.
+Query cycle_history instead of joining loop_evaluations by hand;
+the round tables above are authoritative.
 payload_view for stable payload_id, payload_key, and trace_id names.
 Categories: process, image, module, file, network, audit, thread, defender,
 query, hook, memory (ETW-TI), other.
@@ -82,8 +77,7 @@ cycle; unverified means verification was not configured.
 json_extract(attrs,'$.field') reads raw ETW fields that have no column.
 Loop tables: loop_candidates holds trait/verdict/state/reason/build_options only;
 scores, execution, blocked, and ml_model live in loop_evaluations joined by
-candidate_id. loop_cycles has no candidate_id; use cycle_history for loop
-history and payload_view for payload keys.`
+candidate_id. Use cycle_history for loop history and payload_view for payload keys.`
 
 // QueryTool builds the read-only SQLite telemetry query tool.
 func QueryTool(db *TelemetryDB) tool.CoreTool {

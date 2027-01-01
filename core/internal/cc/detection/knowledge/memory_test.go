@@ -224,63 +224,6 @@ func TestTraitMemoryLinksOnlyFinalEditPerFile(t *testing.T) {
 	}
 }
 
-func TestBackfillChampionCombinationsRestoresWinningStack(t *testing.T) {
-	ctx := context.Background()
-	const loopID, module, scoreModel = "loop-backfill-stack", "loader_windows", "endpointpe-v4-model@4.0.74000"
-	store, db := newMemoryTestStore(t, loopID, module)
-	for _, trait := range []model.Trait{
-		{LoopID: loopID, Name: "alpha", Kind: "source-patch", Module: module, Files: []string{"a.c"}, Status: "accepted", Round: 1, CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-		{LoopID: loopID, Name: "beta", Kind: "source-patch", Module: module, Files: []string{"b.c"}, Status: "accepted", Round: 2, CommitSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-	} {
-		if _, err := db.SaveTrait(ctx, trait); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: loopID, CommitSHA: "clean", Traits: []string{"alpha", "beta"}, Measured: true,
-		Execution: "verified",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	candidateID, err := db.SaveCandidate(ctx, model.Candidate{
-		LoopID: loopID, Name: "beta", Round: 2, TraitNames: []string{"beta"}, State: "evaluated",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SaveEvaluation(ctx, model.CandidateEvaluation{
-		CandidateID: candidateID, Replicate: 0, Model: scoreModel,
-		Findings: []string{"high elastic/malware-prevention-alert Malware Prevention Alert"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	repaired, err := store.BackfillChampionCombinations(ctx)
-	if err != nil || repaired != 1 {
-		t.Fatalf("BackfillChampionCombinations = %d, %v; want 1", repaired, err)
-	}
-	again, err := store.BackfillChampionCombinations(ctx)
-	if err != nil || again != 0 {
-		t.Fatalf("second BackfillChampionCombinations = %d, %v; want 0", again, err)
-	}
-	if err := db.SetChampion(ctx, model.ChampionState{
-		LoopID: loopID, CommitSHA: "clean", Traits: []string{"alpha", "beta"}, Measured: true,
-		ScoreModel: scoreModel, Execution: "verified",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	combos, err := store.MemoryCombinationSearch(ctx, "elastic/malware-prevention-alert", "", "", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(combos) != 1 || strings.Join(combos[0].Traits, "+") != "alpha+beta" || combos[0].Wins != 1 || combos[0].LastExecution != "verified" {
-		t.Fatalf("backfilled combinations = %+v, want alpha+beta verified win", combos)
-	}
-	if combos[0].ScoreModel != "" || combos[0].LastMLScore != 0 ||
-		combos[0].Commits["alpha"] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || combos[0].Commits["beta"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
-		t.Fatalf("backfilled combination provenance = %+v", combos[0])
-	}
-}
-
 func TestRecordTraitOutcomesDoesNotCompareDifferentScoreModels(t *testing.T) {
 	ctx := context.Background()
 	const loopID, module, baseModel = "loop-cross-model-memory", "loader_windows", "endpointpe-v4-model@4.0.74000"

@@ -13,8 +13,8 @@ import (
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
 )
 
-// RoundFeedback is the synthesized feedback record loaded from round tables
-// (payloads, traces, findings, loop_evaluations) when loop_feedback has no row.
+// RoundFeedback is the structured feedback record loaded from round tables
+// (payloads, traces, findings, loop_evaluations).
 type RoundFeedback struct {
 	Payload   Payload
 	RunID     string
@@ -302,7 +302,7 @@ func (t *TelemetryDB) LatestArtifactForLoop(ctx context.Context, loopID string, 
 }
 
 // RoundFeedbackSummary builds a structured feedback snapshot from payloads,
-// traces, findings, and loop_evaluations when loop_feedback has no row.
+// traces, findings, and loop_evaluations.
 func (t *TelemetryDB) RoundFeedbackSummary(ctx context.Context, loopID, runID, payloadRef string) (*RoundFeedback, error) {
 	var (
 		tracePK     int64

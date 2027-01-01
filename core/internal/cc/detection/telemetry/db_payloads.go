@@ -293,30 +293,3 @@ func payloadTableName(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return "payload_" + hex.EncodeToString(sum[:8])
 }
-
-func ensureColumn(db *sql.DB, table, column, typ string) error {
-	rows, err := db.Query("PRAGMA table_info(" + table + ")")
-	if err != nil {
-		return fmt.Errorf("inspect %s columns: %w", table, err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notNull, pk int
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &defaultValue, &pk); err != nil {
-			return fmt.Errorf("scan %s columns: %w", table, err)
-		}
-		if name == column {
-			return nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, typ)); err != nil {
-		return fmt.Errorf("add %s.%s: %w", table, column, err)
-	}
-	return nil
-}

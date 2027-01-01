@@ -1360,12 +1360,12 @@ func TestInspectFeedbackDoesNotStopTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveFeedback(context.Background(), FeedbackRecord{
-		LoopID: "loop", Iteration: 1, PayloadID: payloadID, RunID: "run-1", Body: json.RawMessage(`{}`),
-	}); err != nil {
+	if _, err := db.SQL().Exec(`INSERT INTO traces(payload_id, run_id, external_id, module, artifact_sha256, source)
+		VALUES(?, 'run-1', 'ext-1', 'loader_windows', 'feedback', 'rededr')`, payloadID); err != nil {
 		t.Fatal(err)
 	}
 	e := &evolver{
+		cfg:  EvolveConfig{LoopID: "loop"},
 		db:   db,
 		logf: func(logging.Class, string, ...any) {},
 	}

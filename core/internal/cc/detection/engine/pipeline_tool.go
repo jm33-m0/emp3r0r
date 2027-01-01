@@ -14,7 +14,6 @@ import (
 
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/analysis"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/model"
-	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/telemetry"
 	"github.com/jm33-m0/emp3r0r/core/internal/cc/detection/workspace"
 	"github.com/jm33-m0/emp3r0r/core/lib/sanitize"
 )
@@ -221,22 +220,6 @@ func (e *evolver) inspectFeedbackTool() tool.CoreTool {
 				PayloadKey string `json:"payload_key"`
 			}
 			_ = json.Unmarshal(raw, &args)
-			resolvedKey := strings.TrimSpace(args.PayloadKey)
-			if resolvedKey != "" {
-				if p, err := e.db.ResolvePayload(ctx, e.roundLoopID(), resolvedKey); err == nil {
-					resolvedKey = p.Key
-				}
-			}
-			if body, runID, payloadKey, err := e.loadFeedback(ctx, args.RunID, resolvedKey); err == nil {
-				var feedback analysis.Feedback
-				if err := json.Unmarshal(body, &feedback); err != nil {
-					return tool.Errorf("decode feedback"), nil
-				}
-				edits, _ := e.db.EditsForPayload(ctx, payloadKey)
-				out := feedbackSummary(feedback, runID, payloadKey, edits)
-				data, _ := json.Marshal(out)
-				return tool.Text(string(data)), nil
-			}
 			roundFB, err := e.db.RoundFeedbackSummary(ctx, e.roundLoopID(), args.RunID, args.PayloadKey)
 			if err != nil {
 				return tool.Errorf(fmt.Sprintf("%v", err)), nil
@@ -366,38 +349,6 @@ func (e *evolver) comparePayloadsTool() tool.CoreTool {
 }
 
 // --- feedback helpers ------------------------------------------------------
-
-func (e *evolver) loadFeedback(ctx context.Context, runID, payloadKey string) (json.RawMessage, string, string, error) {
-	var (
-		body      string
-		foundRun  string
-		payloadID int64
-	)
-	query := `SELECT body, run_id, payload_id FROM loop_feedback`
-	var args []any
-	switch {
-	case runID != "":
-		query += ` WHERE run_id = ? ORDER BY id DESC LIMIT 1`
-		args = append(args, runID)
-	case payloadKey != "":
-		id, err := telemetry.PayloadIDByKey(ctx, e.db.SQL(), payloadKey)
-		if err != nil {
-			return nil, "", "", err
-		}
-		query += ` WHERE payload_id = ? ORDER BY id DESC LIMIT 1`
-		args = append(args, id)
-	default:
-		query += ` ORDER BY id DESC LIMIT 1`
-	}
-	if err := e.db.SQL().QueryRowContext(ctx, query, args...).Scan(&body, &foundRun, &payloadID); err != nil {
-		return nil, "", "", fmt.Errorf("feedback not found: %w", err)
-	}
-	payload, err := e.db.PayloadByKey(ctx, payloadKey)
-	if payloadKey == "" && err == nil {
-		payloadKey = payload.Key
-	}
-	return json.RawMessage(body), foundRun, payloadKey, nil
-}
 
 func feedbackSummary(feedback analysis.Feedback, runID, payloadKey string, edits []model.EditRecord) map[string]any {
 	analysis.SanitizeFeedback(&feedback)

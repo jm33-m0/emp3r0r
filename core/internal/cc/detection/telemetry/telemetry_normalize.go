@@ -671,22 +671,18 @@ func isAmbientImage(image, role, stack string) bool {
 	return strings.Contains(stackLower, "rededr") || strings.Contains(stackLower, `\scanners\`)
 }
 
-// deriveTelemetryFromStored re-normalizes one stored attrs blob. It is used by
-// the v1-to-v2 migration so existing traces gain attribution and the new
-// event fields without a re-detonation.
-func deriveTelemetryFromStored(source, attrs string) []telemetryEvent {
-	if strings.TrimSpace(attrs) == "" {
-		return nil
+func telemetryEventTimeRange(events []telemetryEvent) (time.Time, time.Time) {
+	var first, last time.Time
+	for _, event := range events {
+		if event.TS.IsZero() {
+			continue
+		}
+		if first.IsZero() || event.TS.Before(first) {
+			first = event.TS
+		}
+		if last.IsZero() || event.TS.After(last) {
+			last = event.TS
+		}
 	}
-	var object map[string]any
-	dec := json.NewDecoder(strings.NewReader(attrs))
-	dec.UseNumber()
-	if dec.Decode(&object) != nil {
-		return nil
-	}
-	normalized := normalizeTelemetryObject(source, object)
-	for i := range normalized {
-		normalized[i].Source = source
-	}
-	return normalized
+	return first, last
 }

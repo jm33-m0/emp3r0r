@@ -23,24 +23,6 @@ func payloadIDByKey(ctx context.Context, db *sql.DB, key string) (int64, error) 
 	return id, nil
 }
 
-// SaveFeedback stores the full feedback body for one payload.
-func (t *TelemetryDB) SaveFeedback(ctx context.Context, record FeedbackRecord) error {
-	if record.PayloadID == 0 {
-		return fmt.Errorf("feedback has no payload")
-	}
-	if len(record.Body) > maxTelemetryBytes {
-		return fmt.Errorf("feedback exceeds %d bytes", maxTelemetryBytes)
-	}
-	if _, err := t.db.ExecContext(ctx, `
-		INSERT INTO loop_feedback(loop_id, iteration, payload_id, run_id, body, created_at)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		record.LoopID, record.Iteration, record.PayloadID, record.RunID,
-		string(record.Body), time.Now().UTC().UnixMilli()); err != nil {
-		return fmt.Errorf("save feedback: %w", err)
-	}
-	return nil
-}
-
 // SaveEdit stores one source edit, including the replaced text. An edit made
 // before the loop has a payload (a failed baseline) is kept with a NULL
 // payload_id and linked to the next payload by linkEdits.
@@ -180,23 +162,6 @@ func (t *TelemetryDB) SaveWorker(ctx context.Context, run WorkerRun) error {
 		return fmt.Errorf("save worker run: %w", err)
 	}
 	return nil
-}
-
-// BuildForIteration returns the build record for one cycle.
-func (t *TelemetryDB) BuildForIteration(ctx context.Context, loopID string, iteration int) (BuildRecord, bool, error) {
-	var record BuildRecord
-	err := t.db.QueryRowContext(ctx, `
-		SELECT loop_id, iteration, payload_id, artifact, sha256, log
-		FROM loop_builds WHERE loop_id = ? AND iteration = ?
-		ORDER BY id DESC LIMIT 1`, loopID, iteration).
-		Scan(&record.LoopID, &record.Iteration, &record.PayloadID, &record.Artifact, &record.SHA256, &record.Log)
-	if errors.Is(err, sql.ErrNoRows) {
-		return BuildRecord{}, false, nil
-	}
-	if err != nil {
-		return BuildRecord{}, false, fmt.Errorf("read build: %w", err)
-	}
-	return record, true, nil
 }
 
 // RoundsForLogicalLoop returns all rounds recorded across attempts of one

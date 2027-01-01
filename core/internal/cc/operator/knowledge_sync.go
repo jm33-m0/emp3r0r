@@ -116,20 +116,19 @@ func runKnowledgeSync(cmd *cobra.Command) {
 	logging.Successf("Knowledge cache %s: %d summaries, %d contents from %d notebooks",
 		opts.DB, stats.Summaries, stats.Contents, stats.Notebooks)
 	if idxStats, idxErr := db.Reindex(context.Background()); idxErr != nil {
-		logging.Warningf("knowledge-sync: reindex v2 failed: %v", idxErr)
+		logging.Warningf("knowledge-sync: reindex failed: %v", idxErr)
 	} else {
-		logging.Successf("Knowledge index v%d ready: %d/%d documents indexed (fts_rebuilt=%v)",
-			idxStats.SchemaTo, idxStats.Indexed, idxStats.Documents, idxStats.FTSRebuilt)
+		logging.Successf("Knowledge index v%d ready: %d/%d documents indexed",
+			idxStats.SchemaTo, idxStats.Indexed, idxStats.Documents)
 	}
 }
 
-// KnowledgeReindexCmd upgrades an existing offline knowledge.db in place to
-// schema v2 (porter FTS5 stemming + structured detector/mechanism technique
-// index) without making any network calls.
+// KnowledgeReindexCmd rebuilds the structured detector/mechanism technique
+// index on an offline knowledge.db without making any network calls.
 func KnowledgeReindexCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "knowledge-reindex",
-		Short: "Rebuild FTS5 (porter) and structured technique index on an existing knowledge.db offline",
+		Short: "Rebuild structured technique index on an existing knowledge.db offline",
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, _ []string) {
 			dbPath, _ := cmd.Flags().GetString("db")
@@ -147,8 +146,8 @@ func KnowledgeReindexCmd() *cobra.Command {
 				logging.Errorf("knowledge-reindex: %v", err)
 				return
 			}
-			logging.Successf("Reindexed %s (schema %s -> v%d): %d/%d docs indexed, fts_rebuilt=%v",
-				dbPath, stats.SchemaFrom, stats.SchemaTo, stats.Indexed, stats.Documents, stats.FTSRebuilt)
+			logging.Successf("Reindexed %s (schema v%d): %d/%d docs indexed",
+				dbPath, stats.SchemaTo, stats.Indexed, stats.Documents)
 		},
 	}
 	cmd.Flags().String("db", "", "Cache path; defaults to <detection store>/knowledge.db")

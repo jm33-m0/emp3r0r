@@ -36,10 +36,8 @@ type (
 	CandidateResult       = model.CandidateResult
 	CandidateVerdict      = model.CandidateVerdict
 	ChampionState         = model.ChampionState
-	Cycle                 = model.Cycle
 	EditRecord            = model.EditRecord
 	Feedback              = analysis.Feedback
-	FeedbackRecord        = model.FeedbackRecord
 	Finding               = model.Finding
 	GuestDebugRun         = sandbox.GuestDebugRun
 	GuestExclusionStatus  = model.GuestExclusionStatus
@@ -106,7 +104,6 @@ const (
 	StageEDR                    = model.StageEDR
 	StageStatic                 = model.StageStatic
 	StageTelemetry              = model.StageTelemetry
-	TelemetrySchemaVersion      = telemetry.TelemetrySchemaVersion
 	TraitEffectHygiene          = model.TraitEffectHygiene
 	TraitKindSourcePatch        = model.TraitKindSourcePatch
 	TraitStatusAccepted         = model.TraitStatusAccepted

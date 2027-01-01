@@ -722,8 +722,16 @@ func TestStableTelemetryViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.SQL().Exec(`INSERT INTO loop_cycles(loop_id, iteration, payload_id, run_id)
-		VALUES('loop', 1, ?, 'run')`, payloadID); err != nil {
+	candRes, err := db.SQL().Exec(`INSERT INTO loop_candidates(loop_id, name, round, base_commit) VALUES('loop', 'cand', 1, 'base')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candID, err := candRes.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL().Exec(`INSERT INTO loop_evaluations(candidate_id, replicate, artifact_sha256, trace_pk, ml_score)
+		VALUES(?, 0, 'sha256:view', 0, 0.5)`, candID); err != nil {
 		t.Fatal(err)
 	}
 	var key string

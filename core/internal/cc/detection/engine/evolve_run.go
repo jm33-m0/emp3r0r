@@ -75,7 +75,6 @@ func RunEvolve(ctx context.Context, cfg EvolveConfig) (*EvolveResult, error) {
 	if err := e.checkRoundBudget(cfg.Iterations); err != nil {
 		return nil, err
 	}
-	e.backfillLoopMemory(ctx)
 	e.logEvolveStart(cfg, modelName)
 	e.started = time.Now()
 	progressDone := make(chan struct{})
@@ -262,14 +261,6 @@ func (e *evolver) checkRoundBudget(iterations int) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %d of %d rounds used across attempts", ErrRoundBudgetExhausted, e.usedRounds(), iterations)
-}
-
-func (e *evolver) backfillLoopMemory(ctx context.Context) {
-	if repaired, err := e.memory().BackfillChampionCombinations(ctx); err != nil {
-		e.logClass(logging.ClassWarning, "loop memory: backfill champion combinations: %v", err)
-	} else if repaired > 0 {
-		e.log("loop memory: backfilled %d historical champion combinations", repaired)
-	}
 }
 
 func (e *evolver) logEvolveStart(cfg EvolveConfig, model string) {

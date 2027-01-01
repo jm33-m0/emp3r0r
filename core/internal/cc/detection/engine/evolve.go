@@ -1020,9 +1020,6 @@ func (e *evolver) recordProducerRead(module, rel string) {
 
 func (e *evolver) signatureArtifact(ctx context.Context) (string, error) {
 	iteration := e.iteration()
-	if record, ok, err := e.db.BuildForIteration(ctx, e.cfg.LoopID, iteration); err == nil && ok && strings.TrimSpace(record.Artifact) != "" {
-		return record.Artifact, nil
-	}
 	if artifact, err := e.db.LatestArtifactForLoop(ctx, e.roundLoopID(), iteration); err == nil && strings.TrimSpace(artifact) != "" {
 		return artifact, nil
 	}

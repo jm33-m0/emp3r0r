@@ -143,11 +143,9 @@ CREATE INDEX IF NOT EXISTS knowledge_techniques_platform ON knowledge_techniques
 
 // ReindexStats reports what one offline reindex pass updated.
 type ReindexStats struct {
-	Documents   int  `json:"documents"`
-	Indexed     int  `json:"indexed"`
-	FTSRebuilt  bool `json:"fts_rebuilt"`
-	SchemaFrom  string `json:"schema_from,omitempty"`
-	SchemaTo    int  `json:"schema_to"`
+	Documents int `json:"documents"`
+	Indexed   int `json:"indexed"`
+	SchemaTo  int `json:"schema_to"`
 }
 
 // TechniqueCard is a compact, structured view of one knowledge document
@@ -333,8 +331,8 @@ func upsertTechniqueCardTxWith(ctx context.Context, tx *sql.Tx, tax *TaxonomyCon
 	return err
 }
 
-// Reindex upgrades knowledge.db to schema v2 (porter FTS5 tokenizer +
-// structured knowledge_techniques table) in place without any network calls.
+// Reindex rebuilds the structured knowledge_techniques index from cached
+// knowledge_documents using the active taxonomy without any network calls.
 func (k *KnowledgeDB) Reindex(ctx context.Context) (ReindexStats, error) {
 	stats := ReindexStats{SchemaTo: knowledgeSchemaVersion}
 	if k == nil || k.db == nil {
@@ -342,37 +340,11 @@ func (k *KnowledgeDB) Reindex(ctx context.Context) (ReindexStats, error) {
 	}
 	defer func() { _ = restrictKnowledgeFiles(k.path) }()
 
-	_ = k.db.QueryRowContext(ctx, `SELECT value FROM knowledge_meta WHERE key = 'schema_version'`).Scan(&stats.SchemaFrom)
-
 	tx, err := k.db.BeginTx(ctx, nil)
 	if err != nil {
 		return stats, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, knowledgeTechniquesSchema); err != nil {
-		return stats, fmt.Errorf("create knowledge_techniques: %w", err)
-	}
-
-	// Rebuild FTS5 with porter stemming whenever upgrading from v1 or when the
-	// FTS table definition does not use the porter tokenizer.
-	var ftsSQL string
-	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='knowledge_fts'`).Scan(&ftsSQL)
-	if !strings.Contains(strings.ToLower(ftsSQL), "porter") {
-		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS knowledge_fts`); err != nil {
-			return stats, fmt.Errorf("drop legacy knowledge_fts: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `CREATE VIRTUAL TABLE knowledge_fts USING fts5(
-			title, summary, content, tokenize='porter unicode61 remove_diacritics 2'
-		)`); err != nil {
-			return stats, fmt.Errorf("recreate knowledge_fts: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge_fts(rowid, title, summary, content)
-			SELECT id, title, summary, content FROM knowledge_documents`); err != nil {
-			return stats, fmt.Errorf("populate knowledge_fts: %w", err)
-		}
-		stats.FTSRebuilt = true
-	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM knowledge_techniques`); err != nil {
 		return stats, fmt.Errorf("clear knowledge_techniques: %w", err)
@@ -422,19 +394,6 @@ func (k *KnowledgeDB) Reindex(ctx context.Context) (ReindexStats, error) {
 		return stats, err
 	}
 	return stats, nil
-}
-
-func (k *KnowledgeDB) hasTechniquesTable(ctx context.Context) bool {
-	if k == nil {
-		return false
-	}
-	var count int
-	err := k.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='knowledge_techniques'`).Scan(&count)
-	if err != nil || count == 0 {
-		return false
-	}
-	err = k.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_techniques`).Scan(&count)
-	return err == nil && count > 0
 }
 
 // StripVolatileAddresses removes hex virtual addresses (e.g. 0x7ffbcbc81000:0x2e9000)
@@ -549,7 +508,6 @@ func findingRulesToDetectorTags(findings []string) []string {
 // RecommendForFindings retrieves high-signal, diverse offensive-security
 // references from knowledge.db tailored to the active findings, platform, and
 // planned mechanism while deprioritizing already-tried technique families.
-// Works on both v2 (knowledge_techniques) and legacy v1 (FTS-only) caches.
 func (k *KnowledgeDB) RecommendForFindings(ctx context.Context, findings []string, mechanism, platform string, triedTerms []string, limit int) ([]KnowledgeHit, error) {
 	if k == nil {
 		return nil, nil
@@ -561,15 +519,15 @@ func (k *KnowledgeDB) RecommendForFindings(ctx context.Context, findings []strin
 	mechanism = strings.ToLower(strings.TrimSpace(mechanism))
 	platform = strings.ToLower(strings.TrimSpace(platform))
 
-	if k.hasTechniquesTable(ctx) && (len(tags) > 0 || mechanism != "") {
+	if len(tags) > 0 || mechanism != "" {
 		hits, err := k.recommendFromTechniques(ctx, tags, mechanism, platform, triedTerms, limit)
 		if err == nil && len(hits) > 0 {
 			return hits, nil
 		}
 	}
 
-	// Fallback for legacy v1 knowledge.db (or findings with no structured tag):
-	// build a clean, ASLR-free query from the findings and mechanism.
+	// Fallback when findings have no structured tag or technique-card hit:
+	// build a clean, ASLR-free FTS query from the findings and mechanism.
 	var qParts []string
 	for _, f := range findings {
 		if strings.Contains(strings.ToLower(f), "analyzer/") {

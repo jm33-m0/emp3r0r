@@ -134,47 +134,6 @@ CREATE TABLE IF NOT EXISTS findings (
 	created_at INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS loop_cycles (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	loop_id TEXT NOT NULL,
-	iteration INTEGER NOT NULL,
-	payload_id INTEGER NOT NULL REFERENCES payloads(id),
-	run_id TEXT NOT NULL DEFAULT '',
-	score REAL NOT NULL DEFAULT 0,
-	level TEXT NOT NULL DEFAULT '',
-	findings INTEGER NOT NULL DEFAULT 0,
-	verdicts INTEGER NOT NULL DEFAULT 0,
-	trace_id INTEGER,
-	executed INTEGER NOT NULL DEFAULT 0,
-	execution TEXT NOT NULL DEFAULT '',
-	agent_online INTEGER,
-	network_events INTEGER NOT NULL DEFAULT 0,
-	summary TEXT NOT NULL DEFAULT '',
-	created_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS loop_cycles_loop ON loop_cycles(loop_id, iteration);
-
-CREATE TABLE IF NOT EXISTS loop_feedback (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	loop_id TEXT NOT NULL,
-	iteration INTEGER NOT NULL,
-	payload_id INTEGER NOT NULL REFERENCES payloads(id),
-	run_id TEXT NOT NULL,
-	body TEXT NOT NULL,
-	created_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS loop_builds (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	loop_id TEXT NOT NULL,
-	iteration INTEGER NOT NULL,
-	payload_id INTEGER NOT NULL REFERENCES payloads(id),
-	artifact TEXT NOT NULL DEFAULT '',
-	sha256 TEXT NOT NULL DEFAULT '',
-	log TEXT NOT NULL DEFAULT '',
-	created_at INTEGER NOT NULL DEFAULT 0
-);
-
 CREATE TABLE IF NOT EXISTS loop_results (
 	loop_id TEXT PRIMARY KEY,
 	answer TEXT NOT NULL,
@@ -194,6 +153,7 @@ CREATE TABLE IF NOT EXISTS loop_edits (
 	new TEXT NOT NULL DEFAULT '',
 	created INTEGER NOT NULL DEFAULT 0,
 	reason TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT 'model',
 	created_at INTEGER NOT NULL DEFAULT 0,
 	reverted INTEGER NOT NULL DEFAULT 0
 );
@@ -437,6 +397,8 @@ CREATE TABLE IF NOT EXISTS loop_rounds (
 	verdict TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
 	mechanism TEXT NOT NULL DEFAULT '',
+	sigma REAL NOT NULL DEFAULT 0,
+	band REAL NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(loop_id, round)
 );
@@ -445,21 +407,21 @@ CREATE TABLE IF NOT EXISTS loop_champion (
 	loop_id TEXT PRIMARY KEY,
 	commit_sha TEXT NOT NULL,
 	candidate_id INTEGER NOT NULL DEFAULT 0,
+	module TEXT NOT NULL DEFAULT '',
 	traits TEXT NOT NULL DEFAULT '',
 	carry TEXT NOT NULL DEFAULT '',
 	requires TEXT NOT NULL DEFAULT '',
 	measured INTEGER NOT NULL DEFAULT 0,
 	score REAL NOT NULL DEFAULT 0,
+	score_model TEXT NOT NULL DEFAULT '',
 	detection_high INTEGER NOT NULL DEFAULT 0,
 	findings TEXT NOT NULL DEFAULT '',
 	execution TEXT NOT NULL DEFAULT '',
+	build_options TEXT NOT NULL DEFAULT '',
+	producer_options TEXT NOT NULL DEFAULT '',
 	updated_at INTEGER NOT NULL DEFAULT 0
 );
-`
 
-// telemetryIndexesV2 is applied after ensureColumn because older databases do
-// not have the columns yet when the base schema runs.
-const telemetryIndexesV2 = `
 CREATE INDEX IF NOT EXISTS traces_payload_pid ON traces(payload_pid);
 CREATE INDEX IF NOT EXISTS events_actor ON events(trace_pk, actor_pid);
 CREATE INDEX IF NOT EXISTS events_target ON events(trace_pk, target_pid);
@@ -471,18 +433,10 @@ CREATE INDEX IF NOT EXISTS findings_trace ON findings(trace_pk);
 CREATE INDEX IF NOT EXISTS findings_payload ON findings(payload_id, severity);
 `
 
-// telemetryViews is recreated on every open because existing databases keep
-// the old view definitions and CREATE VIEW IF NOT EXISTS never replaces them.
-// cycle_history includes both legacy cycle scans and round evaluations, so a
-// worker querying it sees current round loops too.
+// telemetryViews is recreated on every open so view definitions stay in sync.
 const telemetryViews = `
 DROP VIEW IF EXISTS cycle_history;
 CREATE VIEW cycle_history AS
-SELECT c.loop_id, c.iteration, c.payload_id, COALESCE(p.payload_key, '') AS payload_key,
-       c.run_id, c.score, c.level, c.findings, c.verdicts, c.trace_id, c.executed,
-       c.execution, c.agent_online, c.network_events, c.summary, c.created_at
-FROM loop_cycles c LEFT JOIN payloads p ON p.id = c.payload_id
-UNION ALL
 SELECT c.loop_id, c.round AS iteration,
        COALESCE(t.payload_id,
                 (SELECT p.id FROM payloads p
@@ -583,102 +537,9 @@ func OpenTelemetryDB(path string) (*TelemetryDB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create telemetry schema: %w", err)
 	}
-	// Databases created before payload tracking get the columns in place; the
-	// per-payload views are created when the next trace is imported.
-	for _, column := range []struct{ table, name, typ string }{
-		{"traces", "payload_id", "INTEGER REFERENCES payloads(id)"},
-		{"traces", "platform", "TEXT NOT NULL DEFAULT ''"},
-		{"traces", "payload_pid", "INTEGER"},
-		{"traces", "payload_image", "TEXT NOT NULL DEFAULT ''"},
-		{"traces", "attribution", "TEXT NOT NULL DEFAULT ''"},
-		{"traces", "coverage", "TEXT NOT NULL DEFAULT '{}'"},
-		{"traces", "event_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"traces", "findings_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"traces", "findings_computed", "INTEGER NOT NULL DEFAULT 0"},
-		{"events", "payload_id", "INTEGER REFERENCES payloads(id)"},
-		{"events", "event_key", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "event_id", "INTEGER"},
-		{"events", "actor_pid", "INTEGER"},
-		{"events", "target_pid", "INTEGER"},
-		{"events", "target_tid", "INTEGER"},
-		{"events", "parent_pid", "INTEGER"},
-		{"events", "operation", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "target_image", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "protection", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "access", "INTEGER"},
-		{"events", "status", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "command", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "proto", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "src_addr", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "src_port", "INTEGER"},
-		{"events", "dst_addr", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "dst_port", "INTEGER"},
-		{"events", "bytes", "INTEGER"},
-		{"events", "stack", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "signal", "TEXT NOT NULL DEFAULT ''"},
-		{"events", "payload_role", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_edits", "next_payload_id", "INTEGER REFERENCES payloads(id)"},
-		{"loop_edits", "module", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_edits", "kind", "TEXT NOT NULL DEFAULT 'model'"},
-		{"loop_edits", "reverted", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_edits", "created", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_workers", "reason", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_workers", "turns", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_workers", "tokens_in", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_workers", "tokens_out", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_cycles", "executed", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_cycles", "execution", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_cycles", "agent_online", "INTEGER"},
-		{"loop_cycles", "network_events", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_memory_techniques", "neutral", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_memory_techniques", "score_model", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_techniques", "last_execution", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_techniques", "last_ml_score", "REAL NOT NULL DEFAULT 0"},
-		{"loop_memory_techniques", "best_ml_score", "REAL NOT NULL DEFAULT 0"},
-		{"loop_memory_techniques", "commit_sha", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_techniques", "commit_loop", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_combinations", "neutral", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_memory_combinations", "score_model", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_combinations", "commits", "TEXT NOT NULL DEFAULT '{}'"},
-		{"loop_memory_combinations", "commit_loops", "TEXT NOT NULL DEFAULT '{}'"},
-		{"loop_memory_evidence", "ml_score", "REAL NOT NULL DEFAULT 0"},
-		{"loop_memory_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_memory_combination_evidence", "score_model", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_results", "report", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_candidates", "reason", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_champion", "measured", "INTEGER NOT NULL DEFAULT 0"},
-		{"loop_champion", "module", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_champion", "requires", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_champion", "score_model", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_champion", "build_options", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_champion", "producer_options", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_rounds", "sigma", "REAL NOT NULL DEFAULT 0"},
-		{"loop_rounds", "band", "REAL NOT NULL DEFAULT 0"},
-		{"loop_rounds", "mechanism", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_evaluations", "coverage", "TEXT NOT NULL DEFAULT ''"},
-		{"loop_evaluations", "memory_score", "REAL NOT NULL DEFAULT 0"},
-		{"loop_evaluations", "runtime_summary", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		if err := ensureColumn(db, column.table, column.name, column.typ); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-	}
-	if _, err := db.Exec(telemetryIndexesV2); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("create telemetry indexes: %w", err)
-	}
 	if _, err := db.Exec(telemetryViews); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create telemetry views: %w", err)
-	}
-	if err := migrateTelemetrySchema(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := backfillMemoryCommits(db); err != nil {
-		_ = db.Close()
-		return nil, err
 	}
 	ro, err := sql.Open("sqlite", dsn+"?mode=ro")
 	if err != nil {

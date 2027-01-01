@@ -558,7 +558,7 @@ func (k *KnowledgeDB) Search(ctx context.Context, query, notebook string, limit 
 }
 
 func (k *KnowledgeDB) enrichHitsWithTechniques(ctx context.Context, hits []KnowledgeHit) {
-	if len(hits) == 0 || !k.hasTechniquesTable(ctx) {
+	if len(hits) == 0 {
 		return
 	}
 	for i := range hits {

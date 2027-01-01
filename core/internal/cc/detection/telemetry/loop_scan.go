@@ -129,25 +129,10 @@ func applyLoadedBaselineMeasurement(champion *ChampionState, candidate Candidate
 }
 
 func (t *TelemetryDB) loadRoundBand(ctx context.Context, loopID string, round int, result *RoundResult) error {
-	// The acceptance band is stored with the measurement. Recomputing it needs
-	// the round's replicate count, and a round loaded without one told the
-	// planner "band 0.000" for candidates the host had classified against a
-	// real band.
 	if err := t.db.QueryRowContext(ctx,
 		`SELECT sigma, band, mechanism FROM loop_rounds WHERE loop_id = ? AND round = ?`,
 		loopID, round).Scan(&result.Sigma, &result.Band, &result.Mechanism); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("load round band: %w", err)
 	}
-	if result.Band > 0 {
-		return nil
-	}
-	// Rounds measured before the band was recorded: rebuild both from the
-	// replicate spread the candidate rows still carry.
-	result.Sigma = model.EstimateSigma(result.Candidates)
-	replicates := 1
-	for _, candidate := range result.Candidates {
-		replicates = max(replicates, candidate.Summary.N)
-	}
-	result.Band = model.AcceptanceBand(result.Sigma, replicates)
 	return nil
 }

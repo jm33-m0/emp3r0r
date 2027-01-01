@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -50,87 +49,23 @@ func TestEDRMalwareVerdictIncludesModelVersionAndV4Migration(t *testing.T) {
 		t.Fatalf("unversioned verdict model = %q, want endpointpe-v4-model", model)
 	}
 
-	// Simulate an existing v3 telemetry database with legacy UNIQUE constraints
-	// and verify OpenTelemetryDB migrates it to v4 without losing data.
-	dbPath := filepath.Join(t.TempDir(), "legacy-v3.db")
-	rawDB, err := sql.Open("sqlite", dbPath)
+	db, err := OpenTelemetryDB(filepath.Join(t.TempDir(), "telemetry.db"))
 	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = rawDB.Exec(`
-		PRAGMA user_version = 3;
-		CREATE TABLE loop_memory_techniques (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			mechanism TEXT NOT NULL DEFAULT '',
-			name TEXT NOT NULL DEFAULT '',
-			module TEXT NOT NULL DEFAULT '',
-			files TEXT NOT NULL DEFAULT '',
-			note TEXT NOT NULL DEFAULT '',
-			samples INTEGER NOT NULL DEFAULT 0,
-			wins INTEGER NOT NULL DEFAULT 0,
-			losses INTEGER NOT NULL DEFAULT 0,
-			neutral INTEGER NOT NULL DEFAULT 0,
-			avg_score REAL NOT NULL DEFAULT 0,
-			best_score REAL NOT NULL DEFAULT 0,
-			last_score REAL NOT NULL DEFAULT 0,
-			last_loop TEXT NOT NULL DEFAULT '',
-			last_iteration INTEGER NOT NULL DEFAULT 0,
-			last_trace INTEGER NOT NULL DEFAULT 0,
-			last_execution TEXT NOT NULL DEFAULT '',
-			last_ml_score REAL NOT NULL DEFAULT 0,
-			best_ml_score REAL NOT NULL DEFAULT 0,
-			updated_at INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(mechanism, name)
-		);
-		CREATE TABLE loop_memory_combinations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			mechanism TEXT NOT NULL DEFAULT '',
-			module TEXT NOT NULL DEFAULT '',
-			traits TEXT NOT NULL DEFAULT '[]',
-			note TEXT NOT NULL DEFAULT '',
-			samples INTEGER NOT NULL DEFAULT 0,
-			wins INTEGER NOT NULL DEFAULT 0,
-			losses INTEGER NOT NULL DEFAULT 0,
-			neutral INTEGER NOT NULL DEFAULT 0,
-			avg_score REAL NOT NULL DEFAULT 0,
-			best_score REAL NOT NULL DEFAULT 0,
-			last_score REAL NOT NULL DEFAULT 0,
-			last_loop TEXT NOT NULL DEFAULT '',
-			last_iteration INTEGER NOT NULL DEFAULT 0,
-			last_execution TEXT NOT NULL DEFAULT '',
-			last_ml_score REAL NOT NULL DEFAULT 0,
-			best_ml_score REAL NOT NULL DEFAULT 0,
-			updated_at INTEGER NOT NULL DEFAULT 0,
-			UNIQUE(mechanism, module, traits)
-		);
-		INSERT INTO loop_memory_techniques (id, mechanism, name, wins, best_ml_score) VALUES (42, 'round-trait', 'trait|legacy', 1, 0.58);
-		INSERT INTO loop_memory_combinations (id, mechanism, module, traits, wins, best_ml_score) VALUES (77, 'static-hygiene', 'loader_windows', '["a","b"]', 1, 0.65);
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = rawDB.Close()
-
-	db, err := OpenTelemetryDB(dbPath)
-	if err != nil {
-		t.Fatalf("OpenTelemetryDB v3->v4 migration failed: %v", err)
+		t.Fatalf("OpenTelemetryDB failed: %v", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	// Legacy IDs survive and a new score_model row with the same name can be inserted cleanly.
-	var legacyID int64
-	if err := db.SQL().QueryRowContext(ctx, `SELECT id FROM loop_memory_techniques WHERE name = 'trait|legacy' AND score_model = ''`).Scan(&legacyID); err != nil || legacyID != 42 {
-		t.Fatalf("legacy technique id = %d err=%v, want 42", legacyID, err)
-	}
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_techniques (mechanism, name, score_model, wins, best_ml_score)
-		VALUES ('round-trait', 'trait|legacy', 'endpointpe-v4-model@4.0.74000', 1, 0.72)`); err != nil {
-		t.Fatalf("insert versioned technique after v4 migration: %v", err)
+		VALUES ('round-trait', 'trait|a', 'model-1', 1, 0.58),
+		       ('round-trait', 'trait|a', 'endpointpe-v4-model@4.0.74000', 1, 0.72)`); err != nil {
+		t.Fatalf("insert partitioned techniques: %v", err)
 	}
 	if _, err := db.SQL().ExecContext(ctx, `
 		INSERT INTO loop_memory_combinations (mechanism, module, traits, score_model, wins, best_ml_score)
-		VALUES ('static-hygiene', 'loader_windows', '["a","b"]', 'endpointpe-v4-model@4.0.74000', 1, 0.72)`); err != nil {
-		t.Fatalf("insert versioned combination after v4 migration: %v", err)
+		VALUES ('static-hygiene', 'loader_windows', '["a","b"]', 'model-1', 1, 0.65),
+		       ('static-hygiene', 'loader_windows', '["a","b"]', 'endpointpe-v4-model@4.0.74000', 1, 0.72)`); err != nil {
+		t.Fatalf("insert partitioned combinations: %v", err)
 	}
 }
 

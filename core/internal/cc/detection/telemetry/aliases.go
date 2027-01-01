@@ -3,7 +3,6 @@ package telemetry
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -152,10 +151,7 @@ type (
 	RoundResult         = model.RoundResult
 	RoundRecord         = model.RoundRecord
 	WorkerRun           = model.WorkerRun
-	Cycle               = model.Cycle
 	EditRecord          = model.EditRecord
-	FeedbackRecord      = model.FeedbackRecord
-	BuildRecord         = model.BuildRecord
 	TraitConflict       = model.TraitConflict
 	ReplicateSummary    = model.ReplicateSummary
 )
@@ -185,17 +181,12 @@ const (
 	StageDynamic           = model.StageDynamic
 	StageEDR               = model.StageEDR
 	StageTelemetry         = model.StageTelemetry
-	TelemetrySchemaVersion = 4
 	maxTelemetryEvents     = 200000
 )
 
 func DecodeStored[T any](raw string) T { return decodeStored[T](raw) }
 
 func EncodeStored(value any) string { return encodeStored(value) }
-
-func PayloadIDByKey(ctx context.Context, db *sql.DB, key string) (int64, error) {
-	return payloadIDByKey(ctx, db, key)
-}
 
 func EditKind(kind string) string { return editKind(kind) }
 
