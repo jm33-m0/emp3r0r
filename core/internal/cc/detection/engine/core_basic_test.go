@@ -649,22 +649,31 @@ func newGuestToolTestEvolver(t *testing.T, guest GuestRunner) *evolver {
 	return e
 }
 
-func TestGuestSSHToolActions(t *testing.T) {
+func TestGuestInspectToolActions(t *testing.T) {
 	fake := &fakeGuestRunner{}
 	e := newGuestToolTestEvolver(t, fake)
-	toolUnderTest := e.guestSSHTool()
+	e.cfg.AgentCC = "https://host.containers.internal:32796"
+	toolUnderTest := e.guestInspectTool()
 
 	res, err := toolUnderTest.Call(context.Background(), json.RawMessage(`{"action":"ensure_exclusion"}`), nil)
 	if err != nil || res.IsError || !fake.excluded {
 		t.Fatalf("ensure_exclusion: err=%v result=%+v", err, res)
 	}
 
-	res, err = toolUnderTest.Call(context.Background(), json.RawMessage(`{"action":"exec","command":"Get-Process"}`), nil)
+	res, err = toolUnderTest.Call(context.Background(), json.RawMessage(`{"action":"process"}`), nil)
 	if err != nil || res.IsError {
-		t.Fatalf("exec: err=%v result=%+v", err, res)
+		t.Fatalf("process: err=%v result=%+v", err, res)
 	}
-	if len(fake.commands) != 1 || fake.commands[0] != "Get-Process" {
+	if len(fake.commands) != 1 || !strings.Contains(fake.commands[0], "Get-Process") {
 		t.Fatalf("commands = %v", fake.commands)
+	}
+
+	res, err = toolUnderTest.Call(context.Background(), json.RawMessage(`{"action":"connectivity"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("connectivity: err=%v result=%+v", err, res)
+	}
+	if len(fake.commands) != 2 || !strings.Contains(fake.commands[1], "host.containers.internal") {
+		t.Fatalf("connectivity commands = %v", fake.commands)
 	}
 
 	res, err = toolUnderTest.Call(context.Background(),
@@ -674,14 +683,14 @@ func TestGuestSSHToolActions(t *testing.T) {
 	}
 }
 
-func TestGuestSSHToolRequiresConfig(t *testing.T) {
+func TestGuestInspectToolRequiresConfig(t *testing.T) {
 	e := &evolver{cfg: EvolveConfig{LoopID: "loop", StoreRoot: t.TempDir()}, logf: func(logging.Class, string, ...any) {}}
-	res, err := e.guestSSHTool().Call(context.Background(), json.RawMessage(`{"action":"exec","command":"Get-Process"}`), nil)
+	res, err := e.guestInspectTool().Call(context.Background(), json.RawMessage(`{"action":"process"}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !res.IsError {
-		t.Fatalf("GuestSSH worked without a configured guest: %+v", res)
+		t.Fatalf("GuestInspect worked without a configured guest: %+v", res)
 	}
 	if !strings.Contains(res.Flatten(), "not configured") {
 		t.Fatalf("result = %s", res.Flatten())

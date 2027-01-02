@@ -234,13 +234,15 @@ const (
 )
 
 // compactableDetectionTools returns the detection loop's read-only tools (plus
-// GuestSSH) whose results can be cleared by MicroCompact and re-fetched later.
+// GuestInspect and DebugAnalyzeDump) whose results can be cleared by
+// MicroCompact and re-fetched later.
 func buildCompactableDetectionTools() map[string]bool {
-	out := make(map[string]bool, len(canonicalReadOnlyTools)+1)
+	out := make(map[string]bool, len(canonicalReadOnlyTools)+2)
 	for _, name := range canonicalReadOnlyTools {
 		out[name] = true
 	}
-	out[model.ToolGuestSSH] = true
+	out[model.ToolGuestInspect] = true
+	out[model.ToolDebugAnalyzeDump] = true
 	return out
 }
 

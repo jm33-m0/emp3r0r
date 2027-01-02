@@ -144,7 +144,7 @@ func TestWorkerToolPartition(t *testing.T) {
 			t.Fatalf("planner is missing %s", want)
 		}
 	}
-	for _, forbidden := range []string{"EditSource", "DetectionCycle", "BuildShellcode", "GuestSSH", "GuestSFTP", "RunModule"} {
+	for _, forbidden := range []string{"EditSource", "DetectionCycle", "BuildShellcode", "GuestSSH", "GuestInspect", "DebugAnalyzeDump", "GuestSFTP", "RunModule"} {
 		if planner[forbidden] {
 			t.Fatalf("planner has mutation or guest tool %s", forbidden)
 		}
@@ -156,14 +156,14 @@ func TestWorkerToolPartition(t *testing.T) {
 			t.Fatalf("editor is missing %s", want)
 		}
 	}
-	for _, forbidden := range []string{"GuestSSH", "GuestSFTP", "RunModule", "AgentStatus"} {
+	for _, forbidden := range []string{"GuestSSH", "GuestInspect", "DebugAnalyzeDump", "GuestSFTP", "RunModule", "AgentStatus"} {
 		if editor[forbidden] {
 			t.Fatalf("editor has debugger tool %s", forbidden)
 		}
 	}
 
 	debugger := names(roleDebugger)
-	for _, want := range []string{"GuestSSH", "GuestSFTP", "AgentStatus", "RunModule", "CleanupAgent", "SourceRead"} {
+	for _, want := range []string{"GuestInspect", "DebugAnalyzeDump", "GuestSFTP", "DebugRun", "AgentStatus", "RunModule", "CleanupAgent", "SourceRead"} {
 		if !debugger[want] {
 			t.Fatalf("debugger is missing %s", want)
 		}

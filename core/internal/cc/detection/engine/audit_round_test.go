@@ -348,10 +348,10 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	}})
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-1", toolGuestSSH, map[string]any{
-				"action": "exec", "command": "Get-Process candidate -ErrorAction SilentlyContinue",
+			toolUseMessage("guest-1", toolGuestInspect, map[string]any{
+				"action": "process",
 			}),
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH Get-Process found no candidate process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"Get-Process candidate -ErrorAction SilentlyContinue"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"guest staging repair: created the missing staging path","confidence":"medium"}`)}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"cause":"the staging path was missing so the process never started","evidence":["GuestInspect process found no candidate process"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"GuestInspect process pid=0"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"guest staging repair: created the missing staging path","confidence":"medium"}`)}},
 		},
 	}}
 	c := newCoordinator(e, provider, "scripted", "")
@@ -370,7 +370,7 @@ func TestAfterRoundDebugsOfflineCandidate(t *testing.T) {
 	if !guest.excluded {
 		t.Fatal("the debugger did not prepare the guest staging")
 	}
-	if len(guest.commands) != 1 || guest.commands[0] != "Get-Process candidate -ErrorAction SilentlyContinue" {
+	if len(guest.commands) != 1 || !strings.Contains(guest.commands[0], "Get-Process") {
 		t.Fatalf("debugger guest commands = %v, want the recorded inspection command", guest.commands)
 	}
 	if targets := e.takeDebugTargets(); len(targets) != 0 {
@@ -403,15 +403,16 @@ func TestDebuggerContinuesUntilBeaconOnlineAfterOfflineAnswer(t *testing.T) {
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 12, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
 	}})
-	command := "Test-NetConnection host.containers.internal -Port 32796"
+	e.cfg.AgentCC = "https://host.containers.internal:32796"
+	command := "GuestInspect connectivity host.containers.internal:32796"
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-c2", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			toolUseMessage("guest-c2", toolGuestInspect, map[string]any{"action": "connectivity"}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"public DoH cannot resolve host.containers.internal","evidence":["guest DNS test"],"debugger_evidence":{"kind":"connectivity","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"need to switch resolver","confidence":"high"}`,
+				`{"cause":"public DoH cannot resolve host.containers.internal","evidence":["guest DNS test"],"debugger_evidence":{"kind":"connectivity","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"editor_brief":"need to switch resolver","confidence":"high"}`,
 			)}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"public DoH cannot resolve host.containers.internal; switched to system DNS and rebuilt","evidence":["guest DNS test","AgentStatus online"],"debugger_evidence":{"kind":"connectivity","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"switched C agent resolver to system and verified check-in","confidence":"high"}`,
+				`{"cause":"public DoH cannot resolve host.containers.internal; switched to system DNS and rebuilt","evidence":["guest DNS test","AgentStatus online"],"debugger_evidence":{"kind":"connectivity","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"switched C agent resolver to system and verified check-in","confidence":"high"}`,
 			)}},
 		},
 	}}
@@ -425,7 +426,7 @@ func TestDebuggerContinuesUntilBeaconOnlineAfterOfflineAnswer(t *testing.T) {
 	if got := provider.index["debugger"]; got < 3 {
 		t.Fatalf("debugger provider calls = %d, want continuation after the offline diagnosis", got)
 	}
-	if len(guest.commands) != 1 || guest.commands[0] != command {
+	if len(guest.commands) != 1 || !strings.Contains(guest.commands[0], "host.containers.internal") {
 		t.Fatalf("debugger guest commands = %v, want one recorded connectivity inspection", guest.commands)
 	}
 }
@@ -452,15 +453,15 @@ func TestDebuggerContinuesAfterTurnBudgetCheckpoint(t *testing.T) {
 		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "budget-checkpoint-agent"}, debugState: debugState{guest: &fakeGuestRunner{}},
 	}
 	e.setDebugTargets([]debugTarget{{CandidateID: 1, Name: "offline", Execution: executionOffline, Artifact: "/tmp/a.exe"}})
-	command := "Get-Process candidate"
+	command := "GuestInspect process pid=0"
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-budget", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			toolUseMessage("guest-budget", toolGuestInspect, map[string]any{"action": "process"}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"still offline at budget checkpoint","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"medium"}`,
+				`{"cause":"still offline at budget checkpoint","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"medium"}`,
 			)}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"fixed after checkpoint","evidence":["no process","online"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fixed after checkpoint","confidence":"high"}`,
+				`{"cause":"fixed after checkpoint","evidence":["no process","online"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fixed after checkpoint","confidence":"high"}`,
 			)}},
 		},
 	}}
@@ -550,10 +551,10 @@ func TestDebuggerForgetsStaleOnlineAgentBeforeCandidatePass(t *testing.T) {
 
 		logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "sibling-verified-uuid"}, debugState: debugState{guest: guest},
 	}
-	command := "Get-Process candidate"
-	offlineJSON := `{"cause":"stale check-in must not pass","evidence":["checked"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"confidence":"high"}`
+	command := "GuestInspect process pid=0"
+	offlineJSON := `{"cause":"stale check-in must not pass","evidence":["checked"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"confidence":"high"}`
 	msgs := []llm.Message{
-		toolUseMessage("guest-stale", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+		toolUseMessage("guest-stale", toolGuestInspect, map[string]any{"action": "process"}),
 	}
 	for range maxDebugContinuations + 2 {
 		msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(offlineJSON)}})
@@ -944,15 +945,15 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 9, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.exe",
 	}})
-	command := "Get-Process candidate -ErrorAction SilentlyContinue"
+	command := "GuestInspect process pid=0"
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-2", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			toolUseMessage("guest-2", toolGuestInspect, map[string]any{"action": "process"}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
 				`{"cause":"sample crashed","evidence":["no process"],"debugger_evidence":{"kind":"crash_analysis","tool":"cdb","command":"cdb -z C:\\dump.dmp -c \".ecxr; !analyze -v\""},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"medium"}`,
 			)}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"the staging path was missing so the process never started","evidence":["GuestSSH found no candidate process"],"debugger_evidence":{"kind":"guest_inspection","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fix the injection entry","confidence":"medium"}`,
+				`{"cause":"the staging path was missing so the process never started","evidence":["GuestInspect found no candidate process"],"debugger_evidence":{"kind":"guest_inspection","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":true,"source_fix_required":false,"editor_brief":"fix the injection entry","confidence":"medium"}`,
 			)}},
 		},
 	}}
@@ -966,7 +967,7 @@ func TestAfterRoundRetriesRejectedDebuggerAnswer(t *testing.T) {
 	if strings.Contains(c.PlannerNote, "candidate debugger failed") {
 		t.Fatalf("planner note returned to planner after a rejected debugger answer: %q", c.PlannerNote)
 	}
-	if len(guest.commands) != 1 || guest.commands[0] != command {
+	if len(guest.commands) != 1 || !strings.Contains(guest.commands[0], "Get-Process") {
 		t.Fatalf("debugger guest commands = %v, want one recorded inspection", guest.commands)
 	}
 }
@@ -1022,12 +1023,12 @@ func TestDebuggerToolsPartitionForCrashFix(t *testing.T) {
 		return out
 	}
 	debugger := names(roleDebugger)
-	for _, want := range []string{"Agent", "DebugRun", "GuestSSH", "GuestSFTP", "SourceRead"} {
+	for _, want := range []string{"Agent", "DebugRun", "DebugAnalyzeDump", "GuestInspect", "GuestSFTP", "SourceRead"} {
 		if !debugger[want] {
 			t.Fatalf("debugger is missing %s", want)
 		}
 	}
-	for _, forbidden := range []string{"EditSource", "BuildPayload", "RoundEvaluate", "RoundDecision", "LoopMemory", "InspectFeedback", "ComparePayloads", "ElasticRuleSearch", "SignatureDivide"} {
+	for _, forbidden := range []string{"GuestSSH", "EditSource", "BuildPayload", "RoundEvaluate", "RoundDecision", "LoopMemory", "InspectFeedback", "ComparePayloads", "ElasticRuleSearch", "SignatureDivide"} {
 		if debugger[forbidden] {
 			t.Fatalf("debugger has forbidden tool %s", forbidden)
 		}
@@ -1039,7 +1040,7 @@ func TestDebuggerToolsPartitionForCrashFix(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		"Agent", "DebugRun", "GuestSSH", "GuestSFTP", "RoundEvaluate", "RoundDecision", "BuildOptions",
+		"Agent", "DebugRun", "DebugAnalyzeDump", "GuestInspect", "GuestSSH", "GuestSFTP", "RoundEvaluate", "RoundDecision", "BuildOptions",
 		"LoopMemory", "InspectFeedback", "ComparePayloads", "ElasticRuleSearch", "SignatureDivide",
 		"TelemetryQuery", "Payloads", "Pipeline", "KnowledgeSearch", "KnowledgeRead",
 		"KnowledgeStats", "KnowledgeList", "GitHistory",
@@ -1209,14 +1210,15 @@ func TestParseDebugDiagnosisStructuredEvidence(t *testing.T) {
 	}
 }
 
-func TestDebuggerHookRecordsGuestExecEvidence(t *testing.T) {
-	e := &evolver{logf: func(logging.Class, string, ...any) {}}
-	hooks := e.hooksFor(roleDebugger)
-	hooks.PostToolUse(t.Context(), toolGuestSSH,
-		[]byte(`{"action":"exec","command":"cdb -z C:\\LitterBox\\dump.dmp -c \".ecxr; !analyze -v\""}`),
-		[]byte(`{"exit_code":0,"stdout":"ExceptionCode: c0000005\r\nFAULTING_IP:\r\ntest!main"}`), false)
+func TestDebuggerToolsRecordStructuredGuestEvidence(t *testing.T) {
+	guest := &fakeGuestRunner{}
+	e := newGuestToolTestEvolver(t, guest)
+	res, err := e.guestInspectTool().Call(t.Context(), []byte(`{"action":"events"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("GuestInspect events failed: err=%v res=%+v", err, res)
+	}
 	evidence := e.debuggerGuestEvidenceSnapshot()
-	if len(evidence) != 1 || !strings.Contains(evidence[0].Command, "cdb -z") || !strings.Contains(evidence[0].Output, "c0000005") {
+	if len(evidence) != 1 || evidence[0].Command != "GuestInspect events" {
 		t.Fatalf("recorded debugger evidence = %+v", evidence)
 	}
 }
@@ -1311,15 +1313,15 @@ func TestDebuggerFixesCrashWithEditorSubagentAndDebugRun(t *testing.T) {
 	}})
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-1", toolGuestSSH, map[string]any{
-				"action": "exec", "command": "Get-Process payload",
+			toolUseMessage("guest-1", toolGuestInspect, map[string]any{
+				"action": "process",
 			}),
 			toolUseMessage("agent-1", toolAgent, map[string]any{
 				"agent_type": "editor", "prompt": "fix the payload crash",
 			}),
 			toolUseMessage("run-1", toolDebugRun, map[string]any{}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"payload crashed before check-in","evidence":["Get-Process returned no live payload"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"Get-Process payload"},"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"applied fix: corrected the crash in the payload source and rebuilt; DebugRun verified the sample starts","confidence":"high"}`,
+				`{"cause":"payload crashed before check-in","evidence":["GuestInspect returned no live payload"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"GuestInspect process pid=0"},"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"applied fix: corrected the crash in the payload source and rebuilt; DebugRun verified the sample starts","confidence":"high"}`,
 			)}},
 		},
 		"editor": {
@@ -1424,12 +1426,12 @@ func TestDebuggerRejectsSourceFixClaimWithoutEditorAndDebugRun(t *testing.T) {
 	e.setDebugTargets([]debugTarget{{
 		CandidateID: 3, Name: "offline", Execution: executionOffline, Artifact: "/work/candidate.bin",
 	}})
-	command := "Get-Process payload"
+	command := "GuestInspect process pid=0"
 	provider := &roleScriptProvider{scripts: map[string][]llm.Message{
 		"debugger": {
-			toolUseMessage("guest-1", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			toolUseMessage("guest-1", toolGuestInspect, map[string]any{"action": "process"}),
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(
-				`{"cause":"payload crashed","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"fix the crash","confidence":"medium"}`,
+				`{"cause":"payload crashed","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":true,"editor_brief":"fix the crash","confidence":"medium"}`,
 			)}},
 		},
 	}}
@@ -1703,24 +1705,13 @@ func TestMultiTraitRequiresGeneratesRequiredTuples(t *testing.T) {
 func TestDebuggerJSONGuestOutputDirectRunRetryAndFinalVerification(t *testing.T) {
 	ctx := t.Context()
 	e := &evolver{logf: func(logging.Class, string, ...any) {}}
-	hooks := e.hooksFor(roleDebugger)
 
-	// Failed GuestSSH call must not be recorded.
-	hooks.PostToolUse(ctx, toolGuestSSH,
-		[]byte(`{"action":"exec","command":"cdb -z C:\\LitterBox\\dump.dmp"}`),
-		[]byte(`ssh connection refused`), true)
-	if got := e.debuggerGuestEvidenceSnapshot(); len(got) != 0 {
-		t.Fatalf("failed GuestSSH call was recorded: %+v", got)
-	}
-
-	// Escaped Windows path in GuestSSH JSON stdout must unmarshal so dump_path matches.
+	// Escaped Windows path in JSON stdout must unmarshal so dump_path matches.
 	dumpOut, _ := json.Marshal(GuestExecResult{
 		ExitCode: 0,
 		Stdout:   `Dump written to C:\LitterBox\dump.dmp`,
 	})
-	hooks.PostToolUse(ctx, toolGuestSSH,
-		[]byte(`{"action":"exec","command":"procdump -ma -e candidate.exe"}`),
-		dumpOut, false)
+	e.recordDebuggerGuestExchange("GuestInspect dumps", string(dumpOut))
 
 	// First cdb run empty, second retry succeeds -> newest matching exchange should validate.
 	emptyOut, _ := json.Marshal(GuestExecResult{ExitCode: 0, Stdout: ""})
@@ -1728,10 +1719,9 @@ func TestDebuggerJSONGuestOutputDirectRunRetryAndFinalVerification(t *testing.T)
 		ExitCode: 0,
 		Stdout:   "ExceptionCode: c0000005\r\nFAULTING_IP:\r\nntdll!RtlUserThreadStart\r\nntdll!RtlUserThreadStart+0x21",
 	})
-	cdbCmd := `cdb -cf C:\LitterBox\script.txt C:\LitterBox\candidate.exe`
-	cdbInput, _ := json.Marshal(map[string]string{"action": "exec", "command": cdbCmd})
-	hooks.PostToolUse(ctx, toolGuestSSH, cdbInput, emptyOut, false)
-	hooks.PostToolUse(ctx, toolGuestSSH, cdbInput, goodOut, false)
+	cdbCmd := `cdb.exe -o -g -G -c "sxe av; g; .exr -1; kb; q" C:\LitterBox\candidate.exe`
+	e.recordDebuggerGuestExchange(cdbCmd, string(emptyOut))
+	e.recordDebuggerGuestExchange(cdbCmd, string(goodOut))
 
 	// Crash analysis with dump_path from JSON stdout + retried command succeeds.
 	diagWithDump := debugDiagnosis{
@@ -2538,10 +2528,10 @@ func TestCoordinatorDebugBoundsRetriesAndStopsOnExhaustedToolBudget(t *testing.T
 
 			logf: func(logging.Class, string, ...any) {}, verifyState: verifyState{expectedAgentUUID: "still-offline-uuid"}, debugState: debugState{guest: guest},
 		}
-		command := "Get-Process candidate"
-		offlineJSON := `{"cause":"still offline","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"powershell","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"low"}`
+		command := "GuestInspect process pid=0"
+		offlineJSON := `{"cause":"still offline","evidence":["no process"],"debugger_evidence":{"kind":"no_process","tool":"GuestInspect","command":"` + command + `"},"guest_actions":[],"agent_online_after":false,"source_fix_required":false,"confidence":"low"}`
 		msgs := []llm.Message{
-			toolUseMessage("t1", toolGuestSSH, map[string]any{"action": "exec", "command": command}),
+			toolUseMessage("t1", toolGuestInspect, map[string]any{"action": "process"}),
 		}
 		for range maxDebugContinuations + 3 {
 			msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(offlineJSON)}})

@@ -143,7 +143,7 @@ func Validate(d Diagnosis, exchanges []Exchange, preventionObserved bool) error 
 func requireRecordedCommand(command string, exchanges []Exchange, requireOutput bool) error {
 	matches := matchingExchanges(command, exchanges)
 	if len(matches) == 0 {
-		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
+		return fmt.Errorf("debugger_evidence.command was not executed through a guest inspection or debug tool during this debugger pass")
 	}
 	if !requireOutput {
 		return nil
@@ -184,7 +184,7 @@ func validateCrashAnalysis(e Evidence, exchanges []Exchange) error {
 		}
 	}
 	if len(matchIndices) == 0 {
-		return fmt.Errorf("debugger_evidence.command was not executed through GuestSSH during this debugger pass")
+		return fmt.Errorf("debugger_evidence.command was not executed through a guest inspection or debug tool during this debugger pass")
 	}
 	if dumpPath != "" && !exchangesContainDumpPath(exchanges, dumpPath) {
 		return fmt.Errorf("debugger_evidence.dump_path %q does not appear in any recorded debugger command or output", e.DumpPath)

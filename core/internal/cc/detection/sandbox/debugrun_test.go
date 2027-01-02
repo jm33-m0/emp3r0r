@@ -98,3 +98,77 @@ func TestLinuxRunExecution(t *testing.T) {
 		t.Fatalf("unexpected Linux run state=%+v err=%v raw=%q", state, err, string(runOut))
 	}
 }
+
+func TestTraceScriptsAndCleanStage(t *testing.T) {
+	winTrace := WindowsTraceScript(`C:\LitterBox\emp-debug\sample-abc123.exe`, `C:\LitterBox\emp-debug`, DefaultWindowsTraceCommands, 0)
+	for _, want := range []string{"cdb.exe", "-cf", "WaitForExit(30000)", "Stop-Process", "Remove-Item"} {
+		if !strings.Contains(winTrace, want) {
+			t.Fatalf("WindowsTraceScript missing %q: %s", want, winTrace)
+		}
+	}
+	parsed, err := ParseWindowsRun(`{"started":true,"exited":true,"exit_code":0,"pid":42,"output":"0xC0000005 payload!entry+0x10"}`)
+	if err != nil || !parsed.Started || parsed.PID != 42 || !strings.Contains(parsed.Output, "0xC0000005") {
+		t.Fatalf("ParseWindowsRun trace output = %+v err=%v", parsed, err)
+	}
+
+	linTrace := LinuxTraceCommand("/tmp/emp-debug/sample-abc123", "/tmp/emp-debug", DefaultLinuxTraceCommands, 0)
+	for _, want := range []string{"timeout 30s", "gdb -batch -x", "base64 -d", "trap"} {
+		if !strings.Contains(linTrace, want) {
+			t.Fatalf("LinuxTraceCommand missing %q: %s", want, linTrace)
+		}
+	}
+
+	winCleanKeep := WindowsCleanStageScript(`C:\LitterBox\emp-debug`, []int{101, 202}, false)
+	if !strings.Contains(winCleanKeep, "$pids=@(101,202)") || !strings.Contains(winCleanKeep, "sample-*") {
+		t.Fatalf("WindowsCleanStageScript(keep) = %s", winCleanKeep)
+	}
+	if strings.Contains(winCleanKeep, "Remove-Item") {
+		t.Fatalf("WindowsCleanStageScript(removeArtifacts=false) should not remove files: %s", winCleanKeep)
+	}
+	winCleanRemove := WindowsCleanStageScript(`C:\LitterBox\emp-debug`, []int{101}, true)
+	if !strings.Contains(winCleanRemove, "Remove-Item") {
+		t.Fatalf("WindowsCleanStageScript(removeArtifacts=true) should remove stale binaries: %s", winCleanRemove)
+	}
+
+	linCleanRemove := LinuxCleanStageCommand("/tmp/emp-debug", []int{77}, true)
+	for _, want := range []string{"kill -9 77", "pkill -9 -f 'sample-'", "find '/tmp/emp-debug'"} {
+		if !strings.Contains(linCleanRemove, want) {
+			t.Fatalf("LinuxCleanStageCommand missing %q: %s", want, linCleanRemove)
+		}
+	}
+
+	winDump := WindowsDumpAnalyzeScript(`C:\LitterBox\emp-debug\crash.dmp`, `C:\LitterBox\emp-debug`, DefaultWindowsDumpCommands, 0)
+	for _, want := range []string{"cdb.exe", "'-z'", "crash.dmp", "WaitForExit(30000)"} {
+		if !strings.Contains(winDump, want) {
+			t.Fatalf("WindowsDumpAnalyzeScript missing %q: %s", want, winDump)
+		}
+	}
+	linDump := LinuxDumpAnalyzeCommand("/tmp/emp-debug/core.123", "/tmp/emp-debug", DefaultLinuxDumpCommands, 0)
+	for _, want := range []string{"gdb -batch -c '/tmp/emp-debug/core.123'", "timeout 30s"} {
+		if !strings.Contains(linDump, want) {
+			t.Fatalf("LinuxDumpAnalyzeCommand missing %q: %s", want, linDump)
+		}
+	}
+	conn := WindowsConnectivityScript("host.containers.internal", 32796)
+	for _, want := range []string{"Resolve-DnsName", "SslStream", "32796"} {
+		if !strings.Contains(conn, want) {
+			t.Fatalf("WindowsConnectivityScript missing %q: %s", want, conn)
+		}
+	}
+	proc := WindowsProcessInspectScript(42, 32796)
+	for _, want := range []string{"$pidTarget=42", "Get-NetTCPConnection"} {
+		if !strings.Contains(proc, want) {
+			t.Fatalf("WindowsProcessInspectScript missing %q: %s", want, proc)
+		}
+	}
+	events := WindowsEventsInspectScript()
+	for _, want := range []string{"Get-WinEvent", "Get-MpThreatDetection"} {
+		if !strings.Contains(events, want) {
+			t.Fatalf("WindowsEventsInspectScript missing %q: %s", want, events)
+		}
+	}
+	dumps := WindowsDumpsInspectScript(`C:\LitterBox\emp-debug`)
+	if !strings.Contains(dumps, "CrashDumps") || !strings.Contains(dumps, "*.dmp") {
+		t.Fatalf("WindowsDumpsInspectScript = %s", dumps)
+	}
+}

@@ -219,8 +219,25 @@ type DebugTarget struct {
 
 // DebugArtifactRef is the debug build artifact staged for one debugger run.
 type DebugArtifactRef struct {
-	Path string
-	SHA  string
+	Path      string
+	SHA       string
+	AgentUUID string
+}
+
+// DebugRunRecord is the host-tracked audit record for one DebugRun execution.
+type DebugRunRecord struct {
+	RunID      int    `json:"run_id"`
+	Mode       string `json:"mode"`
+	Artifact   string `json:"artifact"`
+	GuestPath  string `json:"guest_path"`
+	SHA256     string `json:"sha256"`
+	AgentUUID  string `json:"agent_uuid,omitempty"`
+	Built      bool   `json:"built"`
+	PID        int    `json:"pid,omitempty"`
+	Started    bool   `json:"started"`
+	Exited     bool   `json:"exited"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
 // EvolveRole is one model worker role.

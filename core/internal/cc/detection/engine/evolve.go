@@ -271,6 +271,7 @@ type debugState struct {
 	debugTargets        atomic.Pointer[[]model.DebugTarget]
 	debuggerMu          sync.Mutex
 	debuggerGuest       []debuggerGuestExchange
+	debuggerRuns        []model.DebugRunRecord
 	debuggerSourceEdits atomic.Int32
 	debuggerBuilds      atomic.Int32
 	debuggerRunCalls    atomic.Int32

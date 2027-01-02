@@ -129,8 +129,9 @@ const (
 	scoreModelFindingsHygiene   = model.ScoreModelFindingsHygiene
 	toolAgent                   = model.ToolAgent
 	toolBuildPayload            = model.ToolBuildPayload
-	toolDebugRun                = model.ToolDebugRun
-	toolGuestSSH                = model.ToolGuestSSH
+	toolDebugAnalyzeDump = model.ToolDebugAnalyzeDump
+	toolDebugRun         = model.ToolDebugRun
+	toolGuestInspect     = model.ToolGuestInspect
 	toolRoundEvaluate           = model.ToolRoundEvaluate
 	toolSourceWrite             = model.ToolSourceWrite
 )

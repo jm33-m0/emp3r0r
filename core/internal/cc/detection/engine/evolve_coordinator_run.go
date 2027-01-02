@@ -671,6 +671,9 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 	keepLive := false
 	keepResolver := false
 	defer func() {
+		if len(req.Targets) > 0 || !keepLive {
+			e.cleanGuestDebugStage(context.WithoutCancel(ctx), false)
+		}
 		if !keepResolver {
 			e.agentResolver = beforeResolver
 			e.cfg.AgentResolver = beforeCfgResolver
@@ -692,6 +695,10 @@ func (c *coordinator) Debug(ctx context.Context, req debugRequest) (*debugDiagno
 			return nil, fmt.Errorf("prepare debugger candidate source: %w", err)
 		}
 	}
+	// Terminate any leftover sample processes and remove stale staged binaries
+	// before forgetting the agent so an older process cannot re-pin the UUID
+	// and a later debugger pass cannot launch a prior round's binary.
+	e.cleanGuestDebugStage(ctx, true)
 	// Mark the current agent identity used and forget any prior C2/TOFU record
 	// unconditionally before the debugger starts so the first rebuild rotates to
 	// a fresh UUID and stale TOFU entries cannot reject or mask a new session.

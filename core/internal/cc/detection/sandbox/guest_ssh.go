@@ -372,19 +372,55 @@ type GuestDebugRun struct {
 	Artifact   string `json:"artifact"`
 	GuestPath  string `json:"guest_path"`
 	SHA256     string `json:"sha256"`
+	Mode       string `json:"mode,omitempty"`
 	Command    string `json:"command"`
 	Started    bool   `json:"started"`
 	Exited     bool   `json:"exited"`
 	ExitCode   int    `json:"exit_code"`
 	PID        int    `json:"pid,omitempty"`
+	DumpPath   string `json:"dump_path,omitempty"`
 	Output     string `json:"output,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
+}
+
+// GuestDumpAnalysis is the result of one offline post-mortem dump analysis.
+type GuestDumpAnalysis struct {
+	DumpPath   string `json:"dump_path"`
+	Tool       string `json:"tool"`
+	Command    string `json:"command"`
+	ExitCode   int    `json:"exit_code"`
+	Output     string `json:"output,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+// GuestDumpAnalyzer analyzes an existing crash dump offline (cdb -z / gdb -c).
+type GuestDumpAnalyzer interface {
+	AnalyzeDump(ctx context.Context, dumpPath, commands string, timeout time.Duration) (GuestDumpAnalysis, error)
+}
+
+// GuestDebugRunOptions selects how DebugRun launches the staged artifact.
+type GuestDebugRunOptions struct {
+	Mode             string
+	DebuggerCommands string
+	Timeout          time.Duration
 }
 
 // GuestDebugRunner is the optional guest surface for staging and launching one
 // host artifact. It stays optional so lighter model.GuestRunner fakes keep working.
 type GuestDebugRunner interface {
 	DebugRun(ctx context.Context, localPath string) (GuestDebugRun, error)
+}
+
+// GuestDebugTraceRunner is the optional guest surface for launching one host
+// artifact under a tracked mode (normal run or cdb/gdb crash trace).
+type GuestDebugTraceRunner interface {
+	DebugRunWithOptions(ctx context.Context, localPath string, opts GuestDebugRunOptions) (GuestDebugRun, error)
+}
+
+// GuestDebugCleaner is the optional guest surface for terminating prior
+// tracked sample processes and clearing stale staged binaries.
+type GuestDebugCleaner interface {
+	CleanDebugStage(ctx context.Context, pids []int, removeArtifacts bool) error
 }
 
 func (g *GuestSSH) stageGuestFile(ctx context.Context, localPath, remotePath string) error {
@@ -678,9 +714,42 @@ func (g *GuestSSH) DownloadFile(ctx context.Context, guestPath, localPath string
 	return model.GuestFileTransfer{LocalPath: localPath, GuestPath: guestPath, Bytes: written}, nil
 }
 
+// CleanDebugStage terminates any tracked PIDs and running sample-* processes
+// on the guest, and optionally removes stale staged binaries from the debug
+// exclusion directory.
+func (g *GuestSSH) CleanDebugStage(ctx context.Context, pids []int, removeArtifacts bool) error {
+	platform := g.cfg.Platform
+	if platform == "" {
+		platform = PlatformWindows
+	}
+	stageDir := g.cfg.StageDir()
+	var cmd string
+	if platform == PlatformWindows {
+		cmd = WindowsCleanStageScript(stageDir, pids, removeArtifacts)
+	} else {
+		cmd = LinuxCleanStageCommand(stageDir, pids, removeArtifacts)
+	}
+	_, err := g.Exec(ctx, cmd, 15*time.Second)
+	return err
+}
+
 // DebugRun uploads the local artifact into the guest exclusion directory and
 // launches it there with a bounded wait.
 func (g *GuestSSH) DebugRun(ctx context.Context, localPath string) (GuestDebugRun, error) {
+	return g.DebugRunWithOptions(ctx, localPath, GuestDebugRunOptions{Mode: DebugRunModeRun})
+}
+
+// DebugRunWithOptions uploads the local artifact into the guest exclusion
+// directory and launches it in either normal "run" mode or debugger "trace"
+// mode (cdb on Windows, gdb on Linux).
+func (g *GuestSSH) DebugRunWithOptions(ctx context.Context, localPath string, opts GuestDebugRunOptions) (GuestDebugRun, error) {
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = DebugRunModeRun
+	}
+	if mode != DebugRunModeRun && mode != DebugRunModeTrace {
+		return GuestDebugRun{}, fmt.Errorf("unsupported debug run mode %q (want %q or %q)", opts.Mode, DebugRunModeRun, DebugRunModeTrace)
+	}
 	info, err := os.Lstat(localPath)
 	if err != nil {
 		return GuestDebugRun{}, fmt.Errorf("stat artifact: %w", err)
@@ -712,40 +781,138 @@ func (g *GuestSSH) DebugRun(ctx context.Context, localPath string) (GuestDebugRu
 		return GuestDebugRun{}, err
 	}
 	var (
-		script string
-		result model.GuestExecResult
-		state  RunState
+		script      string
+		recordedCmd string
+		result      model.GuestExecResult
+		state       RunState
+		outputLimit = 4000
 	)
 	execTimeout := g.cfg.Timeout
 	if execTimeout <= 0 {
 		execTimeout = 20 * time.Second
 	}
+	if mode == DebugRunModeTrace {
+		traceTimeout := NormalizeDebugTraceTimeout(opts.Timeout)
+		if execTimeout < traceTimeout+15*time.Second {
+			execTimeout = traceTimeout + 15*time.Second
+		}
+		cmds, cmdErr := NormalizeDebuggerCommands(platform, opts.DebuggerCommands)
+		if cmdErr != nil {
+			return GuestDebugRun{}, cmdErr
+		}
+		outputLimit = 32 << 10
+		if platform == PlatformWindows {
+			script = WindowsTraceScript(remotePath, stageDir, cmds, traceTimeout)
+			recordedCmd = fmt.Sprintf("cdb.exe -o -g -G -c %q %s", cmds, remotePath)
+			result, err = g.Exec(ctx, script, execTimeout)
+			if err == nil {
+				state, err = ParseWindowsRun(result.Stdout)
+			}
+		} else {
+			script = LinuxTraceCommand(remotePath, stageDir, cmds, traceTimeout)
+			recordedCmd = fmt.Sprintf("gdb -batch --args %s", remotePath)
+			result, err = g.Exec(ctx, script, execTimeout)
+			if err == nil {
+				state, err = ParseLinuxRun(result.Stdout)
+			}
+		}
+	} else {
+		if platform == PlatformWindows {
+			script = WindowsRunScript(remotePath, stageDir)
+			recordedCmd = script
+			result, err = g.Exec(ctx, script, execTimeout)
+			if err == nil {
+				state, err = ParseWindowsRun(result.Stdout)
+			}
+		} else {
+			script = LinuxRunCommand(remotePath, stageDir)
+			recordedCmd = script
+			result, err = g.Exec(ctx, script, execTimeout)
+			if err == nil {
+				state, err = ParseLinuxRun(result.Stdout)
+			}
+		}
+	}
+	if err != nil {
+		return GuestDebugRun{}, err
+	}
+	if state.Error != "" && !state.Started {
+		return GuestDebugRun{}, fmt.Errorf("debug run %s: %s", mode, state.Error)
+	}
+	return GuestDebugRun{
+		Artifact:   localPath,
+		GuestPath:  remotePath,
+		SHA256:     digest,
+		Mode:       mode,
+		Command:    recordedCmd,
+		Started:    state.Started,
+		Exited:     state.Exited,
+		ExitCode:   state.ExitCode,
+		PID:        state.PID,
+		DumpPath:   state.DumpPath,
+		Output:     model.ClipUTF8(state.Output, outputLimit),
+		DurationMS: time.Since(started).Milliseconds(),
+	}, nil
+}
+
+// AnalyzeDump runs cdb -z (Windows) or gdb -c (Linux) strictly against an
+// existing crash dump file so it can never launch a live process.
+func (g *GuestSSH) AnalyzeDump(ctx context.Context, dumpPath, commands string, timeout time.Duration) (GuestDumpAnalysis, error) {
+	platform := g.cfg.Platform
+	if platform == "" {
+		platform = PlatformWindows
+	}
+	dumpPath = strings.TrimSpace(dumpPath)
+	if err := ValidateGuestTransferPath(dumpPath, platform); err != nil {
+		return GuestDumpAnalysis{}, err
+	}
+	cmds, err := NormalizeDumpCommands(platform, commands)
+	if err != nil {
+		return GuestDumpAnalysis{}, err
+	}
+	traceTimeout := NormalizeDebugTraceTimeout(timeout)
+	execTimeout := g.cfg.Timeout
+	if execTimeout < traceTimeout+15*time.Second {
+		execTimeout = traceTimeout + 15*time.Second
+	}
+	stageDir := g.cfg.StageDir()
+	started := time.Now()
+	var (
+		script      string
+		recordedCmd string
+		toolName    string
+		result      model.GuestExecResult
+		state       RunState
+	)
 	if platform == PlatformWindows {
-		script = WindowsRunScript(remotePath, stageDir)
+		toolName = "cdb"
+		script = WindowsDumpAnalyzeScript(dumpPath, stageDir, cmds, traceTimeout)
+		recordedCmd = fmt.Sprintf("cdb.exe -z %s -c %q", dumpPath, cmds)
 		result, err = g.Exec(ctx, script, execTimeout)
 		if err == nil {
 			state, err = ParseWindowsRun(result.Stdout)
 		}
 	} else {
-		script = LinuxRunCommand(remotePath, stageDir)
+		toolName = "gdb"
+		script = LinuxDumpAnalyzeCommand(dumpPath, stageDir, cmds, traceTimeout)
+		recordedCmd = fmt.Sprintf("gdb -batch -c %s", dumpPath)
 		result, err = g.Exec(ctx, script, execTimeout)
 		if err == nil {
 			state, err = ParseLinuxRun(result.Stdout)
 		}
 	}
 	if err != nil {
-		return GuestDebugRun{}, err
+		return GuestDumpAnalysis{}, err
 	}
-	return GuestDebugRun{
-		Artifact:   localPath,
-		GuestPath:  remotePath,
-		SHA256:     digest,
-		Command:    script,
-		Started:    state.Started,
-		Exited:     state.Exited,
+	if state.Error != "" && !state.Started {
+		return GuestDumpAnalysis{}, fmt.Errorf("analyze dump: %s", state.Error)
+	}
+	return GuestDumpAnalysis{
+		DumpPath:   dumpPath,
+		Tool:       toolName,
+		Command:    recordedCmd,
 		ExitCode:   state.ExitCode,
-		PID:        state.PID,
-		Output:     model.ClipUTF8(state.Output, 4000),
+		Output:     model.ClipUTF8(state.Output, 32<<10),
 		DurationMS: time.Since(started).Milliseconds(),
 	}, nil
 }

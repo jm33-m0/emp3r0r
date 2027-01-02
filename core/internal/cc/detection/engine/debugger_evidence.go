@@ -31,6 +31,7 @@ func parseDebuggerEvidence(value any) *debuggerEvidence {
 func (e *evolver) resetDebuggerEvidence() {
 	e.debuggerMu.Lock()
 	e.debuggerGuest = nil
+	e.debuggerRuns = nil
 	e.debuggerMu.Unlock()
 	e.debuggerSourceEdits.Store(0)
 	e.debuggerBuilds.Store(0)
@@ -38,6 +39,38 @@ func (e *evolver) resetDebuggerEvidence() {
 	e.debuggerRunVerified.Store(false)
 	e.debugBuiltArtifact.Store(nil)
 	e.debugTargetArtifact.Store(nil)
+}
+
+func (e *evolver) recordDebugRun(rec model.DebugRunRecord) model.DebugRunRecord {
+	e.debuggerMu.Lock()
+	rec.RunID = len(e.debuggerRuns) + 1
+	e.debuggerRuns = append(e.debuggerRuns, rec)
+	e.debuggerMu.Unlock()
+	return rec
+}
+
+func (e *evolver) trackedDebugPIDs() []int {
+	e.debuggerMu.Lock()
+	defer e.debuggerMu.Unlock()
+	seen := make(map[int]struct{}, len(e.debuggerRuns))
+	var pids []int
+	for _, rec := range e.debuggerRuns {
+		if rec.PID <= 0 {
+			continue
+		}
+		if _, ok := seen[rec.PID]; ok {
+			continue
+		}
+		seen[rec.PID] = struct{}{}
+		pids = append(pids, rec.PID)
+	}
+	return pids
+}
+
+func (e *evolver) debuggerRunsSnapshot() []model.DebugRunRecord {
+	e.debuggerMu.Lock()
+	defer e.debuggerMu.Unlock()
+	return append([]model.DebugRunRecord(nil), e.debuggerRuns...)
 }
 
 func (e *evolver) recordDebuggerGuestExchange(command, output string) {

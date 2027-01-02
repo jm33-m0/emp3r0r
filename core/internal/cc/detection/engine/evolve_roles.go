@@ -132,7 +132,7 @@ func (e *evolver) toolsFor(role evolveRole) []tool.CoreTool {
 			}
 		}
 		if e.guest != nil {
-			tools = append(tools, e.guestSSHTool(), e.guestSFTPTool(), e.debugRunTool())
+			tools = append(tools, e.guestInspectTool(), e.debugAnalyzeDumpTool(), e.guestSFTPTool(), e.debugRunTool())
 		}
 		tools = append(tools, e.debugAgentTool())
 	}
@@ -383,15 +383,6 @@ func (e *evolver) evolveRolesPostToolUseHook(role evolveRole, readOnlyCalls *ato
 				e.clearDebugBuiltArtifact()
 			case model.ToolBuildPayload, model.ToolBuildBeacon, model.ToolBuildShellcode:
 				e.debuggerBuilds.Add(1)
-			}
-		}
-		if role == roleDebugger && event.ToolName == model.ToolGuestSSH && !event.IsError {
-			var args struct {
-				Action  string `json:"action"`
-				Command string `json:"command"`
-			}
-			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.Action), "exec") {
-				e.recordDebuggerGuestExchange(args.Command, string(event.Result))
 			}
 		}
 		e.toolCalls.Add(1)
