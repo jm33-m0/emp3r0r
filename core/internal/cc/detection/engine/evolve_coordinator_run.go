@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/norma/harness"
 
@@ -827,6 +828,15 @@ func (c *coordinator) confirmDebuggerFix(ctx context.Context, diag *debugDiagnos
 	if status == nil || !status.Online {
 		diag.AgentOnlineAfter = false
 		return fmt.Errorf("%w: expected agent UUID %s is still offline; keep debugging until AgentStatus reports online", errDebuggerFixUnverified, uuid)
+	}
+	if e.platform() == platformWindows {
+		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, modErr := e.cfg.Verify.RunVerifyCommand(probeCtx, uuid, VerifyCommand{Kind: model.VerifyKindModule, Name: DefaultVerifyModule}); modErr != nil {
+			diag.AgentOnlineAfter = false
+			return fmt.Errorf("%w: expected agent UUID %s is online but verification module %s failed (%v); fix the runtime/module execution failure and verify RunModule(%s) succeeds",
+				errDebuggerFixUnverified, uuid, DefaultVerifyModule, modErr, DefaultVerifyModule)
+		}
 	}
 	diag.AgentOnlineAfter = true
 	return nil

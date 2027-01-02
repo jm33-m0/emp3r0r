@@ -30,7 +30,8 @@ type artifactObservation struct {
 	DetectionReason string
 	TraceID         int64
 	Runtime         *model.RuntimeVerification
-	CrashReason     string
+	CrashReason        string
+	RuntimeLiveFailure bool
 }
 
 // planProbeAttempts bounds the transient sandbox-probe retries before a
@@ -203,20 +204,29 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 	// runtime verification failed liveness checks.
 	if (dynamic || edr) && observation.Execution == executionVerified {
 		var downgradeReasons []string
+		prematureExit := false
 		if exited, reason := analysis.RunPrematureExit(run.Stages, observation.EDRDetected); exited {
+			prematureExit = true
 			downgradeReasons = append(downgradeReasons, reason)
 		}
+		runtimeReason := ""
 		if observation.Runtime != nil && !observation.Runtime.LivenessOK() {
-			downgradeReasons = append(downgradeReasons, "runtime: "+observation.Runtime.LivenessFailureReason())
+			runtimeReason = observation.Runtime.LivenessFailureReason()
+			downgradeReasons = append(downgradeReasons, "runtime: "+runtimeReason)
 		}
 		if len(downgradeReasons) > 0 {
 			observation.CrashReason = strings.Join(downgradeReasons, "; ")
+			observation.RuntimeLiveFailure = !prematureExit && runtimeReason != "" && !runtimeFailureLooksLikeCrash(runtimeReason)
 			e.payloadSeenOnline.Store(false)
 			offline := false
 			observation.Online = &offline
 			if observation.EDRDetected {
 				observation.Execution = executionBlocked
 				e.logClass(logging.ClassWarning, "cycle %d: agent checked in then died under EDR detection (%s); classifying as blocked",
+					iteration, analysis.Clip(observation.CrashReason, 300))
+			} else if observation.RuntimeLiveFailure {
+				observation.Execution = executionOffline
+				e.logClass(logging.ClassWarning, "cycle %d: agent stayed online after check-in but failed runtime validation (%s); downgrading from verified to offline",
 					iteration, analysis.Clip(observation.CrashReason, 300))
 			} else {
 				observation.Execution = executionOffline
@@ -229,6 +239,28 @@ func (e *evolver) observeArtifactWithOptions(ctx context.Context, artifact model
 		e.logClass(logging.ClassError, "link edits: %v", err)
 	}
 	return observation, nil
+}
+
+// runtimeFailureLooksLikeCrash distinguishes a dead/unresponsive agent
+// (timeout, disconnect, not online) from a live agent that actively returned a
+// command/module error (for example `agent reported "module: run failed"`).
+func runtimeFailureLooksLikeCrash(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "agent reported") {
+		return false
+	}
+	for _, marker := range []string{
+		"went offline", "not online", "not running", "deadline exceeded", "timed out", "timeout",
+		"eof", "closed", "disconnected", "reset by peer", "broken pipe",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // probeRetryDelay returns the backoff before the next transient sandbox probe

@@ -224,7 +224,11 @@ func (e *evolver) detonateRoundCandidate(ctx context.Context, candidate model.Ca
 	verified := observation.Execution == executionVerified
 	runtimeSummary := conciseRuntimeSummary(observation.Runtime)
 	if observation.CrashReason != "" {
-		crashSummary := "crashed after check-in: " + analysis.Clip(observation.CrashReason, 160)
+		prefix := "crashed after check-in: "
+		if observation.RuntimeLiveFailure {
+			prefix = "failed runtime validation after check-in (agent stayed alive): "
+		}
+		crashSummary := prefix + analysis.Clip(observation.CrashReason, 160)
 		if runtimeSummary != "" {
 			runtimeSummary = runtimeSummary + "; " + crashSummary
 		} else {

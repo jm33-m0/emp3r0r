@@ -147,7 +147,8 @@ func TestFinalVerificationEnforcesRuntimeLiveness(t *testing.T) {
 }
 
 type transientCrashVerifyOps struct {
-	online atomic.Bool
+	online    atomic.Bool
+	liveError string
 }
 
 func (o *transientCrashVerifyOps) AgentStatus(_ context.Context, uuid string) (*VerifyAgentStatus, error) {
@@ -159,6 +160,10 @@ func (o *transientCrashVerifyOps) AgentStatus(_ context.Context, uuid string) (*
 }
 
 func (o *transientCrashVerifyOps) RunVerifyCommand(_ context.Context, _ string, command VerifyCommand) (*VerifyResult, error) {
+	if o.liveError != "" {
+		// Simulate a live agent that stays online but fails every module execution.
+		return nil, errors.New(o.liveError)
+	}
 	// Simulate the agent crashing right after check-in, before pwd can succeed.
 	o.online.Store(false)
 	return nil, errors.New("agent is not online; payload is not running")
@@ -168,11 +173,13 @@ func (o *transientCrashVerifyOps) ForgetAgent(context.Context, string) error { r
 
 func TestCrashingAgentAfterCheckInIsDowngradedToOffline(t *testing.T) {
 	cases := []struct {
-		name            string
-		dynamicJSON     string
-		extended        bool
-		verifyCrashes   bool
-		wantCrashSubstr string
+		name               string
+		dynamicJSON        string
+		extended           bool
+		verifyCrashes      bool
+		liveError          string
+		wantCrashSubstr    string
+		forbidCrashSubstr  string
 	}{
 		{
 			name:            "screening run crashes mid-window with clean score",
@@ -187,6 +194,15 @@ func TestCrashingAgentAfterCheckInIsDowngradedToOffline(t *testing.T) {
 			extended:        true,
 			verifyCrashes:   true,
 			wantCrashSubstr: "crashed after check-in",
+		},
+		{
+			name:              "live agent fails runtime module execution without crashing",
+			dynamicJSON:       `{"analysis_metadata":{"early_termination":false,"analysis_started":true,"execution_window":120.0,"actual_execution_time":120.0},"process_output":{"had_output":false,"note":"Process tree terminated after execution window","output_truncated":false,"stderr":"","stdout":""}}`,
+			extended:          true,
+			verifyCrashes:     true,
+			liveError:         `agent reported "module: run failed"`,
+			wantCrashSubstr:   "failed runtime validation after check-in (agent stayed alive)",
+			forbidCrashSubstr: "crashed after check-in",
 		},
 	}
 
@@ -228,7 +244,7 @@ func TestCrashingAgentAfterCheckInIsDowngradedToOffline(t *testing.T) {
 
 			var verifyOps VerifyOps
 			if tc.verifyCrashes {
-				v := &transientCrashVerifyOps{}
+				v := &transientCrashVerifyOps{liveError: tc.liveError}
 				v.online.Store(true)
 				verifyOps = v
 			} else {
@@ -271,6 +287,9 @@ func TestCrashingAgentAfterCheckInIsDowngradedToOffline(t *testing.T) {
 			}
 			if !strings.Contains(ev.RuntimeSummary, tc.wantCrashSubstr) {
 				t.Fatalf("RuntimeSummary = %q, want substring %q", ev.RuntimeSummary, tc.wantCrashSubstr)
+			}
+			if tc.forbidCrashSubstr != "" && strings.Contains(ev.RuntimeSummary, tc.forbidCrashSubstr) {
+				t.Fatalf("RuntimeSummary = %q, must not contain %q", ev.RuntimeSummary, tc.forbidCrashSubstr)
 			}
 		})
 	}
