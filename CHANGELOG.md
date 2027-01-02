@@ -13,6 +13,14 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.19.2](https://github.com/jm33-m0/emp3r0r/compare/v5.19.1...v5.19.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **detection:** debugger executes agent repeatedly, violating TOFU without knowing it ([5137608](https://github.com/jm33-m0/emp3r0r/commit/5137608750514d21b9e3636c54cea9af4d703084))
+* **detection:** handle situation where beacon online but runtime validation fails ([02221f4](https://github.com/jm33-m0/emp3r0r/commit/02221f4693407165e8ae84bc8400824fa8503b60))
+
 ## [5.19.1](https://github.com/jm33-m0/emp3r0r/compare/v5.19.0...v5.19.1) (2027-01-01)
 
 
