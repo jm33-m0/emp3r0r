@@ -127,3 +127,82 @@ func TestApplyDecisionAfterAdoptDebugFixProtectsFixedChampion(t *testing.T) {
 		t.Fatalf("keep decision corrupted fixed champion: %+v", next)
 	}
 }
+
+func TestApplyDecisionRejectsOfflineCandidatePromotion(t *testing.T) {
+	ctx := context.Background()
+	eng := &Engine{LoopID: "loop-offline-reject", Round: 1}
+	base := model.ChampionState{
+		LoopID:    "loop-offline-reject",
+		CommitSHA: "base-sha",
+		Measured:  true,
+		Score:     0.5,
+		Execution: model.ExecutionVerified,
+	}
+	for _, tc := range []struct {
+		name      string
+		candidate model.Candidate
+		verdict   model.CandidateVerdict
+	}{
+		{
+			name:      "trait candidate offline neutral",
+			candidate: model.Candidate{ID: 1, Name: "alpha", TraitNames: []string{"alpha"}, BaseCommit: "base-sha"},
+			verdict:   model.CandidateVerdictNeutral,
+		},
+		{
+			name:      "option candidate offline accepted",
+			candidate: model.Candidate{ID: 2, Name: model.BuildOptionsCandidateName, BaseCommit: "base-sha"},
+			verdict:   model.CandidateVerdictAccepted,
+		},
+		{
+			name:      "baseline candidate offline neutral",
+			candidate: model.Candidate{ID: 3, Name: model.BaselineCandidateName, BaseCommit: "base-sha"},
+			verdict:   model.CandidateVerdictNeutral,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := model.RoundResult{
+				Round:    1,
+				Champion: base,
+				Candidates: []model.CandidateResult{{
+					Candidate: tc.candidate,
+					Verdict:   tc.verdict,
+					Execution: model.ExecutionOffline,
+				}},
+			}
+			if _, err := eng.ApplyDecision(ctx, result, model.RoundDecision{Champion: tc.candidate.ID}); err == nil || !strings.Contains(err.Error(), "execution=offline") {
+				t.Fatalf("ApplyDecision(offline) = %v, want execution=offline rejection", err)
+			}
+		})
+	}
+}
+
+func TestDebugReplicateWorthRepairTreatsNonVerifiedChampionAsUnmeasured(t *testing.T) {
+	cleanOfflineRun := model.CandidateReplicate{
+		Execution:     model.ExecutionOffline,
+		DetectionHigh: false,
+		Model:         "endpointpe-v4-model",
+		Score:         0.8,
+	}
+	for _, exec := range []string{model.ExecutionOffline, model.ExecutionBlocked, model.ExecutionUnverified, ""} {
+		champion := model.ChampionState{
+			Measured:   true,
+			Score:      0.1,
+			ScoreModel: "endpointpe-v4-model",
+			High:       false,
+			Execution:  exec,
+		}
+		if !debugReplicateWorthRepair(cleanOfflineRun, champion, 0.02) {
+			t.Fatalf("debugReplicateWorthRepair returned false for non-verified champion execution=%q", exec)
+		}
+	}
+	verifiedChampion := model.ChampionState{
+		Measured:   true,
+		Score:      0.1,
+		ScoreModel: "endpointpe-v4-model",
+		High:       false,
+		Execution:  model.ExecutionVerified,
+	}
+	if debugReplicateWorthRepair(cleanOfflineRun, verifiedChampion, 0.02) {
+		t.Fatal("debugReplicateWorthRepair returned true for clean verified champion with much better score")
+	}
+}

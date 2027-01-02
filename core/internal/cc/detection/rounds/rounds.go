@@ -177,12 +177,12 @@ func collectFallbackDebugTargets(result model.RoundResult) []model.DebugTarget {
 // debugReplicateWorthRepair reports whether an offline/unverified run is clean
 // enough to repair. A high detection verdict is rejected outright; otherwise a
 // clean run is worth repairing when the champion is high-detected, unmeasured,
-// or worse after applying the noise band.
+// not execution=verified, or worse after applying the noise band.
 func debugReplicateWorthRepair(run model.CandidateReplicate, champion model.ChampionState, band float64) bool {
 	if run.DetectionHigh {
 		return false
 	}
-	if champion.High || !champion.Measured {
+	if champion.High || !champion.Measured || champion.Execution != model.ExecutionVerified {
 		return true
 	}
 	if run.Model != "" && champion.ScoreModel != "" && run.Model != champion.ScoreModel {
@@ -681,7 +681,7 @@ func RoundBaseline(result model.RoundResult) (model.CandidateResult, bool) {
 // improvement sits in the same round.
 func acceptedImprovement(result model.RoundResult) *model.CandidateResult {
 	for i := range result.Candidates {
-		if result.Candidates[i].Verdict == model.CandidateVerdictAccepted {
+		if result.Candidates[i].Verdict == model.CandidateVerdictAccepted && result.Candidates[i].Execution != model.ExecutionOffline {
 			return &result.Candidates[i]
 		}
 	}

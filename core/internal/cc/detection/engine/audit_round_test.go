@@ -146,14 +146,25 @@ func TestOfflineDebugTargetsFallbackProtectsCleanAndVerifiedChampion(t *testing.
 			}},
 		},
 		{
-			name:     "clean measured champion keeps score gate for worse clean offline trait",
-			champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionBlocked},
+			name:     "clean verified champion keeps score gate for worse clean offline trait",
+			champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionVerified},
 			band:     0.02,
 			candidates: []CandidateResult{{
 				Candidate: Candidate{ID: 2, Name: "worse", TraitNames: []string{"worse"}},
 				Execution: executionOffline, DetectionHigh: false, Artifact: "/tmp/worse.exe", TracePK: 2,
 				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.8},
 			}},
+		},
+		{
+			name:     "offline champion never starves debugger for clean offline trait",
+			champion: ChampionState{Measured: true, Score: 0.2, ScoreModel: "endpointpe-v4-model", High: false, Execution: executionOffline},
+			band:     0.02,
+			candidates: []CandidateResult{{
+				Candidate: Candidate{ID: 22, Name: "offline-candidate", TraitNames: []string{"offline-candidate"}},
+				Execution: executionOffline, DetectionHigh: false, Artifact: "/tmp/offline.exe", TracePK: 22,
+				ScoreModel: "endpointpe-v4-model", Summary: replicateSummary{Median: 0.8},
+			}},
+			wantIDs: []int64{22},
 		},
 		{
 			name:     "verified high champion rejects high-detected crashing trait",

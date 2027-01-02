@@ -51,6 +51,9 @@ func validateChosenCandidate(chosen model.CandidateResult, id int64) error {
 	if chosen.Verdict == model.CandidateVerdictRejected {
 		return fmt.Errorf("candidate %d was rejected; it cannot become the champion", id)
 	}
+	if chosen.Execution == model.ExecutionOffline {
+		return fmt.Errorf("candidate %d has execution=offline and cannot become the champion; pass champion=0 to keep the current champion", id)
+	}
 	return nil
 }
 

@@ -2401,7 +2401,11 @@ func TestRoundComposesNeutralSinglesIntoWinningPair(t *testing.T) {
 		},
 		Detonate: func(_ context.Context, candidate Candidate, _ string) (CandidateEvaluation, error) {
 			score := map[string]float64{"champion": 0.84, "alpha": 0.845, "beta": 0.84, "ab": 0.70}[candidate.Name]
-			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: score, Execution: executionOffline}, nil
+			exec := executionBlocked
+			if candidate.Name == "ab" {
+				exec = executionVerified
+			}
+			return CandidateEvaluation{Model: "endpointpe-v4-model", Score: score, Execution: exec}, nil
 		},
 	}
 	result, err := engine.Run(ctx, ChampionState{LoopID: loopID}, []plannedCandidate{
