@@ -315,14 +315,15 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 		if result, blocked := e.evolveRolesDeadlineBlock(role, event.ToolName); blocked {
 			return result
 		}
-		// Reset the crash-fix editor budget before the subagent starts, only
-		// after the Agent invocation itself is allowed to run.
+		// Reset the crash-fix editor budget and the debugger's investigation
+		// budget when delegating a fix, so a failed fix gets a fresh window.
 		if role == roleDebugger && event.ToolName == "Agent" {
 			var args struct {
 				AgentType string `json:"agent_type"`
 			}
 			if json.Unmarshal(event.Input, &args) == nil && strings.EqualFold(strings.TrimSpace(args.AgentType), "editor") {
 				e.resetWorkerBudget(roleDebugEditor)
+				readOnlyCalls.Store(0)
 			}
 		}
 		now := time.Now()
@@ -331,11 +332,21 @@ func (e *evolver) evolveRolesPreToolUseHook(role evolveRole, plannerRead, editor
 			e.toolBusySince = now
 		}
 		totalCalls.Add(1)
-		if readOnlyToolName(event.ToolName) {
+		if (role == roleDebugger && debuggerInvestigationTool(event.ToolName)) ||
+			(role != roleDebugger && readOnlyToolName(event.ToolName)) {
 			readOnlyCalls.Add(1)
 		}
 		return decision
 	}
+}
+
+const debuggerReadBudget = 16
+
+func debuggerInvestigationTool(name string) bool {
+	if name == model.ToolAgentStatus {
+		return false
+	}
+	return readOnlyToolName(name) || name == model.ToolDebugAnalyzeDump || name == model.ToolGuestInspect
 }
 
 func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plannerRead, editorRead int, readOnlyCalls *atomic.Int32) (hook.Result, bool) {
@@ -351,6 +362,10 @@ func (e *evolver) evolveRolesBudgetBlock(role evolveRole, toolName string, plann
 	case roleDebugEditor:
 		if editorRead > 0 && readOnlyToolName(toolName) && readOnlyCalls.Load() >= int32(editorRead) {
 			return e.blockTool(role, toolName, "the crash-fix editor read budget is exhausted; apply the source fix with EditSource and rebuild the payload now"), true
+		}
+	case roleDebugger:
+		if debuggerInvestigationTool(toolName) && readOnlyCalls.Load() >= debuggerReadBudget {
+			return e.blockTool(role, toolName, "the debugger investigation budget is exhausted; delegate your best source fix to Agent (agent_type=editor) and verify with DebugRun and AgentStatus now instead of more read-only queries"), true
 		}
 	}
 	return hook.Result{}, false

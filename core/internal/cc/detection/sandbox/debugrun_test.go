@@ -101,7 +101,7 @@ func TestLinuxRunExecution(t *testing.T) {
 
 func TestTraceScriptsAndCleanStage(t *testing.T) {
 	winTrace := WindowsTraceScript(`C:\LitterBox\emp-debug\sample-abc123.exe`, `C:\LitterBox\emp-debug`, DefaultWindowsTraceCommands, 0)
-	for _, want := range []string{"cdb.exe", "-cf", "WaitForExit(30000)", "Stop-Process", "Remove-Item"} {
+	for _, want := range []string{"cdb.exe", "-cf", "WaitForExit(30000)", "Stop-Process", "FileShare]::ReadWrite", "Remove-Item"} {
 		if !strings.Contains(winTrace, want) {
 			t.Fatalf("WindowsTraceScript missing %q: %s", want, winTrace)
 		}

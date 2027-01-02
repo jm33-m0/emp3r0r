@@ -336,13 +336,20 @@ try {
       $code = $proc.ExitCode
     } else {
       try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      Get-Process | Where-Object { $_.ProcessName -like 'sample-*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+      try { $null = $proc.WaitForExit(2000) } catch {}
     }
-    $out = ''
-    if (Test-Path -LiteralPath $outFile) { $out += [IO.File]::ReadAllText($outFile) }
-    if (Test-Path -LiteralPath $errFile) {
-      $e = [IO.File]::ReadAllText($errFile)
-      if ($e) { $out += [Environment]::NewLine + $e }
+    $readShared = { param($f)
+      if (-not (Test-Path -LiteralPath $f)) { return '' }
+      $fs = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+      try {
+        $sr = [IO.StreamReader]::new($fs)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+      } finally { $fs.Dispose() }
     }
+    $out = & $readShared $outFile
+    $e = & $readShared $errFile
+    if ($e) { $out += [Environment]::NewLine + $e }
     if ($out.Length -gt 32768) { $out = $out.Substring($out.Length - 32768) }
     $savedDump = ''
     if (Test-Path -LiteralPath $dmp) { $savedDump = $dmp }
@@ -491,13 +498,20 @@ try {
       $code = $proc.ExitCode
     } else {
       try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+      Get-Process | Where-Object { $_.ProcessName -like 'sample-*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+      try { $null = $proc.WaitForExit(2000) } catch {}
     }
-    $out = ''
-    if (Test-Path -LiteralPath $outFile) { $out += [IO.File]::ReadAllText($outFile) }
-    if (Test-Path -LiteralPath $errFile) {
-      $e = [IO.File]::ReadAllText($errFile)
-      if ($e) { $out += [Environment]::NewLine + $e }
+    $readShared = { param($f)
+      if (-not (Test-Path -LiteralPath $f)) { return '' }
+      $fs = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+      try {
+        $sr = [IO.StreamReader]::new($fs)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+      } finally { $fs.Dispose() }
     }
+    $out = & $readShared $outFile
+    $e = & $readShared $errFile
+    if ($e) { $out += [Environment]::NewLine + $e }
     if ($out.Length -gt 32768) { $out = $out.Substring($out.Length - 32768) }
     [pscustomobject]@{started=$true;exited=$exited;exit_code=$code;pid=$proc.Id;output=$out;dump_path=$d} | ConvertTo-Json -Compress
   } finally {

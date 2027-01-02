@@ -191,7 +191,7 @@ func addDetectLoopFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("editor-read-budget", 24, "Read-only calls without an edit before the editor loses read tools; negative disables the cap")
 	cmd.Flags().Duration("editor-timeout", 15*time.Minute, "Decision window for one editor session; the editor is forced to apply the edit and call RoundEvaluate when it expires")
 	cmd.Flags().Int("editor-turns", 60, "Maximum editor turns per session")
-	cmd.Flags().Int("debugger-turns", 24, "Maximum debugger turns per session")
+	cmd.Flags().Int("debugger-turns", 60, "Maximum debugger turns per session")
 	cmd.Flags().Duration("debugger-timeout", 30*time.Minute, "Wall-clock limit for one debugger pass")
 	cmd.Flags().String("debugger-policy", "candidate", "When the guest debugger runs: candidate (default: one pass after a round with offline or unverified candidates), final (one pass for a failed final payload verification), or off")
 	cmd.Flags().Float64("input-price", 0, "USD per 1M input tokens for the cost estimate; 0 leaves the rate unset")

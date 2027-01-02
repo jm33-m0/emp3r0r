@@ -236,3 +236,36 @@ func TestDebugRunTracksRunsKillsPriorBeforeForgetAndSupportsTrace(t *testing.T) 
 		t.Fatalf("unexpected DebugRun JSON payload: %+v", payload)
 	}
 }
+
+func TestDebuggerInvestigationBudgetForcesActionAndResetsOnEditorDelegation(t *testing.T) {
+	e := &evolver{
+		cfg:        EvolveConfig{Platform: platformWindows, Verify: &stubVerifyOps{}, Guest: &GuestSSHConfig{Host: "127.0.0.1", Port: 2222, User: "litterbox", ExcludePath: `C:\LitterBox\emp-debug`}},
+		logf:       func(logging.Class, string, ...any) {},
+		debugState: debugState{guest: &trackedOrderGuest{}},
+	}
+	hooks := e.hooksFor(roleDebugger)
+	for i := range debuggerReadBudget {
+		if blocked, msg, _ := hooks.PreToolUse(t.Context(), model.ToolSourceRead, []byte(`{}`)); blocked {
+			t.Fatalf("call %d unexpectedly blocked: %s", i+1, msg)
+		}
+	}
+	// Next read/inspect call must be blocked.
+	for _, blockedTool := range []string{model.ToolSourceRead, model.ToolDebugAnalyzeDump, model.ToolGuestInspect} {
+		if blocked, _, _ := hooks.PreToolUse(t.Context(), blockedTool, []byte(`{}`)); !blocked {
+			t.Fatalf("expected %s to be blocked after budget exhaustion", blockedTool)
+		}
+	}
+	// Action & verification tools remain allowed.
+	for _, allowedTool := range []string{model.ToolAgentStatus, model.ToolDebugRun} {
+		if blocked, msg, _ := hooks.PreToolUse(t.Context(), allowedTool, []byte(`{}`)); blocked {
+			t.Fatalf("expected %s to stay allowed after read budget exhaustion: %s", allowedTool, msg)
+		}
+	}
+	// Delegating a fix to Agent(editor) resets the debugger investigation budget.
+	if blocked, msg, _ := hooks.PreToolUse(t.Context(), model.ToolAgent, []byte(`{"agent_type":"editor"}`)); blocked {
+		t.Fatalf("expected Agent(editor) to be allowed: %s", msg)
+	}
+	if blocked, msg, _ := hooks.PreToolUse(t.Context(), model.ToolDebugAnalyzeDump, []byte(`{}`)); blocked {
+		t.Fatalf("expected DebugAnalyzeDump to be allowed again after Agent(editor) reset: %s", msg)
+	}
+}
