@@ -13,6 +13,14 @@
 * detection loop: run `stager_linux` with an embedded C agent PIC, PenguinBox Tracee/Falco telemetry, Linux findings, and platform-tagged traces
 * malasada: move the Linux shellcode converter into an editable producer module and ship the Go toolchain in the operator kit
 
+## [5.19.3](https://github.com/jm33-m0/emp3r0r/compare/v5.19.2...v5.19.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **detection:** do not promote offline candidates ([013eb3d](https://github.com/jm33-m0/emp3r0r/commit/013eb3d7ae59d8267073645aa9055e5cbc4386ed))
+* **detection:** force debugger to act sooner ([159190d](https://github.com/jm33-m0/emp3r0r/commit/159190d7a3aa7d8cd2a8a550ec12d04937b737a7))
+
 ## [5.19.2](https://github.com/jm33-m0/emp3r0r/compare/v5.19.1...v5.19.2) (2027-01-02)
 
 
